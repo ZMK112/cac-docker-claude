@@ -684,7 +684,7 @@ _dk_wait_runtime_ready() {
         detail="waiting"
       else
         runtime_rc="$(
-          _dk_compose exec -T -u "$runtime_user" -e CAC_RUNTIME_HOME="$runtime_home" "$_dk_service" sh -lc 'test "$(id -u)" != "0" && test -f "$CAC_RUNTIME_HOME/.cac-env" && test -d "$CAC_RUNTIME_HOME/.cac/shim-bin"; printf "%s" $?' 2>/dev/null |
+          _dk_compose exec -T -u "$runtime_user" -e CAC_RUNTIME_HOME="$runtime_home" "$_dk_service" sh -lc 'test "$(id -u)" != "0" && test -f /run/cac/runtime-ready && test "$(cat /run/cac/runtime-ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && test -f "$CAC_RUNTIME_HOME/.cac-env" && test -d "$CAC_RUNTIME_HOME/.cac/shim-bin"; printf "%s" $?' 2>/dev/null |
             tr -d '\r\n'
         )"
         if [[ "$runtime_rc" == "0" ]]; then

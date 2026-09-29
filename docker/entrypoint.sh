@@ -5,8 +5,6 @@ SINGBOX_ENABLE="${SINGBOX_ENABLE:-1}"
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
 HEALTHCHECK="${HEALTHCHECK:-1}"
 CAC_PROFILE="${CAC_PROFILE:-default}"
-CAC_ENABLE_WEB="${CAC_ENABLE_WEB:-1}"
-CAC_WEB_PORT="${CAC_WEB_PORT:-3001}"
 CHERNY_TEMPLATE_DIR="${CHERNY_TEMPLATE_DIR:-/usr/local/share/cherny}"
 CHERNY_IDENTITY_JSON="${CHERNY_TEMPLATE_DIR}/cherny.identity.json"
 CHERNY_ENV_JSON="${CHERNY_TEMPLATE_DIR}/cherny.env.json"
@@ -37,12 +35,16 @@ PROFILE_PROFILE="${PROFILE_HOME}/.profile"
 PROFILE_BASH_PROFILE="${PROFILE_HOME}/.bash_profile"
 PROFILE_ZSHRC="${PROFILE_HOME}/.zshrc"
 PROFILE_ZPROFILE="${PROFILE_HOME}/.zprofile"
-CAC_CLOUDCLI_ENV_FILE="/etc/cac-cloudcli.env"
+CAC_RUNTIME_READY_FILE="${CAC_RUNTIME_READY_FILE:-/run/cac/runtime-ready}"
+CAC_RUNTIME_INSTANCE_ID="$(awk '{print $22}' /proc/1/stat)"
+_SINGBOX_PID=""
+_SSHD_PID=""
 
 unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy \
       NO_PROXY no_proxy 2>/dev/null || true
 
 mkdir -p /workspace
+rm -f "$CAC_RUNTIME_READY_FILE"
 
 append_runtime_export() {
   printf 'export %s="%s"\n' "$1" "${2//\"/\\\"}" >> "$CAC_RUNTIME_ENV_FILE"
@@ -417,51 +419,6 @@ prepend_fingerprint_options() {
   esac
 }
 
-prepare_cloudcli_home_mapping() {
-  local env_dir="${1:-}"
-  [[ "$CAC_ENABLE_WEB" == "1" ]] || return 0
-  [[ -n "$env_dir" ]] || return 0
-  [[ -d "${env_dir}/.claude" ]] || return 0
-
-  local home_claude="${PROFILE_HOME}/.claude"
-  local target="${env_dir}/.claude"
-  local backup="${PROFILE_HOME}/.claude.cac-home-backup"
-
-  mkdir -p "${PROFILE_HOME}/.cloudcli"
-
-  if [[ -L "$home_claude" ]]; then
-    local current_target=""
-    current_target="$(readlink "$home_claude" || true)"
-    if [[ "$current_target" != "$target" ]]; then
-      rm -f "$home_claude"
-      ln -s "$target" "$home_claude"
-    fi
-  elif [[ -e "$home_claude" ]]; then
-    if [[ ! -e "$backup" ]]; then
-      mv "$home_claude" "$backup"
-    else
-      rm -rf "$home_claude"
-    fi
-    ln -s "$target" "$home_claude"
-  else
-    ln -s "$target" "$home_claude"
-  fi
-
-  chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$home_claude" 2>/dev/null || true
-  chown -R "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "${PROFILE_HOME}/.cloudcli" 2>/dev/null || true
-}
-
-prepare_cloudcli_env_file() {
-  [[ "$CAC_ENABLE_WEB" == "1" ]] || return 0
-  /usr/local/bin/cloudcli-env.sh
-}
-
-ensure_x11_socket_dir() {
-  [[ "$CAC_ENABLE_WEB" == "1" ]] || return 0
-  mkdir -p /tmp/.X11-unix
-  chmod 1777 /tmp/.X11-unix 2>/dev/null || true
-}
-
 sync_active_proxy_file() {
   local env_dir="${1:-}"
   [[ -n "$env_dir" ]] || return 0
@@ -507,9 +464,35 @@ start_sshd() {
 
   mkdir -p /run/sshd
   chmod 0755 /run/sshd
-  ssh-keygen -A >/dev/null 2>&1 || true
+  local host_key_dir="${CAC_SSH_HOST_KEY_DIR:-/root/.cac-ssh-host-keys}"
+  local key_type key_file
+  mkdir -p "$host_key_dir"
+  chmod 0700 "$host_key_dir"
+  for key_type in rsa ecdsa ed25519; do
+    key_file="$host_key_dir/ssh_host_${key_type}_key"
+    if [[ ! -s "$key_file" ]]; then
+      ssh-keygen -q -t "$key_type" -N '' -f "$key_file"
+    fi
+    chmod 0600 "$key_file"
+    chmod 0644 "${key_file}.pub"
+  done
   configure_ssh_password
-  pgrep -x sshd >/dev/null 2>&1 || /usr/sbin/sshd -p "$CAC_SSH_CONTAINER_PORT"
+  if pgrep -x sshd >/dev/null 2>&1; then
+    _SSHD_PID="$(pgrep -xo sshd)"
+  else
+    rm -f /run/sshd.pid
+    /usr/sbin/sshd \
+      -p "$CAC_SSH_CONTAINER_PORT" \
+      -o "PidFile=/run/sshd.pid" \
+      -o "HostKey=${host_key_dir}/ssh_host_rsa_key" \
+      -o "HostKey=${host_key_dir}/ssh_host_ecdsa_key" \
+      -o "HostKey=${host_key_dir}/ssh_host_ed25519_key"
+    _SSHD_PID="$(cat /run/sshd.pid 2>/dev/null || true)"
+  fi
+  [[ -n "$_SSHD_PID" ]] && kill -0 "$_SSHD_PID" 2>/dev/null || {
+    echo "SSH service failed to start" >&2
+    exit 1
+  }
 }
 
 CURRENT_RUNTIME_UID="$CAC_FAKE_UID"
@@ -591,7 +574,7 @@ repair_runtime_home_permissions() {
     chown -h "$uid_gid" "$path" 2>/dev/null || true
   done
 
-  chmod u+rwx,g+rwx "$PROFILE_HOME" 2>/dev/null || true
+  chmod 0750 "$PROFILE_HOME" 2>/dev/null || true
   chmod -R u+rwX,g+rwX \
     "$PROFILE_HOME/.local" \
     "$PROFILE_HOME/.cache" \
@@ -607,27 +590,6 @@ repair_runtime_home_permissions() {
 
 hide_container_traces() {
   rm -f /.dockerenv /run/.containerenv 2>/dev/null || true
-}
-
-exec_as_runtime_user() {
-  if [[ "$(id -u)" != "0" ]]; then
-    exec "$@"
-  fi
-
-  if command -v gosu >/dev/null 2>&1; then
-    exec gosu "${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}" "$@"
-  fi
-
-  if command -v setpriv >/dev/null 2>&1; then
-    exec setpriv --reuid "$CURRENT_RUNTIME_UID" --regid "$CURRENT_RUNTIME_GID" --init-groups "$@"
-  fi
-
-  if command -v runuser >/dev/null 2>&1; then
-    exec runuser -u "$CAC_FAKE_USER" -- "$@"
-  fi
-
-  echo "No supported privilege drop helper found (need setpriv or runuser)" >&2
-  exit 1
 }
 
 run_as_runtime_user_bg() {
@@ -877,14 +839,9 @@ _PROXY_ROUTE_SPEC="$(capture_named_route "$(proxy_host_target || true)")"
 
 ensure_profile_home
 
-if [[ -z "$CAC_SSH_PASSWORD" || "$CAC_SSH_PASSWORD" == "cherny" ]]; then
-  CAC_SSH_PASSWORD="$(python3 - <<'PY'
-import secrets
-print(secrets.token_urlsafe(18))
-PY
-)"
-  export CAC_SSH_PASSWORD
-  echo "Generated random SSH password for this container. Persist CAC_SSH_PASSWORD in .env if SSH password login is required."
+if [[ "$CAC_ENABLE_SSH" == "1" && ( -z "$CAC_SSH_PASSWORD" || "$CAC_SSH_PASSWORD" == "cherny" ) ]]; then
+  echo "CAC_SSH_PASSWORD is missing or still uses the legacy default; run cac docker setup or start to persist a generated password" >&2
+  exit 1
 fi
 
 hide_container_traces
@@ -896,6 +853,10 @@ export USER="$CAC_FAKE_USER"
 export LOGNAME="$CAC_FAKE_USER"
 export SHELL="$CAC_FAKE_SHELL"
 export TERM="$CAC_FAKE_TERM"
+
+detect_runtime_identity
+prepare_runtime_user
+repair_runtime_home_permissions
 
 if [[ "$SINGBOX_ENABLE" == "1" ]]; then
   mkdir -p /etc/sing-box
@@ -1106,18 +1067,11 @@ PY
   append_runtime_export CAC_EFFECTIVE_UID "$CURRENT_RUNTIME_UID"
   append_runtime_export CAC_EFFECTIVE_GID "$CURRENT_RUNTIME_GID"
   append_runtime_export CAC_RUNTIME_USER "$CAC_FAKE_USER"
-  append_runtime_export CAC_ENABLE_WEB "$CAC_ENABLE_WEB"
-  append_runtime_export CAC_WEB_PORT "$CAC_WEB_PORT"
-  append_runtime_export DISPLAY "${DISPLAY:-:99}"
   append_runtime_export WORKSPACES_ROOT "/workspace"
   append_runtime_export NODE_OPTIONS "$NODE_OPTIONS"
   append_runtime_export BUN_OPTIONS "$BUN_OPTIONS"
 
-  echo "Preparing CloudCLI runtime..."
-  prepare_cloudcli_home_mapping "$_env_dir"
-  prepare_cloudcli_env_file
   repair_runtime_home_permissions
-  ensure_x11_socket_dir
 
   [[ "$HEALTHCHECK" == "1" ]] && echo "Startup checks available via: cac-check"
 
@@ -1144,10 +1098,33 @@ wait_for_docker_host
 echo "Starting SSH service..."
 start_sshd
 
-_cleanup() {
-  [[ -n "$_SINGBOX_PID" ]] && kill -TERM "$_SINGBOX_PID" 2>/dev/null && wait "$_SINGBOX_PID" 2>/dev/null || true
-}
-trap _cleanup EXIT INT TERM
+mkdir -p "$(dirname "$CAC_RUNTIME_READY_FILE")"
+printf '%s\n' "$CAC_RUNTIME_INSTANCE_ID" > "$CAC_RUNTIME_READY_FILE"
+chmod 0644 "$CAC_RUNTIME_READY_FILE"
 
-echo "Dropping privileges to ${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}..."
-exec_as_runtime_user /init "$@"
+_KEEPALIVE_PID=""
+_shutdown() {
+  local status=$?
+  trap - EXIT INT TERM
+  rm -f "$CAC_RUNTIME_READY_FILE"
+  [[ -n "$_KEEPALIVE_PID" ]] && kill -TERM "$_KEEPALIVE_PID" 2>/dev/null || true
+  [[ -n "$_SSHD_PID" ]] && kill -TERM "$_SSHD_PID" 2>/dev/null || true
+  [[ -n "$_SINGBOX_PID" ]] && kill -TERM "$_SINGBOX_PID" 2>/dev/null && wait "$_SINGBOX_PID" 2>/dev/null || true
+  exit "$status"
+}
+trap _shutdown EXIT INT TERM
+
+echo "Runtime ready for ${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}."
+while true; do
+  if [[ "$SINGBOX_ENABLE" == "1" ]] && ! kill -0 "$_SINGBOX_PID" 2>/dev/null; then
+    echo "sing-box exited; stopping container for automatic recovery" >&2
+    exit 1
+  fi
+  if [[ "$CAC_ENABLE_SSH" == "1" ]] && ! kill -0 "$_SSHD_PID" 2>/dev/null; then
+    echo "SSH service exited; stopping container for automatic recovery" >&2
+    exit 1
+  fi
+  sleep 2 &
+  _KEEPALIVE_PID=$!
+  wait "$_KEEPALIVE_PID" || true
+done

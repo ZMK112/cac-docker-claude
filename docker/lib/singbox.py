@@ -43,7 +43,11 @@ def render_proxy_bridge(
 ) -> dict[str, Any]:
     return {
         "log": {"level": "warn"},
-        "dns": _bridge_dns_section(direct_dns_server),
+        "dns": {
+            "servers": [_dns_server("direct-dns", direct_dns_server, None)],
+            "final": "direct-dns",
+            "strategy": "ipv4_only",
+        },
         "inbounds": [
             {
                 "type": "mixed",
@@ -60,6 +64,7 @@ def render_proxy_bridge(
             ],
             "final": "proxy",
             "auto_detect_interface": True,
+            "default_domain_resolver": "direct-dns",
         },
     }
 
@@ -68,48 +73,32 @@ def render_proxy_bridge_json(proxy: ProxyConfig, **kwargs: Any) -> str:
     return json.dumps(render_proxy_bridge(proxy, **kwargs), indent=2)
 
 
-def _bridge_dns_section(direct_server: str) -> dict[str, Any]:
-    return {
-        "servers": [_dns_server("direct-dns", direct_server, "direct", legacy_https=True)],
-        "final": "direct-dns",
-        "strategy": "ipv4_only",
+def _dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
+    if server == "local":
+        return {"type": "local", "tag": tag}
+
+    parsed = urlparse(server if "://" in server else f"udp://{server}")
+    server_type = parsed.scheme.lower()
+    if server_type not in {"udp", "tcp", "tls", "quic", "https", "h3"}:
+        raise ValueError(f"Unsupported DNS server scheme: {server_type}")
+
+    default_ports = {"udp": 53, "tcp": 53, "tls": 853, "quic": 853, "https": 443, "h3": 443}
+    host = parsed.hostname or ""
+    item: dict[str, Any] = {
+        "type": server_type,
+        "tag": tag,
+        "server": host,
+        "server_port": parsed.port or default_ports[server_type],
     }
-
-
-def _dns_server(tag: str, server: str, detour: str | None, *, legacy_https: bool = False) -> dict[str, Any]:
-    if legacy_https and server.startswith("https://"):
-        item: dict[str, Any] = {"tag": tag, "address": server}
-        if detour:
-            item["detour"] = detour
-        return item
-
-    if server.startswith("https://"):
-        parsed = urlparse(server)
-        host = parsed.hostname or ""
-        dns_server: dict[str, Any] = {
-            "type": "https",
-            "tag": tag,
-            "server": host,
-            "server_port": parsed.port or 443,
-            "path": parsed.path or "/dns-query",
-        }
-        if detour:
-            dns_server["detour"] = detour
-        if host:
-            dns_server["tls"] = {
-                "enabled": True,
-                "server_name": host if not host.replace(".", "").isdigit() else "cloudflare-dns.com",
-            }
-        return dns_server
-
-    item: dict[str, Any] = {"tag": tag, "address": server}
+    if server_type in {"https", "h3"}:
+        item["path"] = parsed.path or "/dns-query"
     if detour:
         item["detour"] = detour
     return item
 
 
 def _dns_section(server: str, direct_server: str, direct_domain_keywords: list[str]) -> dict:
-    servers = [_dns_server("direct-dns", direct_server, "direct", legacy_https=True), _dns_server("remote-dns", server, "proxy")]
+    servers = [_dns_server("direct-dns", direct_server, None), _dns_server("remote-dns", server, "proxy")]
     dns: dict[str, Any] = {
         "servers": servers,
         "final": "remote-dns",
@@ -148,6 +137,7 @@ def _route_section(direct_domain_keywords: list[str]) -> dict:
         "rules": rules,
         "final": "proxy",
         "auto_detect_interface": True,
+        "default_domain_resolver": "direct-dns",
     }
 
 

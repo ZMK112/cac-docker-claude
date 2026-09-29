@@ -7,7 +7,7 @@
 
 Docker-only Claude Code runtime for isolated, proxy-controlled Claude Code workspaces.
 
-`cac-docker-claude` provides a reproducible Docker workspace for Claude Code with sing-box TUN routing, chained proxy support, persistent Claude state, local image builds, SSH/Web access, and safe stable upgrades.
+`cac-docker-claude` provides a reproducible Docker workspace for Claude Code with sing-box TUN routing, chained proxy support, persistent Claude state, local image builds, SSH access, and safe stable upgrades.
 
 中文：`cac-docker-claude` 是从原 `cac` 项目拆分出来的 Docker 专用版本。它只保留 `cac docker ...` 工作流，用 Docker 容器运行 Claude Code，并通过 sing-box TUN 把容器网络流量纳入代理和规则控制，同时保留 Claude 登录状态、个性化数据和工作区数据。
 
@@ -24,14 +24,14 @@ Running Claude Code inside a container is useful only if the runtime stays predi
 | Proxy chains | Mihomo YAML chain configs can be converted into sing-box runtime config |
 | Persistence | Claude credentials, personalization, home data, mounts, and Docker settings live under `~/.cac/docker` |
 | Builds | Stable installs include full source under `~/.cac/source`, so images can be rebuilt locally |
-| Access | SSH on localhost by default, Web UI, Docker socket proxy, child-container proxy bridge, zsh, tmux, bubblewrap, and extra mounts |
+| Access | SSH on all host interfaces by default, Docker socket proxy, child-container proxy bridge, zsh, tmux, bubblewrap, and extra mounts |
 | Updates | `cac docker update` installs the latest stable release with rollback behavior |
 
 ## Components
 
 | Component | Purpose |
 | --- | --- |
-| Main container | Claude Code runtime, Web UI, SSH, shell environment, and sing-box TUN |
+| Main container | Claude Code runtime, SSH, shell environment, and sing-box TUN |
 | Gateway/docker-proxy | Controlled Docker API path for Docker commands inside the runtime |
 | Proxy bridge | Proxy endpoint for child containers created from inside the runtime |
 | Docker resources | Compose files, generated mounts, proxy config, and persistent data under `~/.cac/docker` |
@@ -53,7 +53,7 @@ This project is intentionally narrow: it manages the Docker-based Claude Code ru
 - [Local Builds](#local-builds)
 - [Data Layout](#data-layout)
 - [zsh and tmux](#zsh-and-tmux)
-- [Web UI and Access](#web-ui-and-access)
+- [SSH Access](#ssh-access)
 - [Troubleshooting](#troubleshooting)
 - [Release](#release)
 
@@ -121,7 +121,7 @@ cac docker start
 
 | Command | Description | 中文说明 |
 | --- | --- | --- |
-| `cac docker setup` | Interactive setup for proxy, network, data path, shell, SSH, Web UI, and mounts. | 交互式配置代理、网络、数据目录、Shell、SSH、Web UI 和挂载。 |
+| `cac docker setup` | Interactive setup for proxy, network, data path, shell, SSH, and mounts. | 交互式配置代理、网络、数据目录、Shell、SSH 和挂载。 |
 | `cac docker create` | Build or prepare Docker images and compose resources. | 构建或准备 Docker 镜像和 compose 资源。 |
 | `CAC_DOCKER_REBUILD=1 cac docker create` | Force a local image rebuild. | 强制重新本地构建镜像。 |
 | `cac docker rebuild` | Force a rebuild, recreate the container when needed, then ask before removing old project images. | 强制重建，需要时重建容器；完成后会询问是否清理本项目旧镜像。 |
@@ -226,7 +226,7 @@ cac docker restart
 
 The runtime stack separates several responsibilities:
 
-- Main container: Claude Code runtime, Web UI, SSH, sing-box TUN.
+- Main container: Claude Code runtime, SSH, sing-box TUN.
 - Gateway/docker-proxy sidecar: exposes a controlled Docker API path into the main container.
 - Proxy bridge sidecar: provides proxy settings for child containers created from inside the main container.
 - Docker networks: isolate runtime traffic and keep internal control paths reachable.
@@ -310,36 +310,30 @@ When zsh is selected during setup, the container can initialize:
 
 The default tmux config includes mouse support, `C-a` prefix, vim-style pane movement/resize, vi copy mode, Claude Code terminal title handling, pane title borders, and a compact status bar.
 
-## Web UI and Access
+## SSH Access
 
-If enabled during setup, the Web UI is exposed on the configured local port, normally:
+SSH is enabled by default. `cac docker setup` lets you choose the host port and set the password. After the stack starts, `cac docker status` prints the SSH command.
 
-```text
-http://127.0.0.1:3001
-```
-
-SSH is enabled by default for direct localhost container access. `cac docker setup` lets you keep SSH on, choose the host port, and set the password. After the stack starts, `cac docker status` prints the SSH command.
-
-Default local connection:
+Default connection through the Docker host:
 
 ```bash
-ssh -p 2222 cherny@127.0.0.1
+ssh -p 2222 cherny@HOST_IP
 ```
 
 Common SSH settings in `~/.cac/docker/.env`:
 
 ```text
 CAC_ENABLE_SSH=1
-CAC_HOST_SSH_BIND=127.0.0.1
+CAC_HOST_SSH_BIND=0.0.0.0
 CAC_HOST_SSH_PORT=2222
 CAC_SSH_PASSWORD=REPLACE_WITH_STRONG_PASSWORD
 ```
 
-Keep SSH and the no-login Web UI bound to `127.0.0.1` unless you explicitly need LAN access. If you bind either service to `0.0.0.0` or another LAN address, change `CAC_SSH_PASSWORD` first and restrict access with host firewall rules, IP allowlisting, or an authenticated reverse proxy. Do not commit real proxy share links, SSH passwords, bridge passwords, generated `.env` files, or subscription exports.
+SSH binds to `0.0.0.0` by default so it remains reachable from outside the Docker host. Setup generates a random SSH password. Restrict it to the Docker host with `CAC_HOST_SSH_BIND=127.0.0.1`; when exposing it, use host firewall rules or IP allowlisting. Do not commit real proxy share links, SSH passwords, bridge passwords, generated `.env` files, or subscription exports.
 
-New setup runs generate a random SSH password and a random child proxy bridge password when none exists. Existing `.env` values are preserved during install/update, so users with older deployments should review `CAC_HOST_SSH_BIND`, `CAC_HOST_WEB_BIND`, `CAC_SSH_PASSWORD`, and `CAC_CHILD_PROXY_BRIDGE_PASSWORD` manually.
+New setup runs generate a random SSH password and a random child proxy bridge password when none exists. Existing `.env` values are preserved during install/update, so users with older deployments should review `CAC_HOST_SSH_BIND`, `CAC_SSH_PASSWORD`, and `CAC_CHILD_PROXY_BRIDGE_PASSWORD` manually.
 
-中文：SSH 默认开启，用于从宿主机直接进入主容器，并默认只监听 `127.0.0.1`。连接命令通常是 `ssh -p 2222 cherny@127.0.0.1`。如果要开放给局域网，先修改默认密码，并确认宿主机防火墙规则。
+中文：SSH 默认开启并监听 `0.0.0.0`，可以通过宿主机 IP 从局域网访问；安装时会生成随机密码。连接命令通常是 `ssh -p 2222 cherny@<宿主机IP>`。如只允许宿主机访问，请设置 `CAC_HOST_SSH_BIND=127.0.0.1`。
 
 ## Troubleshooting
 

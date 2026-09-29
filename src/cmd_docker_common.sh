@@ -91,6 +91,21 @@ print(secrets.token_urlsafe(18))
 PY
 }
 
+_dk_prepare_ssh_password_env() {
+  local ssh_enabled ssh_password
+  ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
+  ssh_enabled="${ssh_enabled:-1}"
+  [[ "$ssh_enabled" == "1" ]] || return 0
+
+  ssh_password="${CAC_SSH_PASSWORD:-$(_dk_read_env CAC_SSH_PASSWORD)}"
+  if [[ -z "$ssh_password" || "$ssh_password" == "cherny" ]]; then
+    ssh_password="$(_dk_random_secret)"
+    _dk_write_env CAC_SSH_PASSWORD "$ssh_password"
+    export CAC_SSH_PASSWORD="$ssh_password"
+    _info "Replaced the missing or legacy SSH password and saved it in Docker .env."
+  fi
+}
+
 _dk_child_proxy_bridge_host() {
   printf '%s\n' "host.docker.internal"
 }
@@ -449,20 +464,14 @@ _dk_prepare_host_ports() {
     return 0
   fi
 
-  local ssh_enabled ssh_bind ssh_port web_enabled web_bind web_port bridge_bind bridge_port next_port changed=0
+  local ssh_enabled ssh_bind ssh_port bridge_bind bridge_port next_port changed=0
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
   ssh_enabled="${ssh_enabled:-1}"
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
-  ssh_bind="${ssh_bind:-127.0.0.1}"
+  ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
   ssh_port="${ssh_port:-2222}"
 
-  web_enabled="${CAC_ENABLE_WEB:-$(_dk_read_env CAC_ENABLE_WEB)}"
-  web_enabled="${web_enabled:-1}"
-  web_bind="${CAC_HOST_WEB_BIND:-$(_dk_read_env CAC_HOST_WEB_BIND)}"
-  web_bind="${web_bind:-127.0.0.1}"
-  web_port="${CAC_HOST_WEB_PORT:-$(_dk_read_env CAC_HOST_WEB_PORT)}"
-  web_port="${web_port:-3001}"
   bridge_bind="${CAC_CHILD_PROXY_BRIDGE_BIND:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_BIND)}"
   bridge_bind="${bridge_bind:-0.0.0.0}"
   bridge_port="${CAC_CHILD_PROXY_BRIDGE_PORT:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PORT)}"
@@ -479,19 +488,8 @@ _dk_prepare_host_ports() {
     changed=1
   fi
 
-  if [[ "$web_enabled" != "0" ]] && [[ "$(_dk_host_port_available "$web_bind" "$web_port")" != "1" ]]; then
-    next_port="$(_dk_next_free_host_port "$web_bind" "$web_port" "$ssh_port")" || {
-      _err "No free Web UI port found starting from ${web_port}"
-      return 1
-    }
-    _warn "Web UI port ${web_bind}:${web_port} is occupied, switching to ${next_port}"
-    _dk_write_env CAC_HOST_WEB_PORT "$next_port"
-    web_port="$next_port"
-    changed=1
-  fi
-
   if [[ "$(_dk_host_port_available "$bridge_bind" "$bridge_port")" != "1" ]]; then
-    next_port="$(_dk_next_free_host_port "$bridge_bind" "$bridge_port" "$ssh_port" "$web_port")" || {
+    next_port="$(_dk_next_free_host_port "$bridge_bind" "$bridge_port" "$ssh_port")" || {
       _err "No free child proxy bridge port found starting from ${bridge_port}"
       return 1
     }
@@ -504,19 +502,6 @@ _dk_prepare_host_ports() {
   if [[ "$changed" -eq 1 ]]; then
     _dk_load_env
   fi
-}
-
-_dk_web_enabled() {
-  local web_enabled
-  web_enabled="${CAC_ENABLE_WEB:-$(_dk_read_env CAC_ENABLE_WEB)}"
-  web_enabled="${web_enabled:-1}"
-  [[ "$web_enabled" != "0" ]]
-}
-
-_dk_web_port() {
-  local web_port
-  web_port="${CAC_HOST_WEB_PORT:-$(_dk_read_env CAC_HOST_WEB_PORT)}"
-  printf '%s\n' "${web_port:-3001}"
 }
 
 _dk_mask_proxy_display() {
@@ -545,31 +530,25 @@ _dk_is_localhost_bind() {
   esac
 }
 
-_dk_print_local_only_snippet() {
-  printf '  CAC_HOST_WEB_BIND=127.0.0.1\n'
-  printf '  CAC_HOST_SSH_BIND=127.0.0.1\n'
+_dk_ssh_connect_host() {
+  local ssh_bind
+  ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
+  ssh_bind="${ssh_bind:-0.0.0.0}"
+  if _dk_is_localhost_bind "$ssh_bind"; then
+    printf '127.0.0.1\n'
+  else
+    printf '<host-ip>\n'
+  fi
 }
 
-_dk_warn_web_exposure() {
-  local web_enabled web_bind ssh_enabled ssh_bind ssh_password
-  web_enabled="${CAC_ENABLE_WEB:-$(_dk_read_env CAC_ENABLE_WEB)}"
-  web_enabled="${web_enabled:-1}"
-  web_bind="${CAC_HOST_WEB_BIND:-$(_dk_read_env CAC_HOST_WEB_BIND)}"
-  web_bind="${web_bind:-127.0.0.1}"
+_dk_warn_ssh_exposure() {
+  local ssh_enabled ssh_bind ssh_password
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
   ssh_enabled="${ssh_enabled:-1}"
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
-  ssh_bind="${ssh_bind:-127.0.0.1}"
+  ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_password="${CAC_SSH_PASSWORD:-$(_dk_read_env CAC_SSH_PASSWORD)}"
   ssh_password="${ssh_password:-}"
-
-  if [[ "$web_enabled" != "0" ]] && ! _dk_is_localhost_bind "$web_bind"; then
-    _warn "Web UI is LAN-reachable and Docker Web mode bypasses the CloudCLI login screen."
-    _warn "Use only on trusted networks, or lock it down with:"
-    _dk_print_local_only_snippet
-    printf '  # or disable it entirely\n'
-    printf '  CAC_ENABLE_WEB=0\n'
-  fi
 
   if [[ "$ssh_enabled" != "0" ]] && ! _dk_is_localhost_bind "$ssh_bind" && [[ "$ssh_password" == "cherny" ]]; then
     _warn "SSH is also LAN-reachable with the default password."

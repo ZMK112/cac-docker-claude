@@ -482,7 +482,7 @@ _dk_cmd_setup() {
   printf "\033[1mcac docker setup\033[0m\n"
   echo ""
 
-  local proxy prompt_proxy_default mode detected_mode docker_dir data_dir prior_data_dir data_dir_abs prior_data_dir_abs data_state_summary container_name runtime_hostname gateway_name child_proxy child_no_proxy image_ref ssh_enabled ssh_bind ssh_port ssh_password web_enabled web_port web_bind current_state prior_proxy prior_proxy_kind proxy_kind="uri" proxy_chain_yaml="" proxy_changed=0 proxy_probe_ok=0 running_workspace new_workspace preferred_shell shell_choice shell_changed=0 data_dir_changed=0 restart_reason="saved settings" control_subnet proxy_ip client_ip bridge_ip cleanup_tmp
+  local proxy prompt_proxy_default mode detected_mode docker_dir data_dir prior_data_dir data_dir_abs prior_data_dir_abs data_state_summary container_name runtime_hostname gateway_name child_proxy child_no_proxy image_ref ssh_enabled ssh_bind ssh_port ssh_password current_state prior_proxy prior_proxy_kind proxy_kind="uri" proxy_chain_yaml="" proxy_changed=0 proxy_probe_ok=0 running_workspace new_workspace preferred_shell shell_choice shell_changed=0 data_dir_changed=0 restart_reason="saved settings" control_subnet proxy_ip client_ip bridge_ip cleanup_tmp
   prior_proxy="$(_dk_read_env PROXY_URI)"
   prior_proxy_kind="$(_dk_read_env CAC_PROXY_CONFIG_KIND)"
   current_state="$(_dk_container_state)"
@@ -576,15 +576,9 @@ _dk_cmd_setup() {
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
   ssh_enabled="${ssh_enabled:-1}"
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
-  ssh_bind="${ssh_bind:-127.0.0.1}"
+  ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
   ssh_port="${ssh_port:-2222}"
-  web_enabled="${CAC_ENABLE_WEB:-$(_dk_read_env CAC_ENABLE_WEB)}"
-  web_enabled="${web_enabled:-1}"
-  web_port="${CAC_HOST_WEB_PORT:-$(_dk_read_env CAC_HOST_WEB_PORT)}"
-  web_port="${web_port:-3001}"
-  web_bind="${CAC_HOST_WEB_BIND:-$(_dk_read_env CAC_HOST_WEB_BIND)}"
-  web_bind="${web_bind:-127.0.0.1}"
   ssh_password="${CAC_SSH_PASSWORD:-$(_dk_read_env CAC_SSH_PASSWORD)}"
   if [[ -z "$ssh_password" || "$ssh_password" == "cherny" ]]; then
     ssh_password="$(_dk_random_secret)"
@@ -668,9 +662,6 @@ _dk_cmd_setup() {
   _dk_write_env CAC_HOST_SSH_BIND "$ssh_bind"
   _dk_write_env CAC_HOST_SSH_PORT "$ssh_port"
   _dk_write_env CAC_SSH_PASSWORD "$ssh_password"
-  _dk_write_env CAC_ENABLE_WEB "$web_enabled"
-  _dk_write_env CAC_HOST_WEB_BIND "$web_bind"
-  _dk_write_env CAC_HOST_WEB_PORT "$web_port"
   _dk_write_env CAC_FAKE_SHELL "$preferred_shell"
   _dk_write_env CAC_DIRECT_DOMAIN_KEYWORDS "${CAC_DIRECT_DOMAIN_KEYWORDS:-$(_dk_read_env CAC_DIRECT_DOMAIN_KEYWORDS)}"
   if [[ -z "$(_dk_read_env CAC_DIRECT_DOMAIN_KEYWORDS)" ]]; then
@@ -704,14 +695,11 @@ _dk_cmd_setup() {
   _info "Shell: \033[1m${preferred_shell}\033[0m"
   [[ -n "$child_proxy" ]] && _info "Child proxy: \033[1m$(_dk_mask_proxy_display "$child_proxy")\033[0m"
   if [[ "$ssh_enabled" != "0" ]]; then
-    _info "SSH: \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@127.0.0.1\033[0m"
-  fi
-  if [[ "$web_enabled" != "0" ]]; then
-    _info "Web UI: \033[1mhttp://127.0.0.1:${web_port}\033[0m (bind: ${web_bind})"
+    _info "SSH: \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@$(_dk_ssh_connect_host)\033[0m"
   fi
   _info "Workspace mount: \033[1m$(_dk_workspace_host_abs)\033[0m → /workspace (current directory at start time)"
   _info "Container Docker API: \033[1mtcp://${gateway_name}:2375\033[0m (via docker-proxy sidecar)"
-  _dk_warn_web_exposure
+  _dk_warn_ssh_exposure
   echo ""
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
     proxy_probe_ok=1
@@ -768,6 +756,7 @@ _dk_cmd_create() {
   _dk_init || return 1
   [[ ! -f "$_dk_env_file" ]] && { _warn "No config found, running setup first..."; _dk_cmd_setup; }
   _dk_load_env
+  _dk_prepare_ssh_password_env
   _dk_prepare_child_proxy_bridge_env
   echo ""
   if _dk_should_build_local; then
@@ -783,9 +772,10 @@ _dk_cmd_create() {
 
 _dk_cmd_start() {
   _dk_init || return 1
-  local ssh_enabled ssh_port web_port current_state running_workspace requested_workspace
+  local ssh_enabled ssh_port current_state running_workspace requested_workspace
   [[ ! -f "$_dk_env_file" ]] && { _warn "No config found, running setup first..."; _dk_cmd_setup; }
   _dk_load_env
+  _dk_prepare_ssh_password_env
   current_state="$(_dk_container_state)"
   if [[ "$current_state" == "running" ]]; then
     running_workspace="$(_dk_workspace_host_current 2>/dev/null || echo "")"
@@ -833,13 +823,9 @@ _dk_cmd_start() {
     _info "Enter with:   \033[1mcac docker enter\033[0m"
     _info "Check with:   \033[1mcac docker check\033[0m"
     if [[ "$ssh_enabled" != "0" ]]; then
-      _info "SSH with:     \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@127.0.0.1\033[0m"
+      _info "SSH with:     \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@$(_dk_ssh_connect_host)\033[0m"
     fi
-    if _dk_web_enabled; then
-      web_port="$(_dk_web_port)"
-      _info "Web UI:       \033[1mhttp://127.0.0.1:${web_port}\033[0m"
-    fi
-    _dk_warn_web_exposure
+    _dk_warn_ssh_exposure
     _info "Forward port: \033[1mcac docker port <port>\033[0m"
     _info "Workspace:    \033[1m/workspace\033[0m (host: $(_dk_workspace_host_current 2>/dev/null || echo unset))"
   else
@@ -991,7 +977,7 @@ _dk_cmd_enter() {
 
 _dk_cmd_check() {
   _dk_init || return 1
-  local rc=0 ssh_enabled ssh_port web_port
+  local rc=0 ssh_enabled ssh_port
   _dk_run_cac_check || rc=1
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
   ssh_enabled="${ssh_enabled:-1}"
@@ -1001,34 +987,16 @@ _dk_cmd_check() {
   if [[ "$ssh_enabled" != "0" ]]; then
     printf "\033[1mHost Access\033[0m\n"
     if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 "${ssh_port}" >/dev/null 2>&1; then
-      _ok "SSH: \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@127.0.0.1\033[0m"
+      _ok "SSH: \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@$(_dk_ssh_connect_host)\033[0m"
     elif python3 - "$ssh_port" <<'PY' >/dev/null 2>&1
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3)
 s.close()
 PY
     then
-      _ok "SSH: \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@127.0.0.1\033[0m"
+      _ok "SSH: \033[1mssh -p ${ssh_port} ${CAC_FAKE_USER:-cherny}@$(_dk_ssh_connect_host)\033[0m"
     else
       _err "SSH port 127.0.0.1:${ssh_port} is not reachable"
-      rc=1
-    fi
-    echo ""
-  fi
-
-  if _dk_web_enabled; then
-    web_port="$(_dk_web_port)"
-    if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 "${web_port}" >/dev/null 2>&1; then
-      _ok "Web UI: \033[1mhttp://127.0.0.1:${web_port}\033[0m"
-    elif python3 - "$web_port" <<'PY' >/dev/null 2>&1
-import socket, sys
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3)
-s.close()
-PY
-    then
-      _ok "Web UI: \033[1mhttp://127.0.0.1:${web_port}\033[0m"
-    else
-      _err "Web UI port 127.0.0.1:${web_port} is not reachable"
       rc=1
     fi
     echo ""
@@ -1096,7 +1064,6 @@ _dk_cmd_logs() {
 _dk_cmd_status() {
   _dk_init || return 1
   _dk_load_env
-  local web_enabled web_port
   echo ""
   printf "\033[1mcac docker status\033[0m\n"
   echo ""
@@ -1127,10 +1094,6 @@ _dk_cmd_status() {
   ssh_enabled="${ssh_enabled:-1}"
   ssh_port=$(_dk_read_env CAC_HOST_SSH_PORT)
   ssh_port="${ssh_port:-2222}"
-  web_enabled=$(_dk_read_env CAC_ENABLE_WEB)
-  web_enabled="${web_enabled:-1}"
-  web_port=$(_dk_read_env CAC_HOST_WEB_PORT)
-  web_port="${web_port:-3001}"
   data_dir_raw="$(_dk_data_dir_raw)"
   data_dir_abs="$(_dk_data_dir_abs "$data_dir_raw")"
   data_state_summary="$(_dk_claude_state_summary "$data_dir_abs")"
@@ -1150,8 +1113,7 @@ _dk_cmd_status() {
       printf "    %s -> %s (%s)\n" "$host_path" "$target_path" "${mode:-rw}"
     done <<< "$mount_lines"
   fi
-  [[ "$ssh_enabled" != "0" ]] && printf "  SSH:        ssh -p %s %s@127.0.0.1\n" "$ssh_port" "${CAC_FAKE_USER:-cherny}"
-  [[ "$web_enabled" != "0" ]] && printf "  Web UI:     http://127.0.0.1:%s\n" "$web_port"
+  [[ "$ssh_enabled" != "0" ]] && printf "  SSH:        ssh -p %s %s@%s\n" "$ssh_port" "${CAC_FAKE_USER:-cherny}" "$(_dk_ssh_connect_host)"
 
   local state
   state="$(_dk_container_state)"
@@ -1165,7 +1127,7 @@ _dk_cmd_status() {
   [[ -n "$health" ]] && printf "  Health:     %s\n" "$health"
 
   echo ""
-  _dk_warn_web_exposure
+  _dk_warn_ssh_exposure
   echo ""
   printf "\033[1mPorts\033[0m\n"
   _dk_port_list

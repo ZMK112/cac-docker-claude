@@ -303,33 +303,24 @@ def dns_section(server: str, final_policy: str) -> dict[str, Any]:
     return dns_section_with_direct(server, final_policy, server, [])
 
 
-def dns_server(tag: str, server: str, detour: str | None, *, legacy_https: bool = False) -> dict[str, Any]:
-    if legacy_https and server.startswith("https://"):
-        item: dict[str, Any] = {"tag": tag, "address": server}
-        if detour:
-            item["detour"] = detour
-        return item
+def dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
+    if server == "local":
+        return {"type": "local", "tag": tag}
 
-    if server.startswith("https://"):
-        parsed = urlparse(server)
-        host = parsed.hostname or ""
-        item: dict[str, Any] = {
-            "type": "https",
-            "tag": tag,
-            "server": host,
-            "server_port": parsed.port or 443,
-            "path": parsed.path or "/dns-query",
-        }
-        if detour:
-            item["detour"] = detour
-        if host:
-            item["tls"] = {
-                "enabled": True,
-                "server_name": host if not host.replace(".", "").isdigit() else "cloudflare-dns.com",
-            }
-        return item
+    parsed = urlparse(server if "://" in server else f"udp://{server}")
+    server_type = parsed.scheme.lower()
+    if server_type not in {"udp", "tcp", "tls", "quic", "https", "h3"}:
+        raise ValueError(f"Unsupported DNS server scheme: {server_type}")
 
-    item: dict[str, Any] = {"tag": tag, "address": server}
+    default_ports = {"udp": 53, "tcp": 53, "tls": 853, "quic": 853, "https": 443, "h3": 443}
+    item: dict[str, Any] = {
+        "type": server_type,
+        "tag": tag,
+        "server": parsed.hostname or "",
+        "server_port": parsed.port or default_ports[server_type],
+    }
+    if server_type in {"https", "h3"}:
+        item["path"] = parsed.path or "/dns-query"
     if detour:
         item["detour"] = detour
     return item
@@ -348,7 +339,7 @@ def dns_section_with_direct(
         "strategy": "ipv4_only",
     }
     if direct_domain_keywords:
-        servers.insert(0, dns_server("direct-dns", direct_server, "internal-direct", legacy_https=True))
+        servers.insert(0, dns_server("direct-dns", direct_server, None))
         dns["rules"] = [
             {"domain_keyword": direct_domain_keywords, "server": "direct-dns"},
         ]

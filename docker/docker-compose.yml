@@ -26,6 +26,7 @@ services:
       CAC_CHILD_PROXY_BRIDGE_PORT: ${CAC_CHILD_PROXY_BRIDGE_PORT:?Set CAC_CHILD_PROXY_BRIDGE_PORT in .env}
       CAC_CHILD_PROXY_BRIDGE_USER: ${CAC_CHILD_PROXY_BRIDGE_USER:?Set CAC_CHILD_PROXY_BRIDGE_USER in .env}
       CAC_CHILD_PROXY_BRIDGE_PASSWORD: ${CAC_CHILD_PROXY_BRIDGE_PASSWORD:?Set CAC_CHILD_PROXY_BRIDGE_PASSWORD in .env}
+      CAC_CHILD_PROXY_BRIDGE_DNS_SERVER: ${CAC_CHILD_PROXY_BRIDGE_DNS_SERVER:-127.0.0.11}
     ports:
       - "${CAC_CHILD_PROXY_BRIDGE_BIND:-0.0.0.0}:${CAC_CHILD_PROXY_BRIDGE_PORT:?Set CAC_CHILD_PROXY_BRIDGE_PORT in .env}:${CAC_CHILD_PROXY_BRIDGE_PORT:?Set CAC_CHILD_PROXY_BRIDGE_PORT in .env}"
     networks:
@@ -78,8 +79,6 @@ services:
       CAC_ENABLE_SSH: ${CAC_ENABLE_SSH:-1}
       CAC_SSH_PASSWORD: ${CAC_SSH_PASSWORD:?Set CAC_SSH_PASSWORD in .env}
       CAC_SSH_CONTAINER_PORT: ${CAC_SSH_CONTAINER_PORT:-22}
-      CAC_ENABLE_WEB: ${CAC_ENABLE_WEB:-1}
-      CAC_WEB_PORT: ${CAC_WEB_PORT:-3001}
       CAC_FAKE_USER: ${CAC_FAKE_USER:-cherny}
       CAC_FAKE_UID: ${CAC_FAKE_UID:-1001}
       CAC_FAKE_GID: ${CAC_FAKE_GID:-1001}
@@ -104,8 +103,7 @@ services:
       - ${CAC_DATA:-./data}/home:/home
       - ${CAC_WORKSPACE_HOST:?Set CAC_WORKSPACE_HOST in .env}:/workspace
     ports:
-      - "${CAC_HOST_SSH_BIND:-127.0.0.1}:${CAC_HOST_SSH_PORT:-2222}:${CAC_SSH_CONTAINER_PORT:-22}"
-      - "${CAC_HOST_WEB_BIND:-127.0.0.1}:${CAC_HOST_WEB_PORT:-3001}:${CAC_WEB_PORT:-3001}"
+      - "${CAC_HOST_SSH_BIND:-0.0.0.0}:${CAC_HOST_SSH_PORT:-2222}:${CAC_SSH_CONTAINER_PORT:-22}"
     networks:
       docker_control:
         ipv4_address: ${CAC_DOCKER_CLIENT_IP:-172.31.255.3}
@@ -114,7 +112,7 @@ services:
     tty: true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "bash", "-lc", "ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null"]
+      test: ["CMD", "bash", "-lc", "test -f /run/cac/runtime-ready && test \"$$(cat /run/cac/runtime-ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -F /run/sshd.pid -x sshd >/dev/null; }"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -69,7 +69,6 @@ clean_tmp_dirs() {
   local patterns=(
     'cac-validate-*'
     'cacmanual*'
-    'cac-web-*'
     'proxy-stub-*'
   )
 

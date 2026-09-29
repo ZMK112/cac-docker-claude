@@ -101,11 +101,51 @@ cfg = render(
 )
 servers = cfg["dns"]["servers"]
 direct = next(item for item in servers if item["tag"] == "direct-dns")
-assert direct["address"] == "127.0.0.11", json.dumps(direct)
+assert direct["type"] == "udp", json.dumps(direct)
+assert direct["server"] == "127.0.0.11", json.dumps(direct)
 assert cfg["dns"]["rules"][0]["domain_keyword"] == ["timeresearch"]
 assert any(rule.get("domain_keyword") == ["timeresearch"] and rule.get("outbound") == "direct" for rule in cfg["route"]["rules"])
 PY
 pass "direct-dns-default"
+
+python3 - <<'PY'
+import json
+import os
+import sys
+sys.path.insert(0, os.path.abspath("docker"))
+from lib.protocols import parse
+from lib.singbox import render_proxy_bridge
+
+cfg = render_proxy_bridge(
+    parse("socks5://proxy.example.com:1080"),
+    listen_address="0.0.0.0",
+    listen_port=17891,
+    username="bridge",
+    password="secret",
+)
+outbound = cfg["outbounds"][0]
+assert outbound["domain_resolver"] == "direct-dns", json.dumps(outbound)
+direct = next(item for item in cfg["dns"]["servers"] if item["tag"] == "direct-dns")
+assert direct["type"] == "udp", json.dumps(direct)
+assert direct["server"] == "127.0.0.11", json.dumps(direct)
+PY
+pass "proxy-bridge-domain-resolver"
+
+tmp_ssh_env="$(mktemp -d "${TMPDIR:-/tmp}/cac-ssh-env.XXXXXX")"
+(
+    source src/utils.sh
+    source src/cmd_docker_common.sh
+    source src/cmd_docker_runtime.sh
+    _dk_env_file="${tmp_ssh_env}/.env"
+    printf 'CAC_ENABLE_SSH=1\nCAC_SSH_PASSWORD=cherny\n' > "$_dk_env_file"
+    unset CAC_ENABLE_SSH CAC_SSH_PASSWORD
+    _dk_prepare_ssh_password_env >/dev/null
+    migrated="$(_dk_read_env CAC_SSH_PASSWORD)"
+    [[ -n "$migrated" && "$migrated" != "cherny" ]]
+    [[ "$CAC_SSH_PASSWORD" == "$migrated" ]]
+)
+rm -rf "$tmp_ssh_env"
+pass "ssh-password-migration"
 
 tmp_chain="$(mktemp -d "${TMPDIR:-/tmp}/cac-chain-direct-dns.XXXXXX")"
 cat > "${tmp_chain}/chain.yaml" <<'EOF'
@@ -130,7 +170,8 @@ import json
 import sys
 cfg = json.load(open(sys.argv[1]))
 direct = next(item for item in cfg["dns"]["servers"] if item["tag"] == "direct-dns")
-assert direct["address"] == "127.0.0.11", json.dumps(direct)
+assert direct["type"] == "udp", json.dumps(direct)
+assert direct["server"] == "127.0.0.11", json.dumps(direct)
 PY
 rm -rf "$tmp_chain"
 pass "mihomo-direct-dns-default"
@@ -276,8 +317,11 @@ pass "installer-docker-state-permissions"
 
 if [[ "$suite" == "full" ]]; then
     command -v docker >/dev/null 2>&1 || { printf 'docker is required for --suite full\n' >&2; exit 1; }
+    command -v ssh >/dev/null 2>&1 || { printf 'ssh is required for --suite full\n' >&2; exit 1; }
+    command -v ssh-keygen >/dev/null 2>&1 || { printf 'ssh-keygen is required for --suite full\n' >&2; exit 1; }
     docker compose version >/dev/null
     pass "docker-client"
+    bash scripts/integration-docker.sh
 fi
 
 printf '\nValidation summary\n'

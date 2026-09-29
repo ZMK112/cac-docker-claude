@@ -3,12 +3,10 @@ FROM node:${NODE_TAG}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-ARG S6_OVERLAY_VERSION=3.2.0.2
 ARG SINGBOX_VERSION=1.12.14
 ARG DOCKER_CLI_VERSION=29.0.1
 ARG DOCKER_CLI_API_VERSION=1.52
 ARG BUILD_PROXY
-ARG TARGETARCH
 ARG CAC_FAKE_USER=cherny
 ARG CAC_FAKE_UID=1001
 ARG CAC_FAKE_GID=1001
@@ -125,50 +123,10 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     LOGNAME="${CAC_FAKE_USER}" \
     SHELL="/bin/bash" \
     TERM="xterm-256color" \
-    DISPLAY=":99" \
-    CHROME_PATH="/usr/bin/chromium" \
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1" \
     PATH="/home/${CAC_FAKE_USER}/.local/bin:/root/.local/bin:${PATH}"
 
 RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /home/"${CAC_FAKE_USER}"/.bashrc \
     && echo 'export PATH="/root/.local/bin:$PATH"' >> /root/.bashrc
-
-# s6-overlay
-RUN set -eux; \
-    apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/*; \
-    CURL="curl ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
-    export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
-    ARCH="$(case "${TARGETARCH:-$(dpkg --print-architecture)}" in amd64) echo x86_64 ;; arm64) echo aarch64 ;; *) echo x86_64 ;; esac)"; \
-    $CURL -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" -o /tmp/s6-overlay-noarch.tar.xz; \
-    $CURL -fsSL "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-${ARCH}.tar.xz" -o /tmp/s6-overlay-arch.tar.xz; \
-    tar -C / -Jxpf /tmp/s6-overlay-noarch.tar.xz; \
-    tar -C / -Jxpf /tmp/s6-overlay-arch.tar.xz; \
-    rm -f /tmp/s6-overlay-noarch.tar.xz /tmp/s6-overlay-arch.tar.xz
-
-# Web runtime packages
-RUN set -eux; \
-    apt-get update && apt-get install -y --no-install-recommends \
-      chromium \
-      xvfb \
-      fonts-liberation2 \
-      fonts-dejavu-core \
-      fonts-noto-core \
-      fonts-noto-color-emoji \
-    && rm -rf /var/lib/apt/lists/*
-
-# CloudCLI source build
-COPY docker/vendor/cloudcli/upstream /opt/cloudcli-src
-RUN set -eux; \
-    cd /opt/cloudcli-src; \
-    npm ci; \
-    VITE_IS_PLATFORM=true npm run build; \
-    CLOUDCLI_VERSION="$(node -p "require('./package.json').version")"; \
-    CLOUDCLI_TARBALL="siteboon-claude-code-ui-${CLOUDCLI_VERSION}.tgz"; \
-    HUSKY=0 npm pack --pack-destination /tmp >/dev/null 2>&1; \
-    npm install -g "/tmp/${CLOUDCLI_TARBALL}"; \
-    npm install -g playwright; \
-    rm -rf /opt/cloudcli-src "/tmp/${CLOUDCLI_TARBALL}"
-RUN touch /usr/local/lib/node_modules/@siteboon/claude-code-ui/.env
 
 # sing-box config engine
 COPY docker/lib/ /opt/ccimage/ccimage/
@@ -177,19 +135,9 @@ ENV PYTHONPATH="/opt/ccimage"
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/cac-check /usr/local/bin/cac-check
 COPY docker/docker-wrapper.sh /usr/local/bin/docker
-COPY docker/web/cloudcli-bootstrap-user.sh /usr/local/bin/cloudcli-bootstrap-user.sh
-COPY docker/web/cloudcli-env.sh /usr/local/bin/cloudcli-env.sh
 COPY docker/templates /usr/local/share/cherny
-COPY docker/s6/cloudcli/type /etc/s6-overlay/s6-rc.d/cloudcli/type
-COPY docker/s6/cloudcli/run /etc/s6-overlay/s6-rc.d/cloudcli/run
-COPY docker/s6/xvfb/type /etc/s6-overlay/s6-rc.d/xvfb/type
-COPY docker/s6/xvfb/run /etc/s6-overlay/s6-rc.d/xvfb/run
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check /usr/local/bin/docker /usr/local/bin/cloudcli-env.sh /usr/local/bin/cloudcli-bootstrap-user.sh \
-    && chmod +x /etc/s6-overlay/s6-rc.d/cloudcli/run /etc/s6-overlay/s6-rc.d/xvfb/run \
-    && touch /etc/s6-overlay/s6-rc.d/user/contents.d/cloudcli \
-    && touch /etc/s6-overlay/s6-rc.d/user/contents.d/xvfb
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check /usr/local/bin/docker
 
 EXPOSE 22
-EXPOSE 3001
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
