@@ -8,6 +8,7 @@ services:
 networks:
   isolated:
     driver: macvlan
+    enable_ipv6: false
     driver_opts:
       parent: ${HOST_INTERFACE:?Set HOST_INTERFACE in .env}
     ipam:

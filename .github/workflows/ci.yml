@@ -22,6 +22,7 @@ jobs:
             src/utils.sh \
             src/cmd_self.sh \
             src/cmd_docker_common.sh \
+            src/cmd_docker_env.sh \
             src/cmd_docker_runtime.sh \
             src/cmd_docker_ports.sh \
             src/cmd_docker.sh \
@@ -65,4 +66,4 @@ jobs:
           test -e /dev/net/tun
 
       - name: Run validation suite
-        run: bash scripts/validate.sh --suite fast
+        run: bash scripts/validate.sh --suite full

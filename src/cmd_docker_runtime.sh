@@ -27,7 +27,7 @@ _dk_is_legacy_default_image_ref() {
   default_ref="$(_dk_default_image_ref)"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
   case "$image" in
-    ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker-claude:v0.*)
+    ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker-claude:v0.*|ghcr.io/ZMK112/claude-docker:v0.*|ghcr.io/zmk112/claude-docker:v0.*)
       return 0
       ;;
   esac
@@ -329,52 +329,6 @@ _dk_prepare_pinned_runtime_image() {
   return 1
 }
 
-_dk_load_env() {
-  # shellcheck disable=SC1090  # dynamic env file path
-  [[ -f "$_dk_env_file" ]] && set -a && source "$_dk_env_file" && set +a
-  unset DOCKER_HOST DOCKER_CONTEXT 2>/dev/null || true
-}
-
-_dk_read_env() {
-  local key="$1"
-  [[ -f "$_dk_env_file" ]] && grep -m1 "^${key}=" "$_dk_env_file" 2>/dev/null | cut -d= -f2- || echo ""
-}
-
-_dk_write_env() {
-  local key="$1" value="$2"
-  local tmp
-  tmp=$(mktemp)
-  if [[ -f "$_dk_env_file" ]]; then
-    awk -v k="$key" -v v="$value" '
-      BEGIN { done = 0 }
-      $0 ~ ("^" k "=") { print k "=" v; done = 1; next }
-      { print }
-      END { if (!done) print k "=" v }
-    ' "$_dk_env_file" > "$tmp" && mv "$tmp" "$_dk_env_file"
-  else
-    printf '%s=%s\n' "$key" "$value" > "$tmp"
-    mv "$tmp" "$_dk_env_file"
-  fi
-}
-
-_dk_delete_env_keys() {
-  [[ -f "$_dk_env_file" ]] || return 0
-  local tmp keys
-  tmp=$(mktemp)
-  keys="$*"
-  awk -v keys="$keys" '
-    BEGIN {
-      n = split(keys, arr, " ")
-      for (i = 1; i <= n; i++) drop[arr[i]] = 1
-    }
-    {
-      key = $0
-      sub(/=.*/, "", key)
-      if (!(key in drop)) print
-    }
-  ' "$_dk_env_file" > "$tmp" && mv "$tmp" "$_dk_env_file"
-}
-
 _dk_prompt_value() {
   local label="$1" default="${2:-}" required="${3:-0}" input=""
   while true; do
@@ -632,28 +586,29 @@ _dk_get_mode() {
 
 _dk_compose_files() {
   local docker_dir mode mounts_file
+  _dk_compose_files_result=()
   docker_dir=$(_docker_dir)
   mode=$(_dk_get_mode)
-  printf '%s ' "${_dk_compose_base[@]}"
+  _dk_compose_files_result+=("${_dk_compose_base[@]}")
   if _dk_should_build_local; then
-    printf '%s ' "-f" "${docker_dir}/${_dk_build_file}"
+    _dk_compose_files_result+=("-f" "${docker_dir}/${_dk_build_file}")
   fi
   if [[ "$mode" == "local" ]]; then
-    printf '%s ' "-f" "${docker_dir}/docker-compose.local.yml"
+    _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.local.yml")
   else
-    printf '%s ' "-f" "${docker_dir}/docker-compose.macvlan.yml"
+    _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.macvlan.yml")
   fi
   mounts_file="$(_dk_mounts_compose_file)"
   if [[ -f "$mounts_file" ]]; then
-    printf '%s ' "-f" "$mounts_file"
+    _dk_compose_files_result+=("-f" "$mounts_file")
   fi
-  echo ""
 }
 
 _dk_compose() {
-  local files workspace_host docker_socket
-  # shellcheck disable=SC2207  # intentional word splitting
-  files=($(_dk_compose_files))
+  local workspace_host docker_socket
+  local -a files=()
+  _dk_compose_files
+  files=("${_dk_compose_files_result[@]}")
   workspace_host=$(_dk_workspace_host_abs) || return 1
   docker_socket="$(_dk_host_docker_socket)"
   env -u DOCKER_HOST -u DOCKER_CONTEXT \
@@ -721,7 +676,7 @@ _dk_abort_startup() {
 }
 
 _dk_detect_network() {
-  local iface gw addr ip prefix a b c d bits net_addr subnet container_last container_ip
+  local iface gw addr subnet container_ip shim_ip planner docker_dir
 
   iface=$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')
   gw=$(ip route show default 2>/dev/null | awk '/default/{print $3; exit}')
@@ -733,18 +688,11 @@ _dk_detect_network() {
 
   addr=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2; exit}') || addr=""
   [[ -z "$addr" ]] && { echo "error: cannot get address for $iface" >&2; return 1; }
-  ip="${addr%/*}"
-  prefix="${addr#*/}"
-
-  IFS=. read -r a b c d <<< "$ip"
-  bits=$((0xFFFFFFFF << (32 - prefix) & 0xFFFFFFFF))
-  net_addr="$(( a & (bits >> 24 & 0xFF) )).$(( b & (bits >> 16 & 0xFF) )).$(( c & (bits >> 8 & 0xFF) )).$(( d & (bits & 0xFF) ))"
-  subnet="${net_addr}/${prefix}"
-
-  container_last=$(( (d + 100) % 254 + 1 ))
-  container_ip="${a}.${b}.${c}.${container_last}"
-  local shim_last=$(( container_last % 254 + 1 ))
-  local shim_ip="${a}.${b}.${c}.${shim_last}"
+  docker_dir="$(_docker_dir)"
+  planner="${docker_dir}/lib/network.py"
+  [[ -f "$planner" ]] || { _err "Cannot find network planner: $planner"; return 1; }
+  IFS=$'\t' read -r subnet container_ip shim_ip < <(python3 "$planner" "$addr" "$gw") || return 1
+  [[ -n "$subnet" && -n "$container_ip" && -n "$shim_ip" ]] || return 1
 
   _dk_write_env HOST_INTERFACE "$iface"
   _dk_write_env MACVLAN_SUBNET "$subnet"
@@ -753,7 +701,7 @@ _dk_detect_network() {
   _dk_write_env SHIM_IP "$shim_ip"
 
   printf "  Interface:  \033[1m%s\033[0m\n" "$iface"
-  printf "  Host IP:    %s\n" "$ip"
+  printf "  Host IP:    %s\n" "${addr%/*}"
   printf "  Gateway:    %s\n" "$gw"
   printf "  Container:  \033[1m%s\033[0m\n" "$container_ip"
 }

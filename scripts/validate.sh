@@ -30,8 +30,12 @@ done
 pass() { printf '[PASS] %s\n' "$1"; }
 
 bash -n build.sh install.sh scripts/install-stable.sh scripts/package-source.sh
-bash -n src/utils.sh src/cmd_self.sh src/cmd_docker_common.sh src/cmd_docker_runtime.sh src/cmd_docker_ports.sh src/cmd_docker.sh src/cmd_version.sh src/cmd_help.sh src/main.sh
+bash -n src/utils.sh src/cmd_self.sh src/cmd_docker_common.sh src/cmd_docker_env.sh src/cmd_docker_runtime.sh src/cmd_docker_ports.sh src/cmd_docker.sh src/cmd_version.sh src/cmd_help.sh src/main.sh tests/test_shell_modules.sh
 pass "shell-syntax"
+
+python3 -m unittest discover -s tests -p 'test_*.py'
+bash tests/test_shell_modules.sh
+pass "modular-tests"
 
 bash build.sh >/dev/null
 bash -n cac
@@ -62,6 +66,8 @@ pass "docker-only-cli"
 tmp_direct="$(mktemp -d "${TMPDIR:-/tmp}/cac-direct-cli.XXXXXX")"
 mkdir -p "${tmp_direct}/docker"
 cp docker/docker-compose.yml "${tmp_direct}/docker/docker-compose.yml"
+mkdir -p "${tmp_direct}/docker/lib"
+cp docker/lib/dotenv.py "${tmp_direct}/docker/lib/dotenv.py"
 cp cac "${tmp_direct}/cac"
 cat > "${tmp_direct}/docker/.env" <<'EOF'
 PROXY_URI=socks5h://host.docker.internal:17890
@@ -72,9 +78,9 @@ EOF
 (
     cd "$tmp_direct"
     CAC_DOCKER_BUILD_LOCAL=0 ./cac docker direct add rockbund timeresearch >/tmp/cac-direct-add.out
-    grep -q 'CAC_DIRECT_DOMAIN_KEYWORDS=akamai-access.com,timeresearch,rockbund' docker/.env
+    [[ "$(python3 docker/lib/dotenv.py docker/.env get CAC_DIRECT_DOMAIN_KEYWORDS)" == "akamai-access.com,timeresearch,rockbund" ]]
     CAC_DOCKER_BUILD_LOCAL=0 ./cac docker direct rm timeresearch >/tmp/cac-direct-rm.out
-    grep -q 'CAC_DIRECT_DOMAIN_KEYWORDS=akamai-access.com,rockbund' docker/.env
+    [[ "$(python3 docker/lib/dotenv.py docker/.env get CAC_DIRECT_DOMAIN_KEYWORDS)" == "akamai-access.com,rockbund" ]]
     CAC_DOCKER_BUILD_LOCAL=0 ./cac docker direct ls >/tmp/cac-direct-ls.out
     grep -q 'Direct DNS: .*127.0.0.11' /tmp/cac-direct-ls.out
     grep -q 'akamai-access.com' /tmp/cac-direct-ls.out
@@ -132,9 +138,12 @@ PY
 pass "proxy-bridge-domain-resolver"
 
 tmp_ssh_env="$(mktemp -d "${TMPDIR:-/tmp}/cac-ssh-env.XXXXXX")"
+mkdir -p "${tmp_ssh_env}/lib"
+cp docker/lib/dotenv.py "${tmp_ssh_env}/lib/dotenv.py"
 (
     source src/utils.sh
     source src/cmd_docker_common.sh
+    source src/cmd_docker_env.sh
     source src/cmd_docker_runtime.sh
     _dk_env_file="${tmp_ssh_env}/.env"
     printf 'CAC_ENABLE_SSH=1\nCAC_SSH_PASSWORD=cherny\n' > "$_dk_env_file"

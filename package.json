@@ -1,14 +1,15 @@
 {
   "name": "cac-docker-claude",
-  "version": "0.1.12",
+  "version": "0.1.30",
   "description": "Docker-only Claude Code runtime with TUN proxy isolation and local image builds.",
   "bin": {
     "cac": "cac"
   },
   "files": [
     "cac",
-    "cac.ps1",
-    "cac.cmd",
+    "build.sh",
+    "docker",
+    "src",
     "scripts/mihomo_chain_to_singbox.py",
     "README.md",
     "LICENSE"
@@ -37,8 +38,7 @@
   },
   "os": [
     "darwin",
-    "linux",
-    "win32"
+    "linux"
   ],
   "engines": {
     "node": ">=14.0.0"

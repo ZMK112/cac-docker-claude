@@ -7,6 +7,11 @@ services:
     container_name: ${CAC_DOCKER_PROXY_NAME:-boris-gateway}
     volumes:
       - ${CAC_HOST_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    environment:
+      CAC_DOCKER_PROXY_ALLOWED_RANGE: ${CAC_DOCKER_CLIENT_IP:-172.31.255.3}:255.255.255.255
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
     networks:
       docker_control:
         ipv4_address: ${CAC_DOCKER_PROXY_IP:-172.31.255.2}
@@ -29,6 +34,9 @@ services:
       CAC_CHILD_PROXY_BRIDGE_DNS_SERVER: ${CAC_CHILD_PROXY_BRIDGE_DNS_SERVER:-127.0.0.11}
     ports:
       - "${CAC_CHILD_PROXY_BRIDGE_BIND:-0.0.0.0}:${CAC_CHILD_PROXY_BRIDGE_PORT:?Set CAC_CHILD_PROXY_BRIDGE_PORT in .env}:${CAC_CHILD_PROXY_BRIDGE_PORT:?Set CAC_CHILD_PROXY_BRIDGE_PORT in .env}"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
     networks:
       docker_control:
         ipv4_address: ${CAC_CHILD_PROXY_BRIDGE_IP:?Set CAC_CHILD_PROXY_BRIDGE_IP in .env}
@@ -104,6 +112,9 @@ services:
       - ${CAC_WORKSPACE_HOST:?Set CAC_WORKSPACE_HOST in .env}:/workspace
     ports:
       - "${CAC_HOST_SSH_BIND:-0.0.0.0}:${CAC_HOST_SSH_PORT:-2222}:${CAC_SSH_CONTAINER_PORT:-22}"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "${DISABLE_IPV6:-1}"
+      net.ipv6.conf.default.disable_ipv6: "${DISABLE_IPV6:-1}"
     networks:
       docker_control:
         ipv4_address: ${CAC_DOCKER_CLIENT_IP:-172.31.255.3}
@@ -121,6 +132,7 @@ services:
 networks:
   docker_control:
     driver: bridge
+    enable_ipv6: false
     ipam:
       config:
         - subnet: ${CAC_DOCKER_CONTROL_SUBNET:-172.31.255.0/24}

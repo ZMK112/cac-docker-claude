@@ -2,11 +2,11 @@ name: Build cac-docker-claude image
 
 on:
   push:
-    tags: ["docker-v*"]
+    tags: ["v*"]
   workflow_dispatch:
 
 env:
-  IMAGE: ghcr.io/zmk112/cac-docker-claude
+  IMAGE: ghcr.io/zmk112/claude-docker
 
 jobs:
   build:
@@ -31,8 +31,8 @@ jobs:
       - name: Extract version from tag
         id: meta
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/docker-v* ]]; then
-            VERSION="v${GITHUB_REF#refs/tags/docker-v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
             echo "tags=${IMAGE}:${VERSION},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
           else
             echo "tags=${IMAGE}:latest" >> "$GITHUB_OUTPUT"

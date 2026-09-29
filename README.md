@@ -32,7 +32,7 @@ Running Claude Code inside a container is useful only if the runtime stays predi
 | Component | Purpose |
 | --- | --- |
 | Main container | Claude Code runtime, SSH, shell environment, and sing-box TUN |
-| Gateway/docker-proxy | Controlled Docker API path for Docker commands inside the runtime |
+| Gateway/docker-proxy | Docker API bridge restricted to the main container network address |
 | Proxy bridge | Proxy endpoint for child containers created from inside the runtime |
 | Docker resources | Compose files, generated mounts, proxy config, and persistent data under `~/.cac/docker` |
 
@@ -227,11 +227,13 @@ cac docker restart
 The runtime stack separates several responsibilities:
 
 - Main container: Claude Code runtime, SSH, sing-box TUN.
-- Gateway/docker-proxy sidecar: exposes a controlled Docker API path into the main container.
+- Gateway/docker-proxy sidecar: exposes the host Docker API only to the main container address. Access still grants full Docker control, so the runtime and mounted workspace must be trusted.
 - Proxy bridge sidecar: provides proxy settings for child containers created from inside the main container.
 - Docker networks: isolate runtime traffic and keep internal control paths reachable.
 
 External application traffic from the main container is expected to pass through sing-box TUN. Internal traffic required for Docker control, child containers, loopback, and configured private ranges can be direct.
+
+IPv6 is disabled by default in the main runtime, both sidecars, and the Compose networks so traffic cannot bypass the IPv4 sing-box policy. Keep `DISABLE_IPV6=1` unless the routing policy is extended and tested for IPv6.
 
 Optional TCP tuning is available but disabled by default to preserve historical behavior:
 

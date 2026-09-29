@@ -10,6 +10,7 @@ SOURCES=(
     utils.sh
     cmd_self.sh
     cmd_docker_common.sh
+    cmd_docker_env.sh
     cmd_docker_runtime.sh
     cmd_docker_ports.sh
     cmd_docker.sh

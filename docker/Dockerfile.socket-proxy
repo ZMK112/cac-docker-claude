@@ -6,4 +6,4 @@ LABEL com.cac-docker-claude.project="true" \
 
 RUN apk add --no-cache socat
 
-ENTRYPOINT ["socat", "TCP-LISTEN:2375,reuseaddr,fork", "UNIX-CONNECT:/var/run/docker.sock"]
+ENTRYPOINT ["sh", "-c", "exec socat TCP4-LISTEN:2375,reuseaddr,fork,range=${CAC_DOCKER_PROXY_ALLOWED_RANGE:-172.31.255.3:255.255.255.255} UNIX-CONNECT:/var/run/docker.sock"]
