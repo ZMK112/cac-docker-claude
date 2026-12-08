@@ -157,6 +157,33 @@ print("source" if source_assets else "portable")
 PY
 }
 
+verify_sha256_file() {
+    local dir="$1" sha_file="$2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$dir" && sha256sum -c "$sha_file") >/dev/null
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$dir" && shasum -a 256 -c "$sha_file") >/dev/null
+    else
+        python3 - "$dir" "$sha_file" <<'PY'
+import hashlib, os, sys
+base, sha_name = sys.argv[1:3]
+with open(os.path.join(base, sha_name), "r", encoding="utf-8") as fh:
+    lines = [line.strip() for line in fh if line.strip()]
+for line in lines:
+    parts = line.split(None, 1)
+    if len(parts) != 2:
+        raise SystemExit(1)
+    expected, rel = parts[0].lower(), parts[1].lstrip("* ")
+    h = hashlib.sha256()
+    with open(os.path.join(base, rel), "rb") as target:
+        for chunk in iter(lambda: target.read(65536), b""):
+            h.update(chunk)
+    if h.hexdigest().lower() != expected:
+        raise SystemExit(1)
+PY
+    fi
+}
+
 download_latest_stable() {
     local release_json="$TMP_DIR/release.json"
     local info_file="$TMP_DIR/asset-info"
@@ -183,7 +210,7 @@ download_latest_stable() {
         sha_path="$TMP_DIR/$sha_name"
         curl_github "$sha_url" "$sha_path" "application/octet-stream" &
         wait_with_progress "Downloading ${sha_name}" "$!"
-        (cd "$TMP_DIR" && shasum -a 256 -c "$sha_name") >/dev/null || die "checksum verification failed for ${zip_name}"
+        verify_sha256_file "$TMP_DIR" "$sha_name" || die "checksum verification failed for ${zip_name}"
         log "Checksum OK"
     else
         log "No .sha256 asset found; skipping checksum verification"
@@ -221,8 +248,8 @@ main() {
     parse_args "$@"
     require_cmd curl
     require_cmd python3
+    require_cmd rsync
     require_cmd unzip
-    require_cmd shasum
 
     local zip_path
     zip_path="$(download_latest_stable)"

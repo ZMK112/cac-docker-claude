@@ -201,10 +201,47 @@ _detect_platform() {
 }
 
 _sha256() {
-    case "$(uname -s)" in
-        Darwin) shasum -a 256 "$1" | cut -d' ' -f1 ;;
-        *)      sha256sum "$1" | cut -d' ' -f1 ;;
-    esac
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        python3 - "$1" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+    fi
+}
+
+_verify_sha256_file() {
+    local dir="$1" sha_file="$2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$dir" && sha256sum -c "$sha_file") >/dev/null
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$dir" && shasum -a 256 -c "$sha_file") >/dev/null
+    else
+        python3 - "$dir" "$sha_file" <<'PY'
+import hashlib, os, sys
+base, sha_name = sys.argv[1:3]
+with open(os.path.join(base, sha_name), "r", encoding="utf-8") as fh:
+    lines = [line.strip() for line in fh if line.strip()]
+for line in lines:
+    parts = line.split(None, 1)
+    if len(parts) != 2:
+        raise SystemExit(1)
+    expected, rel = parts[0].lower(), parts[1].lstrip("* ")
+    h = hashlib.sha256()
+    with open(os.path.join(base, rel), "rb") as target:
+        for chunk in iter(lambda: target.read(65536), b""):
+            h.update(chunk)
+    if h.hexdigest().lower() != expected:
+        raise SystemExit(1)
+PY
+    fi
 }
 
 # Ensure a Claude Code version is installed (just-in-time, like uv)
@@ -239,10 +276,20 @@ _envs_using_version() {
 }
 
 # Elapsed time helper: call _timer_start, then _timer_elapsed
-_timer_start() { _TIMER_START=$(date +%s%N 2>/dev/null || date +%s); }
+_timer_now() {
+    local ns
+    ns="$(date +%s%N 2>/dev/null || true)"
+    if [[ "$ns" =~ ^[0-9]+$ && ${#ns} -gt 10 ]]; then
+        printf '%s\n' "$ns"
+    else
+        date +%s
+    fi
+}
+_timer_start() { _TIMER_START="$(_timer_now)"; }
 _timer_elapsed() {
-    local now; now=$(date +%s%N 2>/dev/null || date +%s)
-    if [[ ${#now} -gt 10 ]]; then
+    local now
+    now="$(_timer_now)"
+    if [[ "$now" =~ ^[0-9]+$ && "$_TIMER_START" =~ ^[0-9]+$ && ${#now} -gt 10 && ${#_TIMER_START} -gt 10 ]]; then
         # nanoseconds available
         local ms=$(( (now - _TIMER_START) / 1000000 ))
         if [[ $ms -ge 1000 ]]; then
@@ -251,7 +298,10 @@ _timer_elapsed() {
             printf '%dms' "$ms"
         fi
     else
-        printf '%ds' $(( now - _TIMER_START ))
+        local start_s="$_TIMER_START" now_s="$now"
+        [[ ${#start_s} -gt 10 ]] && start_s="${start_s:0:${#start_s}-9}"
+        [[ ${#now_s} -gt 10 ]] && now_s="${now_s:0:${#now_s}-9}"
+        printf '%ds' $(( now_s - start_s ))
     fi
 }
 

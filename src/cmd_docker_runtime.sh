@@ -200,17 +200,14 @@ _dk_default_build_local() {
 _dk_refresh_build_mode() {
   local raw_build
   [[ -z "${CAC_DOCKER_BUILD_LOCAL:-}" ]] || return 0
+  [[ -f "$_dk_env_file" ]] || return 0
   _dk_can_build_local || return 0
-  raw_build="$(_dk_read_env CAC_DOCKER_BUILD_LOCAL)"
-  case "$raw_build" in
-    1|true)
-      return 0
-      ;;
-    *)
-      _warn "Full local source is available; using local Docker image builds by default"
-      _dk_write_env CAC_DOCKER_BUILD_LOCAL "1"
-      ;;
-  esac
+  if _dk_has_env CAC_DOCKER_BUILD_LOCAL; then
+    raw_build="$(_dk_read_env CAC_DOCKER_BUILD_LOCAL)"
+    [[ -n "$raw_build" ]] && return 0
+  fi
+  _warn "Full local source is available; using local Docker image builds by default"
+  _dk_write_env CAC_DOCKER_BUILD_LOCAL "1"
 }
 
 _dk_force_local_rebuild() {
@@ -218,8 +215,14 @@ _dk_force_local_rebuild() {
 }
 
 _dk_wants_local_build() {
-  local flag
-  flag="${CAC_DOCKER_BUILD_LOCAL:-$(_dk_read_env CAC_DOCKER_BUILD_LOCAL)}"
+  local flag=""
+  if [[ -n "${CAC_DOCKER_BUILD_LOCAL+x}" && -n "${CAC_DOCKER_BUILD_LOCAL}" ]]; then
+    flag="$CAC_DOCKER_BUILD_LOCAL"
+  elif [[ -f "$_dk_env_file" ]] && _dk_has_env CAC_DOCKER_BUILD_LOCAL; then
+    flag="$(_dk_read_env CAC_DOCKER_BUILD_LOCAL)"
+  else
+    flag="$(_dk_default_build_local)"
+  fi
   [[ "$flag" == "1" || "$flag" == "true" ]] || _dk_force_local_rebuild
 }
 
@@ -333,13 +336,13 @@ _dk_prompt_value() {
   local label="$1" default="${2:-}" required="${3:-0}" input=""
   while true; do
     if [[ -n "$default" ]]; then
-      read -r -p "  ${label} [${default}]: " input
+      read -r -p "  ${label} [${default}]: " input || return 1
     else
-      read -r -p "  ${label}: " input
+      read -r -p "  ${label}: " input || return 1
     fi
     input="${input:-$default}"
     if [[ "$required" == "1" && -z "$input" ]]; then
-      _warn "${label} is required"
+      _warn "${label} is required" >&2
       continue
     fi
     printf '%s\n' "$input"
@@ -350,13 +353,13 @@ _dk_prompt_value() {
 _dk_prompt_yes_no() {
   local label="$1" default="${2:-N}" input=""
   while true; do
-    read -r -p "  ${label} [${default}]: " input
+    read -r -p "  ${label} [${default}]: " input || return 1
     input="${input:-$default}"
     case "$input" in
       y|Y|yes|YES) return 0 ;;
       n|N|no|NO) return 1 ;;
       *)
-        _warn "Please answer y or n"
+        _warn "Please answer y or n" >&2
         ;;
     esac
   done
@@ -389,6 +392,7 @@ _dk_canonicalize_proxy_uri() {
       docker_dir="$(_docker_dir)"
       python3 - "$docker_dir" "$raw" <<'PY'
 import sys
+from urllib.parse import quote
 
 sys.path.insert(0, sys.argv[1])
 from lib.protocols import parse
@@ -396,11 +400,12 @@ from lib.protocols import parse
 proxy = parse(sys.argv[2])
 auth = ""
 if proxy.username:
-    auth = proxy.username
+    auth = quote(proxy.username, safe="")
     if proxy.password:
-        auth += f":{proxy.password}"
+        auth += f":{quote(proxy.password, safe='')}"
     auth += "@"
-print(f"socks5://{auth}{proxy.server}:{proxy.port}")
+host = f"[{proxy.server}]" if ":" in proxy.server and not proxy.server.startswith("[") else proxy.server
+print(f"socks5://{auth}{host}:{proxy.port}")
 PY
       return 0
       ;;
@@ -410,13 +415,31 @@ PY
 }
 
 _dk_proxy_uri_for_host_probe() {
-  local mode="$1" raw="$2" probe_uri=""
+  local mode="$1" raw="$2" probe_uri="" docker_dir=""
   probe_uri="$(_dk_canonicalize_proxy_uri "$raw")" || return 1
   if [[ "$mode" == "local" ]]; then
     probe_uri="${probe_uri//host.docker.internal/127.0.0.1}"
   fi
   if [[ "$probe_uri" != *"://"* ]]; then
-    probe_uri="socks5h://${probe_uri}"
+    docker_dir="$(_docker_dir)"
+    probe_uri="$(python3 - "$docker_dir" "$probe_uri" <<'PY'
+import sys
+from urllib.parse import quote
+
+sys.path.insert(0, sys.argv[1])
+from lib.protocols import parse
+
+proxy = parse(sys.argv[2])
+auth = ""
+if proxy.username:
+    auth = quote(proxy.username, safe="")
+    if proxy.password:
+        auth += f":{quote(proxy.password, safe='')}"
+    auth += "@"
+host = f"[{proxy.server}]" if ":" in proxy.server and not proxy.server.startswith("[") else proxy.server
+print(f"socks5h://{auth}{host}:{proxy.port}")
+PY
+)" || return 1
   fi
   printf '%s\n' "$probe_uri"
 }
@@ -675,7 +698,7 @@ _dk_abort_startup() {
   _dk_shim_down >/dev/null 2>&1 || true
 }
 
-_dk_detect_network() {
+_dk_detect_network_values() {
   local iface gw addr subnet container_ip shim_ip planner docker_dir
 
   iface=$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')
@@ -694,6 +717,13 @@ _dk_detect_network() {
   IFS=$'\t' read -r subnet container_ip shim_ip < <(python3 "$planner" "$addr" "$gw") || return 1
   [[ -n "$subnet" && -n "$container_ip" && -n "$shim_ip" ]] || return 1
 
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$iface" "$subnet" "$gw" "$container_ip" "$shim_ip" "${addr%/*}"
+}
+
+_dk_detect_network() {
+  local iface subnet gw container_ip shim_ip host_ip
+  IFS=$'\t' read -r iface subnet gw container_ip shim_ip host_ip < <(_dk_detect_network_values) || return 1
+
   _dk_write_env HOST_INTERFACE "$iface"
   _dk_write_env MACVLAN_SUBNET "$subnet"
   _dk_write_env MACVLAN_GATEWAY "$gw"
@@ -701,7 +731,7 @@ _dk_detect_network() {
   _dk_write_env SHIM_IP "$shim_ip"
 
   printf "  Interface:  \033[1m%s\033[0m\n" "$iface"
-  printf "  Host IP:    %s\n" "${addr%/*}"
+  printf "  Host IP:    %s\n" "$host_ip"
   printf "  Gateway:    %s\n" "$gw"
   printf "  Container:  \033[1m%s\033[0m\n" "$container_ip"
 }

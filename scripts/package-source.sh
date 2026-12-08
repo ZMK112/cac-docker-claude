@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/dist}"
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 PKG_VERSION="${PKG_VERSION:-$(git -C "${ROOT_DIR}" describe --tags --always)}"
 PKG_NAME="${PKG_NAME:-cac-docker-claude-source-${PKG_VERSION}}"
 TMP_DIR="$(mktemp -d)"
@@ -45,7 +47,22 @@ rm -f "$ZIP_PATH" "$SHA_PATH"
 (cd "$TMP_DIR" && zip -qry "$ZIP_PATH" "$PKG_NAME")
 
 echo "Writing checksum ..."
-(cd "$OUT_DIR" && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$OUT_DIR" && sha256sum "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
+elif command -v shasum >/dev/null 2>&1; then
+    (cd "$OUT_DIR" && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
+else
+    python3 - "$ZIP_PATH" "$SHA_PATH" <<'PY'
+import hashlib, os, sys
+zip_path, sha_path = sys.argv[1:3]
+h = hashlib.sha256()
+with open(zip_path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+with open(sha_path, "w", encoding="utf-8") as fh:
+    fh.write(f"{h.hexdigest()}  {os.path.basename(zip_path)}\n")
+PY
+fi
 
 echo "Created:"
 echo "  $ZIP_PATH"

@@ -31,7 +31,7 @@ RUN set -eux; \
       openssh-server openssl ripgrep sqlite3 sudo tree unzip util-linux uuid-runtime zip tzdata \
       vim tmux less bat zsh fonts-powerline \
     && rm -rf /var/lib/apt/lists/* \
-    && sed -i 's/^# *\(en_US\|en_GB\|ja_JP\|ko_KR\|zh_CN\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
+    && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_CN\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
     && locale-gen \
     && corepack enable \
     && $CURL -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local sh \
@@ -72,6 +72,8 @@ RUN set -eux; \
     chmod 0440 /etc/sudoers.d/90-cac-runtime-user; \
     printf '%s\n' \
       'Port 22' \
+      'AddressFamily inet' \
+      'ListenAddress 0.0.0.0' \
       'PermitRootLogin no' \
       'PasswordAuthentication yes' \
       'KbdInteractiveAuthentication no' \
@@ -80,18 +82,33 @@ RUN set -eux; \
       'AuthorizedKeysFile .ssh/authorized_keys' \
       "AllowUsers ${CAC_FAKE_USER}" \
       'UsePAM yes' \
+      'UseDNS no' \
+      'ClientAliveInterval 60' \
+      'ClientAliveCountMax 3' \
       'X11Forwarding no' \
       'PrintMotd no' \
       > /etc/ssh/sshd_config.d/cac.conf
 
-# Claude Code CLI
+# Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude
 # install.sh internally uses curl — needs ALL_PROXY so inner downloads also go through proxy
 RUN set -eux; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
-    curl ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | bash; \
-    test -x /root/.local/bin/claude; \
-    cp /root/.local/bin/claude /usr/local/bin/claude; \
-    chmod +x /usr/local/bin/claude
+    TMP_CLAUDE_HOME="$(mktemp -d /tmp/claude-install.XXXXXX)"; \
+    HOME="$TMP_CLAUDE_HOME" curl ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | HOME="$TMP_CLAUDE_HOME" bash; \
+    CLAUDE_LINK="$TMP_CLAUDE_HOME/.local/bin/claude"; \
+    test -x "$CLAUDE_LINK"; \
+    CLAUDE_REAL="$(readlink -f "$CLAUDE_LINK")"; \
+    test -x "$CLAUDE_REAL"; \
+    CLAUDE_VER="$(basename "$CLAUDE_REAL")"; \
+    if [ "$CLAUDE_VER" = "claude" ]; then \
+      CLAUDE_VER="$("$CLAUDE_REAL" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-')"; \
+    fi; \
+    CLAUDE_VER="${CLAUDE_VER:-bundled}"; \
+    mkdir -p /usr/local/share/cac-claude-seed/versions; \
+    cp "$CLAUDE_REAL" "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
+    chmod 0755 "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
+    printf '%s\n' "$CLAUDE_VER" > /usr/local/share/cac-claude-seed/version; \
+    rm -rf "$TMP_CLAUDE_HOME" /root/.local/bin/claude /root/.local/share/claude /usr/local/bin/claude
 
 # cac-docker-claude — Docker-only host/runtime helper
 COPY src/ /tmp/cac-build/src/
@@ -123,10 +140,9 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     LOGNAME="${CAC_FAKE_USER}" \
     SHELL="/bin/bash" \
     TERM="xterm-256color" \
-    PATH="/home/${CAC_FAKE_USER}/.local/bin:/root/.local/bin:${PATH}"
+    PATH="/home/${CAC_FAKE_USER}/.local/bin:${PATH}"
 
-RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /home/"${CAC_FAKE_USER}"/.bashrc \
-    && echo 'export PATH="/root/.local/bin:$PATH"' >> /root/.bashrc
+RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /home/"${CAC_FAKE_USER}"/.bashrc
 
 # sing-box config engine
 COPY docker/lib/ /opt/ccimage/ccimage/

@@ -42,6 +42,24 @@ class DotenvTests(unittest.TestCase):
             dotenv._replace(path, {}, {"CAC_DATA"})
             self.assertNotIn("CAC_DATA", dict(dotenv.parse(path)))
 
+    def test_multiline_and_backslash_values_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            dotenv._replace(
+                path,
+                {
+                    "WIN_PATH": r"C:\projects\cac",
+                    "MULTILINE": "line1\nline2",
+                    "EMPTY_KEY": "",
+                },
+                set(),
+            )
+            parsed = dict(dotenv.parse(path))
+            self.assertEqual(parsed["WIN_PATH"], r"C:\projects\cac")
+            self.assertEqual(parsed["MULTILINE"], "line1\nline2")
+            self.assertEqual(parsed["EMPTY_KEY"], "")
+            self.assertIn("WIN_PATH='C:\\projects\\cac'", path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

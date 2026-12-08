@@ -21,11 +21,14 @@ _docker_dir() {
   local script_dir
   script_dir="$(_dk_script_dir)"
 
-  for d in \
-    "$script_dir/docker" \
-    "$script_dir/../docker" \
-    "$HOME/.cac/docker"
-  do
+  local -a candidates=("$script_dir/docker")
+  if [[ "$(basename "$script_dir")" == "src" ]]; then
+    candidates+=("$script_dir/../docker")
+  fi
+  candidates+=("$HOME/.cac/docker")
+
+  local d
+  for d in "${candidates[@]}"; do
     if [[ -d "$d" && -f "$d/docker-compose.yml" ]]; then
       (cd "$d" && pwd -P)
       return 0
@@ -39,7 +42,7 @@ _dk_env_file=""
 _dk_compose_base=()
 _dk_service="cac"
 _dk_shim_if="cac-docker-shim"
-_dk_port_dir="/tmp/cac-docker-ports"
+_dk_port_dir="${CAC_DIR:-$HOME/.cac}/docker-ports"
 _dk_image="${CAC_DOCKER_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
 _dk_build_file="docker-compose.build.yml"
 
@@ -49,16 +52,20 @@ _dk_host_port_available() {
 import socket, sys
 host = sys.argv[1] or "0.0.0.0"
 port = int(sys.argv[2])
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-try:
-    s.bind((host, port))
-except OSError:
-    print("0")
-else:
-    print("1")
-finally:
-    s.close()
+probes = [host]
+if host in ("0.0.0.0", ""):
+    probes.append("127.0.0.1")
+for probe_host in probes:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((probe_host, port))
+    except OSError:
+        print("0")
+        s.close()
+        raise SystemExit(0)
+    finally:
+        s.close()
+print("1")
 PY
 }
 
@@ -314,9 +321,11 @@ with open(compose_path, "w", encoding="utf-8") as fh:
     fh.write("  cac:\n")
     fh.write("    volumes:\n")
     for item in sorted(items, key=lambda x: x["container_path"]):
+        src_escaped = item["host_path"].replace("$", "$$")
+        dst_escaped = item["container_path"].replace("$", "$$")
         fh.write("      - type: bind\n")
-        fh.write(f"        source: {json.dumps(item['host_path'])}\n")
-        fh.write(f"        target: {json.dumps(item['container_path'])}\n")
+        fh.write(f"        source: {json.dumps(src_escaped)}\n")
+        fh.write(f"        target: {json.dumps(dst_escaped)}\n")
         fh.write("        read_only: false\n")
 PY
 }
@@ -457,16 +466,20 @@ _dk_prepare_child_proxy_bridge_env() {
   fi
 }
 
+_dk_proxy_bridge_running() {
+  local container_name bridge_name state
+  container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
+  container_name="${container_name:-boris-main}"
+  bridge_name="${CAC_CHILD_PROXY_BRIDGE_NAME:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_NAME)}"
+  bridge_name="${bridge_name:-${container_name}-child-proxy}"
+  state="$(_dk_host_docker inspect -f '{{.State.Status}}' "$bridge_name" 2>/dev/null || true)"
+  [[ "$state" == "running" ]]
+}
+
 _dk_prepare_host_ports() {
   local current_state="${1:-}"
 
-  if [[ "$current_state" == "running" ]]; then
-    return 0
-  fi
-
-  local ssh_enabled ssh_bind ssh_port bridge_bind bridge_port next_port changed=0
-  ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
-  ssh_enabled="${ssh_enabled:-1}"
+  local ssh_bind ssh_port bridge_bind bridge_port next_port changed=0 bridge_changed=0
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
   ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
@@ -477,7 +490,7 @@ _dk_prepare_host_ports() {
   bridge_port="${CAC_CHILD_PROXY_BRIDGE_PORT:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PORT)}"
   bridge_port="${bridge_port:-17891}"
 
-  if [[ "$ssh_enabled" != "0" ]] && [[ "$(_dk_host_port_available "$ssh_bind" "$ssh_port")" != "1" ]]; then
+  if [[ "$current_state" != "running" ]] && [[ "$(_dk_host_port_available "$ssh_bind" "$ssh_port")" != "1" ]]; then
     next_port="$(_dk_next_free_host_port "$ssh_bind" "$ssh_port")" || {
       _err "No free SSH port found starting from ${ssh_port}"
       return 1
@@ -488,7 +501,7 @@ _dk_prepare_host_ports() {
     changed=1
   fi
 
-  if [[ "$(_dk_host_port_available "$bridge_bind" "$bridge_port")" != "1" ]]; then
+  if ! _dk_proxy_bridge_running && [[ "$(_dk_host_port_available "$bridge_bind" "$bridge_port")" != "1" ]]; then
     next_port="$(_dk_next_free_host_port "$bridge_bind" "$bridge_port" "$ssh_port")" || {
       _err "No free child proxy bridge port found starting from ${bridge_port}"
       return 1
@@ -497,6 +510,14 @@ _dk_prepare_host_ports() {
     _dk_write_env CAC_CHILD_PROXY_BRIDGE_PORT "$next_port"
     bridge_port="$next_port"
     changed=1
+    bridge_changed=1
+  fi
+
+  if [[ "$bridge_changed" -eq 1 ]]; then
+    _dk_prepare_child_proxy_bridge_env
+    if [[ "$(_dk_read_env CAC_PROXY_CONFIG_KIND)" == "mihomo-chain" ]] && declare -F _dk_refresh_mihomo_chain_configs >/dev/null 2>&1; then
+      _dk_refresh_mihomo_chain_configs || true
+    fi
   fi
 
   if [[ "$changed" -eq 1 ]]; then

@@ -352,6 +352,14 @@ link_source_docker_resources() {
     local source_abs state_dir old_link_target="" old_backup="" target_abs=""
 
     source_abs="$(cd "$source_dir" && pwd -P)"
+    if [[ -e "$target_dir" || -L "$target_dir" ]]; then
+        target_abs="$(cd "$target_dir" 2>/dev/null && pwd -P || true)"
+    fi
+    if [[ -n "$target_abs" && "$target_abs" == "$source_abs" ]]; then
+        # Already pointing at the canonical source docker directory; rsync --exclude left live .env/data untouched.
+        return 0
+    fi
+
     state_dir="$(mktemp -d "${CAC_HOME}/.docker-state.XXXXXX")"
 
     if [[ -e "$target_dir" || -L "$target_dir" ]]; then
@@ -362,7 +370,6 @@ link_source_docker_resources() {
         copy_if_present_with_progress "${target_dir}/data" "${state_dir}/data" "Backing up Docker data"
         copy_if_present "${target_dir}/mounts.json" "${state_dir}/mounts.json"
         copy_if_present "${target_dir}/docker-compose.mounts.yml" "${state_dir}/docker-compose.mounts.yml"
-        target_abs="$(cd "$target_dir" 2>/dev/null && pwd -P || true)"
     fi
 
     if [[ "$target_abs" != "$source_abs" ]]; then
@@ -477,9 +484,19 @@ CACEOF
 }
 
 read_kv_file() {
-    local file="$1" key="$2"
+    local file="$1" key="$2" dotenv_tool=""
     [[ -f "$file" ]] || return 1
-    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2-
+    for dotenv_tool in \
+        "${CAC_HOME}/docker/lib/dotenv.py" \
+        "${SOURCE_DIR}/docker/lib/dotenv.py" \
+        "${SCRIPT_DIR}/docker/lib/dotenv.py"
+    do
+        if [[ -f "$dotenv_tool" ]]; then
+            python3 "$dotenv_tool" "$file" get "$key" 2>/dev/null
+            return $?
+        fi
+    done
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- | sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//'
 }
 
 docker_cli_available() {

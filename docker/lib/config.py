@@ -6,12 +6,16 @@ Read PROXY_URI from environment, generate sing-box JSON to stdout.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import socket
 import sys
 
 from .protocols import parse
 from .singbox import render_json
+
+
+DEFAULT_DIRECT_DOMAIN_KEYWORDS = "akamai-access.com,timeresearch,rockbund"
 
 
 def split_csv(raw: str) -> list[str]:
@@ -23,6 +27,48 @@ def split_csv(raw: str) -> list[str]:
     return result
 
 
+def _is_in_etc_hosts(hostname: str) -> bool:
+    target = hostname.strip().lower()
+    if not target:
+        return False
+    if target in {"localhost", "host.docker.internal"}:
+        return True
+    try:
+        with open("/etc/hosts", "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and any(alias.lower() == target for alias in parts[1:]):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def resolve_local_proxy_host(server: str) -> str:
+    """Resolve /etc/hosts-only local aliases (like host.docker.internal) to IPv4.
+
+    External domains are left intact so sing-box resolves them dynamically via
+    domain_resolver (direct-dns).
+    """
+    host = (server or "").strip()
+    if not host:
+        return host
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    if _is_in_etc_hosts(host):
+        try:
+            return socket.gethostbyname(host)
+        except OSError:
+            return host
+    return host
+
+
 def main() -> None:
     uri = os.environ.get("PROXY_URI", "").strip()
     if not uri:
@@ -30,14 +76,14 @@ def main() -> None:
         sys.exit(1)
 
     proxy = parse(uri)
-    if proxy.type in {"http", "socks5", "shadowsocks"} and proxy.server and not proxy.server.replace(".", "").isdigit():
-        try:
-            proxy.server = socket.gethostbyname(proxy.server)
-        except OSError:
-            pass
+    proxy.server = resolve_local_proxy_host(proxy.server)
     dns = os.environ.get("DNS_SERVER", "https://1.1.1.1/dns-query")
     direct_dns = os.environ.get("CAC_DIRECT_DNS_SERVER", "").strip() or "127.0.0.11"
-    direct_keywords = split_csv(os.environ.get("CAC_DIRECT_DOMAIN_KEYWORDS", "akamai-access.com,timeresearch,rockbund"))
+    if "CAC_DIRECT_DOMAIN_KEYWORDS" in os.environ:
+        raw_direct_keywords = os.environ["CAC_DIRECT_DOMAIN_KEYWORDS"]
+    else:
+        raw_direct_keywords = DEFAULT_DIRECT_DOMAIN_KEYWORDS
+    direct_keywords = split_csv(raw_direct_keywords)
     tun_addr = os.environ.get("TUN_ADDRESS", "172.19.0.1/30")
     tun_mtu = int(os.environ.get("TUN_MTU", "9000"))
     print(render_json(

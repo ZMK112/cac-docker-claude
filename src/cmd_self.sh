@@ -66,14 +66,43 @@ _self_restore_docker_state_if_present() {
 
 _self_backup_current_install() {
     local backup_dir="$1" dist_dir="$HOME/.cac-dist" bin_entry="$HOME/bin/cac" docker_dir="$HOME/.cac/docker" source_dir="$HOME/.cac/source"
+    local source_docker_abs="" docker_abs="" in_place=0
     mkdir -p "$backup_dir"
     _self_copy_if_present_with_progress "$dist_dir" "${backup_dir}/cac-dist" "Backing up cac runtime"
     _self_copy_if_present "$bin_entry" "${backup_dir}/cac-entry"
-    _self_copy_if_present_with_progress "$source_dir" "${backup_dir}/source" "Backing up source tree"
+
+    if [[ -d "${source_dir}/docker" ]]; then
+        source_docker_abs="$(cd "${source_dir}/docker" && pwd -P)"
+    fi
+    if [[ -e "$docker_dir" ]]; then
+        docker_abs="$(cd "$docker_dir" 2>/dev/null && pwd -P || true)"
+    fi
+    if [[ -n "$source_docker_abs" && "$docker_abs" == "$source_docker_abs" ]]; then
+        in_place=1
+    fi
+
+    if [[ -d "$source_dir" ]]; then
+        if [[ "$in_place" -eq 1 ]]; then
+            mkdir -p "${backup_dir}/source"
+            rsync -a \
+                --exclude 'docker/data/' \
+                --exclude 'docker/.env' \
+                --exclude 'docker/mounts.json' \
+                --exclude 'docker/docker-compose.mounts.yml' \
+                "${source_dir}/" "${backup_dir}/source/" &
+            _wait_with_progress "Backing up source tree" "$!"
+            printf '1\n' > "${backup_dir}/docker-in-place"
+        else
+            _self_copy_if_present_with_progress "$source_dir" "${backup_dir}/source" "Backing up source tree"
+        fi
+    fi
+
     if [[ -L "$docker_dir" ]]; then
         readlink "$docker_dir" > "${backup_dir}/docker-link-target" 2>/dev/null || true
-        _self_copy_docker_state_if_present "$docker_dir" "${backup_dir}/docker-state"
-    elif [[ -e "$docker_dir" ]]; then
+        if [[ "$in_place" -ne 1 ]]; then
+            _self_copy_docker_state_if_present "$docker_dir" "${backup_dir}/docker-state"
+        fi
+    elif [[ -e "$docker_dir" && "$in_place" -ne 1 ]]; then
         _self_copy_if_present_with_progress "$docker_dir" "${backup_dir}/docker-dir" "Backing up Docker resources"
     fi
 }
@@ -92,6 +121,22 @@ _self_restore_install_backup() {
     if [[ -e "${backup_dir}/cac-entry" || -L "${backup_dir}/cac-entry" ]]; then
         cp -R "${backup_dir}/cac-entry" "$bin_entry"
         _self_normalize_copy_permissions "$bin_entry"
+    fi
+
+    if [[ -f "${backup_dir}/docker-in-place" && -d "${backup_dir}/source" ]]; then
+        mkdir -p "$source_dir"
+        rsync -a --delete \
+            --exclude 'docker/data/' \
+            --exclude 'docker/.env' \
+            --exclude 'docker/mounts.json' \
+            --exclude 'docker/docker-compose.mounts.yml' \
+            "${backup_dir}/source/" "${source_dir}/"
+        if [[ -f "${backup_dir}/docker-link-target" ]]; then
+            local target
+            target="$(cat "${backup_dir}/docker-link-target")"
+            [[ -n "$target" ]] && ln -sfn "$target" "$docker_dir"
+        fi
+        return 0
     fi
 
     _self_safe_rm_path "$source_dir" || true
@@ -186,8 +231,8 @@ _self_finalize_docker_resources_after_upgrade() {
             _self_safe_rm_path "$target_dir" || return 1
             mkdir -p "$(dirname "$target_dir")"
             ln -s "$installed_docker_abs" "$target_dir"
+            _self_restore_state_from_backup "$backup_dir" "$target_dir"
         fi
-        _self_restore_state_from_backup "$backup_dir" "$target_dir"
         return 0
     fi
 
@@ -217,8 +262,8 @@ _self_finalize_docker_resources_after_upgrade() {
 }
 
 _self_curl_github() {
-    local url="$1" output="$2" token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-    local -a args=(-fsSL -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+    local url="$1" output="$2" accept="${3:-application/vnd.github+json}" token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+    local -a args=(-fsSL -H "Accept: ${accept}" -H "X-GitHub-Api-Version: 2022-11-28")
     if [[ -z "$token" ]] && command -v gh >/dev/null 2>&1; then
         token="$(gh auth token 2>/dev/null || true)"
     fi
@@ -266,9 +311,9 @@ for item in assets:
 
 print(data.get("tag_name") or "")
 print(zip_asset.get("name") or "")
-print(zip_asset.get("browser_download_url") or "")
+print(zip_asset.get("url") or zip_asset.get("browser_download_url") or "")
 print(sha_asset.get("name") if sha_asset else "")
-print(sha_asset.get("browser_download_url") if sha_asset else "")
+print((sha_asset.get("url") or sha_asset.get("browser_download_url") or "") if sha_asset else "")
 PY
 }
 
@@ -280,7 +325,7 @@ _self_download_latest_stable_release() {
     api_url="https://api.github.com/repos/${repo}/releases/latest"
 
     echo "  Stable release repo: $(_cyan "$repo")" >&2
-    _self_curl_github "$api_url" "$release_json" || _die "failed to fetch latest stable release metadata from $repo"
+    _self_curl_github "$api_url" "$release_json" "application/vnd.github+json" || _die "failed to fetch latest stable release metadata from $repo"
 
     info_file="$tmp_dir/stable-asset-info"
     _self_latest_stable_asset_info "$release_json" > "$info_file" || _die "latest release is not a usable stable source release"
@@ -302,14 +347,14 @@ _self_download_latest_stable_release() {
     zip_path="$tmp_dir/$zip_name"
     echo "  Stable release: $(_cyan "$tag")" >&2
     echo "  Downloading: $zip_name" >&2
-    _self_curl_github "$zip_url" "$zip_path" &
+    _self_curl_github "$zip_url" "$zip_path" "application/octet-stream" &
     _wait_with_progress "Downloading $zip_name" "$!" || _die "failed to download $zip_name"
 
     if [[ -n "$sha_name" && -n "$sha_url" ]]; then
         sha_path="$tmp_dir/$sha_name"
-        _self_curl_github "$sha_url" "$sha_path" &
+        _self_curl_github "$sha_url" "$sha_path" "application/octet-stream" &
         _wait_with_progress "Downloading $sha_name" "$!" || _die "failed to download $sha_name"
-        (cd "$tmp_dir" && shasum -a 256 -c "$sha_name") >/dev/null || _die "checksum verification failed for $zip_name"
+        _verify_sha256_file "$tmp_dir" "$sha_name" || _die "checksum verification failed for $zip_name"
         echo "  Checksum: $(_green "OK")" >&2
     else
         echo "$(_yellow "warning:") stable release has no .sha256 asset; skipping checksum verification" >&2
@@ -323,7 +368,19 @@ _self_cmd_update() {
 }
 
 _self_cmd_upgrade() {
-    local source="${1:-}" tmp_dir="" backup_dir="" install_dir="" elapsed cleanup_package=0
+    local source="" tmp_dir="" backup_dir="" install_dir="" elapsed cleanup_package=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cleanup-package)
+                cleanup_package=1
+                shift
+                ;;
+            *)
+                source="$1"
+                shift
+                ;;
+        esac
+    done
     [[ -n "$source" ]] || _die "missing release path\n  usage: cac self upgrade <release-dir-or-zip>"
 
     source="$(python3 - "$source" <<'PY'
@@ -333,16 +390,14 @@ print(os.path.realpath(os.path.expanduser(sys.argv[1])))
 PY
 )"
     [[ -e "$source" ]] || _die "release path not found: $source"
-    if [[ -f "$source" && ( "$(basename "$source")" == cac-docker-claude-source-*.zip || "$(basename "$source")" == cac-source-*.zip ) ]]; then
-        cleanup_package=1
-    fi
 
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-upgrade.XXXXXX")"
     backup_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-upgrade-backup.XXXXXX")"
     install_dir="$(_self_find_install_dir "$source" "$tmp_dir")" || {
         _self_safe_rm_path "$tmp_dir" || true
         _self_cleanup_state_dir "$backup_dir"
-        _die "could not find install.sh in release path: $source"
+        printf '%b\n' "$(_red "error:") could not find install.sh in release path: $source" >&2
+        return 1
     }
 
     echo "Upgrading cac from $(_cyan "$install_dir") ..."
@@ -357,7 +412,7 @@ PY
         _self_cleanup_state_dir "$backup_dir"
         elapsed=$(_timer_elapsed)
         echo "$(_green_bold "Upgraded") cac $(_dim "in $elapsed")"
-        if [[ "$cleanup_package" -eq 1 ]]; then
+        if [[ "$cleanup_package" -eq 1 && -f "$source" ]]; then
             rm -f "$source"
             echo "$(_dim "Removed installer package: $source")"
         fi
@@ -369,23 +424,25 @@ PY
     _self_restore_install_backup "$backup_dir"
     _self_safe_rm_path "$tmp_dir" || true
     _self_cleanup_state_dir "$backup_dir"
-    _die "upgrade failed and previous install was restored"
+    printf '%b\n' "$(_red "error:") upgrade failed and previous install was restored" >&2
+    return 1
 }
 
 _self_cmd_update_stable() {
-    local repo="${1:-$_SELF_STABLE_REPO}" tmp_dir="" zip_path="" force="${2:-0}"
+    local repo="${1:-$_SELF_STABLE_REPO}" tmp_dir="" zip_path="" force="${2:-0}" rc=0
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-stable-update.XXXXXX")"
     echo "Updating cac Docker install to latest stable release ..."
-    zip_path="$(_self_download_latest_stable_release "$repo" "$tmp_dir" "$force")" || {
+    if ! zip_path="$(_self_download_latest_stable_release "$repo" "$tmp_dir" "$force")"; then
         _self_safe_rm_path "$tmp_dir" || true
         return 1
-    }
+    fi
     if [[ "$zip_path" == "__CAC_ALREADY_CURRENT__" ]]; then
         _self_safe_rm_path "$tmp_dir" || true
         return 0
     fi
-    _self_cmd_upgrade "$zip_path"
+    _self_cmd_upgrade --cleanup-package "$zip_path" || rc=$?
     _self_safe_rm_path "$tmp_dir" || true
+    return "$rc"
 }
 
 cmd_self() {

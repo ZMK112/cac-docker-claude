@@ -169,45 +169,73 @@ if (fakeMountinfoText) {
 }
 
 function normalizePathValue(p) {
-  if (typeof p === 'string') return p;
-  if (Buffer.isBuffer(p)) return p.toString();
-  if (p && typeof p === 'object' && p.href && p.protocol === 'file:') {
+  if (typeof p === 'number') return '';
+  let raw = '';
+  if (typeof p === 'string') {
+    raw = p;
+  } else if (Buffer.isBuffer(p)) {
+    raw = p.toString();
+  } else if (p && typeof p === 'object' && p.href && p.protocol === 'file:') {
     try {
-      return require('url').fileURLToPath(p);
+      raw = require('url').fileURLToPath(p);
     } catch (_) {
       return '';
     }
+  } else {
+    raw = p && p.toString ? p.toString() : '';
   }
-  return p && p.toString ? p.toString() : '';
+  if (!raw || !raw.startsWith('/')) return raw;
+  return path.posix.resolve(raw);
 }
 
 function getVirtualFile(pathValue) {
   const filePath = normalizePathValue(pathValue);
-  return VIRTUAL_FILE_MAP.get(filePath) || null;
+  return filePath ? (VIRTUAL_FILE_MAP.get(filePath) || null) : null;
 }
 
 function isVirtualMissingPath(pathValue) {
   const filePath = normalizePathValue(pathValue);
-  return VIRTUAL_MISSING_PATHS.has(filePath);
+  return Boolean(filePath && VIRTUAL_MISSING_PATHS.has(filePath));
 }
 
 function fakeResult(options, data) {
-  return (typeof options === 'string' || (options && options.encoding))
-    ? data : Buffer.from(data);
+  const enc = typeof options === 'string'
+    ? options
+    : (options && typeof options === 'object' ? options.encoding : null);
+  const buf = Buffer.from(data, 'utf8');
+  if (!enc || enc === 'buffer') return buf;
+  return buf.toString(enc);
 }
 
+const notFoundError = (filePath, syscall) => {
+  const err = new Error(`ENOENT: no such file or directory, ${syscall} '${filePath}'`);
+  err.code = 'ENOENT';
+  err.errno = -2;
+  err.path = filePath;
+  err.syscall = syscall;
+  return err;
+};
+
 // --- fs.readFileSync / fs.readFile / fs.promises.readFile ---
-if (VIRTUAL_FILE_MAP.size > 0) {
+{
   const _origReadFileSync = fs.readFileSync.bind(fs);
-  fs.readFileSync = (path, options) => {
-    const fakeData = getVirtualFile(path);
+  fs.readFileSync = (pathValue, options) => {
+    if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'open');
+    const fakeData = getVirtualFile(pathValue);
     if (fakeData !== null) return fakeResult(options, fakeData);
-    return _origReadFileSync(path, options);
+    return _origReadFileSync(pathValue, options);
   };
 
   const _origReadFile = fs.readFile.bind(fs);
-  fs.readFile = (path, ...args) => {
-    const fakeData = getVirtualFile(path);
+  fs.readFile = (pathValue, ...args) => {
+    if (isVirtualMissingPath(pathValue)) {
+      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+      if (cb) {
+        process.nextTick(cb, notFoundError(normalizePathValue(pathValue), 'open'));
+        return;
+      }
+    }
+    const fakeData = getVirtualFile(pathValue);
     if (fakeData !== null) {
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (cb) {
@@ -216,7 +244,7 @@ if (VIRTUAL_FILE_MAP.size > 0) {
         return;
       }
     }
-    return _origReadFile(path, ...args);
+    return _origReadFile(pathValue, ...args);
   };
 
   // Patch fs.promises.readFile (used by modern Node.js code)
@@ -224,12 +252,15 @@ if (VIRTUAL_FILE_MAP.size > 0) {
     const fsp = require('fs').promises || require('fs/promises');
     if (fsp && fsp.readFile) {
       const _origPromiseReadFile = fsp.readFile.bind(fsp);
-      fsp.readFile = (path, options) => {
-        const fakeData = getVirtualFile(path);
+      fsp.readFile = (pathValue, options) => {
+        if (isVirtualMissingPath(pathValue)) {
+          return Promise.reject(notFoundError(normalizePathValue(pathValue), 'open'));
+        }
+        const fakeData = getVirtualFile(pathValue);
         if (fakeData !== null) {
           return Promise.resolve(fakeResult(options, fakeData));
         }
-        return _origPromiseReadFile(path, options);
+        return _origPromiseReadFile(pathValue, options);
       };
     }
   } catch (_) { /* fs/promises not available on older Node */ }
@@ -237,15 +268,6 @@ if (VIRTUAL_FILE_MAP.size > 0) {
 
 // --- fs.exists/access/stat/lstat for hidden container traces ---
 {
-  const notFoundError = (filePath, syscall) => {
-    const err = new Error(`ENOENT: no such file or directory, ${syscall} '${filePath}'`);
-    err.code = 'ENOENT';
-    err.errno = -2;
-    err.path = filePath;
-    err.syscall = syscall;
-    return err;
-  };
-
   const _origExistsSync = fs.existsSync.bind(fs);
   fs.existsSync = (pathValue) => {
     if (isVirtualMissingPath(pathValue)) return false;
@@ -260,13 +282,19 @@ if (VIRTUAL_FILE_MAP.size > 0) {
 
   const _origStatSync = fs.statSync.bind(fs);
   fs.statSync = (pathValue, options) => {
-    if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'stat');
+    if (isVirtualMissingPath(pathValue)) {
+      if (options && options.throwIfNoEntry === false) return undefined;
+      throw notFoundError(normalizePathValue(pathValue), 'stat');
+    }
     return _origStatSync(pathValue, options);
   };
 
   const _origLstatSync = fs.lstatSync.bind(fs);
   fs.lstatSync = (pathValue, options) => {
-    if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'lstat');
+    if (isVirtualMissingPath(pathValue)) {
+      if (options && options.throwIfNoEntry === false) return undefined;
+      throw notFoundError(normalizePathValue(pathValue), 'lstat');
+    }
     return _origLstatSync(pathValue, options);
   };
 
@@ -366,7 +394,8 @@ if (process.platform === 'win32' && fakeMachineId) {
   };
 
   const _origExec = child_process.exec.bind(child_process);
-  child_process.exec = (cmd, ...args) => {
+  const _origExecPromisify = child_process.exec[require('util').promisify.custom];
+  const wrappedExec = (cmd, ...args) => {
     const cmdStr = typeof cmd === 'string' ? cmd : cmd.toString();
     const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
     if (/wmic\s+csproduct\s+get\s+uuid/i.test(cmdStr)) {
@@ -379,6 +408,19 @@ if (process.platform === 'win32' && fakeMachineId) {
     }
     return _origExec(cmd, ...args);
   };
+  if (_origExecPromisify) {
+    wrappedExec[require('util').promisify.custom] = (cmd, options) => {
+      const cmdStr = typeof cmd === 'string' ? cmd : cmd.toString();
+      if (/wmic\s+csproduct\s+get\s+uuid/i.test(cmdStr)) {
+        return Promise.resolve({ stdout: `UUID\n${fakeMachineId}\n`, stderr: '' });
+      }
+      if (/reg\s+query.*MachineGuid/i.test(cmdStr)) {
+        return Promise.resolve({ stdout: `    MachineGuid    REG_SZ    ${fakeMachineId}\n`, stderr: '' });
+      }
+      return _origExecPromisify(cmd, options);
+    };
+  }
+  child_process.exec = wrappedExec;
 
   const _origExecFileSync = child_process.execFileSync.bind(child_process);
   child_process.execFileSync = (file, argsOrOpts, options) => {

@@ -1,8 +1,17 @@
 # ── cac docker — port forwarding helpers ────────────────────────────
 # shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before concatenation
 
+_dk_validate_port() {
+  local port="${1:-}"
+  [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 ))
+}
+
 _dk_port_forward() {
   local port="$1" mode
+  if ! _dk_validate_port "$port"; then
+    _err "Invalid port number: $port (expected 1-65535)"
+    return 1
+  fi
   mode=$(_dk_get_mode)
 
   mkdir -p "$_dk_port_dir"
@@ -67,7 +76,7 @@ _dk_port_forward() {
     fi
     echo "container:$helper_name" > "$pidfile"
     sleep 0.5
-    if (echo >/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+    if [[ "$(_dk_host_docker inspect -f '{{.State.Running}}' "$helper_name" 2>/dev/null || echo false)" == "true" ]]; then
       _ok "localhost:${port} → ${target_name}:${port} (container $helper_name)"
       return 0
     fi
@@ -78,24 +87,47 @@ _dk_port_forward() {
   fi
 
   if command -v socat &>/dev/null; then
-    socat TCP-LISTEN:"$port",fork,reuseaddr,bind=127.0.0.1 TCP:"${cip}":"$port" &
+    socat "TCP-LISTEN:${port},fork,reuseaddr,bind=127.0.0.1" "TCP:${cip}:${port}" &
   elif command -v python3 &>/dev/null; then
-    python3 -c "
-import socket, threading
+    python3 - "$cip" "$port" <<'PY' &
+import socket, sys, threading
+
+target_ip = sys.argv[1]
+target_port = int(sys.argv[2])
+
 def fwd(src, dst):
     try:
-        while d := src.recv(4096):
-            dst.sendall(d)
-    except: pass
-    finally: src.close(); dst.close()
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('127.0.0.1', $port)); s.listen(8)
+        while True:
+            data = src.recv(4096)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for sock in (src, dst):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", target_port))
+s.listen(16)
 while True:
     c, _ = s.accept()
-    r = socket.create_connection(('$cip', $port))
-    threading.Thread(target=fwd, args=(c,r), daemon=True).start()
-    threading.Thread(target=fwd, args=(r,c), daemon=True).start()
-" &
+    try:
+        r = socket.create_connection((target_ip, target_port), timeout=5)
+    except OSError:
+        try:
+            c.close()
+        except OSError:
+            pass
+        continue
+    threading.Thread(target=fwd, args=(c, r), daemon=True).start()
+    threading.Thread(target=fwd, args=(r, c), daemon=True).start()
+PY
   else
     _err "Need socat or python3 for port forwarding"
     return 1
@@ -114,6 +146,10 @@ while True:
 
 _dk_port_stop() {
   local port="$1"
+  if ! _dk_validate_port "$port"; then
+    _err "Invalid port number: $port (expected 1-65535)"
+    return 1
+  fi
   local pidfile="${_dk_port_dir}/${port}.pid"
   if [[ -f "$pidfile" ]]; then
     local target
@@ -163,7 +199,10 @@ _dk_port_list() {
         ;;
     esac
   done
-  [[ "$found" -eq 0 ]] && _info "No ports forwarded. Use: cac docker port <port>"
+  if [[ "$found" -eq 0 ]]; then
+    _info "No ports forwarded. Use: cac docker port <port>"
+  fi
+  return 0
 }
 
 _dk_port_stop_all() {

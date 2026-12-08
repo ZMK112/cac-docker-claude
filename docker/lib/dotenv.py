@@ -64,7 +64,21 @@ def parse(path: Path) -> list[tuple[str, str]]:
 
 
 def _encode(value: str) -> str:
-    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    if (
+        "'" not in value
+        and "\n" not in value
+        and "\r" not in value
+        and "\\\\" not in value
+        and not value.endswith("\\")
+    ):
+        return f"'{value}'"
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f'"{escaped}"'
 
 
 def _replace(path: Path, updates: dict[str, str], deletes: set[str]) -> None:
@@ -112,6 +126,8 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
     get_parser = subparsers.add_parser("get")
     get_parser.add_argument("key")
+    has_parser = subparsers.add_parser("has")
+    has_parser.add_argument("key")
     subparsers.add_parser("export0")
     set_parser = subparsers.add_parser("set")
     set_parser.add_argument("key")
@@ -123,6 +139,9 @@ def main() -> None:
     if args.command == "get":
         values = dict(parse(args.path))
         print(values.get(args.key, ""))
+    elif args.command == "has":
+        values = dict(parse(args.path))
+        raise SystemExit(0 if args.key in values else 1)
     elif args.command == "export0":
         output = bytearray()
         for key, value in parse(args.path):
