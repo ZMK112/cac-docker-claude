@@ -288,3 +288,38 @@ out = json.loads(subprocess.check_output([sys.executable, "-c", m.group(1)], env
 assert out["inbounds"][0]["listen_port"] == 17899
 assert out["inbounds"][0]["users"] == [{"username": "newu", "password": "newp"}]
 PY
+
+# 16. write_default_tmux_conf writes the updated default tmux settings without conflicting h/%/" bindings.
+python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/test.tmux.conf" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+ep = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"^write_default_tmux_conf\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
+assert m, "write_default_tmux_conf not found"
+out_path = Path(sys.argv[2])
+script = f"""
+set -euo pipefail
+CAC_FAKE_SHELL=/bin/zsh
+{m.group(0)}
+write_default_tmux_conf '{out_path}'
+"""
+subprocess.run(["bash", "-c", script], check=True)
+conf = out_path.read_text(encoding="utf-8")
+for expected in (
+    'set -g default-terminal "tmux-256color"',
+    'set -g pane-border-status top',
+    'set -g pane-border-format " #{pane_id} | #{pane_current_command} "',
+    'set -s set-clipboard on',
+    'bind-key % split-window -h',
+    'bind-key \'"\' split-window -v',
+    "set-option -gFq @hidden_pane '#{pane_id}'",
+    "set-option -gFq @restore_window '#{window_id}'",
+    'break-pane -d',
+    'bind-key u run-shell',
+    'tmux join-pane -d -v',
+):
+    assert expected in conf, f"missing: {expected}"
+assert "bind h select-pane -L" not in conf
+assert "unbind %" not in conf
+PY

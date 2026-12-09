@@ -263,20 +263,24 @@ sync_shell_rc() {
 }
 
 write_default_tmux_conf() {
-  local target="$1"
+  local target="$1" default_shell=""
   if [[ -f "$target" ]] && ! grep -q 'cac-docker-claude default tmux' "$target" 2>/dev/null; then
     return 0
   fi
-  cat > "$target" <<'EOF'
+  default_shell="$(command -v "$(basename "$CAC_FAKE_SHELL")" 2>/dev/null || printf '%s' "$CAC_FAKE_SHELL")"
+  cat > "$target" <<EOF
 # cac-docker-claude default tmux
 
 # =========================
 # 基础
 # =========================
 
-set -g default-shell /usr/bin/zsh
+set -g default-shell ${default_shell}
 set -g mouse on
 set -g history-limit 100000
+set -s set-clipboard on
+EOF
+  cat >> "$target" <<'EOF'
 
 # 窗口/Pane 从 1 开始
 set -g base-index 1
@@ -292,7 +296,7 @@ set -sg escape-time 0
 # Terminal / 颜色
 # =========================
 
-set -g default-terminal "screen-256color"
+set -g default-terminal "tmux-256color"
 
 # true color
 set-option -sa terminal-overrides ",xterm-256color:Tc"
@@ -310,20 +314,23 @@ bind C-a send-prefix
 # 分屏
 # =========================
 
-unbind '"'
-unbind %
-
+bind-key % split-window -h
+bind-key '"' split-window -v
 bind | split-window -h
 bind - split-window -v
 
 # =========================
-# Vim 风格 Pane 移动
+# 隐藏 / 恢复 Pane
 # =========================
 
-bind h select-pane -L
-bind j select-pane -D
-bind k select-pane -U
-bind l select-pane -R
+bind-key h \
+    set-option -gFq @hidden_pane '#{pane_id}' \; \
+    set-option -gFq @restore_window '#{window_id}' \; \
+    break-pane -d
+
+bind-key u run-shell 'tmux join-pane -d -v \
+    -s "$(tmux show-option -gqv @hidden_pane)" \
+    -t "$(tmux show-option -gqv @restore_window)"'
 
 # =========================
 # Vim 风格 Resize
@@ -364,11 +371,9 @@ set -g automatic-rename-format '#{pane_title}'
 set -g set-titles on
 set -g set-titles-string '#T'
 
-# Pane border 显示 title
+# Pane border 显示 pane id 与当前命令
 set -g pane-border-status top
-
-# 当前 pane title
-set -g pane-border-format '#{?pane_active,#[fg=green],#[fg=grey]} #{pane_index} #{pane_title} '
+set -g pane-border-format " #{pane_id} | #{pane_current_command} "
 
 # =========================
 # 状态栏
@@ -409,12 +414,15 @@ EOF
 }
 
 configure_zsh_defaults_if_selected() {
+  mkdir -p "$PROFILE_HOME"
+  write_default_tmux_conf "$PROFILE_HOME/.tmux.conf"
+  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.tmux.conf" 2>/dev/null || true
+
   case "$(basename "$CAC_FAKE_SHELL")" in
     zsh) ;;
     *) return 0 ;;
   esac
 
-  mkdir -p "$PROFILE_HOME"
   if [[ ! -e "$PROFILE_HOME/.oh-my-zsh" && -d /usr/local/share/oh-my-zsh ]]; then
     ln -s /usr/local/share/oh-my-zsh "$PROFILE_HOME/.oh-my-zsh"
   fi
@@ -434,9 +442,8 @@ alias docker-real=/usr/local/bin/docker-real
 EOF
   fi
 
-  write_default_tmux_conf "$PROFILE_HOME/.tmux.conf"
   chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.oh-my-zsh" 2>/dev/null || true
-  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_ZSHRC" "$PROFILE_HOME/.tmux.conf" 2>/dev/null || true
+  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_ZSHRC" 2>/dev/null || true
 }
 
 write_runtime_shims() {

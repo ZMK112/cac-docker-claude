@@ -310,7 +310,7 @@ When zsh is selected during setup, the container can initialize:
 - default `~/.zshrc`
 - default `~/.tmux.conf`
 
-The default tmux config includes mouse support, `C-a` prefix, vim-style pane movement/resize, vi copy mode, Claude Code terminal title handling, pane title borders, and a compact status bar.
+The default tmux config includes `tmux-256color`, OSC52 clipboard (`set-clipboard on`), mouse support, `C-a` prefix, `%`/`"` and `|`/`-` splits, `h`/`u` pane hide/restore, vim-style resize, vi copy mode, top pane borders (`pane_id | pane_current_command`), and a compact status bar.
 
 ## SSH Access
 
