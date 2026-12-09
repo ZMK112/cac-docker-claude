@@ -70,6 +70,18 @@ If the repository is **public**:
 curl -fsSL https://github.com/ZMK112/cac-docker-claude/releases/latest/download/install-stable.sh | bash
 ```
 
+Install from the **internal Gitea (LAN)** mirror (`git@192.168.31.173:zmk/cac-sandbox.git`):
+
+```bash
+git archive --remote=git@192.168.31.173:zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
+```
+
+Pin a specific tag/branch on LAN (e.g. `v0.2.1`):
+
+```bash
+git archive --remote=git@192.168.31.173:zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash -s -- --ref v0.2.1
+```
+
 Or install from a local checkout:
 
 ```bash

@@ -24,6 +24,8 @@ unset CAC_DATA
 _dk_load_env
 [[ "$CAC_DATA" == "$literal" ]]
 [[ "$(_dk_read_env CAC_DATA)" == "$literal" ]]
+_dk_write_env CAC_SSH_PASSWORD "-leading-hyphen-secret"
+[[ "$(_dk_read_env CAC_SSH_PASSWORD)" == "-leading-hyphen-secret" ]]
 
 compose_dir="$tmp_dir/source with spaces"
 touch "$compose_dir/docker-compose.yml" "$compose_dir/docker-compose.build.yml"
@@ -416,4 +418,16 @@ seed_bin.write_text("#!/bin/sh\necho 2.0.0\n", encoding="utf-8")
 subprocess.run(["bash", "-c", script], check=True)
 assert subprocess.check_output([str(target), "--version"], text=True).strip() == "2.0.0"
 PY
+
+# 20. scripts/install-lan.sh supports piped git-archive execution, --repo/--ref overrides, and clone fallback.
+bash "$repo_root/scripts/install-lan.sh" --help >/dev/null
+lan_home="$tmp_dir/lan-install-home"
+mkdir -p "$lan_home"
+touch "$lan_home/.bashrc"
+HOME="$lan_home" SHELL="/bin/bash" bash "$repo_root/scripts/install-lan.sh" --repo "$repo_root" --ref HEAD --yes >/dev/null
+[[ -x "$lan_home/bin/cac" ]]
+HOME="$lan_home" "$lan_home/bin/cac" --version >/dev/null
+# Verify git archive | tar -xO works cleanly across macOS bsdtar and Linux GNU tar.
+lan_pipe_head="$(git -C "$repo_root" archive HEAD scripts/install-stable.sh | tar -xO | head -n 1)"
+[[ "$lan_pipe_head" == "#!/usr/bin/env bash" ]]
 

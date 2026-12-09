@@ -68,7 +68,7 @@ _dk_read_env() {
 _dk_write_env() {
   local key="$1" value="$2" tool
   tool="$(_dk_env_tool)" || return 1
-  python3 "$tool" "$_dk_env_file" set "$key" "$value" || return 1
+  python3 "$tool" "$_dk_env_file" set -- "$key" "$value" || return 1
   printf -v "$key" '%s' "$value"
   export "${key?}"
   _dk_env_mark_loaded "$key"

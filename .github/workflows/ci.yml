@@ -22,6 +22,7 @@ jobs:
             cac \
             install.sh \
             scripts/install-stable.sh \
+            scripts/install-lan.sh \
             scripts/package-source.sh \
             src/utils.sh \
             src/cmd_self.sh \
