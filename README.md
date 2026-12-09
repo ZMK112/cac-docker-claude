@@ -103,7 +103,7 @@ Install layout:
 ```text
 ~/.cac/source/       Full source tree (cac, src/, docker/)
 ~/.cac/docker     -> ~/.cac/source/docker
-~/bin/cac         -> ~/.cac/source/cac
+~/.cac/bin/cac    -> ~/.cac/source/cac
 ```
 
 Existing Docker state is preserved across reinstalls and updates:

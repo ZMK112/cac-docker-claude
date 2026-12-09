@@ -168,14 +168,15 @@ grep -q 'sing-box' "$repo_root/docker/Dockerfile.net"
 grep -q 'socat' "$repo_root/docker/Dockerfile.net"
 grep -q '/opt/ccimage' "$repo_root/docker/Dockerfile.net"
 
-# 11. install.sh preserves live docker/data inode across reinstall and links thin launcher cleanly.
+# 11. install.sh keeps everything self-contained under ~/.cac, preserves docker/data inode, and keeps pre-existing legacy links working.
 reinstall_home="$tmp_dir/reinstall-home"
 mkdir -p "$reinstall_home"
 HOME="$reinstall_home" bash "$repo_root/install.sh" --local --yes >/dev/null
-[[ -L "$reinstall_home/bin/cac" ]]
-[[ -x "$reinstall_home/bin/cac" ]]
-[[ -x "$reinstall_home/.cac-dist/cac" ]]
-HOME="$reinstall_home" "$reinstall_home/bin/cac" --version >/dev/null
+[[ -L "$reinstall_home/.cac/bin/cac" ]]
+[[ -x "$reinstall_home/.cac/bin/cac" ]]
+[[ ! -e "$reinstall_home/bin" ]]
+[[ ! -e "$reinstall_home/.cac-dist" ]]
+HOME="$reinstall_home" "$reinstall_home/.cac/bin/cac" --version >/dev/null
 mkdir -p "$reinstall_home/.cac/docker/data/home/cherny/.claude"
 printf '{"ok":true}\n' > "$reinstall_home/.cac/docker/data/home/cherny/.claude.json"
 python3 "$repo_root/docker/lib/dotenv.py" "$reinstall_home/.cac/docker/.env" set CAC_DATA "./data"
@@ -185,6 +186,19 @@ HOME="$reinstall_home" bash "$repo_root/install.sh" --local --yes >"$tmp_dir/rei
 inode_after="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$reinstall_home/.cac/docker/data")"
 [[ "$inode_before" == "$inode_after" ]]
 grep -q "Existing Claude login/session data detected and will be preserved" "$tmp_dir/reinstall.out"
+
+# Pre-existing legacy ~/bin/cac and ~/.cac-dist stay updated when already present, and symlinked .zshrc is preserved.
+legacy_home="$tmp_dir/legacy-home"
+mkdir -p "$legacy_home/bin" "$legacy_home/.cac-dist" "$legacy_home/dotfiles"
+printf 'export CUSTOM_DOTFILE=1\n' > "$legacy_home/dotfiles/.zshrc"
+ln -s "$legacy_home/dotfiles/.zshrc" "$legacy_home/.zshrc"
+ln -s /nonexistent/old-cac "$legacy_home/bin/cac"
+HOME="$legacy_home" SHELL="/bin/zsh" bash "$repo_root/install.sh" --local --yes >/dev/null
+[[ -L "$legacy_home/.zshrc" ]]
+[[ -x "$legacy_home/.cac/bin/cac" ]]
+[[ -x "$legacy_home/bin/cac" ]]
+[[ -x "$legacy_home/.cac-dist/cac" ]]
+grep -q 'export CUSTOM_DOTFILE=1' "$legacy_home/dotfiles/.zshrc"
 
 # 12. Clearing all direct domain keywords via CLI keeps explicit empty value instead of restoring defaults.
 tmp_direct_clear="$tmp_dir/direct-clear"
@@ -421,20 +435,29 @@ PY
 
 # 20. scripts/install-lan.sh supports piped git-archive execution, HTTP Gitea archives (public & GITEA_TOKEN), and --repo/--ref overrides.
 bash "$repo_root/scripts/install-lan.sh" --help >/dev/null
+lan_repo="$tmp_dir/lan-worktree-repo"
+mkdir -p "$lan_repo"
+rsync -a --exclude '.git/' --exclude 'docker/.env' --exclude 'docker/data/' --exclude 'dist/' "$repo_root/" "$lan_repo/"
+git -C "$lan_repo" init -q
+git -C "$lan_repo" config user.name test
+git -C "$lan_repo" config user.email test@example.com
+git -C "$lan_repo" add -A
+git -C "$lan_repo" commit -q -m "snapshot"
 lan_home="$tmp_dir/lan-install-home"
 mkdir -p "$lan_home"
 touch "$lan_home/.bashrc"
-HOME="$lan_home" SHELL="/bin/bash" bash "$repo_root/scripts/install-lan.sh" --repo "$repo_root" --ref HEAD --yes >/dev/null
-[[ -x "$lan_home/bin/cac" ]]
-HOME="$lan_home" "$lan_home/bin/cac" --version >/dev/null
+HOME="$lan_home" SHELL="/bin/bash" bash "$repo_root/scripts/install-lan.sh" --repo "$lan_repo" --ref HEAD --yes >/dev/null
+[[ -x "$lan_home/.cac/bin/cac" ]]
+[[ ! -e "$lan_home/bin" && ! -e "$lan_home/.cac-dist" ]]
+HOME="$lan_home" "$lan_home/.cac/bin/cac" --version >/dev/null
 # Verify git archive | tar -xO works cleanly across macOS bsdtar and Linux GNU tar.
-lan_pipe_head="$(git -C "$repo_root" archive HEAD scripts/install-stable.sh | tar -xO | head -n 1)"
+lan_pipe_head="$(git -C "$lan_repo" archive HEAD scripts/install-lan.sh | tar -xO | head -n 1)"
 [[ "$lan_pipe_head" == "#!/usr/bin/env bash" ]]
 # Verify Gitea HTTP archive download (both public web archive and private GITEA_TOKEN API archive) without requiring network.
 lan_http_dir="$tmp_dir/lan-http"
 mkdir -p "$lan_http_dir/bin" "$lan_http_dir/home-pub" "$lan_http_dir/home-tok"
 touch "$lan_http_dir/home-pub/.bashrc" "$lan_http_dir/home-tok/.bashrc"
-git -C "$repo_root" archive --prefix=cac-sandbox/ --format=tar.gz HEAD -o "$lan_http_dir/main.tar.gz"
+git -C "$lan_repo" archive --prefix=cac-sandbox/ --format=tar.gz HEAD -o "$lan_http_dir/main.tar.gz"
 cat > "$lan_http_dir/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -460,10 +483,12 @@ EOF
 chmod +x "$lan_http_dir/bin/curl"
 HOME="$lan_http_dir/home-pub" SHELL="/bin/bash" PATH="$lan_http_dir/bin:$PATH" MOCK_TARBALL="$lan_http_dir/main.tar.gz" MOCK_REQUIRE_AUTH=0 \
   bash "$repo_root/scripts/install-lan.sh" --yes >/dev/null
-[[ -x "$lan_http_dir/home-pub/bin/cac" ]]
-HOME="$lan_http_dir/home-pub" "$lan_http_dir/home-pub/bin/cac" --version >/dev/null
+[[ -x "$lan_http_dir/home-pub/.cac/bin/cac" ]]
+[[ ! -e "$lan_http_dir/home-pub/bin" && ! -e "$lan_http_dir/home-pub/.cac-dist" ]]
+HOME="$lan_http_dir/home-pub" "$lan_http_dir/home-pub/.cac/bin/cac" --version >/dev/null
 HOME="$lan_http_dir/home-tok" SHELL="/bin/bash" PATH="$lan_http_dir/bin:$PATH" MOCK_TARBALL="$lan_http_dir/main.tar.gz" MOCK_REQUIRE_AUTH=1 GITEA_TOKEN="secret-test-token" \
   bash "$repo_root/scripts/install-lan.sh" --yes >/dev/null
-[[ -x "$lan_http_dir/home-tok/bin/cac" ]]
-HOME="$lan_http_dir/home-tok" "$lan_http_dir/home-tok/bin/cac" --version >/dev/null
+[[ -x "$lan_http_dir/home-tok/.cac/bin/cac" ]]
+[[ ! -e "$lan_http_dir/home-tok/bin" && ! -e "$lan_http_dir/home-tok/.cac-dist" ]]
+HOME="$lan_http_dir/home-tok" "$lan_http_dir/home-tok/.cac/bin/cac" --version >/dev/null
 

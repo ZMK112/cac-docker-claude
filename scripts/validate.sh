@@ -133,23 +133,44 @@ upgrade_stdout="$(
 grep -q "Unpacking release archive" "${tmp_work}/zip/stderr"
 pass "upgrade-helpers"
 
-# Installer PATH cleanup and restricted-permission state migration
+# Installer self-contained ~/.cac layout, lossless rc update, and restricted-permission state migration
 mkdir -p "${tmp_work}/home-path"
 cat > "${tmp_work}/home-path/.zshrc" <<'EOF'
-export PATH="$HOME/.cac/bin:$PATH"
+export KEEP_TOP=1
+
+
 # >>> cac — Claude Code Cloak >>>
 export PATH="$HOME/bin:$HOME/.cac/bin:$PATH"
 alias claude="$HOME/.cac/bin/claude"
 # <<< cac — Claude Code Cloak <<<
+
 export KEEP_ME=1
 EOF
-HOME="${tmp_work}/home-path" bash install.sh --yes >/dev/null
-if bash -lc "HOME='${tmp_work}/home-path'; source '${tmp_work}/home-path/.zshrc'; printf '%s\n' \"\$PATH\"" | tr ':' '\n' | grep -Fxq "${tmp_work}/home-path/.cac/bin"; then
-  printf 'installer left ~/.cac/bin active in shell PATH\n' >&2
+HOME="${tmp_work}/home-path" SHELL="/bin/zsh" bash install.sh --yes >/dev/null
+[[ ! -e "${tmp_work}/home-path/bin" ]]
+[[ ! -e "${tmp_work}/home-path/.cac-dist" ]]
+[[ -L "${tmp_work}/home-path/.cac/bin/cac" ]]
+[[ -x "${tmp_work}/home-path/.cac/bin/cac" ]]
+[[ ! -e "${tmp_work}/home-path/.cac/source/.github" ]]
+[[ ! -e "${tmp_work}/home-path/.cac/source/tests" ]]
+[[ -f "${tmp_work}/home-path/.cac/source/.dockerignore" ]]
+if ! bash -lc "HOME='${tmp_work}/home-path'; source '${tmp_work}/home-path/.zshrc'; printf '%s\n' \"\$PATH\"" | tr ':' '\n' | grep -Fxq "${tmp_work}/home-path/.cac/bin"; then
+  printf 'installer did not add ~/.cac/bin to shell PATH\n' >&2
   exit 1
 fi
-grep -q 'export PATH="$HOME/bin:$PATH"' "${tmp_work}/home-path/.zshrc"
+grep -q 'export PATH="$HOME/.cac/bin:$PATH"' "${tmp_work}/home-path/.zshrc"
+grep -q 'export KEEP_TOP=1' "${tmp_work}/home-path/.zshrc"
 grep -q 'export KEEP_ME=1' "${tmp_work}/home-path/.zshrc"
+! grep -q 'alias claude=' "${tmp_work}/home-path/.zshrc"
+# Preserve user's double blank lines outside the managed block and verify idempotency across reinstall.
+python3 - "${tmp_work}/home-path/.zshrc" <<'PY'
+import sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+assert "export KEEP_TOP=1\n\n\n" in text, "user blank lines were unexpectedly modified"
+PY
+cp "${tmp_work}/home-path/.zshrc" "${tmp_work}/home-path/.zshrc.first"
+HOME="${tmp_work}/home-path" SHELL="/bin/zsh" bash install.sh --yes >/dev/null
+cmp -s "${tmp_work}/home-path/.zshrc.first" "${tmp_work}/home-path/.zshrc"
 
 mkdir -p "${tmp_work}/home-perms/.cac/docker/data/home/cherny/.claude/agents"
 printf 'legacy agent data\n' > "${tmp_work}/home-perms/.cac/docker/data/home/cherny/.claude/agents/example.txt"

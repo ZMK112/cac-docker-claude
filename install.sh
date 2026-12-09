@@ -2,10 +2,11 @@
 # install.sh — cac-docker-claude installer
 set -euo pipefail
 
-BIN_DIR="${HOME}/bin"
-DIST_DIR="${HOME}/.cac-dist"
 CAC_HOME="${HOME}/.cac"
+BIN_DIR="${CAC_HOME}/bin"
 SOURCE_DIR="${CAC_HOME}/source"
+LEGACY_BIN="${HOME}/bin/cac"
+LEGACY_DIST_DIR="${HOME}/.cac-dist"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P || pwd -P)"
 
 green()  { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -45,9 +46,9 @@ Options:
   -h, --help Show this help
 
 Install layout:
-  ~/.cac/source            Full source tree (including cac, src/, docker/)
+  ~/.cac/source            Full source tree (cac, src/, docker/)
   ~/.cac/docker         -> ~/.cac/source/docker
-  ~/bin/cac             -> ~/.cac/source/cac
+  ~/.cac/bin/cac        -> ~/.cac/source/cac
 EOF
 }
 
@@ -179,6 +180,9 @@ install_source_tree() {
   echo "Installing full source tree ..."
   rsync -a --delete \
     --exclude '.git/' \
+    --exclude '.github/' \
+    --exclude '.gitignore' \
+    --exclude 'tests/' \
     --exclude '.cac/' \
     --exclude '.cac-dist/' \
     --exclude 'dist/' \
@@ -197,10 +201,16 @@ install_source_tree() {
 }
 
 link_entrypoints() {
-  mkdir -p "$BIN_DIR" "$DIST_DIR"
+  mkdir -p "$BIN_DIR"
   ln -sfn "${SOURCE_DIR}/cac" "${BIN_DIR}/cac"
-  # Compatibility symlink so upgrades triggered by older v0.1.30 installs validate ~/.cac-dist/cac cleanly.
-  ln -sfn "${SOURCE_DIR}/cac" "${DIST_DIR}/cac"
+
+  # Keep pre-existing legacy symlinks working during upgrades without creating ~/bin or ~/.cac-dist on fresh installs.
+  if [[ -L "$LEGACY_BIN" ]]; then
+    ln -sfn "${SOURCE_DIR}/cac" "$LEGACY_BIN"
+  fi
+  if [[ -d "$LEGACY_DIST_DIR" ]]; then
+    ln -sfn "${SOURCE_DIR}/cac" "${LEGACY_DIST_DIR}/cac"
+  fi
 }
 
 link_docker_resources() {
@@ -277,35 +287,70 @@ detect_rc_file() {
 }
 
 install_shell_path_config() {
-  local rc_file tmp
+  local rc_file
   rc_file="$(detect_rc_file)"
   if [[ -z "$rc_file" ]]; then
     yellow "Shell config file not found; add this manually if cac is not in PATH:"
-    printf '  export PATH="$HOME/bin:$PATH"\n'
+    printf '  export PATH="$HOME/.cac/bin:$PATH"\n'
     return 0
   fi
 
-  tmp="${rc_file}.cac-docker-claude.$$.tmp"
-  awk '
-    /# >>> cac/ { skip=1; next }
-    /# <<< cac/ { skip=0; next }
-    skip { next }
-    /\.cac\/bin/ { next }
-    /# cac .*Claude Code Cloak/ { next }
-    /# cac 命令/ { next }
-    /# claude wrapper/ { next }
-    { print }
-  ' "$rc_file" > "$tmp"
-  cat -s "$tmp" > "$rc_file"
-  rm -f "$tmp"
+  python3 - "$rc_file" <<'PY'
+import os
+import stat
+import sys
+import tempfile
 
-  cat >> "$rc_file" <<'CACEOF'
+rc_path = sys.argv[1]
+target_path = os.path.realpath(rc_path)
+block = (
+    "# >>> cac-docker-claude >>>\n"
+    'case ":$PATH:" in\n'
+    '  *":$HOME/.cac/bin:"*) ;;\n'
+    '  *) export PATH="$HOME/.cac/bin:$PATH" ;;\n'
+    "esac\n"
+    "# <<< cac-docker-claude <<<\n"
+)
 
-# >>> cac-docker-claude >>>
-PATH=$(printf '%s\n' "$PATH" | tr ':' '\n' | awk -v home="$HOME" '$0 != home"/bin" && $0 != home"/.cac/bin" && !seen[$0]++' | paste -sd ':' -)
-export PATH="$HOME/bin:$PATH"
-# <<< cac-docker-claude <<<
-CACEOF
+with open(target_path, "r", encoding="utf-8") as fh:
+    lines = fh.readlines()
+
+out = []
+i = 0
+n = len(lines)
+while i < n:
+    if lines[i].startswith("# >>> cac"):
+        end = None
+        for j in range(i + 1, n):
+            if lines[j].startswith("# <<< cac"):
+                end = j
+                break
+        if end is not None:
+            if out and out[-1] == "\n":
+                out.pop()
+            i = end + 1
+            continue
+    out.append(lines[i])
+    i += 1
+
+if out and not out[-1].endswith("\n"):
+    out[-1] += "\n"
+if out and out[-1] != "\n":
+    out.append("\n")
+out.append(block)
+
+mode = stat.S_IMODE(os.stat(target_path).st_mode)
+parent = os.path.dirname(os.path.abspath(target_path))
+fd, tmp_path = tempfile.mkstemp(prefix=".cac-rc.", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.writelines(out)
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, target_path)
+finally:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+PY
   green "✓ PATH written to $rc_file"
 }
 

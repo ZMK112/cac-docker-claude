@@ -42,7 +42,7 @@ _self_copy_if_present_with_progress() {
 }
 
 _self_backup_current_install() {
-  local backup_dir="$1" bin_entry="$HOME/bin/cac" docker_dir="$HOME/.cac/docker" source_dir="$HOME/.cac/source"
+  local backup_dir="$1" bin_entry="$HOME/.cac/bin/cac" docker_dir="$HOME/.cac/docker" source_dir="$HOME/.cac/source"
   local source_docker_abs="" docker_abs="" in_place=0 item
   mkdir -p "$backup_dir"
   _self_copy_if_present "$bin_entry" "${backup_dir}/cac-entry"
@@ -81,10 +81,10 @@ _self_backup_current_install() {
 }
 
 _self_restore_install_backup() {
-  local backup_dir="$1" bin_entry="$HOME/bin/cac" docker_dir="$HOME/.cac/docker" source_dir="$HOME/.cac/source"
+  local backup_dir="$1" bin_entry="$HOME/.cac/bin/cac" docker_dir="$HOME/.cac/docker" source_dir="$HOME/.cac/source"
   local item
 
-  mkdir -p "$HOME/bin"
+  mkdir -p "$HOME/.cac/bin"
   _self_safe_rm_path "$bin_entry" || true
   if [[ -e "${backup_dir}/cac-entry" || -L "${backup_dir}/cac-entry" ]]; then
     cp -R "${backup_dir}/cac-entry" "$bin_entry"
@@ -158,7 +158,7 @@ _self_find_install_dir() {
 }
 
 _self_validate_upgraded_install() {
-  local bin_entry="$HOME/bin/cac" docker_dir="$HOME/.cac/docker"
+  local bin_entry="$HOME/.cac/bin/cac" docker_dir="$HOME/.cac/docker"
   [[ -x "$bin_entry" ]] || return 1
   "$bin_entry" --help >/dev/null || return 1
   if [[ -f "${docker_dir}/docker-compose.yml" ]]; then
