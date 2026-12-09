@@ -1,7 +1,7 @@
 # cac-docker-claude
 
-[![Latest release](https://img.shields.io/github/v/release/ZMK112/claude-docker?sort=semver)](https://github.com/ZMK112/claude-docker/releases/latest)
-[![License](https://img.shields.io/github/license/ZMK112/claude-docker)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/ZMK112/cac-docker-claude?sort=semver)](https://github.com/ZMK112/cac-docker-claude/releases/latest)
+[![License](https://img.shields.io/github/license/ZMK112/cac-docker-claude)](LICENSE)
 [![Docker Compose](https://img.shields.io/badge/Docker%20Compose-required-2496ED)](https://docs.docker.com/compose/)
 [![sing-box](https://img.shields.io/badge/network-sing--box%20TUN-00A3FF)](https://sing-box.sagernet.org/)
 
@@ -50,10 +50,24 @@ Hard-isolated dual-container Docker runtime for Claude Code workspaces.
 
 ## Install
 
-Install the latest stable release:
+Install the latest stable release from GitHub (`ZMK112/cac-docker-claude`):
+
+If the repository is **private** (authenticated with `gh` CLI):
 
 ```bash
-curl -fsSL https://github.com/ZMK112/claude-docker/releases/latest/download/install-stable.sh | bash
+gh release download -R ZMK112/cac-docker-claude -p install-stable.sh -O - | bash
+```
+
+Or on a Linux server with `GH_TOKEN` (no `gh` CLI required):
+
+```bash
+GH_TOKEN=<your_token> bash -c 'curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" https://api.github.com/repos/ZMK112/cac-docker-claude/contents/scripts/install-stable.sh | bash'
+```
+
+If the repository is **public**:
+
+```bash
+curl -fsSL https://github.com/ZMK112/cac-docker-claude/releases/latest/download/install-stable.sh | bash
 ```
 
 Or install from a local checkout:
@@ -174,7 +188,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.1.30 bash scripts/package-source.sh
+PKG_VERSION=v0.2.0 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.1.30.zip`, `dist/cac-docker-claude-source-v0.1.30.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.0.zip`, `dist/cac-docker-claude-source-v0.2.0.sha256`, and `scripts/install-stable.sh` to the GitHub release.

@@ -38,6 +38,18 @@ _dk_is_legacy_default_image_ref() {
   return 1
 }
 
+_dk_is_legacy_default_net_image_ref() {
+  local image="$1" default_ref
+  default_ref="$(_dk_default_net_image_ref)"
+  [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
+  case "$image" in
+    ghcr.io/ZMK112/claude-docker-net:v0.*|ghcr.io/zmk112/claude-docker-net:v0.*|ghcr.io/ZMK112/cac-docker-claude-net:v0.*|ghcr.io/zmk112/cac-docker-claude-net:v0.*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 _dk_is_pinned_image_ref() {
   local image="$1" tail tag
   [[ -n "$image" ]] || return 1
@@ -72,7 +84,13 @@ _dk_refresh_image_ref() {
     _dk_write_env CAC_DOCKER_IMAGE "$_dk_image"
   fi
   raw_net_image="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
-  _dk_net_image="${raw_net_image:-$(_dk_default_net_image_ref)}"
+  if [[ -z "${CAC_NET_IMAGE:-}" && -n "$raw_net_image" ]] && _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
+    _dk_net_image="$(_dk_default_net_image_ref)"
+    _warn "Migrating old default gateway image ref '$raw_net_image' to '$_dk_net_image'"
+    _dk_write_env CAC_NET_IMAGE "$_dk_net_image"
+  else
+    _dk_net_image="${raw_net_image:-$(_dk_default_net_image_ref)}"
+  fi
 }
 
 _dk_assert_pinned_image_ref() {

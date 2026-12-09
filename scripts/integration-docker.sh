@@ -15,6 +15,12 @@ main_ip="192.168.199.10"
 key_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-integration-key.XXXXXX")"
 
 cleanup() {
+  local rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    printf '=== integration-docker.sh failed (rc=%s) ===\n' "$rc" >&2
+    docker logs --tail 60 "$main_container" >&2 2>/dev/null || true
+    docker logs --tail 40 "$net_container" >&2 2>/dev/null || true
+  fi
   docker rm -f "$main_container" "$net_container" >/dev/null 2>&1 || true
   docker network rm "$lan_net" "$wan_net" >/dev/null 2>&1 || true
   docker image rm "$main_image" "$net_image" >/dev/null 2>&1 || true
@@ -116,6 +122,10 @@ docker run -d \
   --name "$net_container" \
   --restart unless-stopped \
   --privileged \
+  --sysctl net.ipv4.ip_forward=1 \
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.default.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
   --network "$wan_net" \
   -p 127.0.0.1::22 \
   -e SINGBOX_ENABLE=0 \
@@ -134,6 +144,9 @@ docker run -d \
   --cap-add NET_ADMIN \
   --security-opt seccomp=unconfined \
   --security-opt apparmor=unconfined \
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.default.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
   --network "$lan_net" \
   --ip "$main_ip" \
   -e CAC_GATEWAY_IP="$gw_ip" \

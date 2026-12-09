@@ -1,6 +1,6 @@
 # ── self-update / upgrade with atomic backup & rollback ────────────────
 
-_SELF_STABLE_REPO="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-ZMK112/claude-docker}}"
+_SELF_STABLE_REPO="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-ZMK112/cac-docker-claude}}"
 
 _self_safe_rm_path() {
   local path="$1"

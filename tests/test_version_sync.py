@@ -17,14 +17,18 @@ class VersionSyncTests(unittest.TestCase):
         version = match.group(1)
         self.assertIn(f"CAC_DOCKER_IMAGE_TAG:-v{version}", utils)
         compose = (ROOT / "docker/docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn(f"ghcr.io/zmk112/claude-docker:v{version}", compose)
-        self.assertIn(f"ghcr.io/zmk112/claude-docker-net:v{version}", compose)
+        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", compose)
+        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-net:v{version}", compose)
         self.assertIn("platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}", compose)
         self.assertIn("internal: true", compose)
         workflow = (ROOT / ".github/workflows/docker.yml").read_text(encoding="utf-8")
-        self.assertIn("MAIN_IMAGE: ghcr.io/zmk112/claude-docker", workflow)
-        self.assertIn("NET_IMAGE: ghcr.io/zmk112/claude-docker-net", workflow)
+        self.assertIn("MAIN_IMAGE: ghcr.io/zmk112/cac-docker-claude", workflow)
+        self.assertIn("NET_IMAGE: ghcr.io/zmk112/cac-docker-claude-net", workflow)
         self.assertIn("platforms: linux/amd64,linux/arm64", workflow)
+        stable_installer = (ROOT / "scripts/install-stable.sh").read_text(encoding="utf-8")
+        self.assertIn('DEFAULT_REPO="ZMK112/cac-docker-claude"', stable_installer)
+        cmd_self = (ROOT / "src/cmd_self.sh").read_text(encoding="utf-8")
+        self.assertIn("ZMK112/cac-docker-claude", cmd_self)
 
     def test_thin_launcher_and_runtime_modules_exist(self) -> None:
         launcher = ROOT / "cac"

@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 env:
-  MAIN_IMAGE: ghcr.io/zmk112/claude-docker
-  NET_IMAGE: ghcr.io/zmk112/claude-docker-net
+  MAIN_IMAGE: ghcr.io/zmk112/cac-docker-claude
+  NET_IMAGE: ghcr.io/zmk112/cac-docker-claude-net
 
 jobs:
   build:

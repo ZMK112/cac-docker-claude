@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DEFAULT_REPO="ZMK112/claude-docker"
+DEFAULT_REPO="ZMK112/cac-docker-claude"
 REPO="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-$DEFAULT_REPO}}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cac-install-stable.XXXXXX")"
 
@@ -40,7 +40,7 @@ Usage: bash install-stable.sh [options]
 Download and install the latest stable cac-docker-claude source release.
 
 Options:
-  --repo owner/repo   GitHub release repo (default: ZMK112/claude-docker)
+  --repo owner/repo   GitHub release repo (default: ZMK112/cac-docker-claude)
   --yes               Non-interactive install (default)
   -h, --help          Show this help
 EOF

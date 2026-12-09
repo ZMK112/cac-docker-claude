@@ -6,7 +6,7 @@ ARG BUILD_PROXY
 
 LABEL com.cac-docker-claude.project="true" \
       org.opencontainers.image.title="cac-docker-claude-net" \
-      org.opencontainers.image.source="https://github.com/ZMK112/claude-docker"
+      org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
 
 ENV DEBIAN_FRONTEND=noninteractive
 
