@@ -603,12 +603,17 @@ prepend_fingerprint_options() {
 }
 
 ensure_hostname_hosts_entry() {
-  local host_name="${1:-}" lan_ip=""
+  local host_name="${1:-}" lan_ip="" kernel_hn=""
   [[ -n "$host_name" ]] || return 0
   lan_ip="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {sub(/\/.*/, "", $4); print $4; exit}' || true)"
+  kernel_hn="$(/bin/hostname 2>/dev/null || true)"
   {
     printf '127.0.0.1 localhost\n'
-    printf '127.0.0.1 %s\n' "$host_name"
+    if [[ -n "$kernel_hn" && "$kernel_hn" != "$host_name" && "$kernel_hn" != "localhost" ]]; then
+      printf '127.0.0.1 %s %s\n' "$host_name" "$kernel_hn"
+    else
+      printf '127.0.0.1 %s\n' "$host_name"
+    fi
     [[ -n "$lan_ip" ]] && printf '%s %s\n' "$lan_ip" "$host_name"
   } > /etc/hosts 2>/dev/null || true
 }
@@ -811,7 +816,7 @@ prepare_runtime_user() {
   [[ "$CURRENT_RUNTIME_UID" != "$current_uid" ]] && usermod -o -u "$CURRENT_RUNTIME_UID" "$CAC_FAKE_USER" 2>/dev/null || true
 
   usermod -d "$PROFILE_HOME" -s "$CAC_FAKE_SHELL" "$CAC_FAKE_USER" 2>/dev/null || true
-  printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$CAC_FAKE_USER" > /etc/sudoers.d/90-cac-runtime-user
+  printf 'Defaults !fqdn\n%s ALL=(ALL) NOPASSWD:ALL\n' "$CAC_FAKE_USER" > /etc/sudoers.d/90-cac-runtime-user
   chmod 0440 /etc/sudoers.d/90-cac-runtime-user
 
   owner_marker="$PROFILE_HOME/.cac-runtime-owner"

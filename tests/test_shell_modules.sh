@@ -321,7 +321,14 @@ PY
   fi
 )
 
-# 16. Local image platform matching catches architecture mismatches.
+# 16. Local image platform matching catches architecture mismatches and handles missing images under pipefail.
+(
+  _dk_host_docker() { return 1; }
+  # shellcheck disable=SC2218
+  missing_plat="$(_dk_image_platform "missing:image")"
+  [[ -z "$missing_plat" ]]
+  ! _dk_local_image_matches_platform "missing:image" "linux/arm64"
+)
 (
   _dk_image_platform() { printf 'linux/arm64\n'; }
   _dk_local_image_matches_platform "img:v1" "linux/arm64"

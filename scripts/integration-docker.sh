@@ -74,6 +74,8 @@ ssh_probe() {
       test "$(fc-list :lang=ja | wc -l)" -gt 0
       test "${PLAYWRIGHT_BROWSERS_PATH:-}" = "/ms-playwright"
       command -v playwright >/dev/null
+      sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null)"
+      test -z "$sudo_err"
     '
 }
 

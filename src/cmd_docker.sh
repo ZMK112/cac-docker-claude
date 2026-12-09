@@ -9,7 +9,7 @@ _dk_run_cac_check() {
 
   _dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -lc "rm -f '$out' '$rc'; (cac-check >'$out' 2>&1; printf '%s' \$? >'$rc') &" >/dev/null
 
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 90); do
     line_count="$(
       _dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -lc "test -f '$out' && wc -l < '$out'" 2>/dev/null |
         tr -d '\r\n'

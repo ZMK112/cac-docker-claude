@@ -65,7 +65,7 @@ RUN set -eux; \
     usermod -aG sudo "${CAC_FAKE_USER}"; \
     mkdir -p /home/"${CAC_FAKE_USER}"/.local/bin; \
     mkdir -p /run/sshd /etc/ssh/sshd_config.d; \
-    printf '%s ALL=(ALL) NOPASSWD:ALL\n' "${CAC_FAKE_USER}" > /etc/sudoers.d/90-cac-runtime-user; \
+    printf 'Defaults !fqdn\n%s ALL=(ALL) NOPASSWD:ALL\n' "${CAC_FAKE_USER}" > /etc/sudoers.d/90-cac-runtime-user; \
     chmod 0440 /etc/sudoers.d/90-cac-runtime-user; \
     printf '%s\n' \
       'Port 22' \

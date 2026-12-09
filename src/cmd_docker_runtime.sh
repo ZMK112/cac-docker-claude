@@ -127,8 +127,9 @@ _dk_docker_platform() {
 }
 
 _dk_image_platform() {
-  local image="$1"
-  _dk_host_docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null | head -n1 | tr -d '\r\n'
+  local image="$1" raw=""
+  raw="$(_dk_host_docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null || true)"
+  printf '%s' "$raw" | head -n1 | tr -d '\r\n'
 }
 
 _dk_local_image_matches_platform() {
