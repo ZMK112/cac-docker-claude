@@ -55,6 +55,8 @@ done
 grep -q 'PLAYWRIGHT_BROWSERS_PATH=/ms-playwright' docker/Dockerfile
 grep -q 'npm install -g playwright' docker/Dockerfile
 grep -q 'playwright install chromium' docker/Dockerfile
+grep -q 'npm install -g @openai/codex' docker/Dockerfile
+grep -q 'https://antigravity.google/cli/install.sh' docker/Dockerfile
 pass "dockerfile-desktop"
 
 ./cac --help >/dev/null

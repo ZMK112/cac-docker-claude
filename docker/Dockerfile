@@ -131,6 +131,45 @@ RUN set -eux; \
       chmod 4755 /usr/local/libexec/chrome-sandbox; \
     fi
 
+# OpenAI Codex CLI
+RUN set -eux; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    npm install -g @openai/codex; \
+    rm -rf /root/.npm; \
+    codex --version
+
+# Antigravity CLI (agy) — stage seed outside PATH so runtime keeps a single writable ~/.local/bin/agy
+RUN set -eux; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    TMP_AGY_HOME="$(mktemp -d /tmp/agy-install.XXXXXX)"; \
+    ok=0; \
+    for attempt in 1 2 3; do \
+      rm -rf "$TMP_AGY_HOME/.local/bin/agy" "$TMP_AGY_HOME/.cache/antigravity"; \
+      if HOME="$TMP_AGY_HOME" curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://antigravity.google/cli/install.sh \
+        | HOME="$TMP_AGY_HOME" bash -s -- --dir "$TMP_AGY_HOME/.local/bin"; then \
+        ok=1; break; \
+      fi; \
+      sleep 2; \
+    done; \
+    test "$ok" = "1"; \
+    AGY_BIN="$TMP_AGY_HOME/.local/bin/agy"; \
+    test -x "$AGY_BIN"; \
+    AGY_VER="$("$AGY_BIN" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-')"; \
+    AGY_VER="${AGY_VER:-bundled}"; \
+    mkdir -p /usr/local/share/cac-agy-seed; \
+    cp "$AGY_BIN" /usr/local/share/cac-agy-seed/agy; \
+    chmod 0755 /usr/local/share/cac-agy-seed/agy; \
+    printf '%s\n' "$AGY_VER" > /usr/local/share/cac-agy-seed/version; \
+    rm -rf "$TMP_AGY_HOME" /usr/local/bin/agy
+
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_UID="${CAC_FAKE_UID}" \
     CAC_FAKE_GID="${CAC_FAKE_GID}" \

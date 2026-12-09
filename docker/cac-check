@@ -236,6 +236,34 @@ check_claude_binary() {
   echo "$first"
 }
 
+check_codex_binary() {
+  local codex_path="" codex_ver=""
+  codex_path="$(command -v codex 2>/dev/null || true)"
+  [[ -n "$codex_path" && -x "$codex_path" ]] || { echo "codex binary not found in PATH"; return 1; }
+  codex_ver="$(codex --version 2>/dev/null | head -n1 || true)"
+  [[ -n "$codex_ver" ]] || { echo "codex failed to run"; return 1; }
+  echo "${codex_path} (${codex_ver})"
+}
+
+check_agy_binary() {
+  local expected="${HOME}/.local/bin/agy" found_list count first agy_ver=""
+  found_list="$(type -aP agy 2>/dev/null | awk '!seen[$0]++' || true)"
+  [[ -n "$found_list" ]] || { echo "agy binary not found in PATH"; return 1; }
+  count="$(printf '%s\n' "$found_list" | wc -l | tr -d '[:space:]')"
+  first="$(printf '%s\n' "$found_list" | head -n1)"
+  if [[ "$count" != "1" ]]; then
+    echo "duplicate agy binaries in PATH: $(printf '%s' "$found_list" | tr '\n' ' ')"
+    return 1
+  fi
+  if [[ "$first" != "$expected" ]]; then
+    echo "agy resolves to $first (expected $expected)"
+    return 1
+  fi
+  agy_ver="$(agy --version 2>/dev/null | head -n1 || true)"
+  [[ -n "$agy_ver" ]] || { echo "agy failed to run"; return 1; }
+  echo "${first} (${agy_ver})"
+}
+
 check_hostname() {
   local spoofed_hn current current_hn actual_hn
   spoofed_hn="${CAC_HOSTNAME:-}"
@@ -418,6 +446,8 @@ printf "\033[1mIdentity\033[0m\n"
 run_check "CAC"   "cac profile/runtime missing — restart the Docker stack" check_cac
 run_check "ARCH"  "Container architecture or claude binary failed" check_arch
 run_check "CLD"   "claude binary missing or duplicated in PATH" check_claude_binary
+run_check "CDX"   "codex binary missing or failed to run" check_codex_binary
+run_check "AGY"   "agy binary missing, duplicated, or failed to run" check_agy_binary
 run_check "HOST"  "Hostname not spoofed" check_hostname
 run_check "USER"  "User/home persona not spoofed" check_persona
 run_info_check "PID1"  "PID 1 unavailable" check_pid1_supervisor

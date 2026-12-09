@@ -5,7 +5,7 @@ This repository is the Docker-only split of the original cac project.
 - Keep `cac docker ...` command compatibility.
 - Dual-container hard-isolated architecture:
   - `net` gateway container (`Dockerfile.net`) exclusively owns `sing-box`, `/dev/net/tun`, `PROXY_URI`, DNS hijack, and external SSH forwarding.
-  - `cac` workstation container (`Dockerfile`) attaches ONLY to an `internal: true` LAN network with zero `sing-box`, zero `tun0`, zero `/dev/net/tun`, and zero proxy env vars; runs an in-container virtual desktop (`Xvfb :99` + `Openbox` + user `D-Bus` + `xclip`/`xsel`, no VNC port exposed) with preinstalled Playwright + Chromium (`/ms-playwright`) and Japanese CJK fonts.
+  - `cac` workstation container (`Dockerfile`) attaches ONLY to an `internal: true` LAN network with zero `sing-box`, zero `tun0`, zero `/dev/net/tun`, and zero proxy env vars; runs an in-container virtual desktop (`Xvfb :99` + `Openbox` + user `D-Bus` + `xclip`/`xsel`, no VNC port exposed) with preinstalled Claude Code, OpenAI Codex CLI (`@openai/codex`), Antigravity CLI (`agy`), Playwright + Chromium (`/ms-playwright`), and Japanese CJK fonts.
 - Platform support: macOS (`arm64` → `linux/arm64`, Intel `x86_64` → `linux/amd64`) and Linux (`x86_64` → `linux/amd64`).
 - `./cac` is a thin launcher that directly sources `src/*.sh` (no build/concatenation step).
 - Stable release assets use `cac-docker-claude-source-<version>.zip`.

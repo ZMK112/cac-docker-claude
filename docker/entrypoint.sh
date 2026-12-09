@@ -210,6 +210,43 @@ PY
   chown -R "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.local/bin" "$PROFILE_HOME/.local/share/claude" 2>/dev/null || true
 }
 
+ensure_agy_binary() {
+  local seed_dir="/usr/local/share/cac-agy-seed"
+  local seed_ver="" seed_bin="${seed_dir}/agy" target_bin="$PROFILE_HOME/.local/bin/agy"
+  local need_seed=0 cur_ver=""
+
+  rm -f /usr/local/bin/agy 2>/dev/null || true
+
+  [[ -x "$seed_bin" ]] || return 0
+  seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version" 2>/dev/null || true)"
+  mkdir -p "$PROFILE_HOME/.local/bin"
+
+  if [[ ! -x "$target_bin" ]]; then
+    need_seed=1
+  elif [[ -n "$seed_ver" ]]; then
+    cur_ver="$("$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+    if [[ -n "$cur_ver" ]] && python3 - "$seed_ver" "$cur_ver" <<'PY'
+import re, sys
+def parse_ver(raw: str):
+    parts = re.findall(r"\d+", raw)
+    return tuple(int(p) for p in parts) if parts else ()
+seed_t, cur_t = parse_ver(sys.argv[1]), parse_ver(sys.argv[2])
+raise SystemExit(0 if (seed_t and cur_t and seed_t > cur_t) else 1)
+PY
+    then
+      need_seed=1
+    fi
+  fi
+
+  if [[ "$need_seed" == "1" ]]; then
+    cp "$seed_bin" "${target_bin}.tmp.$$"
+    chmod 0755 "${target_bin}.tmp.$$"
+    mv -f "${target_bin}.tmp.$$" "$target_bin"
+  fi
+
+  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.local/bin" "$target_bin" 2>/dev/null || true
+}
+
 migrate_root_state() {
   [[ "$PROFILE_HOME" == "/root" ]] && return 0
 
@@ -836,11 +873,11 @@ repair_runtime_home_permissions() {
   local uid_gid="${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}" path
   mkdir -p \
     "$PROFILE_HOME" "$PROFILE_HOME/.local" "$PROFILE_HOME/.local/bin" \
-    "$PROFILE_HOME/.cache" "$PROFILE_HOME/.config" "$PROFILE_HOME/.claude" "$PROFILE_HOME/.cac"
+    "$PROFILE_HOME/.cache" "$PROFILE_HOME/.config" "$PROFILE_HOME/.claude" "$PROFILE_HOME/.codex" "$PROFILE_HOME/.gemini" "$PROFILE_HOME/.cac"
 
   chown -R "$uid_gid" \
     "$PROFILE_HOME/.local" "$PROFILE_HOME/.cache" "$PROFILE_HOME/.config" \
-    "$PROFILE_HOME/.claude" "$PROFILE_HOME/.cac" 2>/dev/null || true
+    "$PROFILE_HOME/.claude" "$PROFILE_HOME/.codex" "$PROFILE_HOME/.gemini" "$PROFILE_HOME/.cac" 2>/dev/null || true
   [[ -d "$PROFILE_HOME/.ssh" ]] && chown -R "$uid_gid" "$PROFILE_HOME/.ssh" 2>/dev/null || true
 
   for path in \
@@ -855,11 +892,12 @@ repair_runtime_home_permissions() {
   chmod 0750 "$PROFILE_HOME" 2>/dev/null || true
   chmod -R u+rwX,g+rwX \
     "$PROFILE_HOME/.local" "$PROFILE_HOME/.cache" "$PROFILE_HOME/.config" \
-    "$PROFILE_HOME/.claude" "$PROFILE_HOME/.cac" 2>/dev/null || true
+    "$PROFILE_HOME/.claude" "$PROFILE_HOME/.codex" "$PROFILE_HOME/.gemini" "$PROFILE_HOME/.cac" 2>/dev/null || true
 
   [[ -f "$CAC_RUNTIME_ENV_FILE" ]] && chmod 0600 "$CAC_RUNTIME_ENV_FILE" 2>/dev/null || true
   [[ -f "$PROFILE_HOME/.claude.json" ]] && chmod 0600 "$PROFILE_HOME/.claude.json" 2>/dev/null || true
   [[ -f "$PROFILE_HOME/.claude/.credentials.json" ]] && chmod 0600 "$PROFILE_HOME/.claude/.credentials.json" 2>/dev/null || true
+  [[ -f "$PROFILE_HOME/.codex/auth.json" ]] && chmod 0600 "$PROFILE_HOME/.codex/auth.json" 2>/dev/null || true
   [[ -d "$PROFILE_HOME/.ssh" ]] && chmod 0700 "$PROFILE_HOME/.ssh" 2>/dev/null || true
   [[ -f "$PROFILE_HOME/.ssh/authorized_keys" ]] && chmod 0600 "$PROFILE_HOME/.ssh/authorized_keys" 2>/dev/null || true
 }
@@ -900,6 +938,7 @@ migrate_root_state
 prepare_runtime_user
 repair_runtime_home_permissions
 ensure_claude_binary
+ensure_agy_binary
 
 _GEO_TZ="" _GEO_LANG=""
 if [[ -n "$CAC_GATEWAY_IP" ]]; then

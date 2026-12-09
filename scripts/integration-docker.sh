@@ -80,6 +80,10 @@ ssh_probe() {
       test "$(fc-list :lang=ja | wc -l)" -gt 0
       test "${PLAYWRIGHT_BROWSERS_PATH:-}" = "/ms-playwright"
       command -v playwright >/dev/null
+      command -v codex >/dev/null
+      codex --version >/dev/null
+      test "$(type -aP agy | awk '\''!seen[$0]++'\'')" = "/home/cherny/.local/bin/agy"
+      agy --version >/dev/null
       sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null)"
       test -z "$sudo_err"
     '

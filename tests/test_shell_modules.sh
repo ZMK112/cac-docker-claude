@@ -367,3 +367,53 @@ grep -q 'cac-docker-claude' "$rc_test_home/.bashrc"
   [[ "$(python3 "$net_test_dir/lib/dotenv.py" "$net_test_dir/.env" get PROXY_URI)" == "socks5h://host.docker.internal:17891" ]]
 )
 
+# 19. ensure_agy_binary seeds ~/.local/bin/agy, preserves newer auto-updated binary, and upgrades older binary.
+python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/agy-seed-test" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+ep = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"^ensure_agy_binary\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
+assert m, "ensure_agy_binary not found"
+
+root = Path(sys.argv[2])
+seed = root / "seed"
+home = root / "home"
+seed.mkdir(parents=True)
+home.mkdir(parents=True)
+
+seed_bin = seed / "agy"
+seed_bin.write_text("#!/bin/sh\necho 1.5.26\n", encoding="utf-8")
+seed_bin.chmod(0o755)
+(seed / "version").write_text("1.5.26\n", encoding="utf-8")
+
+fn = m.group(0).replace("/usr/local/share/cac-agy-seed", str(seed)).replace("/usr/local/bin/agy", str(root / "legacy-agy"))
+(root / "legacy-agy").write_text("#!/bin/sh\necho legacy\n", encoding="utf-8")
+
+script = f"""
+set -euo pipefail
+PROFILE_HOME='{home}'
+CURRENT_RUNTIME_UID="$(id -u)"
+CURRENT_RUNTIME_GID="$(id -g)"
+{fn}
+ensure_agy_binary
+"""
+subprocess.run(["bash", "-c", script], check=True)
+assert not (root / "legacy-agy").exists()
+target = home / ".local/bin/agy"
+assert target.is_file()
+assert subprocess.check_output([str(target), "--version"], text=True).strip() == "1.5.26"
+
+# Preserve newer user/self-updated binary.
+target.write_text("#!/bin/sh\necho 1.9.0\n", encoding="utf-8")
+target.chmod(0o755)
+subprocess.run(["bash", "-c", script], check=True)
+assert subprocess.check_output([str(target), "--version"], text=True).strip() == "1.9.0"
+
+# Upgrade when image seed is newer.
+seed_bin.write_text("#!/bin/sh\necho 2.0.0\n", encoding="utf-8")
+(seed / "version").write_text("2.0.0\n", encoding="utf-8")
+subprocess.run(["bash", "-c", script], check=True)
+assert subprocess.check_output([str(target), "--version"], text=True).strip() == "2.0.0"
+PY
+

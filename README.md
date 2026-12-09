@@ -30,7 +30,7 @@ Hard-isolated dual-container Docker runtime for Claude Code workspaces.
 │ - Single clean eth0 (192.168.188.10) -> gw 192.168.188.2│
 │ - No tun0, no sing-box, no /dev/net/tun, no proxy env  │
 │ - Virtual desktop (Xvfb :99 + Openbox + D-Bus + xclip) │
-│ - Non-privileged (bubblewrap + Playwright/Chromium/CJK)│
+│ - Non-privileged (Claude + Codex + agy + Playwright)   │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -188,7 +188,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.0 bash scripts/package-source.sh
+PKG_VERSION=v0.2.1 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.0.zip`, `dist/cac-docker-claude-source-v0.2.0.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.1.zip`, `dist/cac-docker-claude-source-v0.2.1.sha256`, and `scripts/install-stable.sh` to the GitHub release.
