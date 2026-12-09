@@ -3,7 +3,7 @@
 set -euo pipefail
 
 DEFAULT_HTTP_URL="http://192.168.31.173:3300/zmk/cac-sandbox"
-DEFAULT_SSH_REPO="git@192.168.31.173:zmk/cac-sandbox.git"
+DEFAULT_SSH_REPO="ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git"
 DEFAULT_REF="main"
 
 REPO="${CAC_LAN_REPO:-}"
@@ -27,7 +27,7 @@ Download and install cac-docker-claude from an internal Gitea / Git repository.
 Options:
   --repo <url>    HTTP(S) or SSH repository URL
                   (default: http://192.168.31.173:3300/zmk/cac-sandbox,
-                   with SSH fallback to git@192.168.31.173:zmk/cac-sandbox.git)
+                   with SSH fallback to ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git)
   --ref <ref>     Branch, tag, or commit to install (default: main)
   --yes           Non-interactive install (default)
   -h, --help      Show this help

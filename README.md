@@ -87,7 +87,7 @@ GITEA_TOKEN=<your_token> bash -c 'curl -fsSL -H "Authorization: token $GITEA_TOK
 If the LAN Gitea repository is **private** via SSH:
 
 ```bash
-git archive --remote=git@192.168.31.173:zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
+git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
 ```
 
 Pin a specific tag/branch on LAN by appending `| bash -s -- --ref v0.2.1`.
