@@ -419,7 +419,7 @@ subprocess.run(["bash", "-c", script], check=True)
 assert subprocess.check_output([str(target), "--version"], text=True).strip() == "2.0.0"
 PY
 
-# 20. scripts/install-lan.sh supports piped git-archive execution, --repo/--ref overrides, and clone fallback.
+# 20. scripts/install-lan.sh supports piped git-archive execution, HTTP Gitea archives (public & GITEA_TOKEN), and --repo/--ref overrides.
 bash "$repo_root/scripts/install-lan.sh" --help >/dev/null
 lan_home="$tmp_dir/lan-install-home"
 mkdir -p "$lan_home"
@@ -430,4 +430,40 @@ HOME="$lan_home" "$lan_home/bin/cac" --version >/dev/null
 # Verify git archive | tar -xO works cleanly across macOS bsdtar and Linux GNU tar.
 lan_pipe_head="$(git -C "$repo_root" archive HEAD scripts/install-stable.sh | tar -xO | head -n 1)"
 [[ "$lan_pipe_head" == "#!/usr/bin/env bash" ]]
+# Verify Gitea HTTP archive download (both public web archive and private GITEA_TOKEN API archive) without requiring network.
+lan_http_dir="$tmp_dir/lan-http"
+mkdir -p "$lan_http_dir/bin" "$lan_http_dir/home-pub" "$lan_http_dir/home-tok"
+touch "$lan_http_dir/home-pub/.bashrc" "$lan_http_dir/home-tok/.bashrc"
+git -C "$repo_root" archive --prefix=cac-sandbox/ --format=tar.gz HEAD -o "$lan_http_dir/main.tar.gz"
+cat > "$lan_http_dir/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out="" auth="" url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -H) auth="$2"; shift 2 ;;
+    http://*|https://*) url="$1"; shift ;;
+    --connect-timeout|--max-time) shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ "${MOCK_REQUIRE_AUTH:-0}" == "1" ]]; then
+  [[ "$auth" == "Authorization: token secret-test-token" ]] || exit 22
+  [[ "$url" == "http://192.168.31.173:3300/api/v1/repos/zmk/cac-sandbox/archive/main.tar.gz" ]] || exit 22
+else
+  [[ -z "$auth" ]] || exit 22
+  [[ "$url" == "http://192.168.31.173:3300/zmk/cac-sandbox/archive/main.tar.gz" ]] || exit 22
+fi
+cp "$MOCK_TARBALL" "$out"
+EOF
+chmod +x "$lan_http_dir/bin/curl"
+HOME="$lan_http_dir/home-pub" SHELL="/bin/bash" PATH="$lan_http_dir/bin:$PATH" MOCK_TARBALL="$lan_http_dir/main.tar.gz" MOCK_REQUIRE_AUTH=0 \
+  bash "$repo_root/scripts/install-lan.sh" --yes >/dev/null
+[[ -x "$lan_http_dir/home-pub/bin/cac" ]]
+HOME="$lan_http_dir/home-pub" "$lan_http_dir/home-pub/bin/cac" --version >/dev/null
+HOME="$lan_http_dir/home-tok" SHELL="/bin/bash" PATH="$lan_http_dir/bin:$PATH" MOCK_TARBALL="$lan_http_dir/main.tar.gz" MOCK_REQUIRE_AUTH=1 GITEA_TOKEN="secret-test-token" \
+  bash "$repo_root/scripts/install-lan.sh" --yes >/dev/null
+[[ -x "$lan_http_dir/home-tok/bin/cac" ]]
+HOME="$lan_http_dir/home-tok" "$lan_http_dir/home-tok/bin/cac" --version >/dev/null
 

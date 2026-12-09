@@ -70,17 +70,27 @@ If the repository is **public**:
 curl -fsSL https://github.com/ZMK112/cac-docker-claude/releases/latest/download/install-stable.sh | bash
 ```
 
-Install from the **internal Gitea (LAN)** mirror (`git@192.168.31.173:zmk/cac-sandbox.git`):
+Install from the **internal Gitea (LAN)** mirror (`http://192.168.31.173:3300/zmk/cac-sandbox`):
+
+If the LAN Gitea repository is **public** (no SSH key or `git` required):
+
+```bash
+curl -fsSL http://192.168.31.173:3300/zmk/cac-sandbox/raw/branch/main/scripts/install-lan.sh | bash
+```
+
+If the LAN Gitea repository is **private** with a `GITEA_TOKEN`:
+
+```bash
+GITEA_TOKEN=<your_token> bash -c 'curl -fsSL -H "Authorization: token $GITEA_TOKEN" http://192.168.31.173:3300/api/v1/repos/zmk/cac-sandbox/raw/scripts/install-lan.sh | bash'
+```
+
+If the LAN Gitea repository is **private** via SSH:
 
 ```bash
 git archive --remote=git@192.168.31.173:zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
 ```
 
-Pin a specific tag/branch on LAN (e.g. `v0.2.1`):
-
-```bash
-git archive --remote=git@192.168.31.173:zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash -s -- --ref v0.2.1
-```
+Pin a specific tag/branch on LAN by appending `| bash -s -- --ref v0.2.1`.
 
 Or install from a local checkout:
 
