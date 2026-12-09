@@ -492,3 +492,67 @@ HOME="$lan_http_dir/home-tok" SHELL="/bin/bash" PATH="$lan_http_dir/bin:$PATH" M
 [[ ! -e "$lan_http_dir/home-tok/bin" && ! -e "$lan_http_dir/home-tok/.cac-dist" ]]
 HOME="$lan_http_dir/home-tok" "$lan_http_dir/home-tok/.cac/bin/cac" --version >/dev/null
 
+# 21. Default ~/.zshrc includes merged tmux/AI aliases & env defaults, passes zsh syntax check, and preserves user edits across restarts.
+python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/zshrc-test" <<'PY'
+import re, shutil, subprocess, sys
+from pathlib import Path
+
+ep = Path(sys.argv[1]).read_text(encoding="utf-8")
+parts = []
+for name in ("write_default_tmux_conf", "write_default_zshrc", "should_initialize_zshrc", "configure_zsh_defaults_if_selected"):
+    m = re.search(rf"^{name}\(\) \{{.*?^\}}", ep, re.MULTILINE | re.DOTALL)
+    assert m, f"{name} not found"
+    parts.append(m.group(0))
+
+root = Path(sys.argv[2])
+home = root / "home"
+home.mkdir(parents=True)
+zshrc = home / ".zshrc"
+
+script = f"""
+set -euo pipefail
+PROFILE_HOME='{home}'
+PROFILE_ZSHRC='{zshrc}'
+CAC_FAKE_SHELL=/bin/zsh
+CURRENT_RUNTIME_UID="$(id -u)"
+CURRENT_RUNTIME_GID="$(id -g)"
+{chr(10).join(parts)}
+configure_zsh_defaults_if_selected
+"""
+
+# 1) Fresh init creates default ~/.zshrc with all merged items.
+subprocess.run(["bash", "-c", script], check=True)
+text = zshrc.read_text(encoding="utf-8")
+for expected in (
+    "alias tl='tmux ls'",
+    """alias tll="tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} → #{pane_id}'" """,
+    "alias tn='tmux new-session -s'",
+    "alias tk='tmux kill-session -t'",
+    "alias ta='tmux attach-session -t'",
+    "alias tt='tmux switch-client -t'",
+    "alias tkw='tmux kill-window -t'",
+    "alias cc='claude -r'",
+    "export CLAUDE_CODE_SHELL=/usr/bin/bash",
+    "export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K",
+    "export CMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    "export CMAKE_C_COMPILER_LAUNCHER=ccache",
+    "[[ ! -r ~/.tmux-agnoster.zsh ]] || builtin source ~/.tmux-agnoster.zsh",
+):
+    assert expected.strip() in text, f"missing: {expected}"
+for forbidden in ("docker-real", "nvim-linux-arm64", "_tmux_before_cac", "codex-panel"):
+    assert forbidden not in text, f"unexpected legacy entry: {forbidden}"
+
+if shutil.which("zsh"):
+    subprocess.run(["zsh", "-n", str(zshrc)], check=True)
+
+# 2) User edits appended to default ~/.zshrc must survive subsequent restarts.
+zshrc.write_text(text + "\nexport USER_CUSTOM_KEEP=42\n", encoding="utf-8")
+subprocess.run(["bash", "-c", script], check=True)
+assert "export USER_CUSTOM_KEEP=42" in zshrc.read_text(encoding="utf-8")
+
+# 3) Switching from bash (1-line .cac-env placeholder) to zsh initializes the full default ~/.zshrc.
+zshrc.write_text("[ -f ~/.cac-env ] && . ~/.cac-env\n", encoding="utf-8")
+subprocess.run(["bash", "-c", script], check=True)
+assert "alias cc='claude -r'" in zshrc.read_text(encoding="utf-8")
+PY
+

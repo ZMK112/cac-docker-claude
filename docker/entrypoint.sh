@@ -462,6 +462,61 @@ set -g focus-events on
 EOF
 }
 
+write_default_zshrc() {
+  local target="$1"
+  cat > "$target" <<'EOF'
+# cac-docker-claude default zsh
+export ZSH="$HOME/.oh-my-zsh"
+export ZSH_CUSTOM="/usr/local/share/zsh-plugins"
+ZSH_THEME="agnoster"
+plugins=(git zsh-autosuggestions zsh-syntax-highlighting)
+
+source "$ZSH/oh-my-zsh.sh"
+
+[ -f ~/.cac-env ] && . ~/.cac-env
+
+# tmux & AI CLI shortcuts
+alias tl='tmux ls'
+alias tll="tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} → #{pane_id}'"
+alias tn='tmux new-session -s'
+alias tk='tmux kill-session -t'
+alias ta='tmux attach-session -t'
+alias tt='tmux switch-client -t'
+alias tkw='tmux kill-window -t'
+alias cc='claude -r'
+
+# Tool & build defaults
+# Make the Claude Code Bash tool use bash instead of zsh
+export CLAUDE_CODE_SHELL=/usr/bin/bash
+export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K
+export CMAKE_EXPORT_COMPILE_COMMANDS=ON
+if command -v ccache >/dev/null 2>&1; then
+  export CMAKE_C_COMPILER_LAUNCHER=ccache
+  export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+fi
+
+# Append common user tool bin directories when present
+for _p in "$HOME/.npm-global/bin" "$HOME/.cargo/bin"; do
+  if [[ -d "$_p" ]]; then
+    case ":$PATH:" in
+      *":$_p:"*) ;;
+      *) export PATH="$_p:$PATH" ;;
+    esac
+  fi
+done
+unset _p
+
+[[ ! -r ~/.tmux-agnoster.zsh ]] || builtin source ~/.tmux-agnoster.zsh
+EOF
+}
+
+should_initialize_zshrc() {
+  local target="$1" content=""
+  [[ ! -s "$target" ]] && return 0
+  content="$(tr -d '\r' < "$target" 2>/dev/null || true)"
+  [[ "$content" == "[ -f ~/.cac-env ] && . ~/.cac-env" ]]
+}
+
 configure_zsh_defaults_if_selected() {
   mkdir -p "$PROFILE_HOME"
   write_default_tmux_conf "$PROFILE_HOME/.tmux.conf"
@@ -476,18 +531,8 @@ configure_zsh_defaults_if_selected() {
     ln -s /usr/local/share/oh-my-zsh "$PROFILE_HOME/.oh-my-zsh"
   fi
 
-  if [[ ! -s "$PROFILE_ZSHRC" ]] || grep -q 'cac-docker-claude default zsh' "$PROFILE_ZSHRC" 2>/dev/null; then
-    cat > "$PROFILE_ZSHRC" <<'EOF'
-# cac-docker-claude default zsh
-export ZSH="$HOME/.oh-my-zsh"
-export ZSH_CUSTOM="/usr/local/share/zsh-plugins"
-ZSH_THEME="agnoster"
-plugins=(git zsh-autosuggestions zsh-syntax-highlighting)
-
-source "$ZSH/oh-my-zsh.sh"
-
-[ -f ~/.cac-env ] && . ~/.cac-env
-EOF
+  if should_initialize_zshrc "$PROFILE_ZSHRC"; then
+    write_default_zshrc "$PROFILE_ZSHRC"
   fi
 
   chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.oh-my-zsh" 2>/dev/null || true
@@ -1073,6 +1118,8 @@ append_runtime_export CAC_SSH_CONTAINER_PORT "$CAC_SSH_CONTAINER_PORT"
 append_runtime_export PLAYWRIGHT_BROWSERS_PATH "${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
 append_runtime_export NODE_PATH "${NODE_PATH:-/usr/local/lib/node_modules}"
 append_runtime_export CHROME_DEVEL_SANDBOX "${CHROME_DEVEL_SANDBOX:-/usr/local/libexec/chrome-sandbox}"
+printf 'export CLAUDE_CODE_SHELL="${CLAUDE_CODE_SHELL:-/usr/bin/bash}"\n' >> "$CAC_RUNTIME_ENV_TMP"
+printf 'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"\n' >> "$CAC_RUNTIME_ENV_TMP"
 append_runtime_export CAC_ENABLE_DESKTOP "$CAC_ENABLE_DESKTOP"
 if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
   append_runtime_export DISPLAY "$CAC_DISPLAY"
