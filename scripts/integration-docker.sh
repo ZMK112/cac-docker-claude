@@ -143,6 +143,7 @@ docker run -d \
   --shm-size 1g \
   --cap-add NET_ADMIN \
   --cap-add SYS_ADMIN \
+  --cap-add SYS_PTRACE \
   --security-opt seccomp=unconfined \
   --security-opt apparmor=unconfined \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \
