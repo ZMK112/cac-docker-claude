@@ -65,6 +65,7 @@ services:
     shm_size: ${CAC_SHM_SIZE:-2g}
     cap_add:
       - NET_ADMIN
+      - SYS_ADMIN
     security_opt:
       - seccomp:unconfined
       - apparmor:unconfined

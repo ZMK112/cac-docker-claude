@@ -108,20 +108,28 @@ RUN set -eux; \
 
 # Playwright CLI + Chromium browser in shared path outside /home so host volume mounts never shadow it
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    NODE_PATH=/usr/local/lib/node_modules
+    NODE_PATH=/usr/local/lib/node_modules \
+    CHROME_DEVEL_SANDBOX=/usr/local/libexec/chrome-sandbox
 RUN set -eux; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
              HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
              http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
     fi; \
-    mkdir -p /ms-playwright; \
+    mkdir -p /ms-playwright /usr/local/libexec; \
     npm install -g playwright; \
     playwright install chromium; \
     playwright install-deps chromium; \
     rm -rf /var/lib/apt/lists/* /root/.npm; \
     chown -R "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /ms-playwright; \
-    chmod -R a+rX /ms-playwright
+    chmod -R a+rX /ms-playwright; \
+    chmod 4755 /usr/bin/bwrap; \
+    SB_BIN="$(find /ms-playwright -maxdepth 4 -type f -name chrome_sandbox | head -n1)"; \
+    if [ -n "$SB_BIN" ]; then \
+      cp "$SB_BIN" /usr/local/libexec/chrome-sandbox; \
+      chown root:root /usr/local/libexec/chrome-sandbox; \
+      chmod 4755 /usr/local/libexec/chrome-sandbox; \
+    fi
 
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_UID="${CAC_FAKE_UID}" \

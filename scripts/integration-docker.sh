@@ -142,6 +142,7 @@ docker run -d \
   --restart unless-stopped \
   --shm-size 1g \
   --cap-add NET_ADMIN \
+  --cap-add SYS_ADMIN \
   --security-opt seccomp=unconfined \
   --security-opt apparmor=unconfined \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \

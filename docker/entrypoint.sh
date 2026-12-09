@@ -263,6 +263,7 @@ sync_shell_rc() {
     printf 'PATH="%s/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n' "$PROFILE_HOME"
     printf 'PLAYWRIGHT_BROWSERS_PATH="%s"\n' "${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
     printf 'NODE_PATH="%s"\n' "${NODE_PATH:-/usr/local/lib/node_modules}"
+    printf 'CHROME_DEVEL_SANDBOX="%s"\n' "${CHROME_DEVEL_SANDBOX:-/usr/local/libexec/chrome-sandbox}"
     if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
       printf 'DISPLAY="%s"\n' "$CAC_DISPLAY"
       printf 'XDG_RUNTIME_DIR="%s"\n' "$DESKTOP_XDG_RUNTIME_DIR"
@@ -1032,6 +1033,7 @@ append_runtime_export CAC_ENABLE_SSH "$CAC_ENABLE_SSH"
 append_runtime_export CAC_SSH_CONTAINER_PORT "$CAC_SSH_CONTAINER_PORT"
 append_runtime_export PLAYWRIGHT_BROWSERS_PATH "${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
 append_runtime_export NODE_PATH "${NODE_PATH:-/usr/local/lib/node_modules}"
+append_runtime_export CHROME_DEVEL_SANDBOX "${CHROME_DEVEL_SANDBOX:-/usr/local/libexec/chrome-sandbox}"
 append_runtime_export CAC_ENABLE_DESKTOP "$CAC_ENABLE_DESKTOP"
 if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
   append_runtime_export DISPLAY "$CAC_DISPLAY"
