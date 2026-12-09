@@ -18,10 +18,17 @@ _dk_script_dir() {
 }
 
 _docker_dir() {
+  if [[ -n "${CAC_DOCKER_DIR:-}" && -d "$CAC_DOCKER_DIR" && -f "$CAC_DOCKER_DIR/docker-compose.yml" ]]; then
+    (cd "$CAC_DOCKER_DIR" && pwd -P)
+    return 0
+  fi
+
   local script_dir
   script_dir="$(_dk_script_dir)"
 
-  local -a candidates=("$script_dir/docker")
+  local -a candidates=()
+  [[ -n "${CAC_ROOT:-}" ]] && candidates+=("${CAC_ROOT}/docker")
+  candidates+=("$script_dir/docker")
   if [[ "$(basename "$script_dir")" == "src" ]]; then
     candidates+=("$script_dir/../docker")
   fi
@@ -38,12 +45,21 @@ _docker_dir() {
   echo ""
 }
 
+# shellcheck disable=SC2034  # shared across sourced cmd_docker_*.sh modules
 _dk_env_file=""
+# shellcheck disable=SC2034
 _dk_compose_base=()
+# shellcheck disable=SC2034
 _dk_service="cac"
-_dk_shim_if="cac-docker-shim"
+# shellcheck disable=SC2034
+_dk_net_service="net"
+# shellcheck disable=SC2034
 _dk_port_dir="${CAC_DIR:-$HOME/.cac}/docker-ports"
+# shellcheck disable=SC2034
 _dk_image="${CAC_DOCKER_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+# shellcheck disable=SC2034
+_dk_net_image="${CAC_NET_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+# shellcheck disable=SC2034
 _dk_build_file="docker-compose.build.yml"
 
 _dk_host_port_available() {
@@ -61,7 +77,6 @@ for probe_host in probes:
         s.bind((probe_host, port))
     except OSError:
         print("0")
-        s.close()
         raise SystemExit(0)
     finally:
         s.close()
@@ -113,22 +128,6 @@ _dk_prepare_ssh_password_env() {
   fi
 }
 
-_dk_child_proxy_bridge_host() {
-  printf '%s\n' "host.docker.internal"
-}
-
-_dk_child_proxy_bridge_http_url() {
-  local user="$1" password="$2" port="$3" host
-  host="$(_dk_child_proxy_bridge_host)"
-  printf 'http://%s:%s@%s:%s\n' "$user" "$password" "$host" "$port"
-}
-
-_dk_child_proxy_bridge_all_url() {
-  local user="$1" password="$2" port="$3" host
-  host="$(_dk_child_proxy_bridge_host)"
-  printf 'socks5h://%s:%s@%s:%s\n' "$user" "$password" "$host" "$port"
-}
-
 _dk_data_dir_raw() {
   local raw
   raw="${CAC_DATA:-$(_dk_read_env CAC_DATA)}"
@@ -136,24 +135,17 @@ _dk_data_dir_raw() {
 }
 
 _dk_mounts_state_file() {
-  local docker_dir
-  docker_dir="$(_docker_dir)"
-  printf '%s\n' "${docker_dir}/mounts.json"
+  printf '%s/mounts.json\n' "$(_docker_dir)"
 }
 
 _dk_mounts_compose_file() {
-  local docker_dir
-  docker_dir="$(_docker_dir)"
-  printf '%s\n' "${docker_dir}/docker-compose.mounts.yml"
+  printf '%s/docker-compose.mounts.yml\n' "$(_docker_dir)"
 }
 
 _dk_mount_host_abs() {
   python3 - "$1" <<'PY'
-import os
-import sys
-
-raw = sys.argv[1]
-path = os.path.realpath(raw)
+import os, sys
+path = os.path.realpath(sys.argv[1])
 if not os.path.isdir(path):
     raise SystemExit(1)
 print(path)
@@ -162,10 +154,7 @@ PY
 
 _dk_mount_default_target() {
   python3 - "$1" <<'PY'
-import os
-import re
-import sys
-
+import os, re, sys
 name = os.path.basename(os.path.normpath(sys.argv[1])) or "root"
 name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "root"
 print(f"/mnt/{name}")
@@ -174,9 +163,7 @@ PY
 
 _dk_mount_target_normalize() {
   python3 - "$1" <<'PY'
-import posixpath
-import sys
-
+import posixpath, sys
 raw = sys.argv[1].strip()
 if not raw or not raw.startswith("/"):
     raise SystemExit(1)
@@ -199,10 +186,7 @@ _dk_mounts_list_tsv() {
   local state_file
   state_file="$(_dk_mounts_state_file)"
   python3 - "$state_file" <<'PY'
-import json
-import os
-import sys
-
+import json, os, sys
 path = sys.argv[1]
 if not os.path.exists(path):
     raise SystemExit(0)
@@ -219,10 +203,7 @@ _dk_mounts_get_host_for_target() {
   local target="$1" state_file
   state_file="$(_dk_mounts_state_file)"
   python3 - "$state_file" "$target" <<'PY'
-import json
-import os
-import sys
-
+import json, os, sys
 path, target = sys.argv[1:3]
 if not os.path.exists(path):
     raise SystemExit(0)
@@ -239,10 +220,7 @@ _dk_mounts_upsert() {
   local host_path="$1" target_path="$2" state_file
   state_file="$(_dk_mounts_state_file)"
   python3 - "$state_file" "$host_path" "$target_path" <<'PY'
-import json
-import os
-import sys
-
+import json, os, sys
 path, host_path, target_path = sys.argv[1:4]
 data = []
 if os.path.exists(path):
@@ -256,11 +234,7 @@ for item in data:
         updated = True
         break
 if not updated:
-    data.append({
-        "host_path": host_path,
-        "container_path": target_path,
-        "mode": "rw",
-    })
+    data.append({"host_path": host_path, "container_path": target_path, "mode": "rw"})
 data = sorted(data, key=lambda x: x["container_path"])
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(data, fh, indent=2)
@@ -272,10 +246,7 @@ _dk_mounts_remove() {
   local target_path="$1" state_file
   state_file="$(_dk_mounts_state_file)"
   python3 - "$state_file" "$target_path" <<'PY'
-import json
-import os
-import sys
-
+import json, os, sys
 path, target_path = sys.argv[1:3]
 if not os.path.exists(path):
     raise SystemExit(1)
@@ -298,10 +269,7 @@ _dk_mounts_refresh_compose() {
   state_file="$(_dk_mounts_state_file)"
   compose_file="$(_dk_mounts_compose_file)"
   python3 - "$state_file" "$compose_file" <<'PY'
-import json
-import os
-import sys
-
+import json, os, sys
 state_path, compose_path = sys.argv[1:3]
 items = []
 if os.path.exists(state_path):
@@ -335,44 +303,29 @@ _dk_data_dir_abs() {
   local raw="${1:-$(_dk_data_dir_raw)}" docker_dir
   docker_dir="$(_docker_dir)"
   python3 - "$docker_dir" "$raw" <<'PY'
-import os
-import sys
-
-base = sys.argv[1]
-raw = sys.argv[2]
-if os.path.isabs(raw):
-    print(os.path.realpath(raw))
-else:
-    print(os.path.realpath(os.path.join(base, raw)))
+import os, sys
+base, raw = sys.argv[1:3]
+print(os.path.realpath(raw if os.path.isabs(raw) else os.path.join(base, raw)))
 PY
 }
 
 _dk_yaml_file_abs() {
   python3 - "$1" <<'PY'
-import os
-import sys
-
+import os, sys
 path = os.path.realpath(os.path.expanduser(sys.argv[1]))
-if not os.path.isfile(path):
-    raise SystemExit(1)
-if not path.lower().endswith((".yaml", ".yml")):
+if not os.path.isfile(path) or not path.lower().endswith((".yaml", ".yml")):
     raise SystemExit(1)
 print(path)
 PY
 }
 
 _dk_chain_converter_script() {
-  local docker_dir repo_root
-  docker_dir="$(_docker_dir)"
-  repo_root="${docker_dir%/docker}"
-  printf '%s\n' "${repo_root}/scripts/mihomo_chain_to_singbox.py"
+  printf '%s/lib/mihomo.py\n' "$(_docker_dir)"
 }
 
 _dk_file_b64() {
   python3 - "$1" <<'PY'
-import base64
-import sys
-
+import base64, sys
 with open(sys.argv[1], "rb") as fh:
     print(base64.b64encode(fh.read()).decode("ascii"))
 PY
@@ -404,91 +357,12 @@ _dk_claude_state_summary() {
   fi
 }
 
-_dk_control_ip_from_subnet() {
-  local subnet="$1" host_offset="$2"
-  python3 - "$subnet" "$host_offset" <<'PY'
-import ipaddress, sys
-
-network = ipaddress.ip_network(sys.argv[1], strict=False)
-host_offset = int(sys.argv[2])
-print(str(network.network_address + host_offset))
-PY
-}
-
-_dk_prepare_child_proxy_bridge_env() {
-  local container_name bridge_name bridge_bind bridge_port bridge_user bridge_password bridge_ip control_subnet
-  local all_proxy_url http_proxy_url changed=0
-
-  container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
-  container_name="${container_name:-boris-main}"
-  control_subnet="${CAC_DOCKER_CONTROL_SUBNET:-$(_dk_read_env CAC_DOCKER_CONTROL_SUBNET)}"
-  control_subnet="${control_subnet:-172.31.255.0/24}"
-  bridge_name="${CAC_CHILD_PROXY_BRIDGE_NAME:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_NAME)}"
-  bridge_name="${bridge_name:-${container_name}-child-proxy}"
-  bridge_ip="${CAC_CHILD_PROXY_BRIDGE_IP:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_IP)}"
-  bridge_ip="${bridge_ip:-$(_dk_control_ip_from_subnet "$control_subnet" 4)}"
-  bridge_bind="${CAC_CHILD_PROXY_BRIDGE_BIND:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_BIND)}"
-  bridge_bind="${bridge_bind:-0.0.0.0}"
-  bridge_port="${CAC_CHILD_PROXY_BRIDGE_PORT:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PORT)}"
-  bridge_port="${bridge_port:-17891}"
-  bridge_user="${CAC_CHILD_PROXY_BRIDGE_USER:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_USER)}"
-  bridge_user="${bridge_user:-cacbridge}"
-  bridge_password="${CAC_CHILD_PROXY_BRIDGE_PASSWORD:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PASSWORD)}"
-  if [[ -z "$bridge_password" ]]; then
-    bridge_password="$(_dk_random_secret)"
-    changed=1
-  fi
-
-  all_proxy_url="$(_dk_child_proxy_bridge_all_url "$bridge_user" "$bridge_password" "$bridge_port")"
-  http_proxy_url="$(_dk_child_proxy_bridge_http_url "$bridge_user" "$bridge_password" "$bridge_port")"
-
-  for kv in \
-    "CAC_CHILD_PROXY_BRIDGE_NAME=$bridge_name" \
-    "CAC_CHILD_PROXY_BRIDGE_IP=$bridge_ip" \
-    "CAC_CHILD_PROXY_BRIDGE_BIND=$bridge_bind" \
-    "CAC_CHILD_PROXY_BRIDGE_PORT=$bridge_port" \
-    "CAC_CHILD_PROXY_BRIDGE_USER=$bridge_user" \
-    "CAC_CHILD_PROXY_BRIDGE_PASSWORD=$bridge_password" \
-    "CAC_CHILD_CONTAINER_PROXY_URL=$all_proxy_url" \
-    "CAC_CHILD_CONTAINER_ALL_PROXY_URL=$all_proxy_url" \
-    "CAC_CHILD_CONTAINER_HTTP_PROXY_URL=$http_proxy_url" \
-    "CAC_CHILD_CONTAINER_ADD_HOST_GATEWAY=1"
-  do
-    local key="${kv%%=*}" value="${kv#*=}"
-    if [[ "$(_dk_read_env "$key")" != "$value" ]]; then
-      _dk_write_env "$key" "$value"
-      changed=1
-    fi
-  done
-
-  if [[ "$changed" -eq 1 ]]; then
-    _dk_load_env
-  fi
-}
-
-_dk_proxy_bridge_running() {
-  local container_name bridge_name state
-  container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
-  container_name="${container_name:-boris-main}"
-  bridge_name="${CAC_CHILD_PROXY_BRIDGE_NAME:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_NAME)}"
-  bridge_name="${bridge_name:-${container_name}-child-proxy}"
-  state="$(_dk_host_docker inspect -f '{{.State.Status}}' "$bridge_name" 2>/dev/null || true)"
-  [[ "$state" == "running" ]]
-}
-
 _dk_prepare_host_ports() {
-  local current_state="${1:-}"
-
-  local ssh_bind ssh_port bridge_bind bridge_port next_port changed=0 bridge_changed=0
+  local current_state="${1:-}" ssh_bind ssh_port next_port
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
   ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
   ssh_port="${ssh_port:-2222}"
-
-  bridge_bind="${CAC_CHILD_PROXY_BRIDGE_BIND:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_BIND)}"
-  bridge_bind="${bridge_bind:-0.0.0.0}"
-  bridge_port="${CAC_CHILD_PROXY_BRIDGE_PORT:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PORT)}"
-  bridge_port="${bridge_port:-17891}"
 
   if [[ "$current_state" != "running" ]] && [[ "$(_dk_host_port_available "$ssh_bind" "$ssh_port")" != "1" ]]; then
     next_port="$(_dk_next_free_host_port "$ssh_bind" "$ssh_port")" || {
@@ -497,30 +371,6 @@ _dk_prepare_host_ports() {
     }
     _warn "SSH port ${ssh_bind}:${ssh_port} is occupied, switching to ${next_port}"
     _dk_write_env CAC_HOST_SSH_PORT "$next_port"
-    ssh_port="$next_port"
-    changed=1
-  fi
-
-  if ! _dk_proxy_bridge_running && [[ "$(_dk_host_port_available "$bridge_bind" "$bridge_port")" != "1" ]]; then
-    next_port="$(_dk_next_free_host_port "$bridge_bind" "$bridge_port" "$ssh_port")" || {
-      _err "No free child proxy bridge port found starting from ${bridge_port}"
-      return 1
-    }
-    _warn "Child proxy bridge port ${bridge_bind}:${bridge_port} is occupied, switching to ${next_port}"
-    _dk_write_env CAC_CHILD_PROXY_BRIDGE_PORT "$next_port"
-    bridge_port="$next_port"
-    changed=1
-    bridge_changed=1
-  fi
-
-  if [[ "$bridge_changed" -eq 1 ]]; then
-    _dk_prepare_child_proxy_bridge_env
-    if [[ "$(_dk_read_env CAC_PROXY_CONFIG_KIND)" == "mihomo-chain" ]] && declare -F _dk_refresh_mihomo_chain_configs >/dev/null 2>&1; then
-      _dk_refresh_mihomo_chain_configs || true
-    fi
-  fi
-
-  if [[ "$changed" -eq 1 ]]; then
     _dk_load_env
   fi
 }
@@ -528,19 +378,16 @@ _dk_prepare_host_ports() {
 _dk_mask_proxy_display() {
   local proxy="${1:-}"
   [[ -n "$proxy" ]] || return 0
-
   if [[ "$proxy" == *"://"*"@"* ]]; then
     printf '%s\n' "$proxy" | sed 's|://[^@]*@|://***@|'
     return 0
   fi
-
   if [[ "$proxy" == *:*:*:* ]]; then
     local host="" port=""
     IFS=: read -r host port _ _ <<< "$proxy"
     printf '%s:%s:***\n' "$host" "$port"
     return 0
   fi
-
   printf '%s\n' "$proxy"
 }
 
@@ -569,21 +416,9 @@ _dk_warn_ssh_exposure() {
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
   ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_password="${CAC_SSH_PASSWORD:-$(_dk_read_env CAC_SSH_PASSWORD)}"
-  ssh_password="${ssh_password:-}"
 
   if [[ "$ssh_enabled" != "0" ]] && ! _dk_is_localhost_bind "$ssh_bind" && [[ "$ssh_password" == "cherny" ]]; then
-    _warn "SSH is also LAN-reachable with the default password."
-    _warn "At minimum, change CAC_SSH_PASSWORD or lock SSH down with:"
-    printf '  CAC_HOST_SSH_BIND=127.0.0.1\n'
-  fi
-}
-
-_dk_maybe_migrate_child_proxy() {
-  local before after
-  before="$(_dk_read_env CAC_CHILD_CONTAINER_PROXY_URL)"
-  _dk_prepare_child_proxy_bridge_env
-  after="$(_dk_read_env CAC_CHILD_CONTAINER_PROXY_URL)"
-  if [[ -n "$before" && "$before" != "$after" ]]; then
-    _warn "Refreshing child proxy settings to use the local proxy-bridge."
+    _warn "SSH is LAN-reachable with the legacy default password."
+    _warn "Change CAC_SSH_PASSWORD or restrict SSH with: CAC_HOST_SSH_BIND=127.0.0.1"
   fi
 }

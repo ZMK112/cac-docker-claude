@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cac-docker network + identity diagnostics.
+# Workstation network, stealth isolation, and identity diagnostics.
 set -uo pipefail
 
 PASS="\033[32mok\033[0m"
@@ -9,10 +9,6 @@ errors=0
 
 PERSONA_HOME="${CAC_HOME:-${CAC_FAKE_HOME:-/home/${CAC_RUNTIME_USER:-${CAC_FAKE_USER:-cherny}}}}"
 [ -d "$PERSONA_HOME" ] && export HOME="$PERSONA_HOME"
-if [ -r /run/cac/docker-wrapper.env ]; then
-  # shellcheck disable=SC1091
-  . /run/cac/docker-wrapper.env
-fi
 if [ -f "$HOME/.cac-env" ]; then
   # shellcheck disable=SC1090
   . "$HOME/.cac-env"
@@ -76,30 +72,53 @@ run_info_check() {
   fi
 }
 
-# ── Network checks ──────────────────────────────────────────────────
+# ── Network & Isolation checks ──────────────────────────────────────
 
-check_tun() {
-  ip -o link show tun0 >/dev/null 2>&1 && echo "tun0 up"
+check_gateway() {
+  local gw dev ns
+  gw="$(ip -4 route show default 2>/dev/null | awk '/via/{print $3; exit}')"
+  dev="$(ip -4 route show default 2>/dev/null | awk '/dev/{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+  ns="$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
+  [[ -n "$gw" && -n "$dev" ]] || { echo "no default LAN gateway route"; return 1; }
+  [[ "$dev" != tun* ]] || { echo "unexpected TUN default route on $dev"; return 1; }
+  [[ -z "$ns" || "$ns" == "$gw" ]] || { echo "DNS ($ns) does not match router gateway ($gw)"; return 1; }
+  echo "router $gw via $dev (DNS -> ${ns:-unset})"
+}
+
+check_isolation() {
+  local leaks=()
+  ip -o link show tun0 >/dev/null 2>&1 && leaks+=("tun0-iface")
+  command -v sing-box >/dev/null 2>&1 && leaks+=("sing-box-bin")
+  pgrep -x sing-box >/dev/null 2>&1 && leaks+=("sing-box-proc")
+  [[ -e /dev/net/tun ]] && leaks+=("/dev/net/tun")
+  [[ -d /etc/sing-box ]] && leaks+=("/etc/sing-box")
+  [[ -d /opt/ccimage ]] && leaks+=("/opt/ccimage")
+  local var
+  for var in PROXY_URI HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_GATEWAY_IP; do
+    [[ -n "${!var:-}" ]] && leaks+=("env:${var}")
+  done
+  if [[ "${#leaks[@]}" -gt 0 ]]; then
+    echo "proxy/TUN artifacts visible inside main container: ${leaks[*]}"
+    return 1
+  fi
+  echo "clean workstation (no tun0, no sing-box, no /dev/net/tun, no proxy/secret env)"
+}
+
+check_ipv6_disabled() {
+  local all_v6 def_v6 lo_v6 addrs
+  all_v6="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+  def_v6="$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo 0)"
+  lo_v6="$(cat /proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null || echo 0)"
+  addrs="$(ip -6 addr show 2>/dev/null || true)"
+  if [[ "$all_v6" != "1" || "$def_v6" != "1" || "$lo_v6" != "1" || -n "$addrs" ]]; then
+    echo "IPv6 not fully disabled (all=${all_v6} def=${def_v6} lo=${lo_v6})"
+    return 1
+  fi
+  echo "IPv6 disabled on all/default/lo (0 IPv6 addresses)"
 }
 
 check_dns() {
   timeout 5 getent hosts google.com >/dev/null && echo "google.com resolved"
-}
-
-check_leak() {
-  local ns
-  ns=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf 2>/dev/null)
-  [ -z "$ns" ] && { echo "no nameserver"; return 1; }
-  local tun_net
-  tun_net=$(ip -4 addr show tun0 2>/dev/null | awk '/inet/{print $2; exit}')
-  [ -z "$tun_net" ] && { echo "tun0 has no address"; return 1; }
-  local tun_prefix="${tun_net%.*}" ns_prefix="${ns%.*}"
-  if [ "$tun_prefix" = "$ns_prefix" ]; then
-    echo "DNS → $ns (TUN gateway, no leak)"
-  else
-    echo "DNS → $ns (NOT on TUN network — possible leak)"
-    return 1
-  fi
 }
 
 check_tcp() {
@@ -119,47 +138,30 @@ check_http() {
 check_exit_ip() {
   local ip
   ip=$(timeout 10 curl -sf https://ifconfig.me 2>/dev/null || true)
-  if [ -n "$ip" ]; then
-    echo "$ip"
-  else
-    return 1
-  fi
-}
-
-check_net_tuning() {
-  local enabled="${CAC_NET_TUNING:-0}"
-  local current available fastopen mtu_probe keepalive_time keepalive_intvl keepalive_probes tun_mtu
-  current="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo unknown)"
-  available="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || echo unknown)"
-  fastopen="$(cat /proc/sys/net/ipv4/tcp_fastopen 2>/dev/null || echo unknown)"
-  mtu_probe="$(cat /proc/sys/net/ipv4/tcp_mtu_probing 2>/dev/null || echo unknown)"
-  keepalive_time="$(cat /proc/sys/net/ipv4/tcp_keepalive_time 2>/dev/null || echo unknown)"
-  keepalive_intvl="$(cat /proc/sys/net/ipv4/tcp_keepalive_intvl 2>/dev/null || echo unknown)"
-  keepalive_probes="$(cat /proc/sys/net/ipv4/tcp_keepalive_probes 2>/dev/null || echo unknown)"
-  tun_mtu="$(ip -o link show tun0 2>/dev/null | sed -n 's/.* mtu \([0-9][0-9]*\) .*/\1/p' | head -1)"
-  tun_mtu="${tun_mtu:-missing}"
-
-  printf 'enabled=%s congestion=%s available="%s" fastopen=%s mtu_probing=%s keepalive=%s/%s/%s tun_mtu=%s' \
-    "$enabled" "$current" "$available" "$fastopen" "$mtu_probe" \
-    "$keepalive_time" "$keepalive_intvl" "$keepalive_probes" "$tun_mtu"
+  [[ -n "$ip" ]] && echo "$ip"
 }
 
 check_geo() {
-  local tz="${TZ:-not set}"
-  local lang="${LANG:-not set}"
-  local accept="${ACCEPT_LANGUAGE:-not set}"
-  local geo
-  geo="$(python3 - <<'PY'
-from ccimage.geo import detect
-info = detect() or {}
-print("|".join([
-    info.get("country_code", ""),
-    info.get("country", ""),
-    info.get("ip", ""),
-]))
+  local tz="${TZ:-not set}" lang="${LANG:-not set}" accept="${ACCEPT_LANGUAGE:-not set}" geo
+  geo="$(python3 - <<'PY' 2>/dev/null || true
+import json, urllib.request
+for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict) or ("success" in data and not data.get("success")):
+            continue
+        cc = data.get("country_code") or ""
+        country = data.get("country") or data.get("country_name") or ""
+        ip = data.get("ip") or ""
+        if cc:
+            print(f"{cc}|{country}|{ip}")
+            break
+    except Exception:
+        continue
 PY
-  )" || return 1
-
+  )"
   local country_code country_name exit_ip
   IFS='|' read -r country_code country_name exit_ip <<<"$geo"
   [[ -n "$country_code" ]] || return 1
@@ -176,26 +178,17 @@ check_proxy_speed() {
     -w '%{size_download}|%{time_total}|%{speed_download}' \
     'https://speed.cloudflare.com/__down?bytes=1048576' 2>/dev/null || true)
   [[ -n "$stats" ]] || return 1
-
   python3 - "$stats" <<'PY'
 import sys
-
-size_s, time_s, speed_s = sys.argv[1].split("|")
-size = float(size_s or 0)
-elapsed = float(time_s or 0)
-speed = float(speed_s or 0)
+size, elapsed, speed = (float(x or 0) for x in sys.argv[1].split("|"))
 if size <= 0 or elapsed <= 0 or speed <= 0:
     raise SystemExit(1)
-
-def fmt_bytes(value: float) -> str:
-    units = ["B", "KiB", "MiB", "GiB"]
-    idx = 0
-    while value >= 1024 and idx < len(units) - 1:
-        value /= 1024
-        idx += 1
-    return f"{value:.2f} {units[idx]}"
-
-print(f"{fmt_bytes(size)} in {elapsed:.2f}s ({fmt_bytes(speed)}/s)")
+def fmt(v: float) -> str:
+    for u in ("B", "KiB", "MiB", "GiB"):
+        if v < 1024 or u == "GiB":
+            return f"{v:.2f} {u}"
+        v /= 1024
+print(f"{fmt(size)} in {elapsed:.2f}s ({fmt(speed)}/s)")
 PY
 }
 
@@ -206,49 +199,61 @@ check_workspace_write() {
   echo "/workspace writable"
 }
 
-# ── Identity checks (cac) ───────────────────────────────────────────
+# ── Identity checks ─────────────────────────────────────────────────
 
 check_cac() {
   if [ -d "${CAC_HOME:-$HOME}/.cac" ]; then
-    local current
-    current=$(cat "${CAC_HOME:-$HOME}/.cac/current" 2>/dev/null || echo "none")
-    echo "installed, profile: $current"
+    echo "installed, profile: $(cat "${CAC_HOME:-$HOME}/.cac/current" 2>/dev/null || echo none)"
   else
     echo "not installed"
     return 1
   fi
 }
 
+check_arch() {
+  local dpkg_arch real_machine claude_ver
+  dpkg_arch="$(dpkg --print-architecture 2>/dev/null || echo unknown)"
+  real_machine="$(/usr/bin/uname -m 2>/dev/null || /bin/uname -m 2>/dev/null || echo unknown)"
+  claude_ver="$(claude --version 2>/dev/null | head -n1 || true)"
+  [[ -n "$claude_ver" ]] || { echo "claude failed to run on linux/${dpkg_arch}"; return 1; }
+  echo "linux/${dpkg_arch} (${real_machine}, claude ${claude_ver})"
+}
+
+check_claude_binary() {
+  local expected="${HOME}/.local/bin/claude" found_list count first
+  found_list="$(type -aP claude 2>/dev/null | awk '!seen[$0]++' || true)"
+  [[ -n "$found_list" ]] || { echo "claude binary not found in PATH"; return 1; }
+  count="$(printf '%s\n' "$found_list" | wc -l | tr -d '[:space:]')"
+  first="$(printf '%s\n' "$found_list" | head -n1)"
+  if [[ "$count" != "1" ]]; then
+    echo "duplicate claude binaries in PATH: $(printf '%s' "$found_list" | tr '\n' ' ')"
+    return 1
+  fi
+  if [[ "$first" != "$expected" ]]; then
+    echo "claude resolves to $first (expected $expected)"
+    return 1
+  fi
+  echo "$first"
+}
+
 check_hostname() {
   local spoofed_hn current current_hn actual_hn
   spoofed_hn="${CAC_HOSTNAME:-}"
-  current=$(cat "$HOME/.cac/current" 2>/dev/null || echo "")
-  [ -z "$current" ] && current=$(cat "${CAC_HOME:-$HOME}/.cac/current" 2>/dev/null || echo "")
+  current=$(cat "${CAC_HOME:-$HOME}/.cac/current" 2>/dev/null || echo "")
   current_hn=""
   actual_hn="$(hostname 2>/dev/null || true)"
-
   if [ -n "$current" ] && [ -f "${CAC_HOME:-$HOME}/.cac/envs/$current/hostname" ]; then
     current_hn=$(tr -d '[:space:]' < "${CAC_HOME:-$HOME}/.cac/envs/$current/hostname")
   fi
-
+  [ -z "$spoofed_hn" ] && spoofed_hn="$current_hn"
   if [ -z "$spoofed_hn" ]; then
-    spoofed_hn="$current_hn"
-  fi
-
-  if [ -z "$spoofed_hn" ]; then
-    if [ -z "$current" ]; then
-      echo "no profile active — restart the Docker stack"
-    else
-      echo "not spoofed"
-    fi
+    echo "hostname not configured"
     return 1
   fi
-
   if [ -n "$actual_hn" ] && [ "$actual_hn" != "$spoofed_hn" ]; then
     echo "hostname mismatch: actual=$actual_hn expected=$spoofed_hn"
     return 1
   fi
-
   echo "spoofed: $spoofed_hn"
 }
 
@@ -290,10 +295,8 @@ check_kernel_mask() {
   local expected_type expected_release actual_uname node_uname
   expected_type="$(read_profile_value os_type)" || return 1
   expected_release="$(read_profile_value os_release)" || return 1
-
   actual_uname="$(uname -sr 2>/dev/null || true)"
   [[ "$actual_uname" == "$expected_type $expected_release" ]] || return 1
-
   node_uname=$(
     CAC_OS_TYPE="$expected_type" \
     CAC_OS_RELEASE="$expected_release" \
@@ -308,11 +311,9 @@ check_distro_mask() {
   local expected_id expected_version os_release_text node_release_text
   expected_id="$(read_profile_value linux_distro_id)" || return 1
   expected_version="$(read_profile_value linux_distro_version)" || return 1
-
   os_release_text="$(cat /etc/os-release 2>/dev/null || true)"
   grep -q "^ID=${expected_id}$" <<<"$os_release_text" || return 1
   grep -q "^VERSION_ID=\"${expected_version}\"$" <<<"$os_release_text" || return 1
-
   node_release_text=$(
     CAC_LINUX_DISTRO_ID="$expected_id" \
     CAC_LINUX_DISTRO_VERSION="$expected_version" \
@@ -341,51 +342,50 @@ check_runtime_user_exec() {
   expected_gid="$(read_profile_value gid 2>/dev/null || true)"
   [[ -z "$expected_uid" ]] && expected_uid="${CAC_EFFECTIVE_UID:-}"
   [[ -z "$expected_gid" ]] && expected_gid="${CAC_EFFECTIVE_GID:-}"
-  [ -n "$expected_uid" ] || return 1
-  [ -n "$expected_gid" ] || return 1
-
+  [ -n "$expected_uid" ] && [ -n "$expected_gid" ] || return 1
   actual_uid="$(/usr/bin/id -u 2>/dev/null || true)"
   actual_gid="$(/usr/bin/id -g 2>/dev/null || true)"
-  [[ "$actual_uid" == "$expected_uid" ]] || return 1
-  [[ "$actual_gid" == "$expected_gid" ]] || return 1
+  [[ "$actual_uid" == "$expected_uid" && "$actual_gid" == "$expected_gid" ]] || return 1
   echo "runtime uid=${actual_uid} gid=${actual_gid}"
 }
 
 check_sudo_access() {
-  local sudo_uid
   command -v sudo >/dev/null 2>&1 || return 1
-  sudo_uid="$(sudo -n /usr/bin/id -u 2>/dev/null || true)"
-  [[ "$sudo_uid" == "0" ]] || return 1
+  [[ "$(sudo -n /usr/bin/id -u 2>/dev/null || true)" == "0" ]] || return 1
   echo "passwordless sudo available"
-}
-
-check_claude_binary() {
-  local expected="${HOME}/.local/bin/claude"
-  local found_list count first
-  found_list="$(type -aP claude 2>/dev/null | awk '!seen[$0]++' || true)"
-  [[ -n "$found_list" ]] || { echo "claude binary not found in PATH"; return 1; }
-  count="$(printf '%s\n' "$found_list" | wc -l | tr -d '[:space:]')"
-  first="$(printf '%s\n' "$found_list" | head -n1)"
-  if [[ "$count" != "1" ]]; then
-    echo "duplicate claude binaries in PATH: $(printf '%s' "$found_list" | tr '\n' ' ')"
-    return 1
-  fi
-  if [[ "$first" != "$expected" ]]; then
-    echo "claude resolves to $first (expected $expected)"
-    return 1
-  fi
-  echo "$first"
 }
 
 check_sshd() {
   local port="${CAC_SSH_CONTAINER_PORT:-22}"
-  command -v sshd >/dev/null 2>&1 || return 1
+  [[ -x /usr/sbin/sshd ]] || command -v sshd >/dev/null 2>&1 || return 1
   pgrep -x sshd >/dev/null 2>&1 || return 1
   grep -q '^PasswordAuthentication yes$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^PubkeyAuthentication yes$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^AuthorizedKeysFile .ssh/authorized_keys$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   timeout 3 bash -lc "echo >/dev/tcp/127.0.0.1/${port}" 2>/dev/null || return 1
   echo "sshd listening on ${port} with password+pubkey auth"
+}
+
+check_desktop() {
+  local disp="${DISPLAY:-}" res="" dbus_sock="" probe="cac-clip-$$" got="" ja_fonts=0 pw_info=""
+  [[ -n "$disp" ]] || { echo "DISPLAY is unset"; return 1; }
+  pgrep -x Xvfb >/dev/null 2>&1 || { echo "Xvfb is not running"; return 1; }
+  pgrep -x openbox >/dev/null 2>&1 || { echo "openbox is not running"; return 1; }
+  res="$(xdpyinfo -display "$disp" 2>/dev/null | awk '/dimensions:/{print $2; exit}' || true)"
+  [[ -n "$res" ]] || { echo "X11 display ${disp} is unreachable"; return 1; }
+  dbus_sock="${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
+  [[ -n "$dbus_sock" && -S "$dbus_sock" ]] || { echo "D-Bus session socket missing (${DBUS_SESSION_BUS_ADDRESS:-unset})"; return 1; }
+  command -v xclip >/dev/null 2>&1 && command -v xsel >/dev/null 2>&1 || { echo "xclip/xsel missing"; return 1; }
+  # Use X11 SECONDARY selection so user's CLIPBOARD and PRIMARY contents are never overwritten.
+  printf '%s' "$probe" | xsel -s -i >/dev/null 2>&1 || { echo "X11 clipboard write failed"; return 1; }
+  got="$(xsel -s -o 2>/dev/null || true)"
+  xsel -s -c >/dev/null 2>&1 || true
+  [[ "$got" == "$probe" ]] || { echo "X11 clipboard roundtrip mismatch"; return 1; }
+  ja_fonts="$(fc-list :lang=ja 2>/dev/null | wc -l | tr -d '[:space:]')"
+  [[ "${ja_fonts:-0}" -gt 0 ]] || { echo "Japanese fonts missing"; return 1; }
+  pw_info="$(node -e "const fs=require('fs'), {chromium}=require('playwright'); const p=chromium.executablePath(); if (!p || !fs.existsSync(p)) process.exit(1); console.log('playwright/' + require('playwright/package.json').version);" 2>/dev/null || true)"
+  [[ -n "$pw_info" ]] || { echo "Playwright Chromium missing (PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-unset})"; return 1; }
+  echo "${disp} (${res}, Openbox, D-Bus, xclip/xsel ok, ${pw_info}, ${ja_fonts} ja fonts)"
 }
 
 check_container_traces() {
@@ -401,25 +401,22 @@ check_container_traces() {
 
 # ── Run all checks ──────────────────────────────────────────────────
 
-printf "\033[1mNetwork\033[0m\n"
-if [ "${SINGBOX_ENABLE:-1}" = "1" ]; then
-  run_check "TUN"   "tun0 not found — check SINGBOX_ENABLE=1 and NET_ADMIN capability" check_tun
-fi
-run_check "DNS"   "DNS resolution failed — check DNS_SERVER" check_dns
-if [ "${SINGBOX_ENABLE:-1}" = "1" ]; then
-  run_check "LEAK"  "DNS may be leaking — resolv.conf not pointing to TUN" check_leak
-fi
-run_check "TCP"   "TCP connect failed — check proxy address and credentials" check_tcp
-run_check "HTTP"  "HTTP request failed — check TLS and proxy config" check_http
+printf "\033[1mNetwork & Isolation\033[0m\n"
+run_check "ISOL"  "Proxy or TUN artifacts leaked into main container" check_isolation
+run_check "IPV6"  "IPv6 is not fully disabled" check_ipv6_disabled
+run_check "GW"    "Default LAN gateway route missing" check_gateway
+run_check "DNS"   "DNS resolution failed — check gateway DNS" check_dns
+run_check "TCP"   "TCP connect failed — check gateway proxy" check_tcp
+run_check "HTTP"  "HTTP request failed — check TLS and gateway proxy" check_http
 run_check "EXIT"  "Cannot determine exit IP" check_exit_ip
-run_check "GEO"   "Timezone/locale not set" check_geo
-run_info_check "TUNE" "network tuning unavailable" check_net_tuning
+run_check "GEO"   "Exit geolocation check failed" check_geo
 run_info_check "SPD" "proxy speed unavailable" check_proxy_speed
 run_check "WS"    "Workspace is not writable by runtime user" check_workspace_write
 
 echo ""
 printf "\033[1mIdentity\033[0m\n"
 run_check "CAC"   "cac profile/runtime missing — restart the Docker stack" check_cac
+run_check "ARCH"  "Container architecture or claude binary failed" check_arch
 run_check "CLD"   "claude binary missing or duplicated in PATH" check_claude_binary
 run_check "HOST"  "Hostname not spoofed" check_hostname
 run_check "USER"  "User/home persona not spoofed" check_persona
@@ -428,6 +425,9 @@ run_check "RUSER" "Runtime shell user is not the configured persona" check_runti
 run_check "SUDO"  "Runtime user cannot sudo without a password" check_sudo_access
 if [ "${CAC_ENABLE_SSH:-1}" = "1" ]; then
   run_check "SSHD"  "SSH server is not listening inside the container" check_sshd
+fi
+if [ "${CAC_ENABLE_DESKTOP:-1}" = "1" ]; then
+  run_check "DESK"  "Virtual desktop (Xvfb/Openbox/D-Bus/clipboard) check failed" check_desktop
 fi
 run_check "UNAME" "Kernel version not spoofed" check_kernel_mask
 run_check "DIST"  "Linux distro info not spoofed" check_distro_mask

@@ -14,33 +14,30 @@ ZIP_PATH="${OUT_DIR}/${PKG_NAME}.zip"
 SHA_PATH="${OUT_DIR}/${PKG_NAME}.sha256"
 
 cleanup() {
-    rm -rf "$TMP_DIR"
+  rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
 cd "$ROOT_DIR"
-
-mkdir -p "$OUT_DIR"
-
-echo "Building latest cac-docker-claude ..."
-bash build.sh >/dev/null
+chmod +x "${ROOT_DIR}/cac"
 
 echo "Collecting full source tree ..."
 rsync -a \
-    --exclude '.git/' \
-    --exclude '.cac/' \
-    --exclude '.cac-dist/' \
-    --exclude 'dist/' \
-    --exclude 'release/' \
-    --exclude 'docker/.env' \
-    --exclude 'docker/mounts.json' \
-    --exclude 'docker/docker-compose.mounts.yml' \
-    --exclude 'docker/data/' \
-    --exclude '__pycache__/' \
-    --exclude '*.pyc' \
-    --exclude '*.pyo' \
-    --exclude '.DS_Store' \
-    "${ROOT_DIR}/" "${PKG_ROOT}/"
+  --exclude '.git/' \
+  --exclude '.cac/' \
+  --exclude '.cac-dist/' \
+  --exclude 'dist/' \
+  --exclude 'release/' \
+  --exclude 'tmp/' \
+  --exclude 'docker/.env' \
+  --exclude 'docker/mounts.json' \
+  --exclude 'docker/docker-compose.mounts.yml' \
+  --exclude 'docker/data/' \
+  --exclude '__pycache__/' \
+  --exclude '*.pyc' \
+  --exclude '*.pyo' \
+  --exclude '.DS_Store' \
+  "${ROOT_DIR}/" "${PKG_ROOT}/"
 
 echo "Creating source zip archive ..."
 rm -f "$ZIP_PATH" "$SHA_PATH"
@@ -48,11 +45,11 @@ rm -f "$ZIP_PATH" "$SHA_PATH"
 
 echo "Writing checksum ..."
 if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
+  (cd "$OUT_DIR" && sha256sum "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
 elif command -v shasum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
+  (cd "$OUT_DIR" && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$SHA_PATH")")
 else
-    python3 - "$ZIP_PATH" "$SHA_PATH" <<'PY'
+  python3 - "$ZIP_PATH" "$SHA_PATH" <<'PY'
 import hashlib, os, sys
 zip_path, sha_path = sys.argv[1:3]
 h = hashlib.sha256()

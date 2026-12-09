@@ -86,6 +86,8 @@ def main() -> None:
     direct_keywords = split_csv(raw_direct_keywords)
     tun_addr = os.environ.get("TUN_ADDRESS", "172.19.0.1/30")
     tun_mtu = int(os.environ.get("TUN_MTU", "9000"))
+    gateway_listen_ip = os.environ.get("CAC_GATEWAY_IP", "").strip()
+    lan_subnet = os.environ.get("CAC_LAN_SUBNET", "").strip()
     print(render_json(
         proxy,
         dns_server=dns,
@@ -93,6 +95,8 @@ def main() -> None:
         direct_domain_keywords=direct_keywords,
         tun_address=tun_addr,
         tun_mtu=tun_mtu,
+        gateway_listen_ip=gateway_listen_ip,
+        lan_subnet=lan_subnet,
     ))
 
 

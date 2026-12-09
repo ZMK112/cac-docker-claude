@@ -1,9 +1,0 @@
-FROM alpine:3.20
-
-LABEL com.cac-docker-claude.project="true" \
-      org.opencontainers.image.title="cac-docker-claude-docker-proxy" \
-      org.opencontainers.image.source="https://github.com/ZMK112/claude-docker"
-
-RUN apk add --no-cache socat
-
-ENTRYPOINT ["sh", "-c", "exec socat TCP4-LISTEN:2375,reuseaddr,fork,range=${CAC_DOCKER_PROXY_ALLOWED_RANGE:-172.31.255.3:255.255.255.255} UNIX-CONNECT:/var/run/docker.sock"]

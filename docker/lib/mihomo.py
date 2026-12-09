@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Convert a Mihomo proxy chain slice to sing-box TUN JSON.
+"""Convert a Mihomo proxy chain YAML into sing-box TUN JSON.
 
-This intentionally ignores Mihomo listeners. The generated sing-box config is
-for container-wide TUN interception: all unmatched traffic falls through to the
-selected chain policy. Optional DIRECT rules are restricted to explicit internal
-CIDR/domain allowlists supplied by the caller.
+Reuses the shared sing-box outbound/DNS/TUN builders from singbox.py so
+URI mode and Mihomo YAML chain mode stay aligned on sing-box 1.12 semantics.
 """
 
 from __future__ import annotations
@@ -15,7 +13,14 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from lib.protocols import ProxyConfig  # type: ignore[no-redef]
+    from lib.singbox import build_outbound, dns_inbound, dns_section, tun_inbound  # type: ignore[no-redef]
+else:
+    from .protocols import ProxyConfig
+    from .singbox import build_outbound, dns_inbound, dns_section, tun_inbound
 
 try:
     import yaml
@@ -27,7 +32,7 @@ DEFAULT_POLICY = "Claude-专用链路"
 DEFAULT_INTERNAL_CIDRS = [
     "127.0.0.0/8",
     "169.254.0.0/16",
-    "172.31.255.0/24",
+    "192.168.188.0/24",
 ]
 DEFAULT_INTERNAL_DOMAINS = [
     "localhost",
@@ -109,19 +114,15 @@ def parse_scalar(raw: str) -> Any:
         return ""
     if value.startswith("[") and value.endswith("]"):
         inner = value[1:-1].strip()
-        if not inner:
-            return []
-        return [parse_scalar(item) for item in split_flow_items(inner)]
+        return [parse_scalar(item) for item in split_flow_items(inner)] if inner else []
     if value.startswith("{") and value.endswith("}"):
         inner = value[1:-1].strip()
         result: dict[str, Any] = {}
-        if not inner:
-            return result
-        for pair in split_flow_items(inner):
-            if ":" not in pair:
-                continue
-            k, v = pair.split(":", 1)
-            result[str(parse_scalar(k)).strip()] = parse_scalar(v)
+        if inner:
+            for pair in split_flow_items(inner):
+                if ":" in pair:
+                    k, v = pair.split(":", 1)
+                    result[str(parse_scalar(k)).strip()] = parse_scalar(v)
         return result
     if len(value) >= 2 and value[0] in {"'", '"'} and value[-1] == value[0]:
         return value[1:-1]
@@ -142,7 +143,6 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
     section = ""
     current: dict[str, Any] | None = None
     item_indent = -1
-    # Stack of (indent, container, pending_key) for nested dicts/lists inside a proxy/group item
     nested_stack: list[tuple[int, dict[str, Any], str]] = []
 
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -161,10 +161,7 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
             continue
 
         if section in {"proxies", "proxy-groups"}:
-            # New list entry in proxies/proxy-groups (at section item indent or first item)
-            is_top_item = stripped.startswith("-") and (
-                item_indent == -1 or indent <= item_indent
-            )
+            is_top_item = stripped.startswith("-") and (item_indent == -1 or indent <= item_indent)
             if is_top_item:
                 item_indent = indent
                 after_dash = stripped[1:].strip()
@@ -180,8 +177,7 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
                 if not after_dash or ":" not in after_dash:
                     continue
                 key, value = after_dash.split(":", 1)
-                key = key.strip()
-                value = value.strip()
+                key, value = key.strip(), value.strip()
                 if not value:
                     nested_stack = [(indent + 2, current, key)]
                 else:
@@ -199,8 +195,7 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
                 if nested_stack:
                     _, parent_dict, pending_key = nested_stack[-1]
                     if pending_key:
-                        existing = parent_dict.get(pending_key)
-                        if not isinstance(existing, list):
+                        if not isinstance(parent_dict.get(pending_key), list):
                             parent_dict[pending_key] = []
                         parent_dict[pending_key].append(val)
                 continue
@@ -208,8 +203,7 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
             if ":" not in stripped:
                 continue
             key, value = stripped.split(":", 1)
-            key = key.strip()
-            value = value.strip()
+            key, value = key.strip(), value.strip()
 
             target_dict = current
             if nested_stack:
@@ -229,11 +223,10 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
                 target_dict[key] = parse_scalar(value)
             continue
 
-        if section == "rules":
-            if stripped.startswith("- "):
-                rule_val = parse_scalar(stripped[2:].strip())
-                if isinstance(rule_val, str) and rule_val:
-                    data["rules"].append(rule_val)
+        if section == "rules" and stripped.startswith("- "):
+            rule_val = parse_scalar(stripped[2:].strip())
+            if isinstance(rule_val, str) and rule_val:
+                data["rules"].append(rule_val)
 
     if not data["proxies"] or not data["proxy-groups"]:
         raise SystemExit(f"{path} could not be parsed as a Mihomo proxy config")
@@ -254,79 +247,36 @@ def by_name(items: list[dict[str, Any]], section: str) -> dict[str, dict[str, An
     return result
 
 
-def is_ip_address(value: str) -> bool:
-    try:
-        ipaddress.ip_address(value)
-        return True
-    except ValueError:
-        return False
-
-
-def tls_from_proxy(proxy: dict[str, Any]) -> dict[str, Any]:
-    tls: dict[str, Any] = {"enabled": True}
-    sni = proxy.get("sni") or proxy.get("servername") or proxy.get("server")
-    if sni:
-        tls["server_name"] = str(sni)
-    if bool(proxy.get("skip-cert-verify", False)):
-        tls["insecure"] = True
-    fp = proxy.get("client-fingerprint") or proxy.get("fingerprint")
-    if fp:
-        tls["utls"] = {"enabled": True, "fingerprint": str(fp)}
-    reality_opts = proxy.get("reality-opts")
-    if isinstance(reality_opts, dict) and reality_opts:
-        reality: dict[str, Any] = {"enabled": True}
-        if reality_opts.get("public-key"):
-            reality["public_key"] = str(reality_opts["public-key"])
-        if reality_opts.get("short-id"):
-            reality["short_id"] = str(reality_opts["short-id"])
-        tls["reality"] = reality
-        if "utls" not in tls:
-            tls["utls"] = {"enabled": True, "fingerprint": "chrome"}
-    return tls
-
-
-def transport_from_proxy(proxy: dict[str, Any]) -> dict[str, Any] | None:
+def _transport_extra(proxy: dict[str, Any]) -> dict[str, Any]:
     network = str(proxy.get("network", "tcp") or "tcp").lower()
     if not network or network == "tcp":
-        return None
-    if network == "h2":
-        transport: dict[str, Any] = {"type": "http"}
-        h2_opts = proxy.get("h2-opts")
-        if isinstance(h2_opts, dict):
-            if h2_opts.get("host"):
-                host = h2_opts["host"]
-                transport["host"] = [str(x) for x in host] if isinstance(host, list) else [str(host)]
-            if h2_opts.get("path"):
-                transport["path"] = str(h2_opts["path"])
-        return transport
-    if network == "ws":
-        transport = {"type": "ws"}
-        ws_opts = proxy.get("ws-opts")
-        if isinstance(ws_opts, dict):
-            if ws_opts.get("path"):
-                transport["path"] = str(ws_opts["path"])
-            headers = ws_opts.get("headers")
-            if isinstance(headers, dict) and headers:
-                transport["headers"] = {str(k): str(v) for k, v in headers.items()}
-        return transport
-    if network == "grpc":
-        transport = {"type": "grpc"}
-        grpc_opts = proxy.get("grpc-opts")
-        if isinstance(grpc_opts, dict) and grpc_opts.get("grpc-service-name"):
-            transport["service_name"] = str(grpc_opts["grpc-service-name"])
-        return transport
-    if network == "http":
-        transport = {"type": "http"}
-        http_opts = proxy.get("http-opts")
-        if isinstance(http_opts, dict):
-            if http_opts.get("path"):
-                path_val = http_opts["path"]
-                transport["path"] = str(path_val[0]) if isinstance(path_val, list) and path_val else str(path_val)
-            headers = http_opts.get("headers")
-            if isinstance(headers, dict) and headers:
-                transport["headers"] = {str(k): str(v) for k, v in headers.items()}
-        return transport
-    return {"type": network}
+        return {}
+    extra: dict[str, Any] = {"transport": "http" if network == "h2" else network}
+    if network == "h2" and isinstance(proxy.get("h2-opts"), dict):
+        opts = proxy["h2-opts"]
+        if opts.get("host"):
+            host = opts["host"]
+            extra["hosts"] = [str(x) for x in host] if isinstance(host, list) else [str(host)]
+        if opts.get("path"):
+            extra["path"] = str(opts["path"])
+    elif network == "ws" and isinstance(proxy.get("ws-opts"), dict):
+        opts = proxy["ws-opts"]
+        if opts.get("path"):
+            extra["path"] = str(opts["path"])
+        if isinstance(opts.get("headers"), dict) and opts["headers"]:
+            extra["headers"] = opts["headers"]
+    elif network == "grpc" and isinstance(proxy.get("grpc-opts"), dict):
+        opts = proxy["grpc-opts"]
+        if opts.get("grpc-service-name"):
+            extra["service_name"] = str(opts["grpc-service-name"])
+    elif network == "http" and isinstance(proxy.get("http-opts"), dict):
+        opts = proxy["http-opts"]
+        if opts.get("path"):
+            path_val = opts["path"]
+            extra["path"] = str(path_val[0]) if isinstance(path_val, list) and path_val else str(path_val)
+        if isinstance(opts.get("headers"), dict) and opts["headers"]:
+            extra["headers"] = opts["headers"]
+    return extra
 
 
 def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
@@ -334,97 +284,65 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     tag = str(proxy.get("name", "")).strip()
     server = str(proxy.get("server", "")).strip()
     port = int(proxy.get("port", 0) or 0)
-    detour = proxy.get("dialer-proxy")
+    detour = str(proxy["dialer-proxy"]) if proxy.get("dialer-proxy") else None
 
     if not tag:
         raise SystemExit("proxy without name")
     if not server or port <= 0:
         raise SystemExit(f"proxy {tag} has invalid server/port")
 
-    if typ == "trojan":
-        out: dict[str, Any] = {
-            "type": "trojan",
-            "tag": tag,
-            "server": server,
-            "server_port": port,
-            "password": str(proxy.get("password", "")),
-            "tls": tls_from_proxy(proxy),
-        }
-        transport = transport_from_proxy(proxy)
-        if transport:
-            out["transport"] = transport
-    elif typ in {"ss", "shadowsocks"}:
-        out = {
-            "type": "shadowsocks",
-            "tag": tag,
-            "server": server,
-            "server_port": port,
-            "method": str(proxy.get("cipher", proxy.get("method", ""))),
-            "password": str(proxy.get("password", "")),
-        }
-    elif typ == "vmess":
-        out = {
-            "type": "vmess",
-            "tag": tag,
-            "server": server,
-            "server_port": port,
-            "uuid": str(proxy.get("uuid", "")),
-            "alter_id": int(proxy.get("alterId", proxy.get("alter-id", 0)) or 0),
-            "security": str(proxy.get("cipher", proxy.get("security", "auto")) or "auto"),
-        }
-        if proxy.get("tls"):
-            out["tls"] = tls_from_proxy(proxy)
-        transport = transport_from_proxy(proxy)
-        if transport:
-            out["transport"] = transport
-    elif typ == "vless":
-        out = {
-            "type": "vless",
-            "tag": tag,
-            "server": server,
-            "server_port": port,
-            "uuid": str(proxy.get("uuid", "")),
-        }
-        if proxy.get("flow"):
-            out["flow"] = str(proxy["flow"])
-        if proxy.get("tls") or proxy.get("reality-opts"):
-            out["tls"] = tls_from_proxy(proxy)
-        transport = transport_from_proxy(proxy)
-        if transport:
-            out["transport"] = transport
-    elif typ in {"socks", "socks5"}:
-        out = {
-            "type": "socks",
-            "tag": tag,
-            "server": server,
-            "server_port": port,
-            "version": "5",
-        }
-        if proxy.get("username"):
-            out["username"] = str(proxy["username"])
-        if proxy.get("password"):
-            out["password"] = str(proxy["password"])
-    elif typ in {"http", "https"}:
-        out = {
-            "type": "http",
-            "tag": tag,
-            "server": server,
-            "server_port": port,
-        }
-        if proxy.get("username"):
-            out["username"] = str(proxy["username"])
-        if proxy.get("password"):
-            out["password"] = str(proxy["password"])
-        if typ == "https" or bool(proxy.get("tls", False)):
-            out["tls"] = tls_from_proxy(proxy)
-    else:
+    extra = _transport_extra(proxy)
+    if bool(proxy.get("skip-cert-verify", False)):
+        extra["insecure"] = True
+    fp = proxy.get("client-fingerprint") or proxy.get("fingerprint")
+    if fp:
+        extra["fp"] = str(fp)
+    reality_opts = proxy.get("reality-opts")
+    if isinstance(reality_opts, dict) and reality_opts:
+        extra["security"] = "reality"
+        if reality_opts.get("public-key"):
+            extra["pbk"] = str(reality_opts["public-key"])
+        if reality_opts.get("short-id"):
+            extra["sid"] = str(reality_opts["short-id"])
+    if proxy.get("flow"):
+        extra["flow"] = str(proxy["flow"])
+
+    sni = str(proxy.get("sni") or proxy.get("servername") or server)
+    type_map = {
+        "trojan": "trojan",
+        "ss": "shadowsocks",
+        "shadowsocks": "shadowsocks",
+        "vmess": "vmess",
+        "vless": "vless",
+        "socks": "socks5",
+        "socks5": "socks5",
+        "http": "http",
+        "https": "http",
+    }
+    mapped = type_map.get(typ)
+    if not mapped:
         raise SystemExit(f"unsupported proxy type for {tag}: {typ}")
 
-    if detour:
-        out["detour"] = str(detour)
-    elif server and not is_ip_address(server):
-        out["domain_resolver"] = "direct-dns"
-    return out
+    tls_enabled = (
+        typ in {"trojan", "https"}
+        or bool(proxy.get("tls", False))
+        or (typ == "vless" and bool(reality_opts))
+    )
+    cfg = ProxyConfig(
+        type=mapped,
+        server=server,
+        port=port,
+        username=str(proxy.get("username", "")),
+        password=str(proxy.get("password", "")),
+        uuid=str(proxy.get("uuid", "")),
+        alter_id=int(proxy.get("alterId", proxy.get("alter-id", 0)) or 0),
+        security=str(proxy.get("cipher", proxy.get("security", "auto")) or "auto"),
+        method=str(proxy.get("cipher", proxy.get("method", ""))),
+        tls=tls_enabled,
+        sni=sni if tls_enabled else "",
+        extra=extra,
+    )
+    return build_outbound(cfg, tag=tag, detour=detour)
 
 
 def group_to_selector(group: dict[str, Any], reachable: set[str]) -> dict[str, Any]:
@@ -474,7 +392,6 @@ def describe_chain(
     proxies: dict[str, dict[str, Any]],
     groups: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Describe the effective single-path chain for operator-facing summaries."""
     selected = policy
     if policy in groups:
         members = [str(x) for x in groups[policy].get("proxies", []) if str(x) not in {"DIRECT", "REJECT"}]
@@ -498,88 +415,6 @@ def describe_chain(
         "exit_outbound": selected,
         "logical_path": list(reversed(detours)) + [selected],
     }
-
-
-def dns_section(server: str, final_policy: str) -> dict[str, Any]:
-    return dns_section_with_direct(server, final_policy, server, [])
-
-
-def dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
-    if server == "local":
-        return {"type": "local", "tag": tag}
-
-    parsed = urlparse(server if "://" in server else f"udp://{server}")
-    server_type = parsed.scheme.lower()
-    if server_type not in {"udp", "tcp", "tls", "quic", "https", "h3"}:
-        raise ValueError(f"Unsupported DNS server scheme: {server_type}")
-
-    default_ports = {"udp": 53, "tcp": 53, "tls": 853, "quic": 853, "https": 443, "h3": 443}
-    host = parsed.hostname or ""
-    item: dict[str, Any] = {
-        "type": server_type,
-        "tag": tag,
-        "server": host,
-        "server_port": parsed.port or default_ports[server_type],
-    }
-    if server_type in {"https", "h3"}:
-        item["path"] = parsed.path or "/dns-query"
-    if host and tag != "direct-dns" and not is_ip_address(host):
-        item["domain_resolver"] = "direct-dns"
-    if detour:
-        item["detour"] = detour
-    return item
-
-
-def dns_section_with_direct(
-    server: str,
-    final_policy: str,
-    direct_server: str,
-    direct_domain_keywords: list[str],
-    internal_domains: list[str] | None = None,
-) -> dict[str, Any]:
-    servers = [
-        dns_server("direct-dns", direct_server, None),
-        dns_server("remote-dns", server, final_policy),
-    ]
-    dns: dict[str, Any] = {
-        "servers": servers,
-        "final": "remote-dns",
-        "strategy": "ipv4_only",
-    }
-    dns_rules: list[dict[str, Any]] = []
-    if internal_domains:
-        dns_rules.append({"domain": internal_domains, "server": "direct-dns"})
-    if direct_domain_keywords:
-        dns_rules.append({"domain_keyword": direct_domain_keywords, "server": "direct-dns"})
-    if dns_rules:
-        dns["rules"] = dns_rules
-    return dns
-
-
-def tun_inbound(address: str, mtu: int) -> dict[str, Any]:
-    return {
-        "type": "tun",
-        "tag": "tun-in",
-        "interface_name": "tun0",
-        "address": [address],
-        "mtu": mtu,
-        "auto_route": True,
-        "strict_route": True,
-        "stack": "system",
-        "auto_redirect": True,
-    }
-
-
-def mixed_inbound(listen: str, port: int, username: str, password: str) -> dict[str, Any]:
-    inbound: dict[str, Any] = {
-        "type": "mixed",
-        "tag": "mixed-in",
-        "listen": listen,
-        "listen_port": port,
-    }
-    if username or password:
-        inbound["users"] = [{"username": username, "password": password}]
-    return inbound
 
 
 def parse_rule_parts(line: str) -> tuple[str, str, str] | None:
@@ -615,7 +450,6 @@ def convert_rule(line: str, policy: str) -> dict[str, Any] | None:
     elif kind in {"IP-CIDR", "IP-CIDR6"}:
         rule["ip_cidr"] = [value]
     else:
-        # GEOIP / GEOSITE were removed in sing-box 1.12; unmatched traffic already uses route.final=policy.
         return None
     return rule
 
@@ -631,11 +465,8 @@ def build_config(
     internal_domains: list[str],
     direct_domain_keywords: list[str],
     direct_dns_server: str,
-    inbound_mode: str,
-    listen: str,
-    listen_port: int,
-    listen_user: str,
-    listen_password: str,
+    gateway_listen_ip: str = "",
+    lan_subnet: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     proxies = by_name(data.get("proxies") or [], "proxy")
     groups = by_name(data.get("proxy-groups") or [], "proxy group")
@@ -651,8 +482,7 @@ def build_config(
             outbounds.append(proxy_to_outbound(proxies[tag]))
     outbounds.append({"type": "direct", "tag": "internal-direct"})
 
-    rules = []
-    internal_rules = []
+    internal_rules: list[dict[str, Any]] = []
     if internal_cidrs:
         internal_rules.append({"ip_cidr": internal_cidrs, "outbound": "internal-direct"})
     if internal_domains:
@@ -660,6 +490,7 @@ def build_config(
     if direct_domain_keywords:
         internal_rules.append({"domain_keyword": direct_domain_keywords, "outbound": "internal-direct"})
 
+    rules: list[dict[str, Any]] = []
     ignored_direct = 0
     ignored_other = 0
     for raw_rule in data.get("rules") or []:
@@ -677,28 +508,30 @@ def build_config(
         else:
             ignored_other += 1
 
-    if inbound_mode == "tun":
-        inbounds = [tun_inbound(tun_address, tun_mtu)]
-        inbound_summary = "tun0"
-    elif inbound_mode == "mixed":
-        inbounds = [mixed_inbound(listen, listen_port, listen_user, listen_password)]
-        inbound_summary = f"mixed://{listen}:{listen_port}"
-    else:
-        raise SystemExit(f"unsupported inbound mode: {inbound_mode}")
+    inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet)]
+    pre_rules: list[dict[str, Any]] = []
+    if gateway_listen_ip:
+        inbounds.append(dns_inbound(gateway_listen_ip))
+        pre_rules.append({"inbound": "dns-in", "action": "hijack-dns"})
+    pre_rules.extend([
+        {"action": "sniff"},
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
+    ])
 
     config = {
         "log": {"level": "info", "timestamp": True},
-        "dns": dns_section_with_direct(
+        "dns": dns_section(
             dns_server,
-            policy,
             direct_dns_server,
             direct_domain_keywords,
+            final_policy=policy,
             internal_domains=internal_domains,
         ),
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
-            "rules": [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}] + internal_rules + rules,
+            "rules": pre_rules + internal_rules + rules,
             "final": policy,
             "auto_detect_interface": True,
             "default_domain_resolver": "direct-dns",
@@ -718,7 +551,7 @@ def build_config(
         "direct_domain_keywords": direct_domain_keywords,
         "direct_dns_server": direct_dns_server,
         "route_final": policy,
-        "inbound": inbound_summary,
+        "inbound": "tun0",
     }
     return config, summary
 
@@ -730,9 +563,7 @@ def verify_no_bypass(config: dict[str, Any], summary: dict[str, Any]) -> None:
 
     for rule in config.get("route", {}).get("rules", []):
         outbound = rule.get("outbound")
-        if outbound is None:
-            continue
-        if outbound == policy:
+        if outbound is None or outbound == policy:
             continue
         if outbound == "internal-direct":
             if not any(key in rule for key in ("ip_cidr", "domain", "domain_keyword")):
@@ -800,26 +631,23 @@ def main() -> None:
         "--direct-domain-keyword",
         action="append",
         default=[],
-        help="Domain keyword allowed to use internal-direct, with DNS resolved through direct DNS. Can be repeated or comma-separated.",
+        help="Domain keyword allowed to use internal-direct, with DNS resolved through direct DNS.",
     )
-    parser.add_argument("--inbound-mode", choices=("tun", "mixed"), default="tun")
     parser.add_argument("--tun-address", default="172.19.0.1/30")
     parser.add_argument("--tun-mtu", type=int, default=9000)
-    parser.add_argument("--listen", default="0.0.0.0")
-    parser.add_argument("--listen-port", type=int, default=17891)
-    parser.add_argument("--listen-user", default="")
-    parser.add_argument("--listen-password", default="")
+    parser.add_argument("--gateway-listen-ip", default="", help="Optional LAN gateway IP for port-53 DNS inbound")
+    parser.add_argument("--lan-subnet", default="", help="Optional isolated LAN CIDR excluded from tun0")
     parser.add_argument(
         "--internal-cidr",
         action="append",
         default=[],
-        help="CIDR allowed to use internal-direct. Can be repeated or comma-separated.",
+        help="CIDR allowed to use internal-direct.",
     )
     parser.add_argument(
         "--internal-domain",
         action="append",
         default=[],
-        help="Exact domain allowed to use internal-direct. Can be repeated or comma-separated.",
+        help="Exact domain allowed to use internal-direct.",
     )
     parser.add_argument(
         "--no-default-internal",
@@ -850,11 +678,8 @@ def main() -> None:
         internal_domains=internal_domains,
         direct_domain_keywords=direct_domain_keywords,
         direct_dns_server=direct_dns_server,
-        inbound_mode=args.inbound_mode,
-        listen=args.listen,
-        listen_port=args.listen_port,
-        listen_user=args.listen_user,
-        listen_password=args.listen_password,
+        gateway_listen_ip=args.gateway_listen_ip.strip(),
+        lan_subnet=args.lan_subnet.strip(),
     )
     if args.verify_no_bypass:
         verify_no_bypass(config, summary)

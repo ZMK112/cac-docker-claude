@@ -1,11 +1,10 @@
 // This file is injected via NODE_OPTIONS="--require /path/to/fingerprint-hook.js"
 // It monkey-patches Node.js system APIs to return spoofed device identifiers.
 // Reads from CAC_* env vars for hostname, MAC, machine-id, username, home, and OS info.
-// Works on macOS, Linux, and Windows.
+// Runs inside Linux Docker containers.
 
 const os = require('os');
 const fs = require('fs');
-const child_process = require('child_process');
 const path = require('path');
 
 const fakeUsername = process.env.CAC_USERNAME;
@@ -360,83 +359,4 @@ const notFoundError = (filePath, syscall) => {
       }
     }
   } catch (_) { /* older runtimes */ }
-}
-
-// --- Windows: intercept child_process for wmic / reg queries ---
-function makeFakeChildProcess() {
-  const { EventEmitter } = require('events');
-  const cp = new EventEmitter();
-  cp.stdout = new EventEmitter();
-  cp.stderr = new EventEmitter();
-  cp.stdin = null;
-  cp.stdio = [null, cp.stdout, cp.stderr];
-  cp.pid = 0;
-  cp.exitCode = null;
-  cp.signalCode = null;
-  cp.killed = false;
-  cp.spawnargs = [];
-  cp.spawnfile = '';
-  cp.kill = () => false;
-  return cp;
-}
-
-if (process.platform === 'win32' && fakeMachineId) {
-  const _origExecSync = child_process.execSync.bind(child_process);
-  child_process.execSync = (cmd, options) => {
-    const cmdStr = typeof cmd === 'string' ? cmd : cmd.toString();
-    if (/wmic\s+csproduct\s+get\s+uuid/i.test(cmdStr)) {
-      return fakeResult(options, `UUID\n${fakeMachineId}\n`);
-    }
-    if (/reg\s+query.*MachineGuid/i.test(cmdStr)) {
-      return fakeResult(options, `    MachineGuid    REG_SZ    ${fakeMachineId}\n`);
-    }
-    return _origExecSync(cmd, options);
-  };
-
-  const _origExec = child_process.exec.bind(child_process);
-  const _origExecPromisify = child_process.exec[require('util').promisify.custom];
-  const wrappedExec = (cmd, ...args) => {
-    const cmdStr = typeof cmd === 'string' ? cmd : cmd.toString();
-    const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-    if (/wmic\s+csproduct\s+get\s+uuid/i.test(cmdStr)) {
-      if (cb) process.nextTick(cb, null, `UUID\n${fakeMachineId}\n`, '');
-      return makeFakeChildProcess();
-    }
-    if (/reg\s+query.*MachineGuid/i.test(cmdStr)) {
-      if (cb) process.nextTick(cb, null, `    MachineGuid    REG_SZ    ${fakeMachineId}\n`, '');
-      return makeFakeChildProcess();
-    }
-    return _origExec(cmd, ...args);
-  };
-  if (_origExecPromisify) {
-    wrappedExec[require('util').promisify.custom] = (cmd, options) => {
-      const cmdStr = typeof cmd === 'string' ? cmd : cmd.toString();
-      if (/wmic\s+csproduct\s+get\s+uuid/i.test(cmdStr)) {
-        return Promise.resolve({ stdout: `UUID\n${fakeMachineId}\n`, stderr: '' });
-      }
-      if (/reg\s+query.*MachineGuid/i.test(cmdStr)) {
-        return Promise.resolve({ stdout: `    MachineGuid    REG_SZ    ${fakeMachineId}\n`, stderr: '' });
-      }
-      return _origExecPromisify(cmd, options);
-    };
-  }
-  child_process.exec = wrappedExec;
-
-  const _origExecFileSync = child_process.execFileSync.bind(child_process);
-  child_process.execFileSync = (file, argsOrOpts, options) => {
-    // Handle optional args parameter: execFileSync(file[, args][, options])
-    let args = argsOrOpts;
-    let opts = options;
-    if (!Array.isArray(argsOrOpts) && typeof argsOrOpts === 'object') {
-      args = [];
-      opts = argsOrOpts;
-    }
-    const fileStr = (typeof file === 'string' ? file : '').toLowerCase();
-    const argsStr = Array.isArray(args) ? args.join(' ') : '';
-    if ((fileStr.includes('wmic') && /csproduct.*uuid/i.test(argsStr)) ||
-        (fileStr.includes('reg') && /MachineGuid/i.test(argsStr))) {
-      return fakeResult(opts, fakeMachineId + '\n');
-    }
-    return _origExecFileSync(file, argsOrOpts, options);
-  };
 }

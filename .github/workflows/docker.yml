@@ -1,4 +1,4 @@
-name: Build cac-docker-claude image
+name: Build cac-docker-claude images
 
 on:
   push:
@@ -6,7 +6,8 @@ on:
   workflow_dispatch:
 
 env:
-  IMAGE: ghcr.io/zmk112/claude-docker
+  MAIN_IMAGE: ghcr.io/zmk112/claude-docker
+  NET_IMAGE: ghcr.io/zmk112/claude-docker-net
 
 jobs:
   build:
@@ -33,17 +34,31 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
-            echo "tags=${IMAGE}:${VERSION},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "main_tags=${MAIN_IMAGE}:${VERSION},${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "net_tags=${NET_IMAGE}:${VERSION},${NET_IMAGE}:latest" >> "$GITHUB_OUTPUT"
           else
-            echo "tags=${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "main_tags=${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "net_tags=${NET_IMAGE}:latest" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: docker/build-push-action@v6
+      - name: Build and push workstation image
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.main_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push network gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.net
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.net_tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

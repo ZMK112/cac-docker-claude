@@ -1,4 +1,10 @@
 services:
+  net:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.net
+      args:
+        BUILD_PROXY: ${BUILD_PROXY:-}
   cac:
     build:
       context: ..

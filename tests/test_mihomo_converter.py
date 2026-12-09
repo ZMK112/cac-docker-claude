@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "docker"))
 
-import mihomo_chain_to_singbox as mcs  # noqa: E402
+from lib import mihomo as mcs  # noqa: E402
 
 
 SAMPLE_YAML = """\
@@ -83,15 +85,9 @@ class MihomoConverterTests(unittest.TestCase):
             internal_domains=list(mcs.DEFAULT_INTERNAL_DOMAINS),
             direct_domain_keywords=[],
             direct_dns_server="127.0.0.11",
-            inbound_mode="tun",
-            listen="0.0.0.0",
-            listen_port=17891,
-            listen_user="",
-            listen_password="",
         )
         mcs.verify_no_bypass(cfg, summary)
 
-        # direct-dns always present and wired into route.default_domain_resolver + internal_domains DNS rule.
         dns_tags = [s["tag"] for s in cfg["dns"]["servers"]]
         self.assertIn("direct-dns", dns_tags)
         remote_dns = next(s for s in cfg["dns"]["servers"] if s["tag"] == "remote-dns")
@@ -99,7 +95,6 @@ class MihomoConverterTests(unittest.TestCase):
         self.assertEqual(cfg["route"]["default_domain_resolver"], "direct-dns")
         self.assertTrue(any(r.get("domain") == mcs.DEFAULT_INTERNAL_DOMAINS and r.get("server") == "direct-dns" for r in cfg["dns"]["rules"]))
 
-        # Outbounds: jump has tls + domain_resolver; exit-vless has reality + ws; exit-h2 maps h2 -> http.
         outbounds = {o["tag"]: o for o in cfg["outbounds"]}
         self.assertTrue(outbounds["jump"]["tls"]["enabled"])
         self.assertNotIn("insecure", outbounds["jump"]["tls"])
@@ -109,10 +104,40 @@ class MihomoConverterTests(unittest.TestCase):
         self.assertEqual(outbounds["exit-vless"]["transport"], {"type": "ws", "path": "/vless", "headers": {"Host": "ws.example.com"}})
         self.assertEqual(outbounds["exit-h2"]["transport"]["type"], "http")
 
-        # Legacy geoip/geosite rules dropped; IP-CIDR with no-resolve preserved.
         route_rules = cfg["route"]["rules"]
         self.assertFalse(any("geoip" in r or "geosite" in r for r in route_rules))
         self.assertTrue(any(r.get("ip_cidr") == ["198.51.100.0/24"] and r.get("outbound") == "Claude-专用链路" for r in route_rules))
+
+    def test_cli_direct_invocation_and_direct_dns_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            in_yaml = Path(td) / "chain.yaml"
+            out_json = Path(td) / "sing-box.json"
+            in_yaml.write_text(SAMPLE_YAML, encoding="utf-8")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "docker/lib/mihomo.py"),
+                    str(in_yaml),
+                    "--direct-domain-keyword",
+                    "timeresearch",
+                    "--gateway-listen-ip",
+                    "192.168.188.2",
+                    "--lan-subnet",
+                    "192.168.188.0/24",
+                    "--verify-no-bypass",
+                    "-o",
+                    str(out_json),
+                ],
+                check=True,
+            )
+            cfg = json.loads(out_json.read_text(encoding="utf-8"))
+        direct = next(item for item in cfg["dns"]["servers"] if item["tag"] == "direct-dns")
+        self.assertEqual((direct["type"], direct["server"]), ("udp", "127.0.0.11"))
+        self.assertTrue(any(r.get("domain_keyword") == ["timeresearch"] for r in cfg["dns"]["rules"]))
+        tun = next(ib for ib in cfg["inbounds"] if ib["type"] == "tun")
+        self.assertEqual(tun["route_exclude_address"], ["192.168.188.0/24"])
+        dns_in = next(ib for ib in cfg["inbounds"] if ib["tag"] == "dns-in")
+        self.assertEqual((dns_in["listen"], dns_in["listen_port"]), ("192.168.188.2", 53))
 
 
 if __name__ == "__main__":

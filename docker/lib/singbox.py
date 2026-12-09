@@ -18,14 +18,22 @@ def render(
     direct_domain_keywords: list[str],
     tun_address: str,
     tun_mtu: int,
+    gateway_listen_ip: str = "",
+    lan_subnet: str = "",
 ) -> dict[str, Any]:
-    """Build a complete sing-box config dict."""
+    """Build a complete sing-box TUN (+ optional LAN DNS gateway) config dict."""
+    inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet)]
+    if gateway_listen_ip:
+        inbounds.append(dns_inbound(gateway_listen_ip))
     return {
         "log": {"level": "warn"},
-        "dns": _dns_section(dns_server, direct_dns_server, direct_domain_keywords),
-        "inbounds": [_tun_inbound(tun_address, tun_mtu)],
-        "outbounds": [_outbound(proxy), {"type": "direct", "tag": "direct"}],
-        "route": _route_section(direct_domain_keywords),
+        "dns": dns_section(dns_server, direct_dns_server, direct_domain_keywords),
+        "inbounds": inbounds,
+        "outbounds": [build_outbound(proxy), {"type": "direct", "tag": "direct"}],
+        "route": _route_section(
+            direct_domain_keywords,
+            has_dns_inbound=bool(gateway_listen_ip),
+        ),
     }
 
 
@@ -33,51 +41,15 @@ def render_json(proxy: ProxyConfig, **kwargs: Any) -> str:
     return json.dumps(render(proxy, **kwargs), indent=2)
 
 
-def render_proxy_bridge(
-    proxy: ProxyConfig,
-    *,
-    listen_address: str,
-    listen_port: int,
-    username: str,
-    password: str,
-    direct_dns_server: str = "127.0.0.11",
-    direct_domain_keywords: list[str] | None = None,
-) -> dict[str, Any]:
-    rules: list[dict[str, Any]] = []
-    if direct_domain_keywords:
-        rules.append({"domain_keyword": direct_domain_keywords, "outbound": "direct"})
-    rules.append({"ip_is_private": True, "outbound": "direct"})
-    return {
-        "log": {"level": "warn"},
-        "dns": {
-            "servers": [_dns_server("direct-dns", direct_dns_server, None)],
-            "final": "direct-dns",
-            "strategy": "ipv4_only",
-        },
-        "inbounds": [
-            {
-                "type": "mixed",
-                "tag": "mixed-in",
-                "listen": listen_address,
-                "listen_port": listen_port,
-                "users": [{"username": username, "password": password}],
-            }
-        ],
-        "outbounds": [_outbound(proxy), {"type": "direct", "tag": "direct"}],
-        "route": {
-            "rules": rules,
-            "final": "proxy",
-            "auto_detect_interface": True,
-            "default_domain_resolver": "direct-dns",
-        },
-    }
+def is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
 
 
-def render_proxy_bridge_json(proxy: ProxyConfig, **kwargs: Any) -> str:
-    return json.dumps(render_proxy_bridge(proxy, **kwargs), indent=2)
-
-
-def _dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
+def dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
     if server == "local":
         return {"type": "local", "tag": tag}
 
@@ -96,29 +68,42 @@ def _dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
     }
     if server_type in {"https", "h3"}:
         item["path"] = parsed.path or "/dns-query"
-    if host and tag != "direct-dns" and not _is_ip_address(host):
+    if host and tag != "direct-dns" and not is_ip_address(host):
         item["domain_resolver"] = "direct-dns"
     if detour:
         item["detour"] = detour
     return item
 
 
-def _dns_section(server: str, direct_server: str, direct_domain_keywords: list[str]) -> dict:
-    servers = [_dns_server("direct-dns", direct_server, None), _dns_server("remote-dns", server, "proxy")]
+def dns_section(
+    server: str,
+    direct_server: str,
+    direct_domain_keywords: list[str],
+    *,
+    final_policy: str = "proxy",
+    internal_domains: list[str] | None = None,
+) -> dict[str, Any]:
+    servers = [
+        dns_server("direct-dns", direct_server, None),
+        dns_server("remote-dns", server, final_policy),
+    ]
     dns: dict[str, Any] = {
         "servers": servers,
         "final": "remote-dns",
         "strategy": "ipv4_only",
     }
+    rules: list[dict[str, Any]] = []
+    if internal_domains:
+        rules.append({"domain": internal_domains, "server": "direct-dns"})
     if direct_domain_keywords:
-        dns["rules"] = [
-            {"domain_keyword": direct_domain_keywords, "server": "direct-dns"},
-        ]
+        rules.append({"domain_keyword": direct_domain_keywords, "server": "direct-dns"})
+    if rules:
+        dns["rules"] = rules
     return dns
 
 
-def _tun_inbound(address: str, mtu: int) -> dict:
-    return {
+def tun_inbound(address: str, mtu: int, *, lan_subnet: str = "") -> dict[str, Any]:
+    inbound: dict[str, Any] = {
         "type": "tun",
         "tag": "tun-in",
         "interface_name": "tun0",
@@ -129,13 +114,30 @@ def _tun_inbound(address: str, mtu: int) -> dict:
         "stack": "system",
         "auto_redirect": True,
     }
+    if lan_subnet:
+        inbound["route_exclude_address"] = [lan_subnet]
+    return inbound
 
 
-def _route_section(direct_domain_keywords: list[str]) -> dict:
-    rules: list[dict[str, Any]] = [
+def dns_inbound(listen_ip: str, port: int = 53) -> dict[str, Any]:
+    return {
+        "type": "direct",
+        "tag": "dns-in",
+        "listen": listen_ip,
+        "listen_port": port,
+    }
+
+
+def _route_section(direct_domain_keywords: list[str], *, has_dns_inbound: bool = False) -> dict[str, Any]:
+    rules: list[dict[str, Any]] = []
+    if has_dns_inbound:
+        rules.append({"inbound": "dns-in", "action": "hijack-dns"})
+    rules.extend([
         {"action": "sniff"},
         {"protocol": "dns", "action": "hijack-dns"},
-    ]
+        # Reject QUIC/HTTP3 (forces clean TCP HTTPS over proxy) and STUN/WebRTC probing ports.
+        {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
+    ])
     if direct_domain_keywords:
         rules.append({"domain_keyword": direct_domain_keywords, "outbound": "direct"})
     rules.append({"ip_is_private": True, "outbound": "direct"})
@@ -147,37 +149,41 @@ def _route_section(direct_domain_keywords: list[str]) -> dict:
     }
 
 
-def _apply_tls(out: dict, p: ProxyConfig) -> None:
-    if p.tls:
-        tls: dict[str, Any] = {"enabled": True}
-        if p.sni:
-            tls["server_name"] = p.sni
-        if p.extra.get("insecure"):
-            tls["insecure"] = True
-        fp = p.extra.get("fp", "")
-        if fp:
-            tls["utls"] = {"enabled": True, "fingerprint": fp}
-        if p.extra.get("security") == "reality":
-            pbk = p.extra.get("pbk", "")
-            sid = p.extra.get("sid", "")
-            reality: dict[str, Any] = {"enabled": True}
-            if pbk:
-                reality["public_key"] = pbk
-            if sid:
-                reality["short_id"] = sid
-            tls["reality"] = reality
-            if "utls" not in tls:
-                tls["utls"] = {"enabled": True, "fingerprint": "chrome"}
-        out["tls"] = tls
+def apply_tls(out: dict[str, Any], p: ProxyConfig) -> None:
+    if not p.tls:
+        return
+    tls: dict[str, Any] = {"enabled": True}
+    if p.sni:
+        tls["server_name"] = p.sni
+    if p.extra.get("insecure"):
+        tls["insecure"] = True
+    fp = p.extra.get("fp", "")
+    if fp:
+        tls["utls"] = {"enabled": True, "fingerprint": fp}
+    if p.extra.get("security") == "reality":
+        pbk = p.extra.get("pbk", "")
+        sid = p.extra.get("sid", "")
+        reality: dict[str, Any] = {"enabled": True}
+        if pbk:
+            reality["public_key"] = pbk
+        if sid:
+            reality["short_id"] = sid
+        tls["reality"] = reality
+        if "utls" not in tls:
+            tls["utls"] = {"enabled": True, "fingerprint": "chrome"}
+    out["tls"] = tls
 
 
-def _apply_transport(out: dict, p: ProxyConfig) -> None:
+def apply_transport(out: dict[str, Any], p: ProxyConfig) -> None:
     transport = p.extra.get("transport", "tcp")
     if not transport or transport == "tcp":
         return
     outbound_transport: dict[str, Any] = {"type": transport}
     host = p.extra.get("host", "")
+    hosts = p.extra.get("hosts")
     path = p.extra.get("path", "")
+    headers = p.extra.get("headers")
+
     if transport == "grpc":
         service_name = p.extra.get("service_name", "")
         if service_name:
@@ -185,13 +191,19 @@ def _apply_transport(out: dict, p: ProxyConfig) -> None:
     elif transport == "ws":
         if path:
             outbound_transport["path"] = path
-        if host:
+        if isinstance(headers, dict) and headers:
+            outbound_transport["headers"] = {str(k): str(v) for k, v in headers.items()}
+        elif host:
             outbound_transport["headers"] = {"Host": host}
     elif transport == "http":
-        if host:
+        if isinstance(hosts, list) and hosts:
+            outbound_transport["host"] = [str(x) for x in hosts]
+        elif host:
             outbound_transport["host"] = [host]
         if path:
             outbound_transport["path"] = path
+        if isinstance(headers, dict) and headers:
+            outbound_transport["headers"] = {str(k): str(v) for k, v in headers.items()}
     elif transport == "httpupgrade":
         if host:
             outbound_transport["host"] = host
@@ -200,33 +212,27 @@ def _apply_transport(out: dict, p: ProxyConfig) -> None:
     out["transport"] = outbound_transport
 
 
-def _is_ip_address(value: str) -> bool:
-    try:
-        ipaddress.ip_address(value)
-        return True
-    except ValueError:
-        return False
-
-
-def _apply_domain_resolver(out: dict, p: ProxyConfig) -> None:
-    if p.server and not _is_ip_address(p.server):
-        out["domain_resolver"] = "direct-dns"
-
-
-_OUTBOUND_BUILDERS: dict[str, Any] = {}
-
-
-def _outbound(proxy: ProxyConfig) -> dict:
+def build_outbound(
+    proxy: ProxyConfig,
+    *,
+    tag: str = "proxy",
+    detour: str | None = None,
+) -> dict[str, Any]:
     builder = _OUTBOUND_BUILDERS.get(proxy.type)
     if not builder:
         raise ValueError(f"Unsupported proxy type for sing-box: {proxy.type}")
-    return builder(proxy)
+    out = builder(proxy, tag)
+    if detour:
+        out["detour"] = detour
+    elif proxy.server and not is_ip_address(proxy.server):
+        out["domain_resolver"] = "direct-dns"
+    return out
 
 
-def _outbound_socks5(p: ProxyConfig) -> dict:
+def _outbound_socks5(p: ProxyConfig, tag: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "socks",
-        "tag": "proxy",
+        "tag": tag,
         "server": p.server,
         "server_port": p.port,
         "version": "5",
@@ -235,27 +241,24 @@ def _outbound_socks5(p: ProxyConfig) -> dict:
         out["username"] = p.username
     if p.password:
         out["password"] = p.password
-    _apply_domain_resolver(out, p)
     return out
 
 
-def _outbound_shadowsocks(p: ProxyConfig) -> dict:
-    out = {
+def _outbound_shadowsocks(p: ProxyConfig, tag: str) -> dict[str, Any]:
+    return {
         "type": "shadowsocks",
-        "tag": "proxy",
+        "tag": tag,
         "server": p.server,
         "server_port": p.port,
         "method": p.method,
         "password": p.password,
     }
-    _apply_domain_resolver(out, p)
-    return out
 
 
-def _outbound_http(p: ProxyConfig) -> dict:
+def _outbound_http(p: ProxyConfig, tag: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "http",
-        "tag": "proxy",
+        "tag": tag,
         "server": p.server,
         "server_port": p.port,
     }
@@ -263,31 +266,29 @@ def _outbound_http(p: ProxyConfig) -> dict:
         out["username"] = p.username
     if p.password:
         out["password"] = p.password
-    _apply_tls(out, p)
-    _apply_domain_resolver(out, p)
+    apply_tls(out, p)
     return out
 
 
-def _outbound_vmess(p: ProxyConfig) -> dict:
+def _outbound_vmess(p: ProxyConfig, tag: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "vmess",
-        "tag": "proxy",
+        "tag": tag,
         "server": p.server,
         "server_port": p.port,
         "uuid": p.uuid,
         "alter_id": p.alter_id,
         "security": p.security or "auto",
     }
-    _apply_tls(out, p)
-    _apply_domain_resolver(out, p)
-    _apply_transport(out, p)
+    apply_tls(out, p)
+    apply_transport(out, p)
     return out
 
 
-def _outbound_vless(p: ProxyConfig) -> dict:
+def _outbound_vless(p: ProxyConfig, tag: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "vless",
-        "tag": "proxy",
+        "tag": tag,
         "server": p.server,
         "server_port": p.port,
         "uuid": p.uuid,
@@ -295,31 +296,29 @@ def _outbound_vless(p: ProxyConfig) -> dict:
     flow = p.extra.get("flow", "")
     if flow:
         out["flow"] = flow
-    _apply_tls(out, p)
-    _apply_domain_resolver(out, p)
-    _apply_transport(out, p)
+    apply_tls(out, p)
+    apply_transport(out, p)
     return out
 
 
-def _outbound_trojan(p: ProxyConfig) -> dict:
+def _outbound_trojan(p: ProxyConfig, tag: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "trojan",
-        "tag": "proxy",
+        "tag": tag,
         "server": p.server,
         "server_port": p.port,
         "password": p.password,
     }
-    _apply_tls(out, p)
-    _apply_domain_resolver(out, p)
-    _apply_transport(out, p)
+    apply_tls(out, p)
+    apply_transport(out, p)
     return out
 
 
-_OUTBOUND_BUILDERS.update({
+_OUTBOUND_BUILDERS: dict[str, Any] = {
     "socks5": _outbound_socks5,
     "http": _outbound_http,
     "shadowsocks": _outbound_shadowsocks,
     "vmess": _outbound_vmess,
     "vless": _outbound_vless,
     "trojan": _outbound_trojan,
-})
+}

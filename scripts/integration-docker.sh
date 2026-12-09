@@ -4,16 +4,20 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 run_id="${PPID}-$$"
 main_image="cac-docker-claude:integration-${run_id}"
-bridge_image="cac-docker-claude-proxy-bridge:integration-${run_id}"
-socket_image="cac-docker-claude-socket-proxy:integration-${run_id}"
-container_name="cac-integration-${run_id}"
-socket_container="${container_name}-socket"
+net_image="cac-docker-claude-net:integration-${run_id}"
+net_container="cac-int-net-${run_id}"
+main_container="cac-int-main-${run_id}"
+lan_net="cac-int-lan-${run_id}"
+wan_net="cac-int-wan-${run_id}"
+lan_subnet="192.168.199.0/24"
+gw_ip="192.168.199.2"
+main_ip="192.168.199.10"
 key_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-integration-key.XXXXXX")"
 
 cleanup() {
-  docker rm -f "$container_name" >/dev/null 2>&1 || true
-  docker rm -f "$socket_container" >/dev/null 2>&1 || true
-  docker image rm "$main_image" "$bridge_image" "$socket_image" >/dev/null 2>&1 || true
+  docker rm -f "$main_container" "$net_container" >/dev/null 2>&1 || true
+  docker network rm "$lan_net" "$wan_net" >/dev/null 2>&1 || true
+  docker image rm "$main_image" "$net_image" >/dev/null 2>&1 || true
   rm -rf "$key_dir"
 }
 trap cleanup EXIT
@@ -21,11 +25,11 @@ trap cleanup EXIT
 wait_ready() {
   local previous_instance="${1:-}" instance=""
   for _ in $(seq 1 60); do
-    if docker exec "$container_name" sh -c \
+    if docker exec "$main_container" sh -c \
       'test -f /run/cac/runtime-ready && test "$(cat /run/cac/runtime-ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)"' \
       >/dev/null 2>&1
     then
-      instance="$(docker exec "$container_name" cat /run/cac/runtime-ready)"
+      instance="$(docker exec "$main_container" cat /run/cac/runtime-ready)"
       if [[ -z "$previous_instance" || "$instance" != "$previous_instance" ]]; then
         printf '%s\n' "$instance"
         return 0
@@ -38,7 +42,7 @@ wait_ready() {
 
 ssh_probe() {
   local port
-  port="$(docker inspect "$container_name" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
+  port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
   ssh \
     -i "$key_dir/id_ed25519" \
     -o BatchMode=yes \
@@ -47,53 +51,129 @@ ssh_probe() {
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
     -p "$port" \
-    cherny@127.0.0.1 'test -f /run/cac/runtime-ready'
+    cherny@127.0.0.1 '
+      set -e
+      test -f /run/cac/runtime-ready
+      test "$(type -aP claude | awk '\''!seen[$0]++'\'')" = "/home/cherny/.local/bin/claude"
+      ! ip -o link show tun0 >/dev/null 2>&1
+      ! command -v sing-box >/dev/null 2>&1
+      ! test -e /dev/net/tun
+      ! test -d /etc/sing-box
+      ! test -d /opt/ccimage
+      test -z "${PROXY_URI:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}${SINGBOX_ENABLE:-}"
+      test "${DISPLAY:-}" = ":99"
+      xdpyinfo -display "$DISPLAY" >/dev/null 2>&1
+      test -S "${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
+      pgrep -x Xvfb >/dev/null
+      pgrep -x openbox >/dev/null
+      ! ss -tln 2>/dev/null | grep -q ":6099 "
+      printf "hello-desktop-日本語" | xsel -b -i
+      test "$(xsel -b -o)" = "hello-desktop-日本語"
+      test "$(xclip -o -selection clipboard)" = "hello-desktop-日本語"
+      xsel -b -c
+      test "$(fc-list :lang=ja | wc -l)" -gt 0
+      test "${PLAYWRIGHT_BROWSERS_PATH:-}" = "/ms-playwright"
+      command -v playwright >/dev/null
+    '
+}
+
+playwright_headed_probe() {
+  local port
+  port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
+  ssh \
+    -i "$key_dir/id_ed25519" \
+    -o BatchMode=yes \
+    -o ConnectTimeout=5 \
+    -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -p "$port" \
+    cherny@127.0.0.1 '
+      node -e "
+        (async () => {
+          const { chromium } = require(\"playwright\");
+          const browser = await chromium.launch({ headless: false });
+          const page = await browser.newPage();
+          await page.setContent(\"<title>日本語Playwright</title><h1>OK</h1>\");
+          const title = await page.title();
+          await browser.close();
+          if (title !== \"日本語Playwright\") process.exit(1);
+        })().catch((err) => { console.error(err); process.exit(1); });
+      "
+    '
 }
 
 cd "$repo_root"
+docker build -q -f docker/Dockerfile.net -t "$net_image" . >/dev/null
 docker build -q -f docker/Dockerfile -t "$main_image" . >/dev/null
-docker build -q -f docker/Dockerfile.proxy-bridge -t "$bridge_image" . >/dev/null
-docker build -q -f docker/Dockerfile.socket-proxy -t "$socket_image" docker >/dev/null
-docker image inspect "$socket_image" --format '{{json .Config.Entrypoint}}' | grep -q 'CAC_DOCKER_PROXY_ALLOWED_RANGE'
-docker run -d --name "$socket_container" \
-  -e CAC_DOCKER_PROXY_ALLOWED_RANGE=127.0.0.1:255.255.255.255 \
-  "$socket_image" >/dev/null
-sleep 0.5
-[[ "$(docker inspect "$socket_container" --format '{{.State.Running}}')" == "true" ]]
-docker rm -f "$socket_container" >/dev/null
 
-docker run --rm --entrypoint sh \
-  -e PROXY_URI=socks5://host.docker.internal:17890 \
-  -e CAC_CHILD_PROXY_BRIDGE_USER=bridge \
-  -e CAC_CHILD_PROXY_BRIDGE_PASSWORD=integration-secret \
-  "$bridge_image" \
-  -c 'python3 -m ccimage.bridge >/tmp/bridge.json && sing-box check -c /tmp/bridge.json && { timeout 2 sing-box run -c /tmp/bridge.json; test "$?" = 124; }'
+docker network create --driver bridge "$wan_net" >/dev/null
+docker network create --driver bridge --internal --subnet "$lan_subnet" "$lan_net" >/dev/null
 
 docker run -d \
-  --name "$container_name" \
+  --name "$net_container" \
   --restart unless-stopped \
+  --privileged \
+  --network "$wan_net" \
   -p 127.0.0.1::22 \
   -e SINGBOX_ENABLE=0 \
   -e PROXY_URI=socks5://127.0.0.1:9 \
+  -e CAC_ENABLE_SSH=1 \
+  -e CAC_GATEWAY_IP="$gw_ip" \
+  -e CAC_MAIN_IP="$main_ip" \
+  -e CAC_LAN_SUBNET="$lan_subnet" \
+  "$net_image" >/dev/null
+docker network connect --ip "$gw_ip" "$lan_net" "$net_container"
+
+docker run -d \
+  --name "$main_container" \
+  --restart unless-stopped \
+  --shm-size 1g \
+  --cap-add NET_ADMIN \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --network "$lan_net" \
+  --ip "$main_ip" \
+  -e CAC_GATEWAY_IP="$gw_ip" \
   -e CAC_SSH_PASSWORD=integration-secret \
   "$main_image" >/dev/null
 
 first_instance="$(wait_ready)"
-[[ "$(docker exec "$container_name" cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == "1" ]]
-[[ "$(docker exec "$container_name" cat /proc/sys/net/ipv6/conf/default/disable_ipv6)" == "1" ]]
+[[ "$(docker exec "$main_container" cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == "1" ]]
+[[ "$(docker exec "$main_container" cat /proc/sys/net/ipv6/conf/default/disable_ipv6)" == "1" ]]
+docker exec -u cherny "$main_container" grep -q 'set -g default-terminal "tmux-256color"' /home/cherny/.tmux.conf
+docker exec -u cherny "$main_container" grep -q 'set -s set-clipboard on' /home/cherny/.tmux.conf
+docker exec -u cherny "$main_container" bwrap --ro-bind / / /bin/true
+
 ssh-keygen -q -t ed25519 -N '' -f "$key_dir/id_ed25519"
-docker cp "$key_dir/id_ed25519.pub" "$container_name":/tmp/integration-key.pub >/dev/null
-docker exec "$container_name" install -o cherny -g cherny -m 0600 \
+docker cp "$key_dir/id_ed25519.pub" "$main_container":/tmp/integration-key.pub >/dev/null
+docker exec "$main_container" install -o cherny -g cherny -m 0600 \
   /tmp/integration-key.pub /home/cherny/.ssh/authorized_keys
 ssh_probe
+playwright_headed_probe
 
-docker restart "$container_name" >/dev/null
+# Killing Xvfb should self-heal in-place without restarting the container or breaking SSH.
+old_xvfb_pid="$(docker exec "$main_container" pgrep -xo Xvfb)"
+docker exec "$main_container" kill -TERM "$old_xvfb_pid"
+for _ in $(seq 1 30); do
+  new_xvfb_pid="$(docker exec "$main_container" pgrep -xo Xvfb 2>/dev/null || true)"
+  if [[ -n "$new_xvfb_pid" && "$new_xvfb_pid" != "$old_xvfb_pid" ]]; then
+    break
+  fi
+  sleep 0.5
+done
+[[ -n "${new_xvfb_pid:-}" && "$new_xvfb_pid" != "$old_xvfb_pid" ]]
+[[ "$(docker inspect "$main_container" --format '{{.RestartCount}}')" == "0" ]]
+ssh_probe
+playwright_headed_probe
+
+docker restart "$main_container" >/dev/null
 second_instance="$(wait_ready "$first_instance")"
 ssh_probe
 
-docker exec "$container_name" sh -c 'kill -TERM "$(cat /run/sshd.pid)"'
+docker exec "$main_container" sh -c 'kill -TERM "$(cat /run/sshd.pid)"'
 for _ in $(seq 1 60); do
-  restart_count="$(docker inspect "$container_name" --format '{{.RestartCount}}' 2>/dev/null || printf 0)"
+  restart_count="$(docker inspect "$main_container" --format '{{.RestartCount}}' 2>/dev/null || printf 0)"
   if [[ "$restart_count" -gt 0 ]]; then
     break
   fi

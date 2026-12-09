@@ -3,9 +3,7 @@ FROM node:${NODE_TAG}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-ARG SINGBOX_VERSION=1.12.14
-ARG DOCKER_CLI_VERSION=29.0.1
-ARG DOCKER_CLI_API_VERSION=1.52
+ARG TARGETARCH
 ARG BUILD_PROXY
 ARG CAC_FAKE_USER=cherny
 ARG CAC_FAKE_UID=1001
@@ -13,21 +11,15 @@ ARG CAC_FAKE_GID=1001
 
 LABEL com.cac-docker-claude.project="true" \
       org.opencontainers.image.title="cac-docker-claude" \
-      org.opencontainers.image.source="https://github.com/ZMK112/claude-docker" \
-      cac.docker_cli_version="${DOCKER_CLI_VERSION}" \
-      cac.docker_cli_api_version="${DOCKER_CLI_API_VERSION}"
+      org.opencontainers.image.source="https://github.com/ZMK112/claude-docker"
 
-# System packages + uv + sing-box
-# BUILD_PROXY: only used for curl (uv, sing-box, claude install).
-# apt-get uses direct connection (Debian mirrors don't need proxy in CI).
-# For local builds behind a SOCKS5 proxy, apt can reach mirrors via the
-# host's network; only external downloads (GitHub, astral.sh) need the proxy.
+# Clean Linux workstation packages + uv (no sing-box, no nftables, no proxy binaries)
 RUN set -eux; \
-    CURL="curl ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
+    CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     apt-get update && apt-get install -y --no-install-recommends \
-      build-essential bubblewrap ca-certificates curl git gosu iproute2 \
-      jq fd-find locales nftables procps python3 python3-venv docker.io \
+      build-essential bubblewrap ca-certificates curl git iproute2 \
+      jq fd-find locales procps python3 python3-venv \
       openssh-server openssl ripgrep sqlite3 sudo tree unzip util-linux uuid-runtime zip tzdata \
       vim tmux less bat zsh fonts-powerline \
     && rm -rf /var/lib/apt/lists/* \
@@ -37,20 +29,25 @@ RUN set -eux; \
     && $CURL -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local sh \
     && ln -sf /usr/local/uv /usr/local/bin/uv \
     && ln -sf /usr/local/uvx /usr/local/bin/uvx \
-    && ARCH="$(dpkg --print-architecture)" \
-    && case "$ARCH" in amd64) SB_ARCH=amd64; DOCKER_ARCH=x86_64;; arm64) SB_ARCH=arm64; DOCKER_ARCH=aarch64;; *) echo "unsupported: $ARCH" >&2; exit 1;; esac \
-    && $CURL -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
-       | tar xzO "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /usr/local/bin/sing-box \
-    && chmod +x /usr/local/bin/sing-box \
-    && $CURL -fsSL "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz" \
-       | tar xzO docker/docker > /usr/local/bin/docker-real \
-    && chmod +x /usr/local/bin/docker-real \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
-    && ln -sf /usr/bin/batcat /usr/local/bin/bat \
-    && /usr/local/bin/docker-real --version | grep -F "Docker version ${DOCKER_CLI_VERSION}" >/dev/null
+    && ln -sf /usr/bin/batcat /usr/local/bin/bat
+
+# Virtual desktop (Xvfb + Openbox + D-Bus + X11 clipboard) & headed browser runtime deps + Japanese CJK fonts
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      xvfb openbox x11-xserver-utils x11-utils xauth xclip xsel xdotool \
+      dbus-x11 xdg-utils at-spi2-core \
+      libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
+      libcairo2 libcups2 libdbus-1-3 libdrm2 libegl1 libgbm1 libgl1 libgl1-mesa-dri \
+      libglib2.0-0 libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libvulkan1 \
+      libx11-6 libx11-xcb1 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+      libxfixes3 libxkbcommon0 libxrandr2 libxshmfence1 libxss1 libxtst6 \
+      fontconfig fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/* \
+    && fc-cache -f
 
 RUN set -eux; \
-    CURL="curl ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
+    CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     mkdir -p /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins/plugins; \
     $CURL -fsSL https://github.com/ohmyzsh/ohmyzsh/archive/refs/heads/master.tar.gz \
@@ -90,11 +87,10 @@ RUN set -eux; \
       > /etc/ssh/sshd_config.d/cac.conf
 
 # Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude
-# install.sh internally uses curl — needs ALL_PROXY so inner downloads also go through proxy
 RUN set -eux; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     TMP_CLAUDE_HOME="$(mktemp -d /tmp/claude-install.XXXXXX)"; \
-    HOME="$TMP_CLAUDE_HOME" curl ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | HOME="$TMP_CLAUDE_HOME" bash; \
+    HOME="$TMP_CLAUDE_HOME" curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | HOME="$TMP_CLAUDE_HOME" bash; \
     CLAUDE_LINK="$TMP_CLAUDE_HOME/.local/bin/claude"; \
     test -x "$CLAUDE_LINK"; \
     CLAUDE_REAL="$(readlink -f "$CLAUDE_LINK")"; \
@@ -110,14 +106,22 @@ RUN set -eux; \
     printf '%s\n' "$CLAUDE_VER" > /usr/local/share/cac-claude-seed/version; \
     rm -rf "$TMP_CLAUDE_HOME" /root/.local/bin/claude /root/.local/share/claude /usr/local/bin/claude
 
-# cac-docker-claude — Docker-only host/runtime helper
-COPY src/ /tmp/cac-build/src/
-COPY build.sh /tmp/cac-build/
-RUN cd /tmp/cac-build && bash build.sh \
-    && cp cac /usr/local/bin/cac \
-    && cp src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js \
-    && chmod +x /usr/local/bin/cac \
-    && rm -rf /tmp/cac-build
+# Playwright CLI + Chromium browser in shared path outside /home so host volume mounts never shadow it
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    NODE_PATH=/usr/local/lib/node_modules
+RUN set -eux; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    mkdir -p /ms-playwright; \
+    npm install -g playwright; \
+    playwright install chromium; \
+    playwright install-deps chromium; \
+    rm -rf /var/lib/apt/lists/* /root/.npm; \
+    chown -R "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /ms-playwright; \
+    chmod -R a+rX /ms-playwright
 
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_UID="${CAC_FAKE_UID}" \
@@ -131,6 +135,10 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_DISTRO_ID="debian" \
     CAC_FAKE_DISTRO_VERSION="12" \
     CAC_FAKE_PROC_VERSION="Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC" \
+    CAC_ENABLE_DESKTOP="1" \
+    CAC_DISPLAY=":99" \
+    CAC_SCREEN_RESOLUTION="1920x1080x24" \
+    DISPLAY=":99" \
     TZ=Asia/Tokyo \
     LANG=ja_JP.UTF-8 \
     LC_ALL=ja_JP.UTF-8 \
@@ -144,15 +152,10 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
 
 RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /home/"${CAC_FAKE_USER}"/.bashrc
 
-# sing-box config engine
-COPY docker/lib/ /opt/ccimage/ccimage/
-ENV PYTHONPATH="/opt/ccimage"
-
+COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/cac-check /usr/local/bin/cac-check
-COPY docker/docker-wrapper.sh /usr/local/bin/docker
-COPY docker/templates /usr/local/share/cherny
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check /usr/local/bin/docker
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check
 
 EXPOSE 22
 

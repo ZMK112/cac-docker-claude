@@ -25,17 +25,15 @@ _dk_load_env
 [[ "$(_dk_read_env CAC_DATA)" == "$literal" ]]
 
 compose_dir="$tmp_dir/source with spaces"
-touch "$compose_dir/docker-compose.yml" "$compose_dir/docker-compose.build.yml" "$compose_dir/docker-compose.local.yml"
+touch "$compose_dir/docker-compose.yml" "$compose_dir/docker-compose.build.yml"
 _docker_dir() { printf '%s\n' "$compose_dir"; }
-_dk_get_mode() { printf 'local\n'; }
 _dk_should_build_local() { return 0; }
 _dk_mounts_compose_file() { printf '%s\n' "$tmp_dir/missing-mounts.yml"; }
 _dk_compose_base=(-f "$compose_dir/docker-compose.yml")
 _dk_compose_files
-[[ "${#_dk_compose_files_result[@]}" -eq 6 ]]
+[[ "${#_dk_compose_files_result[@]}" -eq 4 ]]
 [[ "${_dk_compose_files_result[1]}" == "$compose_dir/docker-compose.yml" ]]
 [[ "${_dk_compose_files_result[3]}" == "$compose_dir/docker-compose.build.yml" ]]
-[[ "${_dk_compose_files_result[5]}" == "$compose_dir/docker-compose.local.yml" ]]
 
 # 1. _dk_refresh_build_mode must not create missing .env and must respect explicit 0.
 _dk_env_file="$tmp_dir/fresh/.env"
@@ -74,12 +72,15 @@ if _dk_prompt_value "Proxy URI" "" 1 </dev/null >/dev/null 2>&1; then
   exit 1
 fi
 
-# 4. _dk_proxy_uri_for_host_probe supports compact host:port:user:pass.
+# 4. _dk_proxy_uri_for_host_probe supports compact host:port:user:pass and rewrites host.docker.internal.
 _docker_dir() { printf '%s\n' "$repo_root/docker"; }
-probe_url="$(_dk_proxy_uri_for_host_probe local "1.2.3.4:1080:alice:p@ss:1")"
+probe_url="$(_dk_proxy_uri_for_host_probe "1.2.3.4:1080:alice:p@ss:1")"
 [[ "$probe_url" == "socks5h://alice:p%40ss%3A1@1.2.3.4:1080" ]]
+probe_local="$(_dk_proxy_uri_for_host_probe "socks5h://host.docker.internal:7890")"
+[[ "$probe_local" == "socks5h://127.0.0.1:7890" ]]
+[[ "$(_dk_normalize_proxy_uri "socks5h://127.0.0.1:7890")" == "socks5h://host.docker.internal:7890" ]]
 
-# 5. Port validation and _dk_port_list exit status when a port is active.
+# 5. Port validation and _dk_port_list exit status.
 source "$repo_root/src/cmd_docker_ports.sh"
 _dk_validate_port 2222
 ! _dk_validate_port 0
@@ -97,7 +98,7 @@ grep -q "localhost:18080" "$tmp_dir/port_list.out"
 kill "$dummy_pid" 2>/dev/null || true
 wait "$dummy_pid" 2>/dev/null || true
 
-# 6. _dk_host_port_available detects a 127.0.0.1 listener when probing 0.0.0.0 (macOS SO_REUSEADDR bug).
+# 6. _dk_host_port_available detects a 127.0.0.1 listener when probing 0.0.0.0.
 bound_port="$(python3 - <<'PY'
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -125,6 +126,7 @@ mkdir -p "$fake_home/docker" "$fake_home/.cac/docker" "$fake_home/.cac-dist"
 touch "$fake_home/docker/docker-compose.yml" "$fake_home/.cac/docker/docker-compose.yml"
 resolved_dir="$(
   HOME="$fake_home" bash -c '
+    unset CAC_ROOT CAC_DOCKER_DIR
     source "$1/src/utils.sh"
     source "$1/src/cmd_docker_common.sh"
     _dk_script_dir() { printf "%s\n" "$HOME/.cac-dist"; }
@@ -144,81 +146,57 @@ mkdir -p "$tmp_dir/mounts-docker"
 grep -q 'dir\$\$with\$\$dollar' "$tmp_dir/mounts-docker/docker-compose.mounts.yml"
 grep -q 'dir\$\$dollar' "$tmp_dir/mounts-docker/docker-compose.mounts.yml"
 
-# 9. _timer_elapsed survives non-numeric nanoseconds (macOS <=14 / BusyBox).
+# 9. _timer_elapsed survives non-numeric nanoseconds.
 _TIMER_START="1700000000"
 elapsed_out="$(_timer_elapsed)"
 [[ "$elapsed_out" =~ ^[0-9]+(\.[0-9]+)?(ms|s)$ ]]
 
-# 10. docker/docker-wrapper.sh argument parsing, container subcommand, and outside-workspace warning.
-fake_docker="$tmp_dir/fake-docker-real"
-cat > "$fake_docker" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$@"
-EOF
-chmod +x "$fake_docker"
-mkdir -p "$tmp_dir/ws"
-wrapper_out="$(
-  CAC_REAL_DOCKER_BIN="$fake_docker" \
-  CAC_SHARED_WORKSPACE="/workspace" \
-  CAC_SHARED_WORKSPACE_HOST="$tmp_dir/ws" \
-  CAC_CHILD_CONTAINER_PROXY_URL="socks5h://u:p@host.docker.internal:17891" \
-  CAC_CHILD_CONTAINER_HTTP_PROXY_URL="http://u:p@host.docker.internal:17891" \
-  CAC_CHILD_CONTAINER_ALL_PROXY_URL="socks5h://u:p@host.docker.internal:17891" \
-  bash "$repo_root/docker/docker-wrapper.sh" -H tcp://boris-gateway:2375 run --rm -v /workspace/proj:/app -v /tmp/other:/other alpine rsync -v /workspace/keep:/dest 2>"$tmp_dir/wrapper.err"
-)"
-grep -Fq -- "--env=ALL_PROXY=socks5h://u:p@host.docker.internal:17891" <<<"$wrapper_out"
-grep -Fq -- "$tmp_dir/ws/proj:/app" <<<"$wrapper_out"
-grep -Fq -- "/workspace/keep:/dest" <<<"$wrapper_out"
-! grep -Fq -- "$tmp_dir/ws/keep:/dest" <<<"$wrapper_out"
-grep -Fq "bind mounts outside /workspace are not remapped" "$tmp_dir/wrapper.err"
-
-wrapper_container_out="$(
-  CAC_REAL_DOCKER_BIN="$fake_docker" \
-  CAC_SHARED_WORKSPACE="/workspace" \
-  CAC_SHARED_WORKSPACE_HOST="$tmp_dir/ws" \
-  CAC_CHILD_CONTAINER_PROXY_URL="socks5h://u:p@host.docker.internal:17891" \
-  bash "$repo_root/docker/docker-wrapper.sh" container run --rm alpine true
-)"
-grep -Fq -- "--network=bridge" <<<"$wrapper_container_out"
-grep -Fq -- "--env=ALL_PROXY=socks5h://u:p@host.docker.internal:17891" <<<"$wrapper_container_out"
-
-# 11. Single canonical claude binary in Dockerfile (no /usr/local/bin/claude or /root/.local/bin in PATH).
+# 10. Main Dockerfile keeps single canonical claude seed and has ZERO proxy/sing-box artifacts; Dockerfile.net owns sing-box.
 grep -q '/usr/local/share/cac-claude-seed/versions' "$repo_root/docker/Dockerfile"
 ! grep -q 'cp /root/.local/bin/claude /usr/local/bin/claude' "$repo_root/docker/Dockerfile"
 ! grep -q '/root/.local/bin' "$repo_root/docker/Dockerfile"
+! grep -q 'docker\.io' "$repo_root/docker/Dockerfile"
+! grep -q 'docker-real' "$repo_root/docker/Dockerfile"
+! grep -q '/usr/local/bin/cac\b' "$repo_root/docker/Dockerfile"
+! grep -q 'sing-box' "$repo_root/docker/Dockerfile"
+! grep -q 'nftables' "$repo_root/docker/Dockerfile"
+! grep -q '/opt/ccimage' "$repo_root/docker/Dockerfile"
+grep -q 'sing-box' "$repo_root/docker/Dockerfile.net"
+grep -q 'socat' "$repo_root/docker/Dockerfile.net"
+grep -q '/opt/ccimage' "$repo_root/docker/Dockerfile.net"
 
-# 12. install.sh preserves live docker/data inode across reinstall and reads quoted .env values.
+# 11. install.sh preserves live docker/data inode across reinstall and links thin launcher cleanly.
 reinstall_home="$tmp_dir/reinstall-home"
 mkdir -p "$reinstall_home"
-HOME="$reinstall_home" bash "$repo_root/install.sh" --local --no-build >/dev/null
+HOME="$reinstall_home" bash "$repo_root/install.sh" --local --yes >/dev/null
+[[ -L "$reinstall_home/bin/cac" ]]
+[[ -x "$reinstall_home/bin/cac" ]]
+[[ -x "$reinstall_home/.cac-dist/cac" ]]
+HOME="$reinstall_home" "$reinstall_home/bin/cac" --version >/dev/null
 mkdir -p "$reinstall_home/.cac/docker/data/home/cherny/.claude"
 printf '{"ok":true}\n' > "$reinstall_home/.cac/docker/data/home/cherny/.claude.json"
 python3 "$repo_root/docker/lib/dotenv.py" "$reinstall_home/.cac/docker/.env" set CAC_DATA "./data"
 python3 "$repo_root/docker/lib/dotenv.py" "$reinstall_home/.cac/docker/.env" set CAC_FAKE_USER "cherny"
 inode_before="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$reinstall_home/.cac/docker/data")"
-HOME="$reinstall_home" bash "$repo_root/install.sh" --local --no-build >"$tmp_dir/reinstall.out"
+HOME="$reinstall_home" bash "$repo_root/install.sh" --local --yes >"$tmp_dir/reinstall.out"
 inode_after="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$reinstall_home/.cac/docker/data")"
 [[ "$inode_before" == "$inode_after" ]]
 grep -q "Existing Claude login/session data detected and will be preserved" "$tmp_dir/reinstall.out"
 
-# 13. Clearing all direct domain keywords via CLI keeps explicit empty value instead of restoring defaults.
+# 12. Clearing all direct domain keywords via CLI keeps explicit empty value instead of restoring defaults.
 tmp_direct_clear="$tmp_dir/direct-clear"
 mkdir -p "$tmp_direct_clear/docker/lib"
 cp "$repo_root/docker/docker-compose.yml" "$tmp_direct_clear/docker/docker-compose.yml"
 cp "$repo_root/docker/lib/dotenv.py" "$tmp_direct_clear/docker/lib/dotenv.py"
-cp "$repo_root/cac" "$tmp_direct_clear/cac"
 python3 "$tmp_direct_clear/docker/lib/dotenv.py" "$tmp_direct_clear/docker/.env" set PROXY_URI "socks5h://127.0.0.1:7890"
 python3 "$tmp_direct_clear/docker/lib/dotenv.py" "$tmp_direct_clear/docker/.env" set CAC_CONTAINER_NAME "cac-direct-clear-test-missing"
 python3 "$tmp_direct_clear/docker/lib/dotenv.py" "$tmp_direct_clear/docker/.env" set CAC_DIRECT_DOMAIN_KEYWORDS "akamai-access.com,timeresearch"
-(
-  cd "$tmp_direct_clear"
-  CAC_DOCKER_BUILD_LOCAL=0 ./cac docker direct rm akamai-access.com timeresearch >/dev/null
-  python3 docker/lib/dotenv.py docker/.env has CAC_DIRECT_DOMAIN_KEYWORDS
-  [[ -z "$(python3 docker/lib/dotenv.py docker/.env get CAC_DIRECT_DOMAIN_KEYWORDS)" ]]
-  CAC_DOCKER_BUILD_LOCAL=0 ./cac docker direct ls | grep -q "No direct domain keywords configured."
-)
+CAC_DOCKER_DIR="$tmp_direct_clear/docker" CAC_DOCKER_BUILD_LOCAL=0 "$repo_root/cac" docker direct rm akamai-access.com timeresearch >/dev/null
+python3 "$tmp_direct_clear/docker/lib/dotenv.py" "$tmp_direct_clear/docker/.env" has CAC_DIRECT_DOMAIN_KEYWORDS
+[[ -z "$(python3 "$tmp_direct_clear/docker/lib/dotenv.py" "$tmp_direct_clear/docker/.env" get CAC_DIRECT_DOMAIN_KEYWORDS)" ]]
+CAC_DOCKER_DIR="$tmp_direct_clear/docker" CAC_DOCKER_BUILD_LOCAL=0 "$repo_root/cac" docker direct ls | grep -q "No direct domain keywords configured."
 
-# 14. ensure_claude_binary seeds single canonical ~/.local/bin/claude without downgrading newer versions.
+# 13. ensure_claude_binary seeds single canonical ~/.local/bin/claude without downgrading newer versions.
 claude_test_root="$tmp_dir/claude-seed-test"
 mkdir -p "$claude_test_root/seed/versions" "$claude_test_root/home"
 printf '#!/bin/sh\necho 2.1.0\n' > "$claude_test_root/seed/versions/2.1.0"
@@ -250,7 +228,6 @@ link = home / ".local/bin/claude"
 assert link.is_symlink()
 assert link.resolve() == (home / ".local/share/claude/versions/2.1.0").resolve()
 
-# Simulate newer auto-updated version 2.5.0: ensure_claude_binary must NOT downgrade.
 v25 = home / ".local/share/claude/versions/2.5.0"
 v25.write_text("#!/bin/sh\necho 2.5.0\n", encoding="utf-8")
 v25.chmod(0o755)
@@ -259,7 +236,6 @@ link.symlink_to(v25)
 subprocess.run(["bash", "-c", script], check=True)
 assert link.resolve() == v25.resolve()
 
-# Simulate newer image seed 2.6.0: ensure_claude_binary upgrades cleanly.
 seed26 = root / "seed/versions/2.6.0"
 seed26.write_text("#!/bin/sh\necho 2.6.0\n", encoding="utf-8")
 seed26.chmod(0o755)
@@ -268,28 +244,7 @@ subprocess.run(["bash", "-c", script], check=True)
 assert link.resolve() == (home / ".local/share/claude/versions/2.6.0").resolve()
 PY
 
-# 15. proxy-bridge-entrypoint.sh patches listen_port and auth in base64 Mihomo config.
-python3 - "$repo_root/docker/proxy-bridge-entrypoint.sh" <<'PY'
-import base64, json, os, re, subprocess, sys
-from pathlib import Path
-
-text = Path(sys.argv[1]).read_text(encoding="utf-8")
-m = re.search(r"python3 - <<'PY'[^\n]*\n(.*?)\nPY", text, re.DOTALL)
-assert m, "python block not found"
-orig = {"inbounds": [{"type": "mixed", "listen": "0.0.0.0", "listen_port": 17891, "users": [{"username": "old", "password": "old"}]}]}
-env = os.environ.copy()
-env.update({
-    "CAC_PROXY_BRIDGE_CONFIG_B64": base64.b64encode(json.dumps(orig).encode()).decode(),
-    "CAC_CHILD_PROXY_BRIDGE_PORT": "17899",
-    "CAC_CHILD_PROXY_BRIDGE_USER": "newu",
-    "CAC_CHILD_PROXY_BRIDGE_PASSWORD": "newp",
-})
-out = json.loads(subprocess.check_output([sys.executable, "-c", m.group(1)], env=env, text=True))
-assert out["inbounds"][0]["listen_port"] == 17899
-assert out["inbounds"][0]["users"] == [{"username": "newu", "password": "newp"}]
-PY
-
-# 16. write_default_tmux_conf writes the updated default tmux settings without conflicting h/%/" bindings.
+# 14. write_default_tmux_conf writes the updated default tmux settings without conflicting h/%/" bindings.
 python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/test.tmux.conf" <<'PY'
 import re, subprocess, sys
 from pathlib import Path
@@ -323,3 +278,61 @@ for expected in (
 assert "bind h select-pane -L" not in conf
 assert "unbind %" not in conf
 PY
+
+# 15. Platform detection across macOS (arm64, Intel, Rosetta) and Linux (x86_64 default, override, unsupported OS).
+(
+  unset CAC_DOCKER_PLATFORM
+  _cac_uname_s() { printf 'Darwin\n'; }
+  _cac_uname_m() { printf 'arm64\n'; }
+  _cac_macos_rosetta() { printf '0\n'; }
+  [[ "$(_cac_host_os)" == "macos" ]]
+  [[ "$(_cac_host_arch)" == "arm64" ]]
+  [[ "$(_cac_docker_platform)" == "linux/arm64" ]]
+
+  _cac_uname_m() { printf 'x86_64\n'; }
+  _cac_macos_rosetta() { printf '0\n'; }
+  [[ "$(_cac_host_arch)" == "amd64" ]]
+  [[ "$(_cac_docker_platform)" == "linux/amd64" ]]
+
+  _cac_macos_rosetta() { printf '1\n'; }
+  [[ "$(_cac_host_arch)" == "arm64" ]]
+  [[ "$(_cac_docker_platform)" == "linux/arm64" ]]
+
+  _cac_uname_s() { printf 'Linux\n'; }
+  _cac_uname_m() { printf 'x86_64\n'; }
+  [[ "$(_cac_host_os)" == "linux" ]]
+  [[ "$(_cac_host_arch)" == "amd64" ]]
+  [[ "$(_cac_docker_platform)" == "linux/amd64" ]]
+
+  # Linux defaults to x86_64 (linux/amd64) unless explicitly overridden.
+  _cac_uname_m() { printf 'aarch64\n'; }
+  [[ "$(_cac_docker_platform 2>/dev/null)" == "linux/amd64" ]]
+  [[ "$(CAC_DOCKER_PLATFORM=linux/arm64 _cac_docker_platform)" == "linux/arm64" ]]
+
+  if CAC_DOCKER_PLATFORM=windows/amd64 _cac_docker_platform >/dev/null 2>&1; then
+    echo "expected invalid CAC_DOCKER_PLATFORM to fail" >&2
+    exit 1
+  fi
+
+  _cac_uname_s() { printf 'MINGW64_NT-10.0\n'; }
+  if _cac_host_os >/dev/null 2>&1; then
+    echo "expected unsupported OS to fail" >&2
+    exit 1
+  fi
+)
+
+# 16. Local image platform matching catches architecture mismatches.
+(
+  _dk_image_platform() { printf 'linux/arm64\n'; }
+  _dk_local_image_matches_platform "img:v1" "linux/arm64"
+  ! _dk_local_image_matches_platform "img:v1" "linux/amd64"
+)
+
+# 17. install.sh respects $SHELL when both .bashrc and .zshrc exist (Linux bash vs macOS zsh).
+rc_test_home="$tmp_dir/rc-shell-test"
+mkdir -p "$rc_test_home"
+touch "$rc_test_home/.bashrc" "$rc_test_home/.zshrc"
+HOME="$rc_test_home" SHELL="/bin/bash" bash "$repo_root/install.sh" --yes >/dev/null
+grep -q 'cac-docker-claude' "$rc_test_home/.bashrc"
+! grep -q 'cac-docker-claude' "$rc_test_home/.zshrc"
+

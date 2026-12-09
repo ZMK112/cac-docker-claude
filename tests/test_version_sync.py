@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import os
 import re
 import unittest
 from pathlib import Path
@@ -15,22 +15,35 @@ class VersionSyncTests(unittest.TestCase):
         match = re.search(r'^CAC_VERSION="([^"]+)"', utils, re.MULTILINE)
         self.assertIsNotNone(match)
         version = match.group(1)
-        package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(package["version"], version)
+        self.assertIn(f"CAC_DOCKER_IMAGE_TAG:-v{version}", utils)
         compose = (ROOT / "docker/docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/claude-docker:v{version}", compose)
+        self.assertIn(f"ghcr.io/zmk112/claude-docker-net:v{version}", compose)
+        self.assertIn("platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}", compose)
+        self.assertIn("internal: true", compose)
         workflow = (ROOT / ".github/workflows/docker.yml").read_text(encoding="utf-8")
-        self.assertIn("IMAGE: ghcr.io/zmk112/claude-docker", workflow)
+        self.assertIn("MAIN_IMAGE: ghcr.io/zmk112/claude-docker", workflow)
+        self.assertIn("NET_IMAGE: ghcr.io/zmk112/claude-docker-net", workflow)
+        self.assertIn("platforms: linux/amd64,linux/arm64", workflow)
 
-    def test_package_only_lists_existing_files(self) -> None:
-        package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-        missing = [item for item in package["files"] if not (ROOT / item).exists()]
-        self.assertEqual(missing, [])
-        self.assertTrue({"cac", "build.sh", "docker", "src"}.issubset(package["files"]))
-
-    def test_source_release_contains_cli_runtime_modules(self) -> None:
-        self.assertTrue((ROOT / "docker/lib/dotenv.py").is_file())
-        self.assertTrue((ROOT / "docker/lib/network.py").is_file())
+    def test_thin_launcher_and_runtime_modules_exist(self) -> None:
+        launcher = ROOT / "cac"
+        self.assertTrue(launcher.is_file())
+        self.assertTrue(os.access(launcher, os.X_OK))
+        for rel in (
+            "docker/Dockerfile",
+            "docker/Dockerfile.net",
+            "docker/entrypoint.sh",
+            "docker/net-entrypoint.sh",
+            "docker/lib/dotenv.py",
+            "docker/lib/protocols.py",
+            "docker/lib/singbox.py",
+            "docker/lib/config.py",
+            "docker/lib/mihomo.py",
+            "docker/lib/geo.py",
+            "src/fingerprint-hook.js",
+        ):
+            self.assertTrue((ROOT / rel).is_file(), f"missing {rel}")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "docker"))
 from lib import config as cc_config  # noqa: E402
 from lib import geo  # noqa: E402
 from lib.protocols import parse  # noqa: E402
-from lib.singbox import render, render_proxy_bridge  # noqa: E402
+from lib.singbox import render  # noqa: E402
 
 
 class ProtocolsAndSingboxTests(unittest.TestCase):
@@ -76,7 +76,7 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         remote_dns = next(s for s in cfg["dns"]["servers"] if s["tag"] == "remote-dns")
         self.assertEqual(remote_dns["domain_resolver"], "direct-dns")
 
-    def test_vless_reality_and_ws(self) -> None:
+    def test_vless_reality_and_grpc(self) -> None:
         uri = (
             "vless://00000000-0000-0000-0000-000000000000@node.example.com:443"
             "?security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd&flow=xtls-rprx-vision"
@@ -95,6 +95,30 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertEqual(out["tls"]["reality"], {"enabled": True, "public_key": "PUBKEY123", "short_id": "abcd"})
         self.assertEqual(out["tls"]["utls"], {"enabled": True, "fingerprint": "chrome"})
 
+        grpc_uri = (
+            "vless://00000000-0000-0000-0000-000000000000@example.com:443"
+            "?encryption=none&security=tls&type=grpc&host=edge.example.com"
+            "&serviceName=grpc-service#tag"
+        )
+        grpc_cfg = render(
+            parse(grpc_uri),
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="127.0.0.11",
+            direct_domain_keywords=["timeresearch"],
+            tun_address="172.19.0.1/30",
+            tun_mtu=9000,
+        )
+        grpc_out = grpc_cfg["outbounds"][0]
+        self.assertEqual(grpc_out["domain_resolver"], "direct-dns")
+        self.assertEqual(grpc_out["tls"]["server_name"], "edge.example.com")
+        self.assertEqual(grpc_out["transport"], {"type": "grpc", "service_name": "grpc-service"})
+        direct = next(item for item in grpc_cfg["dns"]["servers"] if item["tag"] == "direct-dns")
+        self.assertEqual((direct["type"], direct["server"]), ("udp", "127.0.0.11"))
+        self.assertEqual(grpc_cfg["dns"]["rules"][0]["domain_keyword"], ["timeresearch"])
+        self.assertTrue(
+            any(r.get("domain_keyword") == ["timeresearch"] and r.get("outbound") == "direct" for r in grpc_cfg["route"]["rules"])
+        )
+
     def test_trojan_colon_password_and_ws(self) -> None:
         uri = "trojan://pass:with:colon@t.example.com:443?type=ws&path=/tr&host=cdn.example.com&allowInsecure=1"
         proxy = parse(uri)
@@ -111,7 +135,7 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertTrue(out["tls"]["insecure"])
         self.assertEqual(out["transport"], {"type": "ws", "path": "/tr", "headers": {"Host": "cdn.example.com"}})
 
-    def test_config_and_bridge_honor_empty_direct_keywords_and_preserve_domain(self) -> None:
+    def test_config_cli_honors_empty_direct_keywords_and_preserves_domain(self) -> None:
         env = os.environ.copy()
         env.update(
             {
@@ -119,6 +143,8 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
                 "PROXY_URI": "socks5://proxy.example.com:1080",
                 "CAC_DIRECT_DOMAIN_KEYWORDS": "",
                 "CAC_DIRECT_DNS_SERVER": "127.0.0.11",
+                "CAC_GATEWAY_IP": "192.168.188.2",
+                "CAC_LAN_SUBNET": "192.168.188.0/24",
             }
         )
         out_main = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env, text=True))
@@ -126,30 +152,11 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertEqual(out_main["outbounds"][0]["domain_resolver"], "direct-dns")
         self.assertNotIn("rules", out_main["dns"])
         self.assertFalse(any("domain_keyword" in r for r in out_main["route"]["rules"]))
-
-        env.update(
-            {
-                "CAC_CHILD_PROXY_BRIDGE_USER": "bridge",
-                "CAC_CHILD_PROXY_BRIDGE_PASSWORD": "secret",
-                "CAC_CHILD_PROXY_BRIDGE_PORT": "17891",
-                "CAC_DIRECT_DOMAIN_KEYWORDS": "corp.internal",
-            }
-        )
-        out_bridge = json.loads(subprocess.check_output([sys.executable, "-m", "lib.bridge"], env=env, text=True))
-        self.assertTrue(
-            any(r.get("domain_keyword") == ["corp.internal"] and r.get("outbound") == "direct" for r in out_bridge["route"]["rules"])
-        )
-
-    def test_proxy_bridge_direct_keywords_helper(self) -> None:
-        cfg = render_proxy_bridge(
-            parse("socks5://127.0.0.1:1080"),
-            listen_address="0.0.0.0",
-            listen_port=17891,
-            username="u",
-            password="p",
-            direct_domain_keywords=["corp.example"],
-        )
-        self.assertEqual(cfg["route"]["rules"][0], {"domain_keyword": ["corp.example"], "outbound": "direct"})
+        tun = next(ib for ib in out_main["inbounds"] if ib["type"] == "tun")
+        self.assertEqual(tun["route_exclude_address"], ["192.168.188.0/24"])
+        dns_in = next(ib for ib in out_main["inbounds"] if ib["tag"] == "dns-in")
+        self.assertEqual((dns_in["type"], dns_in["listen"], dns_in["listen_port"]), ("direct", "192.168.188.2", 53))
+        self.assertEqual(out_main["route"]["rules"][0], {"inbound": "dns-in", "action": "hijack-dns"})
 
     def test_geo_sanitization_blocks_shell_injection(self) -> None:
         self.assertEqual(geo._sanitize_timezone("$(id > /tmp/pwn)"), geo.DEFAULT_TIMEZONE)

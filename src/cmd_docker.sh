@@ -1,12 +1,11 @@
-# ── cac docker — runtime, subcommands, and dispatcher ───────────────
-# shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before concatenation
+# ── cac docker — subcommands and dispatcher ─────────────────────────
+# shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before sourcing
 
 _dk_run_cac_check() {
-  local runtime_user out rc
+  local runtime_user out rc status="" printed_lines=0 line_count=""
   runtime_user="$(_dk_runtime_user_name)"
   out="/tmp/cac-docker-check-${runtime_user}-$$.out"
   rc="/tmp/cac-docker-check-${runtime_user}-$$.rc"
-  local status="" printed_lines=0 line_count=""
 
   _dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -lc "rm -f '$out' '$rc'; (cac-check >'$out' 2>&1; printf '%s' \$? >'$rc') &" >/dev/null
 
@@ -65,12 +64,9 @@ _dk_direct_keywords_update() {
   local action="$1" current="$2"
   shift 2
   python3 - "$action" "$current" "$@" <<'PY'
-import re
-import sys
+import re, sys
 
-action = sys.argv[1]
-current = sys.argv[2]
-inputs = sys.argv[3:]
+action, current, inputs = sys.argv[1], sys.argv[2], sys.argv[3:]
 allowed = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -86,8 +82,7 @@ def split(values):
     return out
 
 
-items = []
-seen = set()
+items, seen = [], set()
 for item in split([current]):
     if item not in seen:
         items.append(item)
@@ -110,20 +105,14 @@ PY
 }
 
 _dk_direct_keywords_print() {
-  local raw="$1"
-  python3 - "$raw" <<'PY'
+  python3 - "$1" <<'PY'
 import sys
-
-items = []
 seen = set()
 for item in sys.argv[1].split(","):
     item = item.strip()
     if item and item not in seen:
-        items.append(item)
         seen.add(item)
-
-for item in items:
-    print(item)
+        print(item)
 PY
 }
 
@@ -138,8 +127,8 @@ _dk_effective_direct_keywords() {
 }
 
 _dk_render_mihomo_chain_b64() {
-  local proxy_chain_yaml="$1" control_subnet="$2" bridge_user="$3" bridge_password="$4" bridge_port="$5" direct_keywords="$6"
-  local converter chain_policy chain_internal_cidrs chain_internal_domains chain_direct_dns dns_server tun_address tun_mtu main_cfg bridge_cfg main_b64 bridge_b64
+  local proxy_chain_yaml="$1" direct_keywords="$2"
+  local converter chain_policy chain_internal_cidrs chain_internal_domains chain_direct_dns dns_server tun_address tun_mtu gateway_ip lan_subnet main_cfg main_b64
   local -a chain_extra_args=()
 
   if [[ -z "$proxy_chain_yaml" || ! -f "$proxy_chain_yaml" ]]; then
@@ -154,7 +143,6 @@ _dk_render_mihomo_chain_b64() {
     return 1
   }
 
-  control_subnet="${control_subnet:-172.31.255.0/24}"
   chain_policy="${CAC_PROXY_CHAIN_POLICY:-$(_dk_read_env CAC_PROXY_CHAIN_POLICY)}"
   chain_policy="${chain_policy:-Claude-专用链路}"
   chain_internal_cidrs="${CAC_PROXY_CHAIN_INTERNAL_CIDRS:-$(_dk_read_env CAC_PROXY_CHAIN_INTERNAL_CIDRS)}"
@@ -167,6 +155,10 @@ _dk_render_mihomo_chain_b64() {
   tun_address="${tun_address:-172.19.0.1/30}"
   tun_mtu="${TUN_MTU:-$(_dk_read_env TUN_MTU)}"
   tun_mtu="${tun_mtu:-9000}"
+  gateway_ip="${CAC_GATEWAY_IP:-$(_dk_read_env CAC_GATEWAY_IP)}"
+  gateway_ip="${gateway_ip:-192.168.188.2}"
+  lan_subnet="${CAC_LAN_SUBNET:-$(_dk_read_env CAC_LAN_SUBNET)}"
+  lan_subnet="${lan_subnet:-192.168.188.0/24}"
 
   [[ -n "$chain_internal_cidrs" ]] && chain_extra_args+=(--internal-cidr "$chain_internal_cidrs")
   [[ -n "$chain_internal_domains" ]] && chain_extra_args+=(--internal-domain "$chain_internal_domains")
@@ -174,65 +166,43 @@ _dk_render_mihomo_chain_b64() {
   [[ -n "$chain_direct_dns" ]] && chain_extra_args+=(--direct-dns-server "$chain_direct_dns")
 
   main_cfg="$(mktemp)"
-  bridge_cfg="$(mktemp)"
   if ! python3 "$converter" "$proxy_chain_yaml" \
     --policy "$chain_policy" \
     --dns-server "$dns_server" \
     --tun-address "$tun_address" \
     --tun-mtu "$tun_mtu" \
-    --internal-cidr "$control_subnet" \
+    --gateway-listen-ip "$gateway_ip" \
+    --lan-subnet "$lan_subnet" \
+    --internal-cidr "$lan_subnet" \
     ${chain_extra_args[@]+"${chain_extra_args[@]}"} \
     --verify-no-bypass \
     -o "$main_cfg"; then
-    rm -f "$main_cfg" "$bridge_cfg"
+    rm -f "$main_cfg"
     _err "Failed to convert Mihomo YAML to sing-box TUN config"
     return 1
   fi
-  if ! python3 "$converter" "$proxy_chain_yaml" \
-    --policy "$chain_policy" \
-    --dns-server "$dns_server" \
-    --inbound-mode mixed \
-    --listen 0.0.0.0 \
-    --listen-port "$bridge_port" \
-    --listen-user "$bridge_user" \
-    --listen-password "$bridge_password" \
-    --internal-cidr "$control_subnet" \
-    ${chain_extra_args[@]+"${chain_extra_args[@]}"} \
-    --verify-no-bypass \
-    -o "$bridge_cfg"; then
-    rm -f "$main_cfg" "$bridge_cfg"
-    _err "Failed to convert Mihomo YAML to proxy-bridge sing-box config"
-    return 1
-  fi
   main_b64="$(_dk_file_b64 "$main_cfg")"
-  bridge_b64="$(_dk_file_b64 "$bridge_cfg")"
-  rm -f "$main_cfg" "$bridge_cfg"
-  printf '%s\t%s\t%s\n' "$main_b64" "$bridge_b64" "$chain_policy"
+  rm -f "$main_cfg"
+  printf '%s\t%s\n' "$main_b64" "$chain_policy"
 }
 
 _dk_refresh_mihomo_chain_configs() {
-  local proxy_chain_yaml="${1:-}" control_subnet="${2:-}" proxy_kind bridge_user bridge_password bridge_port direct_keywords
-  local main_b64 bridge_b64 chain_policy
+  local proxy_chain_yaml="${1:-}" proxy_kind direct_keywords main_b64 chain_policy
 
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
   [[ "$proxy_kind" == "mihomo-chain" ]] || return 0
 
   proxy_chain_yaml="${proxy_chain_yaml:-${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}}"
-  control_subnet="${control_subnet:-${CAC_DOCKER_CONTROL_SUBNET:-$(_dk_read_env CAC_DOCKER_CONTROL_SUBNET)}}"
-  control_subnet="${control_subnet:-172.31.255.0/24}"
-  bridge_user="${CAC_CHILD_PROXY_BRIDGE_USER:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_USER)}"
-  bridge_user="${bridge_user:-cacbridge}"
-  bridge_password="${CAC_CHILD_PROXY_BRIDGE_PASSWORD:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PASSWORD)}"
-  bridge_port="${CAC_CHILD_PROXY_BRIDGE_PORT:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PORT)}"
-  bridge_port="${bridge_port:-17891}"
+  net_image_ref="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
+  [[ -z "$net_image_ref" ]] && net_image_ref="$(_dk_default_net_image_ref)"
+
   direct_keywords="$(_dk_effective_direct_keywords)"
 
-  IFS=$'\t' read -r main_b64 bridge_b64 chain_policy < <(
-    _dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$control_subnet" "$bridge_user" "$bridge_password" "$bridge_port" "$direct_keywords"
+  IFS=$'\t' read -r main_b64 chain_policy < <(
+    _dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$direct_keywords"
   ) || return 1
 
   _dk_write_env CAC_SINGBOX_CONFIG_B64 "$main_b64"
-  _dk_write_env CAC_PROXY_BRIDGE_CONFIG_B64 "$bridge_b64"
   _dk_write_env CAC_PROXY_CHAIN_POLICY "$chain_policy"
   _dk_write_env CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
 }
@@ -275,11 +245,10 @@ _dk_cmd_mount() {
       echo ""
       printf "\033[1mcac docker mount add\033[0m\n"
       echo ""
-      _warn "This will add a read-write host bind mount to the protected main container."
+      _warn "This will add a read-write host bind mount to the container."
       _info "Host path: \033[1m${host_path}\033[0m"
       _info "Container path: \033[1m${target_path}\033[0m"
       _info "Access: \033[1mrw\033[0m"
-      _info "Applies to: \033[1mmain container only\033[0m"
       _info "Container state: \033[1m${current_state}\033[0m"
       [[ -n "$existing_host" ]] && _warn "An existing mount for ${target_path} will be replaced: ${existing_host}"
       if ! _dk_prompt_yes_no "Save this mount?" "N"; then
@@ -310,7 +279,7 @@ _dk_cmd_mount() {
             return 1
           fi
         else
-          _info "Saved only. Restart or recreate the Docker container later to apply the mount."
+          _info "Saved only. Restart or recreate the container later to apply the mount."
         fi
       else
         _info "Saved only. The mount will apply on the next create/start/restart."
@@ -370,7 +339,7 @@ _dk_cmd_mount() {
           fi
           _ok "Running container recreated"
         else
-          _info "Saved only. Restart or recreate the Docker container later to remove the mount."
+          _info "Saved only. Restart or recreate the container later to remove the mount."
         fi
       else
         _info "Saved only. The removal will apply on the next create/start/restart."
@@ -386,7 +355,6 @@ Usage: cac docker mount <subcommand>
 
 Notes:
   - If container_path is omitted, the default is /mnt/<host_dir_basename>
-  - Mounts apply only to the main container
   - Mount targets like /, /root, /home, and /workspace are rejected
 EOF
       ;;
@@ -400,7 +368,7 @@ EOF
 
 _dk_cmd_direct() {
   _dk_init || return 1
-  local action="${1:-}" current="" updated="" dns_server="" state="" changed=0 had_key=0 recreate_workspace=""
+  local action="${1:-}" current="" updated="" dns_server="" state="" changed=0 had_key=0
   shift 2>/dev/null || true
   _dk_load_env
 
@@ -456,7 +424,6 @@ _dk_cmd_direct() {
       if [[ "$had_key" -eq 1 && "$updated" == "$current" ]]; then
         _ok "Direct domain keywords unchanged"
       else
-        # Always persist the explicit value (including empty "") so Compose/config defaults do not re-inject removed keywords.
         _dk_write_env CAC_DIRECT_DOMAIN_KEYWORDS "$updated"
         if ! _dk_refresh_mihomo_chain_configs; then
           if [[ "$had_key" -eq 1 ]]; then
@@ -493,19 +460,16 @@ EOF
   esac
 
   _dk_cmd_direct ls
-  if [[ "$changed" -eq 0 ]]; then
-    return 0
-  fi
+  [[ "$changed" -eq 0 ]] && return 0
   state="$(_dk_container_state)"
   if [[ "$state" == "running" ]]; then
     echo ""
-    _warn "The running container still uses its current sing-box runtime config."
-    if _dk_prompt_yes_no "Restart now to apply direct domain changes?" "N"; then
-      recreate_workspace="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
-      CAC_WORKSPACE_HOST="$recreate_workspace" _dk_cmd_restart || return 1
+    _warn "The running network gateway still uses its previous sing-box config."
+    if _dk_prompt_yes_no "Restart ONLY the network gateway now to apply changes (keeps main container running)?" "Y"; then
+      _dk_restart_net_only || return 1
       _info "Next: \033[1mcac docker check\033[0m"
     else
-      _info "Saved only. Apply later with: \033[1mcac docker restart\033[0m"
+      _info "Saved only. Apply later without restarting main container: \033[1mcac docker restart net\033[0m"
     fi
   else
     _info "Changes will apply on the next create/start/restart."
@@ -520,9 +484,20 @@ _dk_cmd_setup() {
   printf "\033[1mcac docker setup\033[0m\n"
   echo ""
 
-  local proxy prompt_proxy_default mode detected_mode docker_dir data_dir prior_data_dir data_dir_abs prior_data_dir_abs data_state_summary container_name runtime_hostname gateway_name child_proxy child_http_proxy child_no_proxy image_ref ssh_enabled ssh_bind ssh_port ssh_password prior_ssh_bind prior_ssh_port prior_ssh_password ssh_password_input ssh_password_generated=0 ssh_changed=0 current_state prior_proxy prior_proxy_kind proxy_kind="uri" proxy_chain_yaml="" proxy_changed=0 proxy_probe_ok=0 running_workspace new_workspace preferred_shell shell_choice shell_changed=0 data_dir_changed=0 restart_reason="saved settings" control_subnet proxy_ip client_ip bridge_name bridge_bind bridge_port bridge_user bridge_password bridge_ip direct_keywords direct_dns runtime_user
-  local net_iface="" net_subnet="" net_gw="" net_cip="" net_sip="" net_host_ip=""
-  local chain_main_b64="" chain_bridge_b64="" chain_policy=""
+  local proxy prompt_proxy_default docker_dir data_dir prior_data_dir data_dir_abs prior_data_dir_abs data_state_summary
+  local container_name net_container_name runtime_hostname image_ref net_image_ref ssh_enabled ssh_bind ssh_port ssh_password
+  local lan_subnet gateway_ip main_ip
+  local prior_ssh_bind prior_ssh_port prior_ssh_password ssh_password_input ssh_password_generated=0 ssh_changed=0 ssh_password_changed=0
+  local current_state prior_proxy prior_proxy_kind proxy_kind="uri" proxy_chain_yaml="" proxy_changed=0 proxy_probe_ok=0
+  local running_workspace new_workspace preferred_shell shell_choice shell_changed=0 data_dir_changed=0
+  local restart_reason="saved settings" direct_keywords direct_dns runtime_user build_local
+  local chain_main_b64="" chain_policy="" host_os="" host_arch="" docker_platform=""
+  host_os="$(_cac_host_os)" || return 1
+  host_arch="$(_cac_host_arch)" || return 1
+  docker_platform="$(_dk_docker_platform)" || return 1
+  _info "Host platform: \033[1m${host_os}/${host_arch}\033[0m (Docker image: \033[1m${docker_platform}\033[0m)"
+  echo ""
+
   prior_proxy="$(_dk_read_env PROXY_URI)"
   prior_proxy_kind="$(_dk_read_env CAC_PROXY_CONFIG_KIND)"
   current_state="$(_dk_container_state)"
@@ -530,48 +505,25 @@ _dk_cmd_setup() {
   [[ "$prior_proxy_kind" == "mihomo-chain" ]] && prompt_proxy_default=""
   proxy=$(_dk_prompt_value "Proxy URI (host:port, http:// / socks5h://, YAML path, or share links socks:// / ss:// / vmess:// / vless:// / trojan://)" "$prompt_proxy_default" 1) || return 1
 
-  detected_mode=$(_dk_detect_mode)
-  mode="$detected_mode"
   if proxy_chain_yaml="$(_dk_yaml_file_abs "$proxy" 2>/dev/null)"; then
     proxy_kind="mihomo-chain"
     proxy="$proxy_chain_yaml"
     _info "Mihomo YAML detected; generating a sing-box TUN chain config"
   else
     proxy_chain_yaml=""
-    proxy="$(_dk_normalize_proxy_uri "$mode" "$proxy")"
+    proxy="$(_dk_normalize_proxy_uri "$proxy")"
   fi
   if [[ "$proxy" != "$prior_proxy" || "$proxy_kind" != "${prior_proxy_kind:-uri}" ]]; then
     proxy_changed=1
     if [[ "$proxy_kind" == "uri" ]]; then
       case "$proxy" in
         host.docker.internal:*|*://*host.docker.internal:*)
-          _info "Local Docker mode detected, using \033[1m${proxy}\033[0m for host-side proxy access"
+          _info "Rewrote loopback proxy to \033[1m${proxy}\033[0m for container access"
+          if [[ "$host_os" == "linux" ]]; then
+            _warn "On Linux, ensure the host proxy listens on 0.0.0.0 (or docker0) so host.docker.internal can reach it."
+          fi
           ;;
       esac
-    fi
-  fi
-
-  echo ""
-  if [[ "$mode" == "local" ]]; then
-    _info "Detected: \033[1mlocal laptop\033[0m (Docker Desktop)"
-    _info "Mode: bridge network — main container isolated, child containers use host Docker"
-  else
-    _info "Detected: \033[1mremote server\033[0m (native Linux Docker)"
-    _info "Mode: macvlan — main container isolated from host, child containers use host Docker"
-    echo ""
-    _info "Detecting network..."
-    if IFS=$'\t' read -r net_iface net_subnet net_gw net_cip net_sip net_host_ip < <(_dk_detect_network_values); then
-      printf "  Interface:  \033[1m%s\033[0m\n" "$net_iface"
-      printf "  Host IP:    %s\n" "$net_host_ip"
-      printf "  Gateway:    %s\n" "$net_gw"
-      printf "  Container:  \033[1m%s\033[0m\n" "$net_cip"
-    else
-      _warn "Auto-detect failed, enter the required remote network values"
-      net_iface="$(_dk_prompt_value "Host interface" "$(_dk_read_env HOST_INTERFACE)" 1)" || return 1
-      net_subnet="$(_dk_prompt_value "Macvlan subnet (CIDR)" "$(_dk_read_env MACVLAN_SUBNET)" 1)" || return 1
-      net_gw="$(_dk_prompt_value "Macvlan gateway" "$(_dk_read_env MACVLAN_GATEWAY)" 1)" || return 1
-      net_cip="$(_dk_prompt_value "Container IP" "$(_dk_read_env MACVLAN_IP)" 1)" || return 1
-      net_sip="$(_dk_prompt_value "Shim IP" "$(_dk_read_env SHIM_IP)" 1)" || return 1
     fi
   fi
 
@@ -588,28 +540,25 @@ _dk_cmd_setup() {
     _warn "Changing \033[1mCAC_DATA\033[0m switches the persisted Claude state location."
     _info "Current data path: \033[1m${prior_data_dir_abs}\033[0m"
     _info "Requested data path: \033[1m${data_dir_abs}\033[0m"
-    if _dk_claude_state_detected "$prior_data_dir_abs"; then
-      _warn "Existing Claude login/session data was detected in the current data directory."
-    else
-      _info "No Claude state was detected in the current data directory."
-    fi
-    if _dk_claude_state_detected "$data_dir_abs"; then
-      _warn "Claude state was also detected in the requested data directory."
-    else
-      _info "No Claude state was detected in the requested data directory yet."
-    fi
     if ! _dk_prompt_yes_no "Switch Docker data storage to the new directory?" "N"; then
       _warn "Aborted to avoid switching Claude state directories implicitly."
       return 1
     fi
   fi
+
   data_state_summary="$(_dk_claude_state_summary "$data_dir_abs")"
   container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
   container_name="${container_name:-boris-main}"
+  net_container_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME)}"
+  net_container_name="${net_container_name:-boris-net}"
   runtime_hostname="${CAC_CONTAINER_RUNTIME_HOSTNAME:-$(_dk_read_env CAC_CONTAINER_RUNTIME_HOSTNAME)}"
   runtime_hostname="${runtime_hostname:-$container_name}"
-  gateway_name="${CAC_DOCKER_PROXY_NAME:-$(_dk_read_env CAC_DOCKER_PROXY_NAME)}"
-  gateway_name="${gateway_name:-boris-gateway}"
+  lan_subnet="${CAC_LAN_SUBNET:-$(_dk_read_env CAC_LAN_SUBNET)}"
+  lan_subnet="${lan_subnet:-192.168.188.0/24}"
+  gateway_ip="${CAC_GATEWAY_IP:-$(_dk_read_env CAC_GATEWAY_IP)}"
+  gateway_ip="${gateway_ip:-192.168.188.2}"
+  main_ip="${CAC_MAIN_IP:-$(_dk_read_env CAC_MAIN_IP)}"
+  main_ip="${main_ip:-192.168.188.10}"
   runtime_user="$(_dk_runtime_user_name)"
 
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
@@ -647,6 +596,9 @@ _dk_cmd_setup() {
     if [[ "$ssh_port" != "${prior_ssh_port:-}" || "$ssh_bind" != "${prior_ssh_bind:-}" || "$ssh_password" != "${prior_ssh_password:-}" ]]; then
       ssh_changed=1
     fi
+    if [[ "$ssh_password" != "${prior_ssh_password:-}" ]]; then
+      ssh_password_changed=1
+    fi
   elif [[ -z "$ssh_password" || "$ssh_password" == "cherny" ]]; then
     ssh_password="$(_dk_random_secret)"
   fi
@@ -655,17 +607,10 @@ _dk_cmd_setup() {
   preferred_shell="${preferred_shell:-/bin/zsh}"
   shell_choice="$(_dk_prompt_value "Default interactive shell (bash or zsh)" "${preferred_shell##*/}" 1)" || return 1
   case "$shell_choice" in
-    bash|zsh)
-      preferred_shell="/bin/${shell_choice}"
-      ;;
-    *)
-      _err "Unsupported shell choice: ${shell_choice}"
-      return 1
-      ;;
+    bash|zsh) preferred_shell="/bin/${shell_choice}" ;;
+    *) _err "Unsupported shell choice: ${shell_choice}"; return 1 ;;
   esac
-  if [[ "$preferred_shell" != "$(_dk_read_env CAC_FAKE_SHELL)" ]]; then
-    shell_changed=1
-  fi
+  [[ "$preferred_shell" != "$(_dk_read_env CAC_FAKE_SHELL)" ]] && shell_changed=1
 
   image_ref="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
   if [[ -z "$image_ref" ]]; then
@@ -682,35 +627,16 @@ _dk_cmd_setup() {
     image_ref="$(_dk_default_image_ref)"
   fi
 
-  control_subnet="${CAC_DOCKER_CONTROL_SUBNET:-$(_dk_read_env CAC_DOCKER_CONTROL_SUBNET)}"
-  control_subnet="${control_subnet:-172.31.255.0/24}"
-  proxy_ip="${CAC_DOCKER_PROXY_IP:-$(_dk_read_env CAC_DOCKER_PROXY_IP)}"
-  proxy_ip="${proxy_ip:-$(_dk_control_ip_from_subnet "$control_subnet" 2)}"
-  client_ip="${CAC_DOCKER_CLIENT_IP:-$(_dk_read_env CAC_DOCKER_CLIENT_IP)}"
-  client_ip="${client_ip:-$(_dk_control_ip_from_subnet "$control_subnet" 3)}"
-  bridge_name="${CAC_CHILD_PROXY_BRIDGE_NAME:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_NAME)}"
-  bridge_name="${bridge_name:-${container_name}-child-proxy}"
-  bridge_ip="${CAC_CHILD_PROXY_BRIDGE_IP:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_IP)}"
-  bridge_ip="${bridge_ip:-$(_dk_control_ip_from_subnet "$control_subnet" 4)}"
-  bridge_bind="${CAC_CHILD_PROXY_BRIDGE_BIND:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_BIND)}"
-  bridge_bind="${bridge_bind:-0.0.0.0}"
-  bridge_port="${CAC_CHILD_PROXY_BRIDGE_PORT:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PORT)}"
-  bridge_port="${bridge_port:-17891}"
-  bridge_user="${CAC_CHILD_PROXY_BRIDGE_USER:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_USER)}"
-  bridge_user="${bridge_user:-cacbridge}"
-  bridge_password="${CAC_CHILD_PROXY_BRIDGE_PASSWORD:-$(_dk_read_env CAC_CHILD_PROXY_BRIDGE_PASSWORD)}"
-  [[ -z "$bridge_password" ]] && bridge_password="$(_dk_random_secret)"
-  child_proxy="$(_dk_child_proxy_bridge_all_url "$bridge_user" "$bridge_password" "$bridge_port")"
-  child_http_proxy="$(_dk_child_proxy_bridge_http_url "$bridge_user" "$bridge_password" "$bridge_port")"
-  child_no_proxy="${CAC_CHILD_CONTAINER_NO_PROXY:-$(_dk_read_env CAC_CHILD_CONTAINER_NO_PROXY)}"
-  child_no_proxy="${child_no_proxy:-$(_dk_default_child_no_proxy "$mode")}"
+  net_image_ref="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
+  [[ -z "$net_image_ref" ]] && net_image_ref="$(_dk_default_net_image_ref)"
+
   direct_keywords="$(_dk_effective_direct_keywords)"
   direct_dns="${CAC_DIRECT_DNS_SERVER:-$(_dk_read_env CAC_DIRECT_DNS_SERVER)}"
 
-  # Validate and render Mihomo chain configs BEFORE mutating .env.
+  # Validate and render Mihomo chain config BEFORE mutating .env.
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
-    IFS=$'\t' read -r chain_main_b64 chain_bridge_b64 chain_policy < <(
-      _dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$control_subnet" "$bridge_user" "$bridge_password" "$bridge_port" "$direct_keywords"
+    IFS=$'\t' read -r chain_main_b64 chain_policy < <(
+      _dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$direct_keywords"
     ) || return 1
   fi
 
@@ -721,7 +647,6 @@ _dk_cmd_setup() {
     mkdir -p "${docker_dir}/${data_dir#./}/root" "${docker_dir}/${data_dir#./}/home"
   fi
 
-  local build_local
   if [[ -n "${CAC_DOCKER_BUILD_LOCAL+x}" && -n "${CAC_DOCKER_BUILD_LOCAL}" ]]; then
     build_local="$CAC_DOCKER_BUILD_LOCAL"
   elif _dk_has_env CAC_DOCKER_BUILD_LOCAL; then
@@ -730,50 +655,26 @@ _dk_cmd_setup() {
     build_local="$(_dk_default_build_local)"
   fi
 
-  # Commit all validated settings to .env now.
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
     _dk_write_env PROXY_URI "mihomo-chain://generated"
     _dk_write_env CAC_SINGBOX_CONFIG_B64 "$chain_main_b64"
-    _dk_write_env CAC_PROXY_BRIDGE_CONFIG_B64 "$chain_bridge_b64"
     _dk_write_env CAC_PROXY_CHAIN_POLICY "$chain_policy"
     _dk_write_env CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
   else
     _dk_write_env PROXY_URI "$proxy"
-    _dk_delete_env_keys CAC_SINGBOX_CONFIG_B64 CAC_PROXY_BRIDGE_CONFIG_B64 CAC_PROXY_CHAIN_SOURCE CAC_PROXY_CHAIN_POLICY
+    _dk_delete_env_keys CAC_SINGBOX_CONFIG_B64 CAC_PROXY_CHAIN_SOURCE CAC_PROXY_CHAIN_POLICY
   fi
   _dk_write_env CAC_PROXY_CONFIG_KIND "$proxy_kind"
-  _dk_write_env DEPLOY_MODE "$mode"
-  if [[ "$mode" == "local" ]]; then
-    _dk_delete_env_keys HOST_INTERFACE MACVLAN_SUBNET MACVLAN_GATEWAY MACVLAN_IP SHIM_IP
-  else
-    _dk_write_env HOST_INTERFACE "$net_iface"
-    _dk_write_env MACVLAN_SUBNET "$net_subnet"
-    _dk_write_env MACVLAN_GATEWAY "$net_gw"
-    _dk_write_env MACVLAN_IP "$net_cip"
-    _dk_write_env SHIM_IP "$net_sip"
-  fi
   _dk_write_env CAC_DATA "$data_dir"
   _dk_write_env CAC_CONTAINER_NAME "$container_name"
+  _dk_write_env CAC_NET_CONTAINER_NAME "$net_container_name"
   _dk_write_env CAC_CONTAINER_RUNTIME_HOSTNAME "$runtime_hostname"
+  _dk_write_env CAC_LAN_SUBNET "$lan_subnet"
+  _dk_write_env CAC_GATEWAY_IP "$gateway_ip"
+  _dk_write_env CAC_MAIN_IP "$main_ip"
   _dk_write_env CAC_DOCKER_IMAGE "$image_ref"
+  _dk_write_env CAC_NET_IMAGE "$net_image_ref"
   _dk_write_env CAC_DOCKER_BUILD_LOCAL "$build_local"
-  _dk_write_env CAC_CHILD_CONTAINER_NETWORK_MODE "bridge"
-  _dk_write_env CAC_DOCKER_PROXY_NAME "$gateway_name"
-  _dk_write_env CAC_DOCKER_PROXY_IP "$proxy_ip"
-  _dk_write_env CAC_DOCKER_CLIENT_IP "$client_ip"
-  _dk_write_env CAC_CHILD_PROXY_BRIDGE_NAME "$bridge_name"
-  _dk_write_env CAC_CHILD_PROXY_BRIDGE_IP "$bridge_ip"
-  _dk_write_env CAC_CHILD_PROXY_BRIDGE_BIND "$bridge_bind"
-  _dk_write_env CAC_CHILD_PROXY_BRIDGE_PORT "$bridge_port"
-  _dk_write_env CAC_CHILD_PROXY_BRIDGE_USER "$bridge_user"
-  _dk_write_env CAC_CHILD_PROXY_BRIDGE_PASSWORD "$bridge_password"
-  _dk_write_env CAC_DOCKER_CONTROL_SUBNET "$control_subnet"
-  _dk_write_env CAC_CONTAINER_DOCKER_HOST "tcp://${gateway_name}:2375"
-  _dk_write_env CAC_CHILD_CONTAINER_PROXY_URL "$child_proxy"
-  _dk_write_env CAC_CHILD_CONTAINER_ALL_PROXY_URL "$child_proxy"
-  _dk_write_env CAC_CHILD_CONTAINER_HTTP_PROXY_URL "$child_http_proxy"
-  _dk_write_env CAC_CHILD_CONTAINER_NO_PROXY "$child_no_proxy"
-  _dk_write_env CAC_CHILD_CONTAINER_ADD_HOST_GATEWAY "1"
   _dk_write_env CAC_ENABLE_SSH "$ssh_enabled"
   _dk_write_env CAC_HOST_SSH_BIND "$ssh_bind"
   _dk_write_env CAC_HOST_SSH_PORT "$ssh_port"
@@ -781,7 +682,17 @@ _dk_cmd_setup() {
   _dk_write_env CAC_FAKE_SHELL "$preferred_shell"
   _dk_write_env CAC_DIRECT_DOMAIN_KEYWORDS "$direct_keywords"
   [[ -n "$direct_dns" ]] && _dk_write_env CAC_DIRECT_DNS_SERVER "$direct_dns"
-  _dk_delete_env_keys DOCKER_HOST CAC_WORKSPACE_HOST
+
+  # Remove obsolete keys from legacy macvlan / multi-sidecar deployments.
+  _dk_delete_env_keys \
+    DEPLOY_MODE HOST_INTERFACE MACVLAN_SUBNET MACVLAN_GATEWAY MACVLAN_IP SHIM_IP \
+    CAC_DOCKER_PROXY_NAME CAC_DOCKER_PROXY_IP CAC_DOCKER_CLIENT_IP CAC_DOCKER_CONTROL_SUBNET \
+    CAC_CONTAINER_DOCKER_HOST CAC_CHILD_CONTAINER_NETWORK_MODE \
+    CAC_CHILD_CONTAINER_PROXY_URL CAC_CHILD_CONTAINER_ALL_PROXY_URL CAC_CHILD_CONTAINER_HTTP_PROXY_URL \
+    CAC_CHILD_CONTAINER_NO_PROXY CAC_CHILD_CONTAINER_ADD_HOST_GATEWAY \
+    CAC_CHILD_PROXY_BRIDGE_NAME CAC_CHILD_PROXY_BRIDGE_IP CAC_CHILD_PROXY_BRIDGE_BIND \
+    CAC_CHILD_PROXY_BRIDGE_PORT CAC_CHILD_PROXY_BRIDGE_USER CAC_CHILD_PROXY_BRIDGE_PASSWORD \
+    CAC_PROXY_BRIDGE_CONFIG_B64 DOCKER_HOST CAC_WORKSPACE_HOST
 
   _ok "Config saved"
   echo ""
@@ -790,10 +701,9 @@ _dk_cmd_setup() {
   else
     _info "Proxy: \033[1m$(_dk_mask_proxy_display "$proxy")\033[0m"
   fi
-  _info "Mode: \033[1m${mode}\033[0m"
-  _info "Data dir: \033[1m${data_dir}\033[0m"
-  _info "Data dir abs: \033[1m${data_dir_abs}\033[0m"
+  _info "Data dir: \033[1m${data_dir}\033[0m (${data_dir_abs})"
   _info "Claude state: \033[1m${data_state_summary}\033[0m"
+  _info "Platform: \033[1m${host_os}/${host_arch}\033[0m (Docker image: \033[1m${docker_platform}\033[0m)"
   _info "Image: \033[1m${image_ref}\033[0m"
   if _dk_wants_local_build; then
     _info "Build mode: \033[1mlocal source build\033[0m"
@@ -802,7 +712,6 @@ _dk_cmd_setup() {
   fi
   _info "Container: \033[1m${container_name}\033[0m (hostname: ${runtime_hostname})"
   _info "Shell: \033[1m${preferred_shell}\033[0m"
-  [[ -n "$child_proxy" ]] && _info "Child proxy: \033[1m$(_dk_mask_proxy_display "$child_proxy")\033[0m"
   if [[ "$ssh_enabled" != "0" ]]; then
     _info "SSH: \033[1mssh -p ${ssh_port} ${runtime_user}@$(_dk_ssh_connect_host)\033[0m (bind: ${ssh_bind})"
     if [[ "$ssh_password_generated" -eq 1 ]]; then
@@ -810,13 +719,12 @@ _dk_cmd_setup() {
     fi
   fi
   _info "Workspace mount: \033[1m$(_dk_workspace_host_abs)\033[0m → /workspace (current directory at start time)"
-  _info "Container Docker API: \033[1mtcp://${gateway_name}:2375\033[0m (via docker-proxy sidecar)"
   _dk_warn_ssh_exposure
   echo ""
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
     proxy_probe_ok=1
     _info "Proxy probe skipped for Mihomo YAML chain mode; validate runtime with \033[1mcac docker check\033[0m."
-  elif _dk_probe_proxy_uri "$proxy" "$mode"; then
+  elif _dk_probe_proxy_uri "$proxy"; then
     proxy_probe_ok=1
   else
     _warn "The new proxy was saved, but the quick probe failed."
@@ -825,33 +733,39 @@ _dk_cmd_setup() {
 
   if [[ "$current_state" == "running" && ( "$proxy_changed" -eq 1 || "$shell_changed" -eq 1 || "$data_dir_changed" -eq 1 || "$ssh_changed" -eq 1 ) ]]; then
     echo ""
-    running_workspace="$(_dk_workspace_host_current 2>/dev/null || true)"
-    new_workspace="$(_dk_workspace_host_abs)"
-    _warn "A Docker container is already running for this install."
-    [[ -n "$running_workspace" ]] && _info "Current running workspace: \033[1m${running_workspace}\033[0m"
-    _info "If you restart now from this shell, /workspace will mount: \033[1m${new_workspace}\033[0m"
     if [[ "$proxy_changed" -eq 1 && "$proxy_probe_ok" -eq 0 ]]; then
       _warn "Skipping automatic restart because the new proxy did not pass the quick check."
-      _info "Saved only. Fix or verify the proxy first, then restart manually."
+      _info "Saved only. Fix or verify the proxy first, then run: \033[1mcac docker restart net\033[0m"
       return 0
     fi
 
-    if [[ "$proxy_changed" -eq 1 && "$shell_changed" -eq 1 && "$data_dir_changed" -eq 1 ]]; then
-      restart_reason="saved proxy, shell, and data directory"
-    elif [[ "$proxy_changed" -eq 1 && "$data_dir_changed" -eq 1 ]]; then
-      restart_reason="saved proxy and data directory"
-    elif [[ "$shell_changed" -eq 1 && "$data_dir_changed" -eq 1 ]]; then
-      restart_reason="saved shell and data directory"
-    elif [[ "$proxy_changed" -eq 1 ]]; then
-      restart_reason="saved proxy"
+    # If only gateway-side settings changed (proxy or SSH host port/bind), restart ONLY `net`
+    # so the workstation container and active Claude/tmux sessions stay running uninterrupted.
+    if [[ "$shell_changed" -eq 0 && "$data_dir_changed" -eq 0 && "$ssh_password_changed" -eq 0 ]]; then
+      _info "Only network gateway settings changed; the main container does not need to restart."
+      if _dk_prompt_yes_no "Restart ONLY the network gateway now (keeps main container running)?" "Y"; then
+        _dk_restart_net_only || return 1
+        echo ""
+        _info "Next: \033[1mcac docker check\033[0m"
+        return 0
+      fi
+      _info "Saved only. Apply later without stopping main container: \033[1mcac docker restart net\033[0m"
+      return 0
+    fi
+
+    running_workspace="$(_dk_workspace_host_current 2>/dev/null || true)"
+    new_workspace="$(_dk_workspace_host_abs)"
+    _warn "Workstation settings changed; restarting both containers is required to apply them."
+    [[ -n "$running_workspace" ]] && _info "Current running workspace: \033[1m${running_workspace}\033[0m"
+    _info "If you restart now from this shell, /workspace will mount: \033[1m${new_workspace}\033[0m"
+    if [[ "$ssh_password_changed" -eq 1 ]]; then
+      restart_reason="saved SSH password"
     elif [[ "$shell_changed" -eq 1 ]]; then
-      restart_reason="saved shell"
+      restart_reason="saved shell settings"
     elif [[ "$data_dir_changed" -eq 1 ]]; then
       restart_reason="saved data directory"
-    elif [[ "$ssh_changed" -eq 1 ]]; then
-      restart_reason="saved SSH settings"
     fi
-    if _dk_prompt_yes_no "Restart the running Docker container now to apply the ${restart_reason}?" "N"; then
+    if _dk_prompt_yes_no "Restart both containers now to apply the ${restart_reason}?" "N"; then
       _warn "Restarting now so the saved settings take effect..."
       _dk_cmd_restart || return 1
       echo ""
@@ -874,7 +788,6 @@ _dk_cmd_create() {
   fi
   _dk_load_env
   _dk_prepare_ssh_password_env
-  _dk_prepare_child_proxy_bridge_env
   echo ""
   if _dk_should_build_local; then
     _dk_build_runtime_image_locally || return 1
@@ -882,14 +795,13 @@ _dk_cmd_create() {
     _dk_prepare_pinned_runtime_image || return 1
   fi
   echo ""
-  _dk_assert_docker_cli_compat || return 1
   _ok "Image ready"
   _info "Start with: \033[1mcac docker start\033[0m"
 }
 
 _dk_cmd_start() {
   _dk_init || return 1
-  local ssh_enabled ssh_port current_state running_workspace requested_workspace runtime_user
+  local ssh_enabled ssh_port current_state net_state running_workspace requested_workspace runtime_user
   if [[ ! -f "$_dk_env_file" || -z "$(_dk_read_env PROXY_URI)" ]]; then
     _warn "No config found, running setup first..."
     _dk_cmd_setup || return 1
@@ -897,7 +809,8 @@ _dk_cmd_start() {
   _dk_load_env
   _dk_prepare_ssh_password_env
   current_state="$(_dk_container_state)"
-  if [[ "$current_state" == "running" ]]; then
+  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  if [[ "$current_state" == "running" && "$net_state" == "running" ]]; then
     running_workspace="$(_dk_workspace_host_current 2>/dev/null || echo "")"
     requested_workspace="$(_dk_workspace_host_abs 2>/dev/null || echo "")"
     _ok "Container already running"
@@ -911,26 +824,23 @@ _dk_cmd_start() {
     return 0
   fi
   _dk_prepare_host_ports "$current_state" || return 1
-  _dk_maybe_migrate_child_proxy
-  _info "Starting container..."
+  local target_platform
+  target_platform="$(_dk_docker_platform)" || return 1
+  _info "Starting isolated stack (gateway + workstation, ${target_platform})..."
   if _dk_should_build_local; then
-    if _dk_force_local_rebuild || ! _dk_host_docker image inspect "$_dk_image" >/dev/null 2>&1; then
+    if _dk_force_local_rebuild \
+      || ! _dk_local_image_matches_platform "$_dk_image" "$target_platform" \
+      || ! _dk_local_image_matches_platform "$_dk_net_image" "$target_platform"; then
       _dk_build_runtime_image_locally || return 1
     fi
-    _dk_assert_docker_cli_compat || return 1
-    _dk_compose up -d
-  else
-    if ! _dk_host_docker image inspect "$_dk_image" >/dev/null 2>&1; then
-      _dk_prepare_pinned_runtime_image || return 1
-    fi
-    _dk_assert_docker_cli_compat || return 1
-    _dk_compose up -d
+  elif ! _dk_local_image_matches_platform "$_dk_image" "$target_platform" \
+    || ! _dk_local_image_matches_platform "$_dk_net_image" "$target_platform"; then
+    _dk_prepare_pinned_runtime_image || return 1
   fi
-  _dk_shim_up
+  _dk_compose up -d || return 1
 
   local state
   if _dk_wait_runtime_ready; then
-    state="$(_dk_container_state)"
     runtime_user="$(_dk_runtime_user_name)"
     ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
     ssh_enabled="${ssh_enabled:-1}"
@@ -957,13 +867,24 @@ _dk_cmd_start() {
 _dk_cmd_stop() {
   _dk_init || return 1
   _dk_port_stop_all
-  _dk_shim_down
   _info "Stopping container..."
   _dk_compose down
   _ok "Stopped"
 }
 
 _dk_cmd_restart() {
+  local target="${1:-}"
+  case "$target" in
+    net|gateway)
+      _dk_restart_net_only
+      return $?
+      ;;
+    ""|all) ;;
+    *)
+      _err "Usage: cac docker restart [net]"
+      return 1
+      ;;
+  esac
   local workspace_host
   workspace_host="$(_dk_workspace_host_abs 2>/dev/null || echo "")"
   [[ -n "$workspace_host" ]] && _info "Restarting with workspace: \033[1m${workspace_host}\033[0m → /workspace"
@@ -972,20 +893,14 @@ _dk_cmd_restart() {
 }
 
 _dk_project_image_cleanup_candidates() {
-  local current_id protected_file images_file repo
+  local current_id protected_file images_file repo container_id
   protected_file="$(mktemp)"
   images_file="$(mktemp)"
 
   current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_dk_image" 2>/dev/null || true)"
   [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
-
-  for repo in \
-    "$_dk_image" \
-    "docker-docker-proxy:latest" \
-    "docker-proxy-bridge:latest"
-  do
-    _dk_host_docker image inspect -f '{{.Id}}' "$repo" 2>/dev/null >> "$protected_file" || true
-  done
+  current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_dk_net_image" 2>/dev/null || true)"
+  [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
 
   while IFS= read -r container_id; do
     [[ -n "$container_id" ]] || continue
@@ -996,6 +911,7 @@ _dk_project_image_cleanup_candidates() {
     --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null >> "$images_file" || true
   for repo in \
     "ghcr.io/zmk112/claude-docker" \
+    "ghcr.io/zmk112/claude-docker-net" \
     "ghcr.io/zmk112/cac-docker-claude" \
     "ghcr.io/zmk112/cac-docker" \
     "ghcr.io/nmhjklnm/cac-docker"
@@ -1005,16 +921,12 @@ _dk_project_image_cleanup_candidates() {
   done
 
   awk -F '\t' '
-    NR == FNR {
-      if ($1 != "") protected[$1] = 1
-      next
-    }
+    NR == FNR { if ($1 != "") protected[$1] = 1; next }
     {
       id=$1; repo=$2; tag=$3; size=$4; created=$5
       if (id == "" || seen[id "|" repo "|" tag]++) next
       if (id in protected) next
-      if (repo == "<none>" || tag == "<none>") ref=id
-      else ref=repo ":" tag
+      ref = (repo == "<none>" || tag == "<none>") ? id : (repo ":" tag)
       print ref "\t" repo "\t" tag "\t" size "\t" created
     }
   ' "$protected_file" "$images_file"
@@ -1023,7 +935,7 @@ _dk_project_image_cleanup_candidates() {
 }
 
 _dk_prompt_cleanup_project_images() {
-  local candidates ref size created removed=0 failed=0
+  local candidates ref _repo _tag size created removed=0 failed=0
   candidates="$(_dk_project_image_cleanup_candidates)"
   [[ -n "$candidates" ]] || return 0
 
@@ -1067,10 +979,8 @@ _dk_cmd_rebuild() {
   if [[ "$state" == "running" || "$state" == "exited" || "$state" == "created" || "$state" == "restarting" ]]; then
     _dk_load_env
     _dk_prepare_host_ports "$state" || return 1
-    _dk_maybe_migrate_child_proxy
     _info "Recreating existing container to use the rebuilt image..."
     CAC_WORKSPACE_HOST="$recreate_workspace" _dk_compose up -d --force-recreate || return 1
-    _dk_shim_up
     if _dk_wait_runtime_ready; then
       _ok "Container recreated with rebuilt image"
       _info "Next: \033[1mcac docker check\033[0m"
@@ -1097,9 +1007,42 @@ _dk_cmd_enter() {
 
 _dk_cmd_check() {
   _dk_init || return 1
-  local rc=0 ssh_enabled ssh_port runtime_user
+  local rc=0 ssh_enabled ssh_port runtime_user target_platform actual_platform net_actual_platform net_state singbox_enabled
   runtime_user="$(_dk_runtime_user_name)"
+  target_platform="$(_dk_docker_platform)" || return 1
+  actual_platform="$(_dk_image_platform "$_dk_image")"
+  net_actual_platform="$(_dk_image_platform "$_dk_net_image")"
+  singbox_enabled="${SINGBOX_ENABLE:-$(_dk_read_env SINGBOX_ENABLE)}"
+  singbox_enabled="${singbox_enabled:-1}"
+
+  printf "\033[1mGateway Container\033[0m\n"
+  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  if [[ "$net_state" == "running" ]]; then
+    if [[ "$singbox_enabled" == "1" ]]; then
+      if _dk_compose exec -T "$_dk_net_service" sh -lc 'ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1' 2>/dev/null; then
+        _ok "Gateway running: sing-box + tun0 isolated in ${_dk_net_service} (${net_actual_platform:-unknown})"
+      else
+        _err "Gateway running, but sing-box or tun0 is not active"
+        rc=1
+      fi
+    else
+      _ok "Gateway running (SINGBOX_ENABLE=0)"
+    fi
+  else
+    _err "Gateway container state: ${net_state:-not running}"
+    rc=1
+  fi
+  echo ""
+
   _dk_run_cac_check || rc=1
+  if [[ -n "$actual_platform" && "$actual_platform" != "$target_platform" ]]; then
+    _err "Main image platform mismatch: local image is ${actual_platform}, expected ${target_platform}"
+    rc=1
+  fi
+  if [[ -n "$net_actual_platform" && "$net_actual_platform" != "$target_platform" ]]; then
+    _err "Gateway image platform mismatch: local image is ${net_actual_platform}, expected ${target_platform}"
+    rc=1
+  fi
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
   ssh_enabled="${ssh_enabled:-1}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
@@ -1127,7 +1070,7 @@ PY
   printf "\033[1mExit IP Comparison\033[0m\n"
   echo ""
 
-  local container_ip
+  local container_ip host_ip
   container_ip=$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 10 curl -sf https://ifconfig.me 2>/dev/null || echo "")
   if [[ -n "$container_ip" ]]; then
     _ok "Container exit: \033[1m${container_ip}\033[0m"
@@ -1135,7 +1078,6 @@ PY
     _err "Container cannot reach ifconfig.me"
   fi
 
-  local host_ip
   host_ip=$(curl --connect-timeout 5 --max-time 10 -sf https://ifconfig.me 2>/dev/null || echo "")
   if [[ -n "$host_ip" ]]; then
     _ok "Host exit:      \033[1m${host_ip}\033[0m"
@@ -1161,7 +1103,7 @@ _dk_cmd_port() {
   _dk_init || return 1
   local subcmd="${1:-}" port="${2:-}"
   case "$subcmd" in
-    ""|ls|list)   _dk_port_list ;;
+    ""|ls|list) _dk_port_list ;;
     stop)
       if [[ -z "$port" ]]; then
         _dk_port_stop_all; _ok "All port forwarders stopped"
@@ -1184,7 +1126,10 @@ _dk_cmd_port() {
 
 _dk_cmd_logs() {
   _dk_init || return 1
-  _dk_compose logs --tail=50 -f "$_dk_service"
+  local svc="${1:-$_dk_service}"
+  [[ "$svc" == "main" ]] && svc="$_dk_service"
+  [[ "$svc" == "gateway" ]] && svc="$_dk_net_service"
+  _dk_compose logs --tail=50 -f "$svc"
 }
 
 _dk_cmd_status() {
@@ -1194,28 +1139,33 @@ _dk_cmd_status() {
   printf "\033[1mcac docker status\033[0m\n"
   echo ""
 
-  printf "  Mode:       %s\n" "$(_dk_get_mode)"
+  local host_os host_arch target_platform local_platform net_local_platform net_state
+  host_os="$(_cac_host_os)" || return 1
+  host_arch="$(_cac_host_arch)" || return 1
+  target_platform="$(_dk_docker_platform)" || return 1
+  local_platform="$(_dk_image_platform "$_dk_image")"
+  net_local_platform="$(_dk_image_platform "$_dk_net_image")"
+  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  printf "  Platform:   %s/%s (target: %s)\n" "$host_os" "$host_arch" "$target_platform"
+  printf "  Main image: %s (%s)\n" "$_dk_image" "${local_platform:-not built}"
+  printf "  Net image:  %s (%s, gateway: %s)\n" "$_dk_net_image" "${net_local_platform:-not built}" "${net_state:-not created}"
 
-  local proxy
+  local proxy dp _h _p _rest
   proxy=$(_dk_read_env PROXY_URI)
   if [[ -n "$proxy" ]]; then
-    local dp
-    if [[ "$proxy" == *"://"* ]]; then dp="${proxy%%://*}://***"
-    else IFS=: read -r _h _p _rest <<< "$proxy"; dp="${_h}:${_p}:***"; fi
+    if [[ "$proxy" == *"://"* ]]; then
+      dp="${proxy%%://*}://***"
+    else
+      IFS=: read -r _h _p _rest <<< "$proxy"
+      dp="${_h}:${_p}:***"
+    fi
     printf "  Proxy:      %s\n" "$dp"
   else
     printf "  Proxy:      \033[33mnot configured\033[0m\n"
   fi
 
-  if [[ "$(_dk_get_mode)" == "remote" ]]; then
-    local cip; cip=$(_dk_read_env MACVLAN_IP)
-    [[ -n "$cip" ]] && printf "  Container:  %s\n" "$cip"
-  fi
-  local workspace_host child_net docker_host child_proxy ssh_enabled ssh_port data_dir_raw data_dir_abs data_state_summary
+  local workspace_host ssh_enabled ssh_port data_dir_raw data_dir_abs data_state_summary mount_lines host_path target_path mode state health
   workspace_host=$(_dk_workspace_host_current 2>/dev/null || echo "")
-  child_net=$(_dk_read_env CAC_CHILD_CONTAINER_NETWORK_MODE)
-  docker_host=$(_dk_read_env CAC_CONTAINER_DOCKER_HOST)
-  child_proxy=$(_dk_read_env CAC_CHILD_CONTAINER_PROXY_URL)
   ssh_enabled=$(_dk_read_env CAC_ENABLE_SSH)
   ssh_enabled="${ssh_enabled:-1}"
   ssh_port=$(_dk_read_env CAC_HOST_SSH_PORT)
@@ -1223,14 +1173,11 @@ _dk_cmd_status() {
   data_dir_raw="$(_dk_data_dir_raw)"
   data_dir_abs="$(_dk_data_dir_abs "$data_dir_raw")"
   data_state_summary="$(_dk_claude_state_summary "$data_dir_abs")"
+
   printf "  Data dir:   %s\n" "$data_dir_raw"
   printf "  Data path:  %s\n" "$data_dir_abs"
   printf "  Claude:     %s\n" "$data_state_summary"
   [[ -n "$workspace_host" ]] && printf "  Workspace:  %s -> /workspace\n" "$workspace_host"
-  [[ -n "$docker_host" ]] && printf "  Container Docker API: %s\n" "$docker_host"
-  [[ -n "$child_net" ]] && printf "  Child net:  %s\n" "$child_net"
-  [[ -n "$child_proxy" ]] && printf "  Child proxy:%s\n" " $(_dk_mask_proxy_display "$child_proxy")"
-  local mount_lines
   mount_lines="$(_dk_mounts_list_tsv)"
   if [[ -n "$mount_lines" ]]; then
     printf "  Extra mounts:\n"
@@ -1241,14 +1188,12 @@ _dk_cmd_status() {
   fi
   [[ "$ssh_enabled" != "0" ]] && printf "  SSH:        ssh -p %s %s@%s\n" "$ssh_port" "${CAC_FAKE_USER:-cherny}" "$(_dk_ssh_connect_host)"
 
-  local state
   state="$(_dk_container_state)"
   case "$state" in
     running) printf "  Status:     \033[32mrunning\033[0m\n" ;;
     *)       printf "  Status:     \033[33m%s\033[0m\n" "$state" ;;
   esac
 
-  local health
   health=$(_dk_compose ps --format '{{.Health}}' "$_dk_service" 2>/dev/null || echo "")
   [[ -n "$health" ]] && printf "  Health:     %s\n" "$health"
 
@@ -1262,10 +1207,10 @@ _dk_cmd_status() {
 
 _dk_cmd_destroy() {
   _dk_init || return 1
+  local confirm
   read -rp "Remove container and image? [y/N]: " confirm
   if [[ "$confirm" == [yY] ]]; then
     _dk_port_stop_all
-    _dk_shim_down
     _dk_compose down --rmi local --volumes 2>/dev/null || true
     _ok "Removed"
   fi
@@ -1277,18 +1222,12 @@ _dk_cmd_update() {
     case "$1" in
       --repo)
         repo="${2:-}"
-        [[ -n "$repo" ]] || {
-          _err "Usage: cac docker update [--force] [--repo owner/repo]"
-          return 1
-        }
+        [[ -n "$repo" ]] || { _err "Usage: cac docker update [--force] [--repo owner/repo]"; return 1; }
         shift 2
         ;;
       --repo=*)
         repo="${1#--repo=}"
-        [[ -n "$repo" ]] || {
-          _err "Usage: cac docker update [--force] [--repo owner/repo]"
-          return 1
-        }
+        [[ -n "$repo" ]] || { _err "Usage: cac docker update [--force] [--repo owner/repo]"; return 1; }
         shift
         ;;
       --force)
@@ -1316,26 +1255,26 @@ cmd_docker() {
     rebuild)  _dk_cmd_rebuild ;;
     start)    _dk_cmd_start ;;
     stop)     _dk_cmd_stop ;;
-    restart)  _dk_cmd_restart ;;
+    restart)  _dk_cmd_restart "${1:-}" ;;
     enter)    _dk_cmd_enter ;;
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
     check)    _dk_cmd_check ;;
     port)     _dk_cmd_port "$@" ;;
     status)   _dk_cmd_status ;;
-    logs)     _dk_cmd_logs ;;
+    logs)     _dk_cmd_logs "${1:-}" ;;
     update)   _dk_cmd_update "$@" ;;
     destroy)  _dk_cmd_destroy ;;
     ""|help|-h|--help)
       cat <<'EOF'
 Usage: cac docker <subcommand>
 
-  setup      Configure proxy and network (interactive)
+  setup      Configure proxy, SSH, shell, and data directory (interactive)
   create     Build or pull the image
   rebuild    Force rebuild, recreate if needed, then offer old-image cleanup
   start      Start the container; no-op if already running
   stop       Stop the container
-  restart    Restart and remount the current directory as /workspace
+  restart    Restart and remount the current directory as /workspace (or 'restart net' for gateway only)
   enter      Shell into the container
   mount      Manage extra host-directory mounts
   direct     Manage domain keywords that use direct DNS and direct route
