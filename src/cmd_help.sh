@@ -9,6 +9,7 @@ cmd_help() {
     echo "    $(_green "cac docker setup")      Configure proxy and Docker network"
     echo "    $(_green "cac docker create")     Build local runtime images"
     echo "    $(_green "cac docker start")      Start the protected container"
+    echo "    $(_green "cac docker net restart") Hot-restart only the network gateway"
     echo "    $(_green "cac docker enter")      Open a shell in the container"
     echo "    $(_green "cac docker check")      Validate network and identity"
     echo "    $(_green "cac docker update")     Update to latest stable release"

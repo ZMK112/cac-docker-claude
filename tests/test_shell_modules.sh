@@ -9,6 +9,7 @@ source "$repo_root/src/utils.sh"
 source "$repo_root/src/cmd_docker_common.sh"
 source "$repo_root/src/cmd_docker_env.sh"
 source "$repo_root/src/cmd_docker_runtime.sh"
+source "$repo_root/src/cmd_docker.sh"
 
 _dk_is_legacy_default_image_ref ghcr.io/zmk112/claude-docker:v0.1.28
 ! _dk_is_legacy_default_image_ref "$(_dk_default_image_ref)"
@@ -342,4 +343,27 @@ touch "$rc_test_home/.bashrc" "$rc_test_home/.zshrc"
 HOME="$rc_test_home" SHELL="/bin/bash" bash "$repo_root/install.sh" --yes >/dev/null
 grep -q 'cac-docker-claude' "$rc_test_home/.bashrc"
 ! grep -q 'cac-docker-claude' "$rc_test_home/.zshrc"
+
+# 18. cac docker net restart/proxy and restart net trigger gateway-only restart without stopping main container.
+(
+  net_test_dir="$tmp_dir/net-cmd/docker"
+  mkdir -p "$net_test_dir/lib"
+  cp "$repo_root/docker/docker-compose.yml" "$net_test_dir/docker-compose.yml"
+  cp "$repo_root/docker/lib/dotenv.py" "$net_test_dir/lib/dotenv.py"
+  printf 'PROXY_URI=socks5h://host.docker.internal:7890\nCAC_PROXY_CONFIG_KIND=uri\n' > "$net_test_dir/.env"
+  _docker_dir() { printf '%s\n' "$net_test_dir"; }
+  restarted=0
+  _dk_restart_net_only() { restarted=$((restarted + 1)); }
+  _dk_cmd_stop() { echo "unexpected main stop" >&2; return 1; }
+  _dk_cmd_start() { echo "unexpected main start" >&2; return 1; }
+  _dk_cmd_net restart >/dev/null
+  [[ "$restarted" -eq 1 ]]
+  _dk_cmd_restart net >/dev/null
+  [[ "$restarted" -eq 2 ]]
+  _dk_cmd_restart network >/dev/null
+  [[ "$restarted" -eq 3 ]]
+  _dk_cmd_net proxy "socks5h://127.0.0.1:17891" >/dev/null
+  [[ "$restarted" -eq 4 ]]
+  [[ "$(python3 "$net_test_dir/lib/dotenv.py" "$net_test_dir/.env" get PROXY_URI)" == "socks5h://host.docker.internal:17891" ]]
+)
 

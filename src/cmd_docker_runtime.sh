@@ -590,18 +590,30 @@ _dk_wait_net_ready() {
 }
 
 _dk_restart_net_only() {
-  local workspace_host=""
+  local workspace_host="" main_state="" proxy_kind="" proxy_source=""
   _dk_init || return 1
   _dk_load_env
+  proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
+  proxy_source="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+  if [[ "$proxy_kind" == "mihomo-chain" && -n "$proxy_source" && -f "$proxy_source" ]]; then
+    _info "Refreshing sing-box config from Mihomo YAML: \033[1m${proxy_source}\033[0m"
+    _dk_refresh_mihomo_chain_configs "$proxy_source" || return 1
+    _dk_load_env
+  fi
+  main_state="$(_dk_container_state)"
   workspace_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
   _info "Restarting network gateway only (workstation container stays running)..."
   CAC_WORKSPACE_HOST="$workspace_host" _dk_compose up -d --no-deps --force-recreate "$_dk_net_service" || return 1
   if _dk_wait_net_ready; then
-    _ok "Network gateway restarted; workstation container stayed running and reconnected automatically"
+    if [[ "$main_state" == "running" ]]; then
+      _ok "Network gateway restarted; workstation container stayed running and reconnected automatically"
+    else
+      _ok "Network gateway restarted (workstation state: ${main_state:-not created})"
+    fi
     return 0
   fi
   _err "Network gateway did not become ready after restart"
-  _info "Logs: cac docker logs net"
+  _info "Logs: cac docker net logs"
   return 1
 }
 

@@ -193,8 +193,6 @@ _dk_refresh_mihomo_chain_configs() {
   [[ "$proxy_kind" == "mihomo-chain" ]] || return 0
 
   proxy_chain_yaml="${proxy_chain_yaml:-${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}}"
-  net_image_ref="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
-  [[ -z "$net_image_ref" ]] && net_image_ref="$(_dk_default_net_image_ref)"
 
   direct_keywords="$(_dk_effective_direct_keywords)"
 
@@ -875,13 +873,17 @@ _dk_cmd_stop() {
 _dk_cmd_restart() {
   local target="${1:-}"
   case "$target" in
-    net|gateway)
-      _dk_restart_net_only
+    net|network|gateway)
+      if [[ -n "${2:-}" ]]; then
+        _dk_net_set_proxy "$2"
+      else
+        _dk_restart_net_only
+      fi
       return $?
       ;;
     ""|all) ;;
     *)
-      _err "Usage: cac docker restart [net]"
+      _err "Usage: cac docker restart [net [proxy_uri|mihomo.yaml]]"
       return 1
       ;;
   esac
@@ -890,6 +892,137 @@ _dk_cmd_restart() {
   [[ -n "$workspace_host" ]] && _info "Restarting with workspace: \033[1m${workspace_host}\033[0m → /workspace"
   _dk_cmd_stop || return 1
   _dk_cmd_start
+}
+
+_dk_net_set_proxy() {
+  local raw_proxy="${1:-}" proxy="" proxy_chain_yaml="" direct_keywords=""
+  local chain_main_b64="" chain_policy="" host_os=""
+  if [[ -z "$raw_proxy" ]]; then
+    _err "Usage: cac docker net proxy <proxy_uri|mihomo.yaml>"
+    return 1
+  fi
+  _dk_init || return 1
+  _dk_load_env
+  host_os="$(_cac_host_os)" || return 1
+
+  if proxy_chain_yaml="$(_dk_yaml_file_abs "$raw_proxy" 2>/dev/null)"; then
+    direct_keywords="$(_dk_effective_direct_keywords)"
+    _info "Mihomo YAML detected; generating sing-box TUN chain config..."
+    IFS=$'\t' read -r chain_main_b64 chain_policy < <(
+      _dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$direct_keywords"
+    ) || return 1
+    _dk_write_env PROXY_URI "mihomo-chain://generated"
+    _dk_write_env CAC_PROXY_CONFIG_KIND "mihomo-chain"
+    _dk_write_env CAC_SINGBOX_CONFIG_B64 "$chain_main_b64"
+    _dk_write_env CAC_PROXY_CHAIN_POLICY "$chain_policy"
+    _dk_write_env CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
+    _ok "Saved Mihomo chain proxy (policy: ${chain_policy})"
+  else
+    proxy="$(_dk_normalize_proxy_uri "$raw_proxy")"
+    case "$proxy" in
+      host.docker.internal:*|*://*host.docker.internal:*)
+        _info "Rewrote loopback proxy to \033[1m${proxy}\033[0m for gateway access"
+        if [[ "$host_os" == "linux" ]]; then
+          _warn "On Linux, ensure the host proxy listens on 0.0.0.0 (or docker0) so host.docker.internal can reach it."
+        fi
+        ;;
+    esac
+    _dk_write_env PROXY_URI "$proxy"
+    _dk_write_env CAC_PROXY_CONFIG_KIND "uri"
+    _dk_delete_env_keys CAC_SINGBOX_CONFIG_B64 CAC_PROXY_CHAIN_SOURCE CAC_PROXY_CHAIN_POLICY
+    _ok "Saved proxy: $(_dk_mask_proxy_display "$proxy")"
+  fi
+
+  _dk_restart_net_only
+}
+
+_dk_cmd_net_status() {
+  _dk_init || return 1
+  _dk_load_env
+  local net_state net_health net_platform main_state proxy_kind proxy dp _h _p _rest
+  local ssh_bind ssh_port tun_status="inactive" ks_status="inactive" v6_status="unknown"
+  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  net_health="$(_dk_compose ps --format '{{.Health}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  net_platform="$(_dk_image_platform "$_dk_net_image")"
+  main_state="$(_dk_container_state)"
+  proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
+  proxy="$(_dk_read_env PROXY_URI)"
+  ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
+  ssh_bind="${ssh_bind:-0.0.0.0}"
+  ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
+  ssh_port="${ssh_port:-2222}"
+
+  echo ""
+  printf "\033[1mcac docker net status\033[0m\n"
+  echo ""
+  printf "  Gateway:    %s (%s%s)\n" "${CAC_NET_CONTAINER_NAME:-boris-net}" "${net_state:-not created}" "${net_health:+, $net_health}"
+  printf "  Net image:  %s (%s)\n" "$_dk_net_image" "${net_platform:-not built}"
+  if [[ "$proxy_kind" == "mihomo-chain" ]]; then
+    printf "  Proxy:      mihomo-chain (%s)\n" "${CAC_PROXY_CHAIN_POLICY:-auto}"
+    [[ -n "${CAC_PROXY_CHAIN_SOURCE:-}" ]] && printf "  Source:     %s\n" "$CAC_PROXY_CHAIN_SOURCE"
+  elif [[ -n "$proxy" ]]; then
+    if [[ "$proxy" == *"://"* ]]; then
+      dp="${proxy%%://*}://***"
+    else
+      IFS=: read -r _h _p _rest <<< "$proxy"
+      dp="${_h}:${_p}:***"
+    fi
+    printf "  Proxy:      %s\n" "$dp"
+  else
+    printf "  Proxy:      \033[33mnot configured\033[0m\n"
+  fi
+  printf "  LAN subnet: %s (gw %s -> main %s)\n" "${CAC_LAN_SUBNET:-192.168.188.0/24}" "${CAC_GATEWAY_IP:-192.168.188.2}" "${CAC_MAIN_IP:-192.168.188.10}"
+  printf "  SSH listen: %s:%s -> %s:%s\n" "$ssh_bind" "$ssh_port" "${CAC_MAIN_IP:-192.168.188.10}" "${CAC_SSH_CONTAINER_PORT:-22}"
+
+  if [[ "$net_state" == "running" ]]; then
+    _dk_compose exec -T "$_dk_net_service" sh -lc 'ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1' 2>/dev/null && tun_status="active (sing-box + tun0)"
+    _dk_compose exec -T "$_dk_net_service" sh -lc 'nft list table inet cac_killswitch 2>/dev/null | grep -q "policy drop"' 2>/dev/null && ks_status="enforced (forward drop)"
+    _dk_compose exec -T "$_dk_net_service" sh -lc 'test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" && nft list table ip6 cac_block_v6 2>/dev/null | grep -q "policy drop"' 2>/dev/null && v6_status="blocked" || v6_status="partial"
+    printf "  TUN:        %s\n" "$tun_status"
+    printf "  KillSwitch: %s\n" "$ks_status"
+    printf "  IPv6:       %s\n" "$v6_status"
+  fi
+  printf "  Main state: %s\n" "${main_state:-not created}"
+  echo ""
+}
+
+_dk_cmd_net() {
+  local action="${1:-}"
+  shift 2>/dev/null || true
+  case "$action" in
+    restart)
+      if [[ -n "${1:-}" ]]; then
+        _dk_net_set_proxy "$1"
+      else
+        _dk_restart_net_only
+      fi
+      ;;
+    proxy|set-proxy)
+      _dk_net_set_proxy "${1:-}"
+      ;;
+    status)
+      _dk_cmd_net_status
+      ;;
+    logs)
+      _dk_init || return 1
+      _dk_compose logs --tail=50 -f "$_dk_net_service"
+      ;;
+    ""|help|-h|--help)
+      cat <<'EOF'
+Usage: cac docker net <subcommand>
+
+  restart [proxy|yaml]  Hot-restart ONLY the network gateway (main container stays running)
+  proxy <proxy|yaml>    Update proxy URI or Mihomo YAML and hot-restart ONLY the gateway
+  status                Show gateway container, TUN, kill-switch, IPv6, and SSH forwarding state
+  logs                  Follow network gateway container logs
+EOF
+      ;;
+    *)
+      _err "Unknown net subcommand: $action"
+      _info "Use: cac docker net help"
+      return 1
+      ;;
+  esac
 }
 
 _dk_project_image_cleanup_candidates() {
@@ -1255,7 +1388,8 @@ cmd_docker() {
     rebuild)  _dk_cmd_rebuild ;;
     start)    _dk_cmd_start ;;
     stop)     _dk_cmd_stop ;;
-    restart)  _dk_cmd_restart "${1:-}" ;;
+    restart)  _dk_cmd_restart "$@" ;;
+    net|network) _dk_cmd_net "$@" ;;
     enter)    _dk_cmd_enter ;;
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
@@ -1275,6 +1409,7 @@ Usage: cac docker <subcommand>
   start      Start the container; no-op if already running
   stop       Stop the container
   restart    Restart and remount the current directory as /workspace (or 'restart net' for gateway only)
+  net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only
   enter      Shell into the container
   mount      Manage extra host-directory mounts
   direct     Manage domain keywords that use direct DNS and direct route

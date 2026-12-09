@@ -108,6 +108,7 @@ cac docker restart
 | `cac docker start` | Start gateway + workstation; no-op if already running. | 启动双容器栈；已运行时直接返回状态。 |
 | `cac docker stop` | Stop containers without deleting data. | 停止容器，不删除数据。 |
 | `cac docker restart [net]` | Restart stack & remount `/workspace`, or pass `net` to restart ONLY the gateway without stopping the workstation. | 重启栈并重挂 `/workspace`；加 `net` 只重启网关容器，主容器不断会话自动重连。 |
+| `cac docker net <restart\|proxy\|status\|logs>` | Hot-restart ONLY the network gateway (auto-reloading Mihomo YAML), switch proxy URI/YAML on the fly, or inspect gateway TUN/kill-switch/logs without stopping the main container. | 独立管理/热重启网络网关容器（支持直接 `net restart`、`net proxy <代理\|YAML>` 热切换代理、`net status` 与 `net logs`），主容器不断会话。 |
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, DNS, exit IP, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、DNS、出口 IP、单路径 `claude` 与 SSH。 |
 | `cac docker status` | Show platform, images, gateway/main state, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、挂载、SSH 与端口。 |
