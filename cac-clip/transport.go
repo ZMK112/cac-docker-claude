@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
-// PushResult describes a completed image transfer to the remote X11 clipboard.
+// PushResult describes a verified image transfer to the remote X11 clipboard.
 type PushResult struct {
 	Display string
 	Bytes   int
+	SHA256  string
 }
 
 // Sender transmits PNG clipboard payloads to a remote Linux X11 display.
@@ -20,24 +24,90 @@ type Sender interface {
 	Close() error
 }
 
-func parseRemoteOKLine(out string, fallbackBytes int) PushResult {
-	res := PushResult{Display: ":99", Bytes: fallbackBytes}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func parseRemoteOKLine(out string, expectedBytes int, expectedSHA256 string) (PushResult, error) {
+	expSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	var okLines [][]string
+	for _, rawLine := range strings.Split(strings.TrimSpace(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "OK" {
-			res.Display = fields[1]
-			return res
+		if len(fields) > 0 && fields[0] == "OK" {
+			okLines = append(okLines, fields)
 		}
 	}
-	return res
+
+	if len(okLines) == 0 {
+		return PushResult{}, fmt.Errorf("missing remote OK receipt in output: %q", strings.TrimSpace(out))
+	}
+	if len(okLines) > 1 {
+		return PushResult{}, fmt.Errorf("ambiguous remote output: expected single OK receipt, got %d", len(okLines))
+	}
+
+	fields := okLines[0]
+	if len(fields) != 4 {
+		return PushResult{}, fmt.Errorf("malformed remote OK receipt %q (expected: OK <display> <bytes> <sha256>)", strings.Join(fields, " "))
+	}
+
+	disp, err := validateDisplayOverride(fields[1])
+	if err != nil || disp == "" {
+		return PushResult{}, fmt.Errorf("invalid display in remote OK receipt: %q", fields[1])
+	}
+
+	gotBytes, err := strconv.Atoi(fields[2])
+	if err != nil || gotBytes <= 0 {
+		return PushResult{}, fmt.Errorf("invalid byte count in remote OK receipt: %q", fields[2])
+	}
+	if expectedBytes > 0 && gotBytes != expectedBytes {
+		return PushResult{}, fmt.Errorf("remote receipt byte count mismatch: remote received %d bytes, expected %d", gotBytes, expectedBytes)
+	}
+
+	gotSHA := strings.ToLower(fields[3])
+	if !validSHA256Re.MatchString(gotSHA) {
+		return PushResult{}, fmt.Errorf("invalid SHA-256 digest in remote OK receipt: %q", fields[3])
+	}
+	if expSHA != "" && gotSHA != expSHA {
+		return PushResult{}, fmt.Errorf("remote receipt SHA-256 mismatch: remote got %s, expected %s", gotSHA, expSHA)
+	}
+
+	return PushResult{
+		Display: disp,
+		Bytes:   gotBytes,
+		SHA256:  gotSHA,
+	}, nil
 }
 
 func parseRemoteReadyLine(out string) (string, error) {
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	var readyLines [][]string
+	for _, rawLine := range strings.Split(strings.TrimSpace(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "READY" {
-			return fields[1], nil
+		if len(fields) > 0 && fields[0] == "READY" {
+			readyLines = append(readyLines, fields)
 		}
 	}
-	return "", fmt.Errorf("unexpected remote check output: %q", strings.TrimSpace(out))
+	if len(readyLines) == 0 {
+		return "", fmt.Errorf("unexpected remote check output: %q", strings.TrimSpace(out))
+	}
+	if len(readyLines) > 1 {
+		return "", fmt.Errorf("ambiguous remote check output: multiple READY lines")
+	}
+	fields := readyLines[0]
+	if len(fields) != 2 {
+		return "", fmt.Errorf("malformed remote READY receipt: %q", strings.Join(fields, " "))
+	}
+	disp, err := validateDisplayOverride(fields[1])
+	if err != nil || disp == "" {
+		return "", fmt.Errorf("invalid display in remote READY receipt: %q", fields[1])
+	}
+	return disp, nil
 }

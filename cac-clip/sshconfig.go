@@ -7,17 +7,26 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
 
 // ResolvedSSH contains the resolved endpoint and auth metadata for an SSH target.
+//
+// User & Port precedence:
+//   - Built-in Go SSH client: CLI (--user/--port) > target (user@host:port) > ~/.ssh/config (including Include) > defaults (cherny / 22).
+//   - System OpenSSH (--ssh-cmd): passes OriginalAlias directly to `ssh -T` and only overrides User (-l) or Port (-p)
+//     when explicitly specified on the CLI or in the --ssh target, delegating ~/.ssh/config (Host, Include, Match,
+//     HostName, User, Port, ProxyJump, IdentityAgent, HostKeyAlias) directly to OpenSSH.
 type ResolvedSSH struct {
 	Host          string
 	Port          int
 	User          string
 	IdentityFiles []string
 	OriginalAlias string
+	ExplicitUser  string
+	ExplicitPort  int
 }
 
 type sshConfigBlock struct {
@@ -27,6 +36,8 @@ type sshConfigBlock struct {
 	port          int
 	identityFiles []string
 }
+
+const maxSSHConfigIncludeDepth = 8
 
 // DefaultSSHConfigPath returns ~/.ssh/config when available.
 func DefaultSSHConfigPath() string {
@@ -85,6 +96,20 @@ func ResolveSSHTarget(rawTarget, explicitUser string, explicitPort int, explicit
 	if parsedHost == "" {
 		return ResolvedSSH{}, fmt.Errorf("missing host in SSH target %q", rawTarget)
 	}
+	if strings.HasPrefix(parsedHost, "-") {
+		return ResolvedSSH{}, fmt.Errorf("invalid SSH host %q: must not start with '-'", parsedHost)
+	}
+	if parsedUser != "" && strings.HasPrefix(parsedUser, "-") {
+		return ResolvedSSH{}, fmt.Errorf("invalid SSH user %q: must not start with '-'", parsedUser)
+	}
+
+	trimmedExplicitUser := strings.TrimSpace(explicitUser)
+	if trimmedExplicitUser != "" && strings.HasPrefix(trimmedExplicitUser, "-") {
+		return ResolvedSSH{}, fmt.Errorf("invalid SSH user %q: must not start with '-'", trimmedExplicitUser)
+	}
+	if explicitPort < 0 || explicitPort > 65535 {
+		return ResolvedSSH{}, fmt.Errorf("invalid SSH port %d", explicitPort)
+	}
 
 	res := ResolvedSSH{
 		Host:          parsedHost,
@@ -93,29 +118,34 @@ func ResolveSSHTarget(rawTarget, explicitUser string, explicitPort int, explicit
 		OriginalAlias: parsedHost,
 	}
 
-	if configPath == "" {
-		configPath = DefaultSSHConfigPath()
+	if parsedUser != "" {
+		res.ExplicitUser = parsedUser
 	}
-	if configPath != "" {
-		if blocks, err := parseSSHConfigFile(configPath); err == nil {
+	if trimmedExplicitUser != "" {
+		res.ExplicitUser = trimmedExplicitUser
+	}
+	if parsedPort > 0 {
+		res.ExplicitPort = parsedPort
+	}
+	if explicitPort > 0 {
+		res.ExplicitPort = explicitPort
+	}
+
+	cfgToLoad := configPath
+	if cfgToLoad == "" {
+		cfgToLoad = DefaultSSHConfigPath()
+	}
+	if cfgToLoad != "" {
+		if blocks, err := parseSSHConfigFile(cfgToLoad); err == nil {
 			matchAndMergeSSHConfig(&res, blocks)
 		}
 	}
 
-	if parsedUser != "" {
-		res.User = parsedUser
+	if res.ExplicitUser != "" {
+		res.User = res.ExplicitUser
 	}
-	if parsedPort != 0 {
-		res.Port = parsedPort
-	}
-	if strings.TrimSpace(explicitUser) != "" {
-		res.User = strings.TrimSpace(explicitUser)
-	}
-	if explicitPort > 0 {
-		if explicitPort > 65535 {
-			return ResolvedSSH{}, fmt.Errorf("invalid SSH port %d", explicitPort)
-		}
-		res.Port = explicitPort
+	if res.ExplicitPort > 0 {
+		res.Port = res.ExplicitPort
 	}
 	if strings.TrimSpace(explicitIdentity) != "" {
 		res.IdentityFiles = append([]string{expandHomePath(strings.TrimSpace(explicitIdentity))}, res.IdentityFiles...)
@@ -143,14 +173,39 @@ func expandHomePath(p string) string {
 }
 
 func parseSSHConfigFile(path string) ([]sshConfigBlock, error) {
+	visited := make(map[string]bool)
+	return parseSSHConfigFileRecursive(expandHomePath(path), visited, 0, []string{"*"})
+}
+
+func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int, inheritedPatterns []string) ([]sshConfigBlock, error) {
+	if depth > maxSSHConfigIncludeDepth {
+		return nil, nil
+	}
+	absPath, err := filepath.Abs(path)
+	if err == nil {
+		if realPath, rerr := filepath.EvalSymlinks(absPath); rerr == nil {
+			absPath = realPath
+		}
+		if visited[absPath] {
+			return nil, nil
+		}
+		visited[absPath] = true
+		defer delete(visited, absPath)
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
+	baseDir := filepath.Dir(path)
 	var blocks []sshConfigBlock
 	var cur *sshConfigBlock
+	activePatterns := append([]string{}, inheritedPatterns...)
+	if len(activePatterns) == 0 {
+		activePatterns = []string{"*"}
+	}
 	skipMatch := false
 
 	scanner := bufio.NewScanner(f)
@@ -166,17 +221,40 @@ func parseSSHConfigFile(path string) ([]sshConfigBlock, error) {
 		switch strings.ToLower(key) {
 		case "host":
 			skipMatch = false
-			blocks = append(blocks, sshConfigBlock{patterns: splitSSHConfigWords(val)})
+			activePatterns = splitSSHConfigWords(val)
+			blocks = append(blocks, sshConfigBlock{patterns: activePatterns})
 			cur = &blocks[len(blocks)-1]
 		case "match":
 			skipMatch = true
 			cur = nil
+		case "include":
+			if skipMatch {
+				continue
+			}
+			for _, pat := range splitSSHConfigWords(val) {
+				expanded := expandHomePath(pat)
+				if !filepath.IsAbs(expanded) {
+					expanded = filepath.Join(baseDir, expanded)
+				}
+				matches, gerr := filepath.Glob(expanded)
+				if gerr != nil || len(matches) == 0 {
+					continue
+				}
+				sort.Strings(matches)
+				for _, incPath := range matches {
+					incBlocks, ierr := parseSSHConfigFileRecursive(incPath, visited, depth+1, activePatterns)
+					if ierr == nil && len(incBlocks) > 0 {
+						blocks = append(blocks, incBlocks...)
+						cur = nil
+					}
+				}
+			}
 		default:
 			if skipMatch {
 				continue
 			}
 			if cur == nil {
-				blocks = append(blocks, sshConfigBlock{patterns: []string{"*"}})
+				blocks = append(blocks, sshConfigBlock{patterns: append([]string{}, activePatterns...)})
 				cur = &blocks[len(blocks)-1]
 			}
 			switch strings.ToLower(key) {

@@ -3,7 +3,7 @@
 # - `cac` attaches ONLY to the internal LAN network (no direct internet, no tun0, no sing-box, no proxy env).
 services:
   net:
-    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.3}
+    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.4}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_NET_CONTAINER_NAME:-boris-net}
     privileged: true
@@ -48,14 +48,14 @@ services:
         ipv4_address: ${CAC_GATEWAY_IP:-192.168.188.2}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "bash", "-lc", "test -f /run/cac-net/ready && test \"$$(cat /run/cac-net/ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -x socat >/dev/null; }"]
+      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "test -f /run/cac-net/ready && test \"$$(cat /run/cac-net/ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -x socat >/dev/null; }"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 5s
 
   cac:
-    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.3}
+    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.4}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_CONTAINER_NAME:-boris-main}
     hostname: ${CAC_CONTAINER_RUNTIME_HOSTNAME:-boris-main}
@@ -122,7 +122,7 @@ services:
     tty: true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "bash", "-lc", "test -f /run/cac/runtime-ready && test \"$$(cat /run/cac/runtime-ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -F /run/sshd.pid -x sshd >/dev/null; } && { [ \"${CAC_ENABLE_DESKTOP:-1}\" != 1 ] || pgrep -x Xvfb >/dev/null; }"]
+      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; test -f /run/cac/runtime-ready && test \"$$(cat /run/cac/runtime-ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -F /run/sshd.pid -x sshd >/dev/null; } && { [ \"${CAC_ENABLE_DESKTOP:-1}\" != 1 ] || pgrep -x Xvfb >/dev/null; }"]
       interval: 30s
       timeout: 5s
       retries: 3

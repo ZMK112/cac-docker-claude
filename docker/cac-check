@@ -9,7 +9,10 @@ errors=0
 
 PERSONA_HOME="${CAC_HOME:-${CAC_FAKE_HOME:-/home/${CAC_RUNTIME_USER:-${CAC_FAKE_USER:-cherny}}}}"
 [ -d "$PERSONA_HOME" ] && export HOME="$PERSONA_HOME"
-if [ -f "$HOME/.cac-env" ]; then
+if [ -r /etc/cac/runtime.env ]; then
+  # shellcheck disable=SC1091
+  . /etc/cac/runtime.env
+elif [ -f "$HOME/.cac-env" ]; then
   # shellcheck disable=SC1090
   . "$HOME/.cac-env"
 fi

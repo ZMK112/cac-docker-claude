@@ -3,6 +3,7 @@ set -euo pipefail
 
 DEFAULT_REPO="ZMK112/cac-docker-claude"
 REPO="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-$DEFAULT_REPO}}"
+VERIFY_PUBKEY="${CAC_VERIFY_PUBKEY:-}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cac-install-stable.XXXXXX")"
 
 cleanup() {
@@ -58,6 +59,17 @@ parse_args() {
       --repo=*)
         REPO="${1#--repo=}"
         [[ -n "$REPO" ]] || die "--repo requires owner/repo"
+        shift
+        ;;
+      --verify-pubkey)
+        shift
+        [[ $# -gt 0 && -n "$1" ]] || die "--verify-pubkey requires a key path or public key"
+        VERIFY_PUBKEY="$1"
+        shift
+        ;;
+      --verify-pubkey=*)
+        VERIFY_PUBKEY="${1#--verify-pubkey=}"
+        [[ -n "$VERIFY_PUBKEY" ]] || die "--verify-pubkey requires a key path or public key"
         shift
         ;;
       --yes|--skip-identity|--force-identity|--no-build)
@@ -120,12 +132,16 @@ if not zip_assets:
 zip_asset = sorted(zip_assets, key=lambda item: str(item.get("name", "")))[-1]
 expected_sha = str(zip_asset.get("name", ""))[:-4] + ".sha256"
 sha_asset = next((item for item in assets if item.get("name") == expected_sha), None)
+expected_sig = str(zip_asset.get("name", "")) + ".sig"
+sig_asset = next((item for item in assets if item.get("name") == expected_sig), None)
 
 print(data.get("tag_name") or "")
 print(zip_asset.get("name") or "")
 print(zip_asset.get("url") or "")
 print(sha_asset.get("name") if sha_asset else "")
 print(sha_asset.get("url") if sha_asset else "")
+print(sig_asset.get("name") if sig_asset else "")
+print(sig_asset.get("url") if sig_asset else "")
 PY
 }
 
@@ -156,9 +172,33 @@ PY
   fi
 }
 
+verify_ssh_signature() {
+  local artifact_path="$1" sig_path="$2" pubkey_spec="$3"
+  local raw="" pub_line="" allowed_file="" rc=0
+  command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is required for --verify-pubkey"
+  if [[ -f "$pubkey_spec" ]]; then
+    raw="$(grep -v '^[[:space:]]*#' "$pubkey_spec" | head -n1 || true)"
+  else
+    raw="$pubkey_spec"
+  fi
+  pub_line="$(python3 - "$raw" <<'PY'
+import sys
+fields = sys.argv[1].strip().split()
+if len(fields) < 2:
+    raise SystemExit(1)
+print(f"{fields[0]} {fields[1]}")
+PY
+)" || die "invalid SSH public key for signature verification"
+  allowed_file="$TMP_DIR/allowed_signers"
+  printf 'cac-release %s\n' "$pub_line" > "$allowed_file"
+  ssh-keygen -Y verify -f "$allowed_file" -I "cac-release" -n "cac-release" -s "$sig_path" < "$artifact_path" >/dev/null 2>&1 || rc=$?
+  rm -f "$allowed_file"
+  return "$rc"
+}
+
 download_latest_stable() {
   local release_json="$TMP_DIR/release.json" info_file="$TMP_DIR/asset-info"
-  local tag zip_name zip_url sha_name sha_url zip_path sha_path
+  local tag zip_name zip_url sha_name sha_url sig_name sig_url zip_path sha_path sig_path
 
   log "Fetching latest stable release from ${REPO}"
   curl_github "https://api.github.com/repos/${REPO}/releases/latest" "$release_json" "application/vnd.github+json"
@@ -169,21 +209,31 @@ download_latest_stable() {
   zip_url="$(sed -n '3p' "$info_file")"
   sha_name="$(sed -n '4p' "$info_file")"
   sha_url="$(sed -n '5p' "$info_file")"
+  sig_name="$(sed -n '6p' "$info_file")"
+  sig_url="$(sed -n '7p' "$info_file")"
   [[ -n "$tag" && -n "$zip_name" && -n "$zip_url" ]] || die "stable release metadata is incomplete"
+  [[ -n "$sha_name" && -n "$sha_url" ]] || die "stable release ${tag} is missing required .sha256 checksum asset"
+  if [[ -n "$VERIFY_PUBKEY" ]]; then
+    [[ -n "$sig_name" && -n "$sig_url" ]] || die "stable release ${tag} is missing required .sig signature asset"
+  fi
 
   zip_path="$TMP_DIR/$zip_name"
   log "Downloading ${zip_name} (${tag})"
   curl_github "$zip_url" "$zip_path" "application/octet-stream" &
   wait_with_progress "Downloading ${zip_name}" "$!"
 
-  if [[ -n "$sha_name" && -n "$sha_url" ]]; then
-    sha_path="$TMP_DIR/$sha_name"
-    curl_github "$sha_url" "$sha_path" "application/octet-stream" &
-    wait_with_progress "Downloading ${sha_name}" "$!"
-    verify_sha256_file "$TMP_DIR" "$sha_name" || die "checksum verification failed for ${zip_name}"
-    log "Checksum OK"
-  else
-    log "No .sha256 asset found; skipping checksum verification"
+  sha_path="$TMP_DIR/$sha_name"
+  curl_github "$sha_url" "$sha_path" "application/octet-stream" &
+  wait_with_progress "Downloading ${sha_name}" "$!"
+  verify_sha256_file "$TMP_DIR" "$sha_name" || die "checksum verification failed for ${zip_name}"
+  log "Checksum OK"
+
+  if [[ -n "$VERIFY_PUBKEY" ]]; then
+    sig_path="$TMP_DIR/$sig_name"
+    curl_github "$sig_url" "$sig_path" "application/octet-stream" &
+    wait_with_progress "Downloading ${sig_name}" "$!"
+    verify_ssh_signature "$zip_path" "$sig_path" "$VERIFY_PUBKEY" || die "signature verification failed for ${zip_name}"
+    log "Signature OK"
   fi
   printf '%s\n' "$zip_path"
 }

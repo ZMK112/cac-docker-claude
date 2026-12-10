@@ -46,6 +46,66 @@ wait_ready() {
   return 1
 }
 
+root_trust_boundary_probe() {
+  # G1: Verify root environment files are root-owned, /root has zero symlinks into user home,
+  # and user modifications to ~/.cac-env or ~/.bashrc NEVER execute in root login shells or healthchecks.
+  docker exec -u root "$main_container" /bin/bash --noprofile --norc -c '
+    set -euo pipefail
+    test -f /etc/cac/root.env
+    test -f /etc/cac/runtime.env
+    test "$(stat -c "%u:%g:%a" /etc/cac/root.env)" = "0:0:600"
+    test "$(stat -c "%u:%g:%a" /etc/cac/runtime.env)" = "0:0:644"
+    for p in /root/.cac /root/.claude /root/.claude.json /root/.cac-env; do
+      ! test -L "$p"
+    done
+    ! test -e /root/.cac-env
+    rm -f /tmp/g1-root-hijack
+  '
+
+  # Runtime user tries to poison ~/.cac-env, ~/.bashrc, and ~/.profile.
+  docker exec -u cherny "$main_container" sh -c '
+    printf "\ntouch /tmp/g1-root-hijack\n" >> /home/cherny/.cac-env
+    printf "\ntouch /tmp/g1-root-hijack\n" >> /home/cherny/.bashrc
+    printf "\ntouch /tmp/g1-root-hijack\n" >> /home/cherny/.profile
+  '
+
+  # Execute both a root login shell (`bash -lc`) and a non-login healthcheck shell as root.
+  docker exec -u root "$main_container" /bin/bash -lc '
+    set -euo pipefail
+    test "$(/usr/bin/id -u)" = "0"
+    test "$HOME" = "/root"
+    case ":$PATH:" in
+      *:/home/*) exit 1 ;;
+    esac
+    ! test -e /tmp/g1-root-hijack
+  '
+
+  # Clean up the test lines from cherny dotfiles.
+  docker exec -u cherny "$main_container" sh -c '
+    sed -i "/g1-root-hijack/d" /home/cherny/.cac-env /home/cherny/.bashrc /home/cherny/.profile
+    rm -f /tmp/g1-root-hijack
+  '
+}
+
+x11_access_control_probe() {
+  # S6: Verify Xvfb runs with -auth (no -ac) and another local UID (nobody) cannot read or overwrite CLIPBOARD.
+  docker exec -u root "$main_container" sh -c '
+    xvfb_pid="$(pgrep -xo Xvfb)"
+    cmdline="$(tr "\0" " " < "/proc/${xvfb_pid}/cmdline")"
+    case " $cmdline " in
+      *" -ac "*) echo "Xvfb unexpectedly running with -ac: $cmdline" >&2; exit 1 ;;
+      *" -auth "*) ;;
+      *) echo "Xvfb missing -auth: $cmdline" >&2; exit 1 ;;
+    esac
+  '
+  docker exec -u cherny "$main_container" sh -lc 'printf "secret-x11-guard" | xclip -display :99 -selection clipboard -i </dev/null >/dev/null 2>&1'
+  if docker exec -u nobody "$main_container" sh -c 'DISPLAY=:99 xclip -display :99 -selection clipboard -o >/dev/null 2>&1'; then
+    echo "expected UID nobody to be denied access to X11 DISPLAY :99" >&2
+    return 1
+  fi
+  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xsel -b -c'
+}
+
 ssh_probe() {
   local port
   port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
@@ -68,6 +128,7 @@ ssh_probe() {
       ! test -d /opt/ccimage
       test -z "${PROXY_URI:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}${SINGBOX_ENABLE:-}"
       test "${DISPLAY:-}" = ":99"
+      test -n "${XAUTHORITY:-}" && test -r "$XAUTHORITY"
       xdpyinfo -display "$DISPLAY" >/dev/null 2>&1
       test -S "${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
       pgrep -x Xvfb >/dev/null
@@ -106,16 +167,20 @@ for bit, name in ((13, \"NET_RAW\"), (27, \"MKNOD\"), (31, \"SETFCAP\")):
 }
 
 clipboard_sync_probe() {
+  local test_reconnect="${1:-0}"
   if ! command -v go >/dev/null 2>&1; then
     printf '[SKIP] clipboard-sync-probe (go toolchain not installed)\n'
     return 0
   fi
-  local port clip_bin sha1 sha2 sha3 got_sha rc=0
+  local port clip_bin sha1 sha2 sha3 got_sha kh_file bad_kh ssh_cfg inc_dir rc=0
   port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
   clip_bin="$key_dir/cac-clip"
-  (cd "$repo_root/cac-clip" && go build -o "$clip_bin" .)
+  [[ -x "$clip_bin" ]] || (cd "$repo_root/cac-clip" && go build -o "$clip_bin" .)
 
   mkdir -p "$key_dir/empty-home/.ssh"
+  kh_file="$key_dir/known_hosts_tofu"
+  rm -f "$kh_file" "$kh_file.lock"
+
   python3 - "$key_dir" <<'PY'
 import os, struct, sys, zlib
 
@@ -159,37 +224,81 @@ PY
   sha3="$(file_sha256 "$key_dir/img3.png")"
 
   "$clip_bin" check --docker "$main_container" --docker-user cherny | grep -q 'READY '
-  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
-    "$clip_bin" check --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key \
-    | grep -q 'READY '
 
-  # 1. Host Docker transport
+  # 1. TOFU accept-new first connection persists [127.0.0.1]:<port> to known_hosts (S1).
+  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
+    "$clip_bin" check --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" \
+    --ssh-config /dev/null --known-hosts "$kh_file" --host-key-mode accept-new \
+    | grep -q 'READY '
+  grep -Fq "[127.0.0.1]:${port}" "$kh_file"
+
+  # Mismatched host key in known_hosts must be rejected by both accept-new and strict.
+  bad_kh="$key_dir/known_hosts_mismatch"
+  ssh-keygen -q -t ed25519 -N '' -f "$key_dir/fake_host_ed25519"
+  printf '[127.0.0.1]:%s %s\n' "$port" "$(awk '{print $1" "$2}' "$key_dir/fake_host_ed25519.pub")" > "$bad_kh"
+  rm -f "$key_dir/fake_host_ed25519" "$key_dir/fake_host_ed25519.pub"
+  if env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
+    "$clip_bin" check --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" \
+    --ssh-config /dev/null --known-hosts "$bad_kh" --host-key-mode accept-new >/dev/null 2>&1; then
+    echo "expected changed host key in known_hosts to be rejected" >&2
+    return 1
+  fi
+
+  # 2. Host Docker transport
   "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/img1.png" | grep -q 'OK '
   docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xclip -selection clipboard -t TARGETS -o' | grep -Fxq 'image/png'
   got_sha="$(container_clip_sha256)"
   test "$got_sha" = "$sha1"
 
-  # 2. Remote SSH transport (password auth)
+  # 3. Remote SSH transport (password auth + strict host key verification against persisted TOFU known_hosts)
   env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" CAC_CLIP_SSH_PASSWORD=integration-secret \
-    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img2.png" \
+    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" --ssh-config /dev/null \
+    --known-hosts "$kh_file" --host-key-mode strict --file "$key_dir/img2.png" \
     | grep -q 'OK '
   got_sha="$(container_clip_sha256)"
   test "$got_sha" = "$sha2"
 
-  # 3. Remote SSH transport (key auth) + verify single xclip owner process (zero accumulation)
+  # 4. System OpenSSH mode (--ssh-cmd) with ~/.ssh/config Include + Host alias + RequestTTY force (-T override) (S4)
+  inc_dir="$key_dir/ssh_conf.d"
+  mkdir -p "$inc_dir"
+  cat > "$inc_dir/cac.conf" <<EOF
+Host cac-e2e-alias
+  HostName 127.0.0.1
+  User cherny
+  Port ${port}
+  IdentityFile ${key_dir}/id_ed25519
+  IdentitiesOnly yes
+  StrictHostKeyChecking yes
+  UserKnownHostsFile ${kh_file}
+  RequestTTY force
+EOF
+  ssh_cfg="$key_dir/ssh_config"
+  printf 'Include %s/*.conf\n' "$inc_dir" > "$ssh_cfg"
   env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
-    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img3.png" \
+    "$clip_bin" push --ssh cac-e2e-alias --ssh-cmd --ssh-config "$ssh_cfg" --file "$key_dir/img3.png" \
     | grep -q 'OK '
   got_sha="$(container_clip_sha256)"
   test "$got_sha" = "$sha3"
   test "$(docker exec "$main_container" pgrep -u cherny -x xclip | wc -l | tr -d ' ')" = "1"
 
-  # 4. Non-image payloads are skipped without overwriting the remote image clipboard
+  # 5. Non-image payloads are skipped without overwriting the remote image clipboard
   rc=0
   "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt" >/dev/null 2>&1 || rc=$?
   test "$rc" -eq 3
   got_sha="$(container_clip_sha256)"
   test "$got_sha" = "$sha3"
+
+  # 6. Persistent single-connection multi-push + disconnect recovery across live sshd child drop (S2)
+  if [[ "$test_reconnect" == "1" ]]; then
+    (
+      cd "$repo_root/cac-clip"
+      CAC_CLIP_LIVE_SSH_TARGET="cherny@127.0.0.1:${port}" \
+      CAC_CLIP_LIVE_KNOWN_HOSTS="$kh_file" \
+      CAC_CLIP_LIVE_IDENTITY="$key_dir/id_ed25519" \
+      CAC_CLIP_LIVE_DROP_CMD="docker exec $main_container sh -c 'for p in \$(pgrep -x sshd); do [ \"\$p\" != \"\$(cat /run/sshd.pid)\" ] && kill -KILL \"\$p\" || true; done'" \
+      go test -v -run TestLiveContainerSSHPersistentMultiPushAndReconnect . >/dev/null
+    )
+  fi
 
   docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xsel -b -c'
   ! docker exec "$main_container" pgrep -f cac-clip >/dev/null 2>&1
@@ -220,97 +329,6 @@ playwright_headed_probe() {
         })().catch((err) => { console.error(err); process.exit(1); });
       "
     '
-}
-
-clipboard_sync_probe() {
-  if ! command -v go >/dev/null 2>&1; then
-    printf '[SKIP] clipboard-sync-probe (go toolchain not installed)\n'
-    return 0
-  fi
-  local port clip_bin sha1 sha2 sha3 got_sha rc=0
-  port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
-  clip_bin="$key_dir/cac-clip"
-  (cd "$repo_root/cac-clip" && go build -o "$clip_bin" .)
-
-  mkdir -p "$key_dir/empty-home/.ssh"
-  python3 - "$key_dir" <<'PY'
-import os, struct, sys, zlib
-
-def write_png(path, rgb):
-    w, h = 2, 2
-    r, g, b = rgb
-    row = b"\x00" + bytes([r, g, b, 255]) * w
-    raw = row * h
-    def chunk(tag, data):
-        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
-    with open(path, "wb") as fh:
-        fh.write(png)
-
-d = sys.argv[1]
-write_png(os.path.join(d, "img1.png"), (220, 40, 30))
-write_png(os.path.join(d, "img2.png"), (20, 180, 90))
-write_png(os.path.join(d, "img3.png"), (40, 90, 230))
-with open(os.path.join(d, "not-image.txt"), "w", encoding="utf-8") as fh:
-    fh.write("plain text must not overwrite image clipboard\n")
-PY
-
-  file_sha256() {
-    python3 - "$1" <<'PY'
-import hashlib, sys
-print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
-PY
-  }
-  container_clip_sha256() {
-    docker exec -u cherny "$main_container" sh -lc \
-      'DISPLAY=:99 xclip -selection clipboard -t image/png -o | sha256sum | awk "{print \$1}"'
-  }
-
-  # Workstation container must stay free of any cac-clip binary or daemon process.
-  ! docker exec "$main_container" pgrep -f cac-clip >/dev/null 2>&1
-  ! docker exec "$main_container" sh -c 'command -v cac-clip >/dev/null 2>&1'
-
-  sha1="$(file_sha256 "$key_dir/img1.png")"
-  sha2="$(file_sha256 "$key_dir/img2.png")"
-  sha3="$(file_sha256 "$key_dir/img3.png")"
-
-  "$clip_bin" check --docker "$main_container" --docker-user cherny | grep -q 'READY '
-  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
-    "$clip_bin" check --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key \
-    | grep -q 'READY '
-
-  # 1. Host Docker transport
-  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/img1.png" | grep -q 'OK '
-  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xclip -selection clipboard -t TARGETS -o' | grep -Fxq 'image/png'
-  got_sha="$(container_clip_sha256)"
-  test "$got_sha" = "$sha1"
-
-  # 2. Remote SSH transport (password auth)
-  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" CAC_CLIP_SSH_PASSWORD=integration-secret \
-    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img2.png" \
-    | grep -q 'OK '
-  got_sha="$(container_clip_sha256)"
-  test "$got_sha" = "$sha2"
-
-  # 3. Remote SSH transport (key auth) + verify single xclip owner process (zero accumulation)
-  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
-    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img3.png" \
-    | grep -q 'OK '
-  got_sha="$(container_clip_sha256)"
-  test "$got_sha" = "$sha3"
-  test "$(docker exec "$main_container" pgrep -u cherny -x xclip | wc -l | tr -d ' ')" = "1"
-
-  # 4. Non-image payloads are skipped without overwriting the remote image clipboard
-  rc=0
-  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt" >/dev/null 2>&1 || rc=$?
-  test "$rc" -eq 3
-  got_sha="$(container_clip_sha256)"
-  test "$got_sha" = "$sha3"
-
-  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xsel -b -c'
-  ! docker exec "$main_container" pgrep -f cac-clip >/dev/null 2>&1
-  printf '[PASS] clipboard-sync-probe\n'
 }
 
 cd "$repo_root"
@@ -369,15 +387,18 @@ docker exec -u cherny "$main_container" grep -q 'set -g default-terminal "tmux-2
 docker exec -u cherny "$main_container" grep -q 'set -s set-clipboard on' /home/cherny/.tmux.conf
 docker exec -u cherny "$main_container" bwrap --ro-bind / / /bin/true
 
+root_trust_boundary_probe
+x11_access_control_probe
+
 ssh-keygen -q -t ed25519 -N '' -f "$key_dir/id_ed25519"
 docker cp "$key_dir/id_ed25519.pub" "$main_container":/tmp/integration-key.pub >/dev/null
 docker exec "$main_container" install -o cherny -g cherny -m 0600 \
   /tmp/integration-key.pub /home/cherny/.ssh/authorized_keys
 ssh_probe
 playwright_headed_probe
-clipboard_sync_probe
+clipboard_sync_probe 1
 
-# Killing Xvfb should self-heal in-place without restarting the container or breaking SSH.
+# Killing Xvfb should self-heal in-place with consistent XAUTHORITY without restarting the container or breaking SSH.
 old_xvfb_pid="$(docker exec "$main_container" pgrep -xo Xvfb)"
 docker exec "$main_container" kill -TERM "$old_xvfb_pid"
 for _ in $(seq 1 30); do
@@ -389,12 +410,14 @@ for _ in $(seq 1 30); do
 done
 [[ -n "${new_xvfb_pid:-}" && "$new_xvfb_pid" != "$old_xvfb_pid" ]]
 [[ "$(docker inspect "$main_container" --format '{{.RestartCount}}')" == "0" ]]
+x11_access_control_probe
 ssh_probe
 playwright_headed_probe
-clipboard_sync_probe
+clipboard_sync_probe 0
 
 docker restart "$main_container" >/dev/null
 second_instance="$(wait_ready "$first_instance")"
+root_trust_boundary_probe
 ssh_probe
 
 docker exec "$main_container" sh -c 'kill -TERM "$(cat /run/sshd.pid)"'

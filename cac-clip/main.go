@@ -24,27 +24,29 @@ func init() {
 }
 
 type cliOptions struct {
-	sshTarget        string
-	sshUser          string
-	sshPort          int
-	sshIdentity      string
-	sshConfig        string
-	hostKeyMode      string
-	insecureHostKey  bool
-	passwordStdin    bool
-	useSystemSSH     bool
-	dockerContainer  string
-	dockerUser       string
-	cleanDockerEnv   bool
-	display          string
-	hotkey           string
-	allowPasteHotkey bool
-	maxBytes         int
-	socketPath       string
-	filePath         string
-	useStdin         bool
-	shortVersion     bool
-	allowNoImage     bool
+	sshTarget           string
+	sshUser             string
+	sshPort             int
+	sshIdentity         string
+	sshConfig           string
+	knownHosts          string
+	hostKeyMode         string
+	hostKeyModeExplicit bool
+	insecureHostKey     bool
+	passwordStdin       bool
+	useSystemSSH        bool
+	dockerContainer     string
+	dockerUser          string
+	cleanDockerEnv      bool
+	display             string
+	hotkey              string
+	allowPasteHotkey    bool
+	maxBytes            int
+	socketPath          string
+	filePath            string
+	useStdin            bool
+	shortVersion        bool
+	allowNoImage        bool
 }
 
 func main() {
@@ -168,6 +170,7 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	fs.StringVar(&opts.sshIdentity, "identity", "", "SSH private key path")
 	fs.StringVar(&opts.sshIdentity, "i", "", "SSH private key path (shorthand)")
 	fs.StringVar(&opts.sshConfig, "ssh-config", "", "Path to SSH config (default: ~/.ssh/config)")
+	fs.StringVar(&opts.knownHosts, "known-hosts", os.Getenv("CAC_CLIP_KNOWN_HOSTS"), "Path to SSH known_hosts file (default: ~/.ssh/known_hosts)")
 	fs.StringVar(&opts.hostKeyMode, "host-key-mode", string(HostKeyAcceptNew), "SSH host key policy: accept-new, strict, or ignore")
 	fs.BoolVar(&opts.insecureHostKey, "insecure-ignore-host-key", false, "Shorthand for --host-key-mode=ignore")
 	fs.BoolVar(&opts.passwordStdin, "password-stdin", false, "Read SSH password from stdin")
@@ -195,8 +198,14 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "host-key-mode" || f.Name == "insecure-ignore-host-key" {
+			opts.hostKeyModeExplicit = true
+		}
+	})
 	if opts.insecureHostKey {
 		opts.hostKeyMode = string(HostKeyIgnore)
+		opts.hostKeyModeExplicit = true
 	}
 	return opts, nil
 }
@@ -211,19 +220,23 @@ func buildSender(opts cliOptions) (Sender, error) {
 			User:           opts.dockerUser,
 			Display:        opts.display,
 			CleanDockerEnv: opts.cleanDockerEnv,
+			MaxBytes:       opts.maxBytes,
 		})
 	}
 	if opts.sshTarget != "" {
 		return NewSSHSender(SSHConfig{
-			Target:        opts.sshTarget,
-			User:          opts.sshUser,
-			Port:          opts.sshPort,
-			IdentityFile:  opts.sshIdentity,
-			SSHConfigPath: opts.sshConfig,
-			Display:       opts.display,
-			HostKeyMode:   HostKeyMode(opts.hostKeyMode),
-			PasswordStdin: opts.passwordStdin,
-			UseSystemSSH:  opts.useSystemSSH,
+			Target:              opts.sshTarget,
+			User:                opts.sshUser,
+			Port:                opts.sshPort,
+			IdentityFile:        opts.sshIdentity,
+			SSHConfigPath:       opts.sshConfig,
+			KnownHostsPath:      opts.knownHosts,
+			Display:             opts.display,
+			HostKeyMode:         HostKeyMode(opts.hostKeyMode),
+			HostKeyModeExplicit: opts.hostKeyModeExplicit,
+			PasswordStdin:       opts.passwordStdin,
+			UseSystemSSH:        opts.useSystemSSH,
+			MaxBytes:            opts.maxBytes,
 		})
 	}
 	return nil, errors.New("target required: pass --ssh <[user@]host[:port]> or --docker <container>")
@@ -481,12 +494,14 @@ Examples:
 
 Options:
   --ssh <target>             SSH destination ([user@]host[:port], ssh://..., or ~/.ssh/config alias)
-  --user, -l <user>          SSH user override (default: cherny or ~/.ssh/config)
+  --user, -l <user>          SSH user override (built-in default: ~/.ssh/config or cherny; --ssh-cmd: OpenSSH default)
   --port, -p <port>          SSH port override
   --identity, -i <path>      SSH private key path
+  --ssh-config <path>        Path to SSH config file
+  --known-hosts <path>       Path to SSH known_hosts file (default: ~/.ssh/known_hosts)
   --host-key-mode <mode>     accept-new (default), strict, or ignore
   --insecure-ignore-host-key Shorthand for --host-key-mode=ignore
-  --ssh-cmd                  Use local system ssh binary instead of built-in persistent client
+  --ssh-cmd                  Use local system ssh binary (-T, preserving raw Host alias & config)
   --docker <container>       Local Docker container target (uses docker exec -i)
   --docker-user <user>       Container user for docker exec (default: cherny)
   --hotkey <combo>           Global hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Win/Linux)

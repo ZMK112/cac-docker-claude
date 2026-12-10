@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"testing"
 )
+
+func crc32IEEE(b []byte) uint32 {
+	return crc32.ChecksumIEEE(b)
+}
 
 func makeTestPNG(w, h int, c color.RGBA) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -95,5 +100,24 @@ func TestNormalizeToPNGWithLimit(t *testing.T) {
 	orig := makeTestPNG(8, 8, color.RGBA{R: 1, G: 2, B: 3, A: 255})
 	if _, err := NormalizeToPNGWithLimit(orig, len(orig)-1); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("expected ErrImageTooLarge, got %v", err)
+	}
+}
+
+func TestNormalizeToPNG_RejectsOversizedDimensionsBeforeDecode(t *testing.T) {
+	// Craft a minimal PNG with valid chunk framing/CRCs whose IHDR claims 20000x20000 (> MaxImageDim).
+	orig := makeTestPNG(2, 2, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	oversized := append([]byte{}, orig...)
+	// Replace IHDR width & height at offset 16..24 (note: png.DecodeConfig checks IHDR before IDAT CRC).
+	oversized[16], oversized[17], oversized[18], oversized[19] = 0x00, 0x00, 0x4e, 0x20 // 20000
+	oversized[20], oversized[21], oversized[22], oversized[23] = 0x00, 0x00, 0x4e, 0x20 // 20000
+	// Recompute IHDR CRC over bytes 12..29 ("IHDR" + 13 bytes data) into bytes 29..33.
+	crc := crc32IEEE(oversized[12:29])
+	oversized[29] = byte(crc >> 24)
+	oversized[30] = byte(crc >> 16)
+	oversized[31] = byte(crc >> 8)
+	oversized[32] = byte(crc)
+
+	if _, err := NormalizeToPNG(oversized); !errors.Is(err, ErrImageDimensions) {
+		t.Fatalf("expected ErrImageDimensions for 20000x20000 PNG, got %v", err)
 	}
 }

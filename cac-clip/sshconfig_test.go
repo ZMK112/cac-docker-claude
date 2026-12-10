@@ -2,14 +2,36 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestResolveSSHTarget_SpecsAndConfig(t *testing.T) {
 	tmp := t.TempDir()
+	incDir := filepath.Join(tmp, "conf.d")
+	if err := os.MkdirAll(incDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	incFile := filepath.Join(incDir, "10-jump.conf")
+	incContent := `
+Host inc-alias
+  HostName 10.20.30.40
+  User incuser
+  Port 2202
+  ProxyJump bastion.internal
+  HostKeyAlias inc-hostkey-alias
+  IdentityAgent /tmp/inc-agent.sock
+`
+	if err := os.WriteFile(incFile, []byte(incContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
 	cfgPath := filepath.Join(tmp, "config")
 	cfgContent := `
+Include conf.d/*.conf
+
 Host prod-ignore
   HostName 9.9.9.9
 
@@ -25,6 +47,18 @@ Host *
 `
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0600); err != nil {
 		t.Fatal(err)
+	}
+
+	// Include directive resolution
+	resInc, err := ResolveSSHTarget("inc-alias", "", 0, "", cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveSSHTarget include: %v", err)
+	}
+	if resInc.Host != "10.20.30.40" || resInc.Port != 2202 || resInc.User != "incuser" || resInc.OriginalAlias != "inc-alias" {
+		t.Fatalf("unexpected Include resolution: %+v", resInc)
+	}
+	if resInc.ExplicitUser != "" || resInc.ExplicitPort != 0 {
+		t.Fatalf("expected ExplicitUser/ExplicitPort to stay unset for bare alias, got %+v", resInc)
 	}
 
 	// Alias match in ~/.ssh/config
@@ -53,7 +87,7 @@ Host *
 	if err != nil {
 		t.Fatalf("ResolveSSHTarget explicit: %v", err)
 	}
-	if resExp.Host != "10.0.0.5" || resExp.Port != 3022 || resExp.User != "alice" {
+	if resExp.Host != "10.0.0.5" || resExp.Port != 3022 || resExp.User != "alice" || resExp.ExplicitUser != "alice" || resExp.ExplicitPort != 3022 {
 		t.Fatalf("unexpected explicit resolution: %+v", resExp)
 	}
 
@@ -64,5 +98,98 @@ Host *
 	}
 	if resURI.Host != "192.168.1.50" || resURI.Port != 2222 || resURI.User != "cherny" {
 		t.Fatalf("unexpected URI resolution: %+v", resURI)
+	}
+
+	// Option-injection host/user starting with '-' must be rejected
+	if _, err := ResolveSSHTarget("-oProxyCommand=evil", "", 0, "", cfgPath); err == nil {
+		t.Fatalf("expected leading '-' host to be rejected")
+	}
+	if _, err := ResolveSSHTarget("cac-box", "-oEvil=1", 0, "", cfgPath); err == nil {
+		t.Fatalf("expected leading '-' user to be rejected")
+	}
+}
+
+func TestSystemSSHSender_PreservesAliasAndConfigWithSSHG(t *testing.T) {
+	tmp := t.TempDir()
+	incDir := filepath.Join(tmp, "conf.d")
+	if err := os.MkdirAll(incDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	incFile := filepath.Join(incDir, "alias.conf")
+	incContent := `
+Host my-cac-alias
+  HostName 192.0.2.55
+  User aliasuser
+  Port 2299
+  ProxyJump jump.example.internal
+  HostKeyAlias verified-cac-alias
+  IdentityAgent /tmp/custom-agent.sock
+  RequestTTY force
+`
+	if err := os.WriteFile(incFile, []byte(incContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "ssh_config")
+	cfgContent := "Include " + incFile + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	senderAny, err := NewSSHSender(SSHConfig{
+		Target:        "my-cac-alias",
+		SSHConfigPath: cfgPath,
+		UseSystemSSH:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewSSHSender: %v", err)
+	}
+	sysSender, ok := senderAny.(*SystemSSHSender)
+	if !ok {
+		t.Fatalf("expected *SystemSSHSender, got %T", senderAny)
+	}
+
+	args := sysSender.sshArgs("sh -c 'echo ok'")
+	// Must force -T, pass -F, keep raw alias, and NOT inject -p 22 or -l cherny.
+	hasT := false
+	for _, a := range args {
+		if a == "-T" {
+			hasT = true
+		}
+		if a == "-p" || a == "-l" {
+			t.Fatalf("unexpected override flag %q in args: %v", a, args)
+		}
+		if strings.Contains(a, "192.0.2.55") {
+			t.Fatalf("SystemSSHSender must pass raw alias, not resolved HostName: %v", args)
+		}
+	}
+	if !hasT {
+		t.Fatalf("expected -T in sshArgs: %v", args)
+	}
+
+	sshBin, err := exec.LookPath("ssh")
+	if err != nil {
+		return
+	}
+	evalArgs := append([]string{"-G"}, sysSender.sshArgs("")...)
+	outBytes, err := exec.Command(sshBin, evalArgs...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ssh -G %v failed: %v\n%s", evalArgs, err, string(outBytes))
+	}
+	out := string(outBytes)
+	for _, want := range []string{
+		"hostname 192.0.2.55",
+		"user aliasuser",
+		"port 2299",
+		"proxyjump jump.example.internal",
+		"hostkeyalias verified-cac-alias",
+		"identityagent /tmp/custom-agent.sock",
+	} {
+		if !strings.Contains(strings.ToLower(out), strings.ToLower(want)) {
+			t.Fatalf("ssh -G output missing %q:\n%s", want, out)
+		}
+	}
+	lowerOut := strings.ToLower(out)
+	if !strings.Contains(lowerOut, "requesttty false") && !strings.Contains(lowerOut, "requesttty no") {
+		t.Fatalf("ssh -G output expected requesttty false/no with -T:\n%s", out)
 	}
 }

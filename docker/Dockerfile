@@ -106,6 +106,7 @@ RUN set -eux; \
     cp "$CLAUDE_REAL" "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
     chmod 0755 "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
     printf '%s\n' "$CLAUDE_VER" > /usr/local/share/cac-claude-seed/version; \
+    chmod -R a+rX /usr/local/share/cac-claude-seed; \
     rm -rf "$TMP_CLAUDE_HOME" /root/.local/bin/claude /root/.local/share/claude /usr/local/bin/claude
 
 # Playwright CLI + Chromium browser in shared path outside /home so host volume mounts never shadow it
@@ -170,6 +171,7 @@ RUN set -eux; \
     cp "$AGY_BIN" /usr/local/share/cac-agy-seed/agy; \
     chmod 0755 /usr/local/share/cac-agy-seed/agy; \
     printf '%s\n' "$AGY_VER" > /usr/local/share/cac-agy-seed/version; \
+    chmod -R a+rX /usr/local/share/cac-agy-seed; \
     rm -rf "$TMP_AGY_HOME" /usr/local/bin/agy
 
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
@@ -192,14 +194,10 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     LANG=ja_JP.UTF-8 \
     LC_ALL=ja_JP.UTF-8 \
     LANGUAGE=ja_JP:ja \
-    HOME="/home/${CAC_FAKE_USER}" \
-    USER="${CAC_FAKE_USER}" \
-    LOGNAME="${CAC_FAKE_USER}" \
-    SHELL="/bin/bash" \
-    TERM="xterm-256color" \
-    PATH="/home/${CAC_FAKE_USER}/.local/bin:${PATH}"
+    TERM="xterm-256color"
 
-RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /home/"${CAC_FAKE_USER}"/.bashrc
+RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /home/"${CAC_FAKE_USER}"/.bashrc \
+    && chown "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /home/"${CAC_FAKE_USER}"/.bashrc
 
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

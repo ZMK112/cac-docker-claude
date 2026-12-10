@@ -70,27 +70,21 @@ If the repository is **public**:
 curl -fsSL https://github.com/ZMK112/cac-docker-claude/releases/latest/download/install-stable.sh | bash
 ```
 
-Install from the **internal Gitea (LAN)** mirror (`http://192.168.31.173:3300/zmk/cac-sandbox`):
+Install from the **internal Gitea (LAN)** mirror over verified **Git SSH** (`ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git`) or verified **HTTPS**:
 
-If the LAN Gitea repository is **public** (no SSH key or `git` required):
-
-```bash
-curl -fsSL http://192.168.31.173:3300/zmk/cac-sandbox/raw/branch/main/scripts/install-lan.sh | bash
-```
-
-If the LAN Gitea repository is **private** with a `GITEA_TOKEN`:
-
-```bash
-GITEA_TOKEN=<your_token> bash -c 'curl -fsSL -H "Authorization: token $GITEA_TOKEN" http://192.168.31.173:3300/api/v1/repos/zmk/cac-sandbox/raw/scripts/install-lan.sh | bash'
-```
-
-If the LAN Gitea repository is **private** via SSH:
+Via SSH (verifies server host key via `~/.ssh/known_hosts`):
 
 ```bash
 git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
 ```
 
-Pin a specific tag/branch on LAN by appending `| bash -s -- --ref v0.2.3`.
+Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
+
+```bash
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.4
+```
+
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.4 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -128,8 +122,8 @@ cac docker check
 Update to the latest stable release (GitHub Release) or from internal Gitea (`--lan`):
 
 ```bash
-cac update             # GitHub Releases (latest stable)
-cac update --lan       # Internal Gitea (HTTP 3300 with SSH 2222 fallback)
+cac update             # GitHub Releases (latest stable, verified .sha256)
+cac update --lan       # Internal Gitea over verified SSH (2222) or HTTPS
 cac docker rebuild
 ```
 
@@ -191,7 +185,8 @@ IPv6 is disabled on `all`/`default`/`lo` in both containers, on both Compose net
 
 ## Security Hardening
 
-- **Password-protected `root` / `sudo`**: Passwordless `sudo` (`NOPASSWD:ALL`) is disabled so in-container agents cannot escalate privileges. Interactive `sudo` / `sudo -i` prompts for the container `root` password (`Defaults rootpw`, `Defaults timestamp_timeout=0`, never cached and never exposed in container env). Set the password during `cac docker setup` (or leave empty to lock `root` completely and use `cac docker root` from the host for admin tasks).
+- **Password-protected `root` / `sudo` & isolated root shell environment**: Passwordless `sudo` (`NOPASSWD:ALL`) is disabled so in-container agents cannot escalate privileges. Interactive `sudo` / `sudo -i` prompts for the container `root` password (`Defaults rootpw`, `Defaults timestamp_timeout=0`, never cached and never exposed in container env). Root login shells load only root-owned `/etc/cac/root.env` (never user dotfiles or `~/.cac-env`), user home initialization executes with dropped runtime-user privileges, and Compose healthchecks run non-login `--noprofile --norc` checks.
+- **Private X11 `XAUTHORITY`**: `Xvfb` enforces cookie authentication (`-auth /run/user/<uid>/Xauthority`, `-nolisten tcp`, no `-ac`) so other local UIDs cannot snoop or overwrite the X11 clipboard.
 - **Minimal SUID/SGID surface**: Unnecessary SUID/SGID bits (`su`, `mount`, `umount`, `passwd`, etc.) are stripped at build time; only `bwrap`, `chrome-sandbox`, and `sudo` retain SUID root.
 - **Capability & PID limits**: Workstation drops `MKNOD`, `NET_RAW`, and `SETFCAP`, and sets `pids_limit: 2048` (`CAC_PIDS_LIMIT`).
 - **Host mount guardrails**: `cac docker start`, `restart`, and `mount add` refuse to mount `/` or `$HOME` (or sensitive paths like `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.cac`, `/etc`) into the container unless explicitly overridden with `CAC_ALLOW_UNSAFE_WORKSPACE=1` / `CAC_ALLOW_UNSAFE_MOUNT=1`.
@@ -230,7 +225,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.3 bash scripts/package-source.sh
+PKG_VERSION=v0.2.4 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.3.zip`, `dist/cac-docker-claude-source-v0.2.3.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.4.zip`, `dist/cac-docker-claude-source-v0.2.4.sha256`, and `scripts/install-stable.sh` to the GitHub release.

@@ -13,7 +13,6 @@ import (
 const (
 	dibCompressionRGB       = 0
 	dibCompressionBitfields = 3
-	maxDIBDimension         = 32768
 )
 
 // DecodeDIBToPNG converts Windows CF_DIB / CF_DIBV5 clipboard bytes (24-bit BGR
@@ -43,8 +42,8 @@ func DecodeDIBToPNG(dib []byte) ([]byte, error) {
 	if topDown {
 		absHeight = -absHeight
 	}
-	if int64(width) > maxDIBDimension || absHeight > maxDIBDimension {
-		return nil, fmt.Errorf("%w: dib dimensions too large (%dx%d)", ErrNoImage, width, absHeight)
+	if int64(width) > MaxImageDim || absHeight > MaxImageDim || int64(width)*absHeight > MaxImagePixels {
+		return nil, fmt.Errorf("%w: dib dimensions too large (%dx%d)", ErrImageDimensions, width, absHeight)
 	}
 	w, h := int(width), int(absHeight)
 

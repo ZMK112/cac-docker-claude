@@ -67,9 +67,17 @@ parse_args() {
 }
 
 verify_source_tree() {
-  [[ -f "${SCRIPT_DIR}/cac" && -d "${SCRIPT_DIR}/src" && -f "${SCRIPT_DIR}/docker/docker-compose.yml" ]] || {
+  [[ -f "${SCRIPT_DIR}/cac" && -f "${SCRIPT_DIR}/src/main.sh" && -d "${SCRIPT_DIR}/src" && -f "${SCRIPT_DIR}/docker/docker-compose.yml" ]] || {
     red "error: install.sh must be run from a valid cac-docker-claude source tree"
     red "hint: for remote installation, use scripts/install-stable.sh from a GitHub release"
+    exit 1
+  }
+  bash -n "${SCRIPT_DIR}/cac" "${SCRIPT_DIR}/src/main.sh" || {
+    red "error: source tree failed shell syntax check before install"
+    exit 1
+  }
+  CAC_ROOT="${SCRIPT_DIR}" bash "${SCRIPT_DIR}/cac" --help >/dev/null || {
+    red "error: staged cac entrypoint failed self-check before install"
     exit 1
   }
 }
@@ -217,7 +225,7 @@ link_entrypoints() {
 }
 
 install_prebuilt_clip_binary() {
-  local raw_os raw_arch host_os host_arch art="" candidate=""
+  local raw_os raw_arch host_os host_arch art="" candidate="" tmp_bin=""
   raw_os="$(uname -s)"
   raw_arch="$(uname -m)"
   case "$raw_os" in
@@ -240,8 +248,15 @@ install_prebuilt_clip_binary() {
   for candidate in "${SCRIPT_DIR}/dist/clip/${art}" "${SCRIPT_DIR}/cac-clip/dist/${art}"; do
     if [[ -s "$candidate" ]]; then
       mkdir -p "$BIN_DIR"
-      cp "$candidate" "${BIN_DIR}/cac-clip"
-      chmod 0755 "${BIN_DIR}/cac-clip"
+      tmp_bin="${BIN_DIR}/.cac-clip.tmp.$$"
+      cp "$candidate" "$tmp_bin"
+      chmod 0755 "$tmp_bin"
+      if ! "$tmp_bin" version --short >/dev/null 2>&1; then
+        rm -f "$tmp_bin"
+        red "error: prebuilt clipboard binary failed validation: ${candidate}"
+        return 1
+      fi
+      mv -f "$tmp_bin" "${BIN_DIR}/cac-clip"
       green "✓ installed clipboard helper → ${BIN_DIR}/cac-clip"
       return 0
     fi
@@ -431,10 +446,10 @@ main() {
   verify_source_tree
   detect_host_platform
   install_source_tree
-  link_entrypoints
-  install_prebuilt_clip_binary
-  install_shell_path_config
   link_docker_resources
+  install_prebuilt_clip_binary
+  link_entrypoints
+  install_shell_path_config
   print_docker_data_preserve_notice
 
   export PATH="${BIN_DIR}:$PATH"

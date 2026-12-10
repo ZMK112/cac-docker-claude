@@ -21,6 +21,7 @@ import (
 	"golang.org/x/term"
 )
 
+// HostKeyMode defines how remote SSH server host keys are verified.
 type HostKeyMode string
 
 const (
@@ -29,27 +30,41 @@ const (
 	HostKeyIgnore    HostKeyMode = "ignore"
 )
 
+// SSHConfig configures SSH clipboard synchronization.
 type SSHConfig struct {
-	Target          string
-	User            string
-	Port            int
-	IdentityFile    string
-	SSHConfigPath   string
-	Display         string
-	HostKeyMode     HostKeyMode
-	KnownHostsPath  string
-	Password        string
-	PasswordStdin   bool
-	UseSystemSSH    bool
-	SystemSSHBinary string
+	Target              string
+	User                string
+	Port                int
+	IdentityFile        string
+	SSHConfigPath       string
+	Display             string
+	HostKeyMode         HostKeyMode
+	HostKeyModeExplicit bool
+	KnownHostsPath      string
+	Password            string
+	PasswordStdin       bool
+	UseSystemSSH        bool
+	SystemSSHBinary     string
+	MaxBytes            int
 }
 
-// PersistentSSHSender maintains a single multiplexed SSH connection with
-// keepalives and transparent reconnects across hotkey triggers.
-type PersistentSSHSender struct {
-	cfg      SSHConfig
-	resolved ResolvedSSH
+type sshExecStage int
 
+const (
+	sshStageChannelOpen sshExecStage = iota
+	sshStageRemoteRunning
+)
+
+var knownHostsMu sync.Mutex
+
+// PersistentSSHSender keeps a single multiplexed SSH connection open across
+// hotkey triggers and transparently reconnects when idle connections drop.
+type PersistentSSHSender struct {
+	cfg            SSHConfig
+	resolved       ResolvedSSH
+	senderCtx      context.Context
+	closeCancel    context.CancelFunc
+	dialMu         sync.Mutex
 	mu             sync.Mutex
 	client         *ssh.Client
 	keepaliveStop  chan struct{}
@@ -59,16 +74,16 @@ type PersistentSSHSender struct {
 	signers        []ssh.Signer
 	agentCleanup   func()
 	closed         bool
+
+	// Hooks used by unit tests to inject deterministic behaviors without real TTYs.
+	dialTCPHook       func(ctx context.Context, addr string) (net.Conn, error)
+	defaultHandshakeD time.Duration
 }
 
 func NewSSHSender(cfg SSHConfig) (Sender, error) {
 	resolved, err := ResolveSSHTarget(cfg.Target, cfg.User, cfg.Port, cfg.IdentityFile, cfg.SSHConfigPath)
 	if err != nil {
 		return nil, err
-	}
-
-	if cfg.UseSystemSSH {
-		return newSystemSSHSender(cfg, resolved), nil
 	}
 
 	if cfg.HostKeyMode == "" {
@@ -78,6 +93,10 @@ func NewSSHSender(cfg SSHConfig) (Sender, error) {
 	case HostKeyAcceptNew, HostKeyStrict, HostKeyIgnore:
 	default:
 		return nil, fmt.Errorf("invalid --host-key-mode %q (expected accept-new, strict, or ignore)", cfg.HostKeyMode)
+	}
+
+	if cfg.UseSystemSSH {
+		return newSystemSSHSender(cfg, resolved), nil
 	}
 
 	pw := cfg.Password
@@ -92,16 +111,24 @@ func NewSSHSender(cfg SSHConfig) (Sender, error) {
 		pw = strings.TrimRight(string(b), "\r\n")
 	}
 
-	if cfg.KnownHostsPath == "" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			cfg.KnownHostsPath = filepath.Join(home, ".ssh", "known_hosts")
-		}
+	if cfg.KnownHostsPath != "" {
+		cfg.KnownHostsPath = expandHomePath(strings.TrimSpace(cfg.KnownHostsPath))
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cfg.KnownHostsPath = filepath.Join(home, ".ssh", "known_hosts")
 	}
 
+	if cfg.HostKeyMode != HostKeyIgnore && strings.TrimSpace(cfg.KnownHostsPath) == "" {
+		return nil, errors.New("cannot determine known_hosts path for SSH host key verification; pass --known-hosts <path>")
+	}
+
+	senderCtx, closeCancel := context.WithCancel(context.Background())
 	return &PersistentSSHSender{
-		cfg:            cfg,
-		resolved:       resolved,
-		cachedPassword: pw,
+		cfg:               cfg,
+		resolved:          resolved,
+		senderCtx:         senderCtx,
+		closeCancel:       closeCancel,
+		cachedPassword:    pw,
+		defaultHandshakeD: 15 * time.Second,
 	}, nil
 }
 
@@ -109,12 +136,32 @@ func (s *PersistentSSHSender) Name() string {
 	return fmt.Sprintf("ssh:%s@%s", s.resolved.User, s.resolved.Addr())
 }
 
+func (s *PersistentSSHSender) effectiveContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opCtx, cancel := context.WithCancel(ctx)
+	stopDone := make(chan struct{})
+	go func() {
+		select {
+		case <-s.senderCtx.Done():
+			cancel()
+		case <-opCtx.Done():
+		case <-stopDone:
+		}
+	}()
+	return opCtx, func() {
+		close(stopDone)
+		cancel()
+	}
+}
+
 func (s *PersistentSSHSender) Check(ctx context.Context) (string, error) {
 	script, err := BuildRemotePingScript(s.cfg.Display)
 	if err != nil {
 		return "", err
 	}
-	out, err := s.runRemoteScript(ctx, script, nil)
+	out, _, err := s.runRemoteScript(ctx, script, nil, true)
 	if err != nil {
 		return "", err
 	}
@@ -122,18 +169,33 @@ func (s *PersistentSSHSender) Check(ctx context.Context) (string, error) {
 }
 
 func (s *PersistentSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	script, err := BuildRemotePushScript(s.cfg.Display)
+	if len(pngData) == 0 {
+		return PushResult{}, ErrNoImage
+	}
+	expectedSHA := sha256Hex(pngData)
+	maxBytes := s.cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxImageBytes
+	}
+	script, err := BuildRemotePushScript(s.cfg.Display, len(pngData), expectedSHA, maxBytes)
 	if err != nil {
 		return PushResult{}, err
 	}
-	out, err := s.runRemoteScript(ctx, script, pngData)
+	out, stage, err := s.runRemoteScript(ctx, script, pngData, false)
 	if err != nil {
+		var exitErr *ssh.ExitError
+		if stage == sshStageRemoteRunning && !errors.As(err, &exitErr) {
+			return PushResult{}, fmt.Errorf("remote commit status unknown (connection interrupted before OK receipt): %w", err)
+		}
 		return PushResult{}, err
 	}
-	return parseRemoteOKLine(out, len(pngData)), nil
+	return parseRemoteOKLine(out, len(pngData), expectedSHA)
 }
 
 func (s *PersistentSSHSender) Close() error {
+	if s.closeCancel != nil {
+		s.closeCancel()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
@@ -156,38 +218,97 @@ func (s *PersistentSSHSender) closeClientLocked() {
 	}
 }
 
-func (s *PersistentSSHSender) runRemoteScript(ctx context.Context, script string, stdinData []byte) (string, error) {
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		client, err := s.getOrDial(ctx)
-		if err != nil {
-			return "", err
-		}
-		out, err := execSSHSession(ctx, client, "sh -c "+shellSingleQuote(script), stdinData)
-		if err == nil {
-			return out, nil
-		}
-		lastErr = err
-		// If the session failed before running cleanly because the pooled SSH
-		// transport dropped, reset and retry once. Wait: don't retry exit errors
-		// from remote script itself (ExitError).
-		var exitErr *ssh.ExitError
-		if errors.As(err, &exitErr) {
-			return "", err
-		}
-		s.mu.Lock()
-		if s.client == client {
-			s.closeClientLocked()
-		}
-		s.mu.Unlock()
+func (s *PersistentSSHSender) evictClient(client *ssh.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == client {
+		s.closeClientLocked()
+	} else if client != nil {
+		_ = client.Close()
 	}
-	return "", lastErr
 }
 
-func execSSHSession(ctx context.Context, client *ssh.Client, command string, stdinData []byte) (string, error) {
-	session, err := client.NewSession()
-	if err != nil {
-		return "", err
+func (s *PersistentSSHSender) runRemoteScript(ctx context.Context, script string, stdinData []byte, allowIdempotentRetry bool) (string, sshExecStage, error) {
+	opCtx, cancel := s.effectiveContext(ctx)
+	defer cancel()
+
+	var lastErr error
+	var lastStage sshExecStage
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := opCtx.Err(); err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return "", lastStage, ctx.Err()
+			}
+			return "", lastStage, err
+		}
+
+		client, wasPooled, err := s.getOrDial(opCtx)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return "", sshStageChannelOpen, ctx.Err()
+			}
+			return "", sshStageChannelOpen, err
+		}
+
+		out, stage, err := execSSHSession(opCtx, client, "sh -c "+shellSingleQuote(script), stdinData)
+		if err == nil {
+			return out, stage, nil
+		}
+		lastErr = err
+		lastStage = stage
+
+		// Remote script ran and returned a concrete non-zero exit code: keep the
+		// healthy SSH connection pooled and never retry.
+		var exitErr *ssh.ExitError
+		if errors.As(err, &exitErr) {
+			return "", stage, err
+		}
+
+		// Transport / channel / timeout error: evict the broken or wedged client.
+		s.evictClient(client)
+
+		if ctx != nil && ctx.Err() != nil {
+			return "", stage, ctx.Err()
+		}
+		if opCtx.Err() != nil {
+			return "", stage, lastErr
+		}
+		// Only retry once when an idle pooled connection failed before remote commit
+		// (or for read-only idempotent Check probes).
+		if !wasPooled || (stage != sshStageChannelOpen && !allowIdempotentRetry) {
+			return "", stage, lastErr
+		}
+	}
+	return "", lastStage, lastErr
+}
+
+func execSSHSession(ctx context.Context, client *ssh.Client, command string, stdinData []byte) (string, sshExecStage, error) {
+	type openResult struct {
+		session *ssh.Session
+		err     error
+	}
+	openCh := make(chan openResult, 1)
+	go func() {
+		sess, err := client.NewSession()
+		openCh <- openResult{session: sess, err: err}
+	}()
+
+	var session *ssh.Session
+	select {
+	case <-ctx.Done():
+		// Closing the underlying client unblocks a hung NewSession() on a half-open connection.
+		_ = client.Close()
+		go func() {
+			if res := <-openCh; res.session != nil {
+				_ = res.session.Close()
+			}
+		}()
+		return "", sshStageChannelOpen, ctx.Err()
+	case res := <-openCh:
+		if res.err != nil {
+			return "", sshStageChannelOpen, res.err
+		}
+		session = res.session
 	}
 	defer session.Close()
 
@@ -206,101 +327,197 @@ func execSSHSession(ctx context.Context, client *ssh.Client, command string, std
 	select {
 	case <-ctx.Done():
 		_ = session.Close()
-		return "", ctx.Err()
+		_ = client.Close()
+		return "", sshStageRemoteRunning, ctx.Err()
 	case err := <-done:
 		if err != nil {
 			msg := strings.TrimSpace(stderr.String())
 			if msg != "" {
-				return "", fmt.Errorf("%w: %s", err, msg)
+				return "", sshStageRemoteRunning, fmt.Errorf("%w: %s", err, msg)
 			}
-			return "", err
+			return "", sshStageRemoteRunning, err
 		}
-		return stdout.String(), nil
+		return stdout.String(), sshStageRemoteRunning, nil
 	}
 }
 
-func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, error) {
+func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
-		return nil, errors.New("SSH sender closed")
+		s.mu.Unlock()
+		return nil, false, errors.New("SSH sender closed")
 	}
 	if s.client != nil {
-		return s.client, nil
+		c := s.client
+		s.mu.Unlock()
+		return c, true, nil
+	}
+	s.mu.Unlock()
+
+	s.dialMu.Lock()
+	defer s.dialMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 
-	authMethods, err := s.buildAuthMethodsLocked()
-	if err != nil {
-		return nil, err
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, false, errors.New("SSH sender closed")
 	}
+	if s.client != nil {
+		c := s.client
+		s.mu.Unlock()
+		return c, true, nil
+	}
+	s.mu.Unlock()
+
 	hkCallback, err := s.hostKeyCallback()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	sshCfg := &ssh.ClientConfig{
-		User:            s.resolved.User,
-		Auth:            authMethods,
-		HostKeyCallback: hkCallback,
-		Timeout:         10 * time.Second,
-	}
-
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", s.resolved.Addr())
+	client, err := s.dialOnce(ctx, hkCallback)
 	if err != nil {
-		return nil, fmt.Errorf("SSH dial %s: %w", s.resolved.Addr(), err)
-	}
-
-	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, s.resolved.Addr(), sshCfg)
-	if err != nil {
-		_ = rawConn.Close()
-		// Retry interactive password prompt once if public-key/agent failed and we have a TTY.
-		if s.cachedPassword == "" && isTerminalInteractive() && !s.passwordTried {
+		s.mu.Lock()
+		canPrompt := s.cachedPassword == "" && !s.passwordTried && !s.closed
+		if canPrompt {
 			s.passwordTried = true
-			pw, perr := promptSecret(fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
-			if perr == nil && pw != "" {
+		}
+		s.mu.Unlock()
+
+		if canPrompt && ctx.Err() == nil && isTerminalInteractive() && !isHostKeyError(err) {
+			pw, perr := promptSecretContext(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
+			if perr != nil {
+				return nil, false, perr
+			}
+			if pw != "" {
+				s.mu.Lock()
 				s.cachedPassword = pw
-				return s.dialWithCachedPasswordLocked(ctx, hkCallback)
+				s.mu.Unlock()
+				client, err = s.dialOnce(ctx, hkCallback)
 			}
 		}
-		return nil, fmt.Errorf("SSH handshake %s@%s: %w", s.resolved.User, s.resolved.Addr(), err)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 
-	client := ssh.NewClient(sshConn, chans, reqs)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = client.Close()
+		return nil, false, errors.New("SSH sender closed")
+	}
 	s.client = client
 	stopCh := make(chan struct{})
 	s.keepaliveStop = stopCh
+	s.mu.Unlock()
+
 	go s.runKeepalive(client, stopCh)
-	return client, nil
+	return client, false, nil
 }
 
-func (s *PersistentSSHSender) dialWithCachedPasswordLocked(ctx context.Context, hkCallback ssh.HostKeyCallback) (*ssh.Client, error) {
-	authMethods, err := s.buildAuthMethodsLocked()
+func isHostKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var keyErr *knownhosts.KeyError
+	if errors.As(err, &keyErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "known_hosts") || strings.Contains(err.Error(), "HOST IDENTIFICATION")
+}
+
+func (s *PersistentSSHSender) dialOnce(ctx context.Context, hkCallback ssh.HostKeyCallback) (*ssh.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	authMethods, err := s.buildAuthMethodsLocked(ctx)
+	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+
+	handshakeDur := s.defaultHandshakeD
+	if handshakeDur <= 0 {
+		handshakeDur = 15 * time.Second
+	}
+
 	sshCfg := &ssh.ClientConfig{
 		User:            s.resolved.User,
 		Auth:            authMethods,
 		HostKeyCallback: hkCallback,
-		Timeout:         10 * time.Second,
+		Timeout:         handshakeDur,
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", s.resolved.Addr())
+
+	addr := s.resolved.Addr()
+	var rawConn net.Conn
+	if s.dialTCPHook != nil {
+		rawConn, err = s.dialTCPHook(ctx, addr)
+	} else {
+		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		rawConn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("SSH dial %s: %w", s.resolved.Addr(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("SSH dial %s: %w", addr, err)
 	}
-	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, s.resolved.Addr(), sshCfg)
+
+	deadline := time.Now().Add(handshakeDur)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := rawConn.SetDeadline(deadline); err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("set SSH handshake deadline: %w", err)
+	}
+
+	var connMu sync.Mutex
+	handshakeDone := false
+	stopWatch := make(chan struct{})
+	watchExited := make(chan struct{})
+	go func() {
+		defer close(watchExited)
+		select {
+		case <-ctx.Done():
+			connMu.Lock()
+			if !handshakeDone {
+				_ = rawConn.SetDeadline(time.Now())
+				_ = rawConn.Close()
+			}
+			connMu.Unlock()
+		case <-stopWatch:
+		}
+	}()
+
+	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
+
+	connMu.Lock()
+	handshakeDone = true
+	connMu.Unlock()
+	close(stopWatch)
+	<-watchExited
+
 	if err != nil {
 		_ = rawConn.Close()
-		return nil, fmt.Errorf("SSH auth %s@%s: %w", s.resolved.User, s.resolved.Addr(), err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("SSH handshake %s@%s: %w", s.resolved.User, addr, err)
 	}
-	client := ssh.NewClient(sshConn, chans, reqs)
-	s.client = client
-	stopCh := make(chan struct{})
-	s.keepaliveStop = stopCh
-	go s.runKeepalive(client, stopCh)
-	return client, nil
+
+	if err := rawConn.SetDeadline(time.Time{}); err != nil {
+		_ = sshConn.Close()
+		return nil, fmt.Errorf("clear SSH handshake deadline: %w", err)
+	}
+
+	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
 func (s *PersistentSSHSender) runKeepalive(client *ssh.Client, stopCh <-chan struct{}) {
@@ -321,28 +538,20 @@ func (s *PersistentSSHSender) runKeepalive(client *ssh.Client, stopCh <-chan str
 				return
 			case err := <-done:
 				if err != nil {
-					s.mu.Lock()
-					if s.client == client {
-						s.closeClientLocked()
-					}
-					s.mu.Unlock()
+					s.evictClient(client)
 					return
 				}
 			case <-time.After(10 * time.Second):
-				s.mu.Lock()
-				if s.client == client {
-					s.closeClientLocked()
-				}
-				s.mu.Unlock()
+				s.evictClient(client)
 				return
 			}
 		}
 	}
 }
 
-func (s *PersistentSSHSender) buildAuthMethodsLocked() ([]ssh.AuthMethod, error) {
+func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh.AuthMethod, error) {
 	if !s.signersLoaded {
-		s.signers = s.loadKeySignersLocked()
+		s.signers = s.loadKeySignersLocked(ctx)
 		s.signersLoaded = true
 	}
 
@@ -361,42 +570,63 @@ func (s *PersistentSSHSender) buildAuthMethodsLocked() ([]ssh.AuthMethod, error)
 
 	methods = append(methods,
 		ssh.PasswordCallback(func() (string, error) {
-			if s.cachedPassword != "" {
-				return s.cachedPassword, nil
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			s.mu.Lock()
+			cached := s.cachedPassword
+			s.mu.Unlock()
+			if cached != "" {
+				return cached, nil
 			}
 			if !isTerminalInteractive() {
 				return "", errors.New("no SSH password provided (set CAC_CLIP_SSH_PASSWORD or use key auth)")
 			}
-			pw, err := promptSecret(fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
+			pw, err := promptSecretContext(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
 			if err != nil {
 				return "", err
 			}
+			s.mu.Lock()
 			s.cachedPassword = pw
+			s.passwordTried = true
+			s.mu.Unlock()
 			return pw, nil
 		}),
 		ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			answers := make([]string, len(questions))
 			for i, q := range questions {
-				if s.cachedPassword != "" && strings.Contains(strings.ToLower(q), "password") {
-					answers[i] = s.cachedPassword
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				s.mu.Lock()
+				cached := s.cachedPassword
+				s.mu.Unlock()
+				if cached != "" && strings.Contains(strings.ToLower(q), "password") {
+					answers[i] = cached
 					continue
 				}
 				if !isTerminalInteractive() {
 					return nil, errors.New("interactive SSH prompt unsupported without TTY")
 				}
 				if echos[i] {
-					ans, err := promptPlain(q)
+					ans, err := promptPlainContext(ctx, q)
 					if err != nil {
 						return nil, err
 					}
 					answers[i] = ans
 				} else {
-					ans, err := promptSecret(q)
+					ans, err := promptSecretContext(ctx, q)
 					if err != nil {
 						return nil, err
 					}
 					if strings.Contains(strings.ToLower(q), "password") {
+						s.mu.Lock()
 						s.cachedPassword = ans
+						s.passwordTried = true
+						s.mu.Unlock()
 					}
 					answers[i] = ans
 				}
@@ -408,7 +638,7 @@ func (s *PersistentSSHSender) buildAuthMethodsLocked() ([]ssh.AuthMethod, error)
 	return methods, nil
 }
 
-func (s *PersistentSSHSender) loadKeySignersLocked() []ssh.Signer {
+func (s *PersistentSSHSender) loadKeySignersLocked(ctx context.Context) []ssh.Signer {
 	candidates := append([]string{}, s.resolved.IdentityFiles...)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
@@ -422,7 +652,7 @@ func (s *PersistentSSHSender) loadKeySignersLocked() []ssh.Signer {
 	var signers []ssh.Signer
 	seen := make(map[string]struct{})
 	for _, path := range candidates {
-		if path == "" {
+		if path == "" || ctx.Err() != nil {
 			continue
 		}
 		if _, ok := seen[path]; ok {
@@ -439,8 +669,8 @@ func (s *PersistentSSHSender) loadKeySignersLocked() []ssh.Signer {
 			continue
 		}
 		var passErr *ssh.PassphraseMissingError
-		if errors.As(err, &passErr) && isTerminalInteractive() {
-			pass, perr := promptSecret(fmt.Sprintf("Enter passphrase for key %s: ", path))
+		if errors.As(err, &passErr) && isTerminalInteractive() && ctx.Err() == nil {
+			pass, perr := promptSecretContext(ctx, fmt.Sprintf("Enter passphrase for key %s: ", path))
 			if perr == nil && pass != "" {
 				if signer, err2 := ssh.ParsePrivateKeyWithPassphrase(pemBytes, []byte(pass)); err2 == nil {
 					signers = append(signers, signer)
@@ -456,12 +686,9 @@ func (s *PersistentSSHSender) hostKeyCallback() (ssh.HostKeyCallback, error) {
 		return ssh.InsecureIgnoreHostKey(), nil
 	}
 
-	khPath := s.cfg.KnownHostsPath
+	khPath := strings.TrimSpace(s.cfg.KnownHostsPath)
 	if khPath == "" {
-		if s.cfg.HostKeyMode == HostKeyStrict {
-			return nil, errors.New("strict host key mode requires a known_hosts path")
-		}
-		return ssh.InsecureIgnoreHostKey(), nil
+		return nil, errors.New("known_hosts path is required for SSH host key verification (pass --known-hosts <path>)")
 	}
 
 	if _, err := os.Stat(khPath); os.IsNotExist(err) {
@@ -469,11 +696,17 @@ func (s *PersistentSSHSender) hostKeyCallback() (ssh.HostKeyCallback, error) {
 			return nil, fmt.Errorf("known_hosts file not found at %s", khPath)
 		}
 		if mkErr := os.MkdirAll(filepath.Dir(khPath), 0700); mkErr != nil {
-			return nil, mkErr
+			return nil, fmt.Errorf("create known_hosts directory for %s: %w", khPath, mkErr)
 		}
-		if f, err := os.OpenFile(khPath, os.O_CREATE|os.O_WRONLY, 0600); err == nil {
-			_ = f.Close()
+		f, openErr := os.OpenFile(khPath, os.O_CREATE|os.O_WRONLY, 0600)
+		if openErr != nil {
+			return nil, fmt.Errorf("initialize known_hosts at %s: %w", khPath, openErr)
 		}
+		if closeErr := f.Close(); closeErr != nil {
+			return nil, fmt.Errorf("initialize known_hosts at %s: %w", khPath, closeErr)
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("stat known_hosts (%s): %w", khPath, err)
 	}
 
 	cb, err := knownhosts.New(khPath)
@@ -484,32 +717,134 @@ func (s *PersistentSSHSender) hostKeyCallback() (ssh.HostKeyCallback, error) {
 		return cb, nil
 	}
 
-	// HostKeyAcceptNew: verify existing keys strictly, trust on first use for unknown hosts.
+	// HostKeyAcceptNew: verify existing keys strictly; on first use for an unknown host,
+	// lock, re-read, persist to known_hosts, and fail closed if persistence fails.
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		err := cb(hostname, remote, key)
 		if err == nil {
 			return nil
 		}
 		var keyErr *knownhosts.KeyError
-		if errors.As(err, &keyErr) {
-			if len(keyErr.Want) > 0 {
-				return fmt.Errorf(
-					"REMOTE HOST IDENTIFICATION HAS CHANGED for %s (%s): %w\n"+
-						"  Fix with: ssh-keygen -R %s\n"+
-						"  Or bypass (container rebuild testing): --insecure-ignore-host-key",
-					hostname, khPath, err, knownhosts.Normalize(hostname),
-				)
-			}
-			line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
-			f, ferr := os.OpenFile(khPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-			if ferr == nil {
-				_, _ = fmt.Fprintln(f, line)
-				_ = f.Close()
-			}
-			return nil
+		if !errors.As(err, &keyErr) {
+			return err
 		}
-		return err
+		if len(keyErr.Want) > 0 {
+			return formatChangedHostKeyError(hostname, khPath, err)
+		}
+		return persistAcceptNewHostKey(khPath, hostname, remote, key)
 	}, nil
+}
+
+func formatChangedHostKeyError(hostname, khPath string, cause error) error {
+	return fmt.Errorf(
+		"REMOTE HOST IDENTIFICATION HAS CHANGED for %s (%s): %w\n"+
+			"  Fix with: ssh-keygen -R %s\n"+
+			"  Or bypass (container rebuild testing): --insecure-ignore-host-key",
+		hostname, khPath, cause, knownhosts.Normalize(hostname),
+	)
+}
+
+func acquireKnownHostsLock(khPath string) (func(), error) {
+	lockPath := khPath + ".lock"
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() {
+				_ = os.Remove(lockPath)
+			}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("lock known_hosts (%s): %w", lockPath, err)
+		}
+		if info, serr := os.Stat(lockPath); serr == nil && time.Since(info.ModTime()) > 30*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out acquiring known_hosts lock %s", lockPath)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func persistAcceptNewHostKey(khPath, hostname string, remote net.Addr, key ssh.PublicKey) error {
+	knownHostsMu.Lock()
+	defer knownHostsMu.Unlock()
+
+	unlockFile, err := acquireKnownHostsLock(khPath)
+	if err != nil {
+		return fmt.Errorf("accept-new cannot persist host key for %s: %w", hostname, err)
+	}
+	defer unlockFile()
+
+	// Re-read known_hosts under lock in case a concurrent connection registered this host first.
+	freshCB, err := knownhosts.New(khPath)
+	if err != nil {
+		return fmt.Errorf("reload known_hosts (%s): %w", khPath, err)
+	}
+	if err := freshCB(hostname, remote, key); err == nil {
+		return nil
+	} else {
+		var freshKeyErr *knownhosts.KeyError
+		if !errors.As(err, &freshKeyErr) {
+			return err
+		}
+		if len(freshKeyErr.Want) > 0 {
+			return formatChangedHostKeyError(hostname, khPath, err)
+		}
+	}
+
+	f, err := os.OpenFile(khPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("accept-new failed to open known_hosts (%s) for writing: %w", khPath, err)
+	}
+
+	writeErr := func() error {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		needsLeadingNewline := false
+		if info.Size() > 0 {
+			lastByte := make([]byte, 1)
+			if _, err := f.ReadAt(lastByte, info.Size()-1); err != nil {
+				return err
+			}
+			if lastByte[0] != '\n' {
+				needsLeadingNewline = true
+			}
+		}
+		if _, err := f.Seek(0, io.SeekEnd); err != nil {
+			return err
+		}
+		line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
+		if needsLeadingNewline {
+			line = "\n" + line
+		}
+		if _, err := io.WriteString(f, line+"\n"); err != nil {
+			return err
+		}
+		return f.Sync()
+	}()
+	closeErr := f.Close()
+	if writeErr != nil {
+		return fmt.Errorf("accept-new failed to write host key to %s: %w", khPath, writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("accept-new failed to close %s: %w", khPath, closeErr)
+	}
+
+	verifyCB, err := knownhosts.New(khPath)
+	if err != nil {
+		return fmt.Errorf("verify persisted known_hosts (%s): %w", khPath, err)
+	}
+	if err := verifyCB(hostname, remote, key); err != nil {
+		return fmt.Errorf("persisted host key verification failed for %s: %w", hostname, err)
+	}
+	return nil
 }
 
 func containsString(items []string, target string) bool {
@@ -525,28 +860,71 @@ func isTerminalInteractive() bool {
 	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
-func promptSecret(prompt string) (string, error) {
-	fmt.Fprint(os.Stderr, prompt)
-	b, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Fprintln(os.Stderr)
-	if err != nil {
+func promptSecretContext(ctx context.Context, prompt string) (string, error) {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return strings.TrimRight(string(b), "\r\n"), nil
+	fd := int(os.Stdin.Fd())
+	oldState, _ := term.GetState(fd)
+
+	type res struct {
+		val string
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		fmt.Fprint(os.Stderr, prompt)
+		b, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			ch <- res{err: err}
+			return
+		}
+		ch <- res{val: strings.TrimRight(string(b), "\r\n")}
+	}()
+
+	select {
+	case <-ctx.Done():
+		if oldState != nil {
+			_ = term.Restore(fd, oldState)
+		}
+		return "", ctx.Err()
+	case r := <-ch:
+		return r.val, r.err
+	}
 }
 
-func promptPlain(prompt string) (string, error) {
-	fmt.Fprint(os.Stderr, prompt)
-	r := bufio.NewReader(os.Stdin)
-	line, err := r.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+func promptPlainContext(ctx context.Context, prompt string) (string, error) {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	type res struct {
+		val string
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		fmt.Fprint(os.Stderr, prompt)
+		r := bufio.NewReader(os.Stdin)
+		line, err := r.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			ch <- res{err: err}
+			return
+		}
+		ch <- res{val: strings.TrimRight(line, "\r\n")}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-ch:
+		return r.val, r.err
+	}
 }
 
-// SystemSSHSender shells out to the user's native `ssh` binary so ProxyJump /
-// ProxyCommand / custom agent plugins in ~/.ssh/config work identically.
+// SystemSSHSender shells out to the user's native `ssh` binary, passing the
+// original target alias and `-T` so ProxyJump, Include, Match, IdentityAgent,
+// and HostKeyAlias in ~/.ssh/config work identically to OpenSSH.
 type SystemSSHSender struct {
 	cfg      SSHConfig
 	resolved ResolvedSSH
@@ -560,29 +938,46 @@ func newSystemSSHSender(cfg SSHConfig, resolved ResolvedSSH) *SystemSSHSender {
 }
 
 func (s *SystemSSHSender) Name() string {
-	return fmt.Sprintf("ssh-cmd:%s@%s", s.resolved.User, s.resolved.Addr())
+	target := s.resolved.OriginalAlias
+	if s.resolved.ExplicitPort > 0 {
+		target = net.JoinHostPort(target, strconv.Itoa(s.resolved.ExplicitPort))
+	}
+	if s.resolved.ExplicitUser != "" {
+		return fmt.Sprintf("ssh-cmd:%s@%s", s.resolved.ExplicitUser, target)
+	}
+	return fmt.Sprintf("ssh-cmd:%s", target)
 }
 
 func (s *SystemSSHSender) sshArgs(remoteCmd string) []string {
-	var args []string
+	args := []string{"-T"}
 	if s.cfg.SSHConfigPath != "" {
-		args = append(args, "-F", s.cfg.SSHConfigPath)
+		args = append(args, "-F", expandHomePath(s.cfg.SSHConfigPath))
 	}
 	if s.cfg.IdentityFile != "" {
 		args = append(args, "-i", expandHomePath(s.cfg.IdentityFile))
 	}
-	if s.resolved.Port > 0 {
-		args = append(args, "-p", strconv.Itoa(s.resolved.Port))
+	if s.resolved.ExplicitUser != "" {
+		args = append(args, "-l", s.resolved.ExplicitUser)
+	}
+	if s.resolved.ExplicitPort > 0 {
+		args = append(args, "-p", strconv.Itoa(s.resolved.ExplicitPort))
+	}
+	if s.cfg.KnownHostsPath != "" {
+		args = append(args, "-o", "UserKnownHostsFile="+expandHomePath(s.cfg.KnownHostsPath))
 	}
 	if s.cfg.HostKeyMode == HostKeyIgnore {
 		args = append(args, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null")
-	} else if s.cfg.HostKeyMode == HostKeyStrict {
-		args = append(args, "-o", "StrictHostKeyChecking=yes")
-	} else {
-		args = append(args, "-o", "StrictHostKeyChecking=accept-new")
+	} else if s.cfg.HostKeyModeExplicit {
+		if s.cfg.HostKeyMode == HostKeyStrict {
+			args = append(args, "-o", "StrictHostKeyChecking=yes")
+		} else {
+			args = append(args, "-o", "StrictHostKeyChecking=accept-new")
+		}
 	}
-	args = append(args, "-o", "ConnectTimeout=10")
-	args = append(args, s.resolved.User+"@"+s.resolved.Host, remoteCmd)
+	args = append(args, "--", s.resolved.OriginalAlias)
+	if remoteCmd != "" {
+		args = append(args, remoteCmd)
+	}
 	return args
 }
 
@@ -596,6 +991,9 @@ func (s *SystemSSHSender) runScript(ctx context.Context, script string, stdinDat
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
@@ -618,7 +1016,15 @@ func (s *SystemSSHSender) Check(ctx context.Context) (string, error) {
 }
 
 func (s *SystemSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	script, err := BuildRemotePushScript(s.cfg.Display)
+	if len(pngData) == 0 {
+		return PushResult{}, ErrNoImage
+	}
+	expectedSHA := sha256Hex(pngData)
+	maxBytes := s.cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxImageBytes
+	}
+	script, err := BuildRemotePushScript(s.cfg.Display, len(pngData), expectedSHA, maxBytes)
 	if err != nil {
 		return PushResult{}, err
 	}
@@ -626,7 +1032,7 @@ func (s *SystemSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResu
 	if err != nil {
 		return PushResult{}, err
 	}
-	return parseRemoteOKLine(out, len(pngData)), nil
+	return parseRemoteOKLine(out, len(pngData), expectedSHA)
 }
 
 func (s *SystemSSHSender) Close() error {

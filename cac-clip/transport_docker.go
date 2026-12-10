@@ -17,6 +17,7 @@ type DockerConfig struct {
 	Display        string
 	DockerBin      string
 	CleanDockerEnv bool
+	MaxBytes       int
 }
 
 // DockerSender runs xclip inside a local Docker container using `docker exec -i`.
@@ -89,7 +90,15 @@ func (d *DockerSender) Check(ctx context.Context) (string, error) {
 }
 
 func (d *DockerSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	script, err := BuildRemotePushScript(d.cfg.Display)
+	if len(pngData) == 0 {
+		return PushResult{}, ErrNoImage
+	}
+	expectedSHA := sha256Hex(pngData)
+	maxBytes := d.cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxImageBytes
+	}
+	script, err := BuildRemotePushScript(d.cfg.Display, len(pngData), expectedSHA, maxBytes)
 	if err != nil {
 		return PushResult{}, err
 	}
@@ -97,7 +106,7 @@ func (d *DockerSender) PushPNG(ctx context.Context, pngData []byte) (PushResult,
 	if err != nil {
 		return PushResult{}, err
 	}
-	return parseRemoteOKLine(out, len(pngData)), nil
+	return parseRemoteOKLine(out, len(pngData), expectedSHA)
 }
 
 func (d *DockerSender) Close() error {

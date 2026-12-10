@@ -1,12 +1,31 @@
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from docker.lib import dotenv
+
+
+def _find_docker_compose() -> list[str] | None:
+    standalone = shutil.which("docker-compose")
+    if standalone:
+        return [standalone]
+    for candidate in (
+        "/Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose",
+        "/Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose",
+        "/usr/local/lib/docker/cli-plugins/docker-compose",
+        "/usr/libexec/docker/cli-plugins/docker-compose",
+        "/opt/homebrew/lib/docker/cli-plugins/docker-compose",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return [candidate]
+    return None
 
 
 class DotenvTests(unittest.TestCase):
@@ -18,6 +37,7 @@ class DotenvTests(unittest.TestCase):
                 "QUOTED='literal $HOME; $(touch /tmp/never)'\n"
                 "BACKSLASH='C:\\projects\\cac'\n"
                 'DOUBLE="line\\nvalue"\n'
+                'LEGACY_DOUBLE="literal $UNESCAPED and \\$ESCAPED"\n'
                 "URL=https://example.test/path#fragment # comment\n",
                 encoding="utf-8",
             )
@@ -28,6 +48,7 @@ class DotenvTests(unittest.TestCase):
                     "QUOTED": "literal $HOME; $(touch /tmp/never)",
                     "BACKSLASH": "C:\\projects\\cac",
                     "DOUBLE": "line\nvalue",
+                    "LEGACY_DOUBLE": "literal $UNESCAPED and $ESCAPED",
                     "URL": "https://example.test/path#fragment",
                 },
             )
@@ -35,7 +56,7 @@ class DotenvTests(unittest.TestCase):
     def test_atomic_update_round_trips_special_characters(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env"
-            value = "folder with spaces/$HOME/'quoted'/back\\slash"
+            value = "folder with spaces/$HOME/'quoted'/back\\slash/${BRACE}/$(cmd)"
             dotenv._replace(path, {"CAC_DATA": value}, set())
             self.assertEqual(dict(dotenv.parse(path))["CAC_DATA"], value)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -59,6 +80,50 @@ class DotenvTests(unittest.TestCase):
             self.assertEqual(parsed["MULTILINE"], "line1\nline2")
             self.assertEqual(parsed["EMPTY_KEY"], "")
             self.assertIn("WIN_PATH='C:\\projects\\cac'", path.read_text(encoding="utf-8"))
+
+    def test_compose_cli_round_trip_preserves_literal_dollars_and_quotes(self) -> None:
+        cases = {
+            "SINGLE_AND_VAR": "p'ass$FOO",
+            "SINGLE_AND_BRACE": "p'ass${FOO:-fallback}",
+            "SINGLE_AND_CMD": "p'ass$(echo unsafe)",
+            "SINGLE_AND_DOUBLED": "p'ass$$FOO$",
+            "MULTILINE_VAR": "line1\n$FOO\r\"quote\"\t\\trail\\",
+            "PLAIN_DOLLAR": "plain$FOO${FOO}",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            env_path = base / ".env"
+            dotenv._replace(env_path, cases, set())
+
+            parsed = dict(dotenv.parse(env_path))
+            self.assertEqual(parsed, cases)
+
+            raw_env = env_path.read_text(encoding="utf-8")
+            self.assertIn(r"\$FOO", raw_env)
+
+            compose_cmd = _find_docker_compose()
+            if compose_cmd is None:
+                return
+
+            compose_path = base / "docker-compose.yml"
+            env_mapping = "".join(f"      {k}: ${{{k}}}\n" for k in cases)
+            compose_path.write_text(
+                "services:\n  probe:\n    image: alpine:3.20\n    environment:\n" + env_mapping,
+                encoding="utf-8",
+            )
+            proc_env = dict(os.environ, DOCKER_CONFIG=directory, HOME=directory, FOO="EXPANDED_UNEXPECTED")
+            proc = subprocess.run(
+                [*compose_cmd, "-f", str(compose_path), "--env-file", str(env_path), "config", "--format", "json"],
+                capture_output=True,
+                text=True,
+                env=proc_env,
+                check=True,
+            )
+            rendered = json.loads(proc.stdout)["services"]["probe"]["environment"]
+            for key, expected in cases.items():
+                # `docker compose config` escapes literal `$` as `$$` in rendered compose output.
+                actual = rendered[key].replace("$$", "$")
+                self.assertEqual(actual, expected, f"mismatch for {key}")
 
 
 if __name__ == "__main__":

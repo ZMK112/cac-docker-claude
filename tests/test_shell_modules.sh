@@ -434,11 +434,11 @@ subprocess.run(["bash", "-c", script], check=True)
 assert subprocess.check_output([str(target), "--version"], text=True).strip() == "2.0.0"
 PY
 
-# 20. scripts/install-lan.sh supports piped git-archive execution, HTTP Gitea archives (public & GITEA_TOKEN), and --repo/--ref overrides.
+# 20. scripts/install-lan.sh & cac update --lan enforce verified SSH/HTTPS sources, token origin isolation, and checksum/signature checks (G2).
 bash "$repo_root/scripts/install-lan.sh" --help >/dev/null
 lan_repo="$tmp_dir/lan-worktree-repo"
 mkdir -p "$lan_repo"
-rsync -a --exclude '.git/' --exclude 'docker/.env' --exclude 'docker/data/' --exclude 'dist/' "$repo_root/" "$lan_repo/"
+rsync -a --exclude '.git/' --exclude 'docker/.env' --exclude 'docker/data/' --exclude 'dist/' --exclude 'cac-clip/dist/' "$repo_root/" "$lan_repo/"
 git -C "$lan_repo" init -q
 git -C "$lan_repo" config user.name test
 git -C "$lan_repo" config user.email test@example.com
@@ -454,44 +454,185 @@ HOME="$lan_home" "$lan_home/.cac/bin/cac" --version >/dev/null
 # Verify git archive | tar -xO works cleanly across macOS bsdtar and Linux GNU tar.
 lan_pipe_head="$(git -C "$lan_repo" archive HEAD scripts/install-lan.sh | tar -xO | head -n 1)"
 [[ "$lan_pipe_head" == "#!/usr/bin/env bash" ]]
-# Verify Gitea HTTP archive download (both public web archive and private GITEA_TOKEN API archive) without requiring network.
-lan_http_dir="$tmp_dir/lan-http"
-mkdir -p "$lan_http_dir/bin" "$lan_http_dir/home-pub" "$lan_http_dir/home-tok"
-touch "$lan_http_dir/home-pub/.bashrc" "$lan_http_dir/home-tok/.bashrc"
-git -C "$lan_repo" archive --prefix=cac-sandbox/ --format=tar.gz HEAD -o "$lan_http_dir/main.tar.gz"
-cat > "$lan_http_dir/bin/curl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-out="" auth="" url=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
-    -H) auth="$2"; shift 2 ;;
-    http://*|https://*) url="$1"; shift ;;
-    --connect-timeout|--max-time) shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [[ "${MOCK_REQUIRE_AUTH:-0}" == "1" ]]; then
-  [[ "$auth" == "Authorization: token secret-test-token" ]] || exit 22
-  [[ "$url" == "http://192.168.31.173:3300/api/v1/repos/zmk/cac-sandbox/archive/main.tar.gz" ]] || exit 22
-else
-  [[ -z "$auth" ]] || exit 22
-  [[ "$url" == "http://192.168.31.173:3300/zmk/cac-sandbox/archive/main.tar.gz" ]] || exit 22
+
+# Plaintext HTTP must be refused by both install-lan.sh and cac update --lan (with or without GITEA_TOKEN).
+if HOME="$lan_home" GITEA_TOKEN="secret-tok" bash "$repo_root/scripts/install-lan.sh" --repo "http://192.168.31.173:3300/zmk/cac-sandbox" --yes >/dev/null 2>&1; then
+  echo "expected install-lan.sh to reject plaintext http:// source" >&2
+  exit 1
 fi
-cp "$MOCK_TARBALL" "$out"
-EOF
-chmod +x "$lan_http_dir/bin/curl"
-HOME="$lan_http_dir/home-pub" SHELL="/bin/bash" PATH="$lan_http_dir/bin:$PATH" MOCK_TARBALL="$lan_http_dir/main.tar.gz" MOCK_REQUIRE_AUTH=0 \
-  bash "$repo_root/scripts/install-lan.sh" --yes >/dev/null
-[[ -x "$lan_http_dir/home-pub/.cac/bin/cac" ]]
-[[ ! -e "$lan_http_dir/home-pub/bin" && ! -e "$lan_http_dir/home-pub/.cac-dist" ]]
-HOME="$lan_http_dir/home-pub" "$lan_http_dir/home-pub/.cac/bin/cac" --version >/dev/null
-HOME="$lan_http_dir/home-tok" SHELL="/bin/bash" PATH="$lan_http_dir/bin:$PATH" MOCK_TARBALL="$lan_http_dir/main.tar.gz" MOCK_REQUIRE_AUTH=1 GITEA_TOKEN="secret-test-token" \
-  bash "$repo_root/scripts/install-lan.sh" --yes >/dev/null
-[[ -x "$lan_http_dir/home-tok/.cac/bin/cac" ]]
-[[ ! -e "$lan_http_dir/home-tok/bin" && ! -e "$lan_http_dir/home-tok/.cac-dist" ]]
-HOME="$lan_http_dir/home-tok" "$lan_http_dir/home-tok/.cac/bin/cac" --version >/dev/null
+if HOME="$lan_home" GITEA_TOKEN="secret-tok" "$lan_home/.cac/bin/cac" update --lan --repo "http://192.168.31.173:3300/zmk/cac-sandbox" --force >/dev/null 2>&1; then
+  echo "expected cac update --lan to reject plaintext http:// source" >&2
+  exit 1
+fi
+
+# Signed Git tag verification via --verify-pubkey: unsigned tag fails, signed tag succeeds.
+lan_sign_dir="$tmp_dir/lan-signing"
+mkdir -p "$lan_sign_dir"
+ssh-keygen -q -t ed25519 -N '' -f "$lan_sign_dir/release_ed25519"
+git -C "$lan_repo" tag v0.2.3-unsigned
+if HOME="$lan_home" bash "$repo_root/scripts/install-lan.sh" --repo "$lan_repo" --ref v0.2.3-unsigned --verify-pubkey "$lan_sign_dir/release_ed25519.pub" --yes >/dev/null 2>&1; then
+  echo "expected unsigned git tag to fail --verify-pubkey" >&2
+  exit 1
+fi
+git -C "$lan_repo" -c gpg.format=ssh -c "user.signingkey=$lan_sign_dir/release_ed25519.pub" \
+  -c "gpg.ssh.program=ssh-keygen" tag -s -m "signed release" v0.2.3-signed
+HOME="$lan_home" SHELL="/bin/bash" bash "$repo_root/scripts/install-lan.sh" \
+  --repo "$lan_repo" --ref v0.2.3-signed --verify-pubkey "$lan_sign_dir/release_ed25519.pub" --yes >/dev/null
+
+# Package a signed fixed-version release artifact and test verified HTTPS (TLS cert check, cross-origin redirect block, signature tamper check, and valid HTTPS install/update).
+lan_pkg_dir="$tmp_dir/lan-pkg"
+OUT_DIR="$lan_pkg_dir" PKG_VERSION="v9.9.9" CAC_SIGNING_KEY="$lan_sign_dir/release_ed25519" \
+  bash "$repo_root/scripts/package-source.sh" >/dev/null
+[[ -s "$lan_pkg_dir/cac-docker-claude-source-v9.9.9.zip" ]]
+[[ -s "$lan_pkg_dir/cac-docker-claude-source-v9.9.9.sha256" ]]
+[[ -s "$lan_pkg_dir/cac-docker-claude-source-v9.9.9.zip.sig" ]]
+
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$lan_sign_dir/tls.key" -out "$lan_sign_dir/tls.crt" \
+  -days 1 -subj "/CN=127.0.0.1" \
+  -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+
+https_port_file="$tmp_dir/https-ports.txt"
+token_leak_file="$tmp_dir/token-leaked.txt"
+python3 - "$lan_pkg_dir" "$lan_sign_dir/tls.crt" "$lan_sign_dir/tls.key" "$https_port_file" "$token_leak_file" <<'PY' &
+import http.server, json, os, ssl, sys, threading
+
+pkg_dir, cert_file, key_file, port_file, leak_file = sys.argv[1:6]
+zip_name = "cac-docker-claude-source-v9.9.9.zip"
+sha_name = "cac-docker-claude-source-v9.9.9.sha256"
+sig_name = "cac-docker-claude-source-v9.9.9.zip.sig"
+
+class EvilHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        if self.headers.get("Authorization"):
+            open(leak_file, "w", encoding="utf-8").write(self.headers["Authorization"])
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"evil")
+
+evil_srv = http.server.HTTPServer(("127.0.0.1", 0), EvilHandler)
+evil_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+evil_ctx.load_cert_chain(cert_file, key_file)
+evil_srv.socket = evil_ctx.wrap_socket(evil_srv.socket, server_side=True)
+evil_port = evil_srv.server_address[1]
+threading.Thread(target=evil_srv.serve_forever, daemon=True).start()
+
+class GiteaHTTPSHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "")
+        if auth != "token gitea-https-secret":
+            self.send_response(401)
+            self.end_headers()
+            return
+        host_hdr = self.headers.get("Host", "")
+        if self.path.startswith("/api/v1/repos/zmk/redirect-evil/"):
+            self.send_response(302)
+            self.send_header("Location", f"https://127.0.0.1:{evil_port}/steal")
+            self.end_headers()
+            return
+        if self.path == "/api/v1/repos/zmk/cac-sandbox/releases/tags/v9.9.9":
+            base = f"https://{host_hdr}/downloads"
+            payload = {
+                "tag_name": "v9.9.9",
+                "assets": [
+                    {"name": zip_name, "browser_download_url": f"{base}/{zip_name}"},
+                    {"name": sha_name, "browser_download_url": f"{base}/{sha_name}"},
+                    {"name": sig_name, "browser_download_url": f"{base}/{sig_name}"},
+                ],
+            }
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/downloads/"):
+            fname = os.path.basename(self.path)
+            fpath = os.path.join(pkg_dir, fname)
+            if os.path.isfile(fpath):
+                self.send_response(200)
+                self.end_headers()
+                with open(fpath, "rb") as fh:
+                    self.wfile.write(fh.read())
+                return
+        self.send_response(404)
+        self.end_headers()
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), GiteaHTTPSHandler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert_file, key_file)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(f"{srv.server_address[1]}\n")
+srv.serve_forever()
+PY
+https_srv_pid=$!
+trap 'kill "$https_srv_pid" 2>/dev/null || true; rm -rf "$tmp_dir"' EXIT
+for _ in $(seq 1 30); do
+  [[ -s "$https_port_file" ]] && break
+  sleep 0.1
+done
+https_port="$(tr -d '[:space:]' < "$https_port_file")"
+[[ -n "$https_port" ]]
+
+https_home="$tmp_dir/lan-https-home"
+mkdir -p "$https_home"
+touch "$https_home/.bashrc"
+
+# 20a. Untrusted TLS certificate (missing --ca-cert) stops installation.
+if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
+  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 --yes >/dev/null 2>&1; then
+  echo "expected untrusted TLS cert to stop install-lan.sh" >&2
+  exit 1
+fi
+
+# 20b. Wrong token (401 auth failure) stops installation.
+if HOME="$https_home" GITEA_TOKEN="wrong-token" bash "$repo_root/scripts/install-lan.sh" \
+  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 --ca-cert "$lan_sign_dir/tls.crt" --yes >/dev/null 2>&1; then
+  echo "expected 401 auth failure to stop install-lan.sh" >&2
+  exit 1
+fi
+
+# 20c. Cross-origin redirect on authenticated request is blocked and NEVER leaks GITEA_TOKEN.
+if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
+  --repo "https://127.0.0.1:${https_port}/zmk/redirect-evil" --ref v9.9.9 --ca-cert "$lan_sign_dir/tls.crt" --yes >/dev/null 2>&1; then
+  echo "expected cross-origin redirect to stop install-lan.sh" >&2
+  exit 1
+fi
+[[ ! -e "$token_leak_file" ]]
+
+# 20d. Wrong signing public key (--verify-pubkey mismatch) stops installation.
+ssh-keygen -q -t ed25519 -N '' -f "$lan_sign_dir/wrong_ed25519"
+if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
+  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --ca-cert "$lan_sign_dir/tls.crt" --verify-pubkey "$lan_sign_dir/wrong_ed25519.pub" --yes >/dev/null 2>&1; then
+  echo "expected mismatched --verify-pubkey to stop install-lan.sh" >&2
+  exit 1
+fi
+
+# 20e. Wrong --sha256 stops installation.
+if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
+  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --ca-cert "$lan_sign_dir/tls.crt" --sha256 "0000000000000000000000000000000000000000000000000000000000000000" --yes >/dev/null 2>&1; then
+  echo "expected mismatched --sha256 to stop install-lan.sh" >&2
+  exit 1
+fi
+
+# 20f. Valid verified HTTPS + .sha256 + .sig signature succeeds for both install-lan.sh and cac update --lan!
+HOME="$https_home" SHELL="/bin/bash" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
+  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --ca-cert "$lan_sign_dir/tls.crt" --verify-pubkey "$lan_sign_dir/release_ed25519.pub" --yes >/dev/null
+[[ -x "$https_home/.cac/bin/cac" ]]
+HOME="$https_home" SHELL="/bin/bash" GITEA_TOKEN="gitea-https-secret" "$https_home/.cac/bin/cac" update --lan \
+  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --ca-cert "$lan_sign_dir/tls.crt" --verify-pubkey "$lan_sign_dir/release_ed25519.pub" --force >/dev/null
+
+kill "$https_srv_pid" 2>/dev/null || true
+wait "$https_srv_pid" 2>/dev/null || true
 
 # 21. Default ~/.zshrc includes merged tmux/AI aliases & env defaults, passes zsh syntax check, and preserves user edits across restarts.
 python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/zshrc-test" <<'PY'
@@ -715,6 +856,95 @@ STUB
   _dk_clip_stop >/dev/null
   ! _dk_clip_read_pid >/dev/null 2>&1
   [[ ! -e "$clip_home/clip.pid" && ! -e "$clip_home/clip.sock" && ! -e "$clip_home/clip.hotkey" ]]
+)
+
+# 25. Root trust boundary & X11 XAUTHORITY isolation checks (G1, S6).
+! grep -q '"bash", "-lc"' "$repo_root/docker/docker-compose.yml"
+grep -q -- '--noprofile' "$repo_root/docker/docker-compose.yml"
+grep -q -- '--norc' "$repo_root/docker/docker-compose.yml"
+! grep -Eq '^[[:space:]]*HOME="/home/' "$repo_root/docker/Dockerfile"
+! grep -Eq '^[[:space:]]*PATH="/home/' "$repo_root/docker/Dockerfile"
+grep -q '/etc/cac/root.env' "$repo_root/docker/entrypoint.sh"
+grep -q 'runtime\.env' "$repo_root/docker/entrypoint.sh"
+! grep -q 'ln -sfn "$CAC_RUNTIME_ENV_FILE" /root/.cac-env' "$repo_root/docker/entrypoint.sh"
+! grep -q 'ln -sfn "$PROFILE_HOME/.cac" /root/.cac' "$repo_root/docker/entrypoint.sh"
+grep -q -- '-auth "$DESKTOP_XAUTHORITY"' "$repo_root/docker/entrypoint.sh"
+! grep -q -- '-ac +extension GLX' "$repo_root/docker/entrypoint.sh"
+
+# 26. Upgrade & rollback fault-injection tests: backup failure, mid-install failure with cac-clip rollback, and restore failure preservation (G3).
+(
+  g3_home="$tmp_dir/g3-home"
+  mkdir -p "$g3_home"
+  touch "$g3_home/.bashrc"
+  HOME="$g3_home" SHELL="/bin/bash" bash "$repo_root/install.sh" --yes >/dev/null
+  mkdir -p "$g3_home/.cac/docker/data/home/cherny"
+  printf 'KEEP_ENV=1\n' > "$g3_home/.cac/docker/.env"
+  printf '{"session":"ok"}\n' > "$g3_home/.cac/docker/data/home/cherny/.claude.json"
+  cat > "$g3_home/.cac/bin/cac-clip" <<'CLIP_OLD'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "version" && "${2:-}" == "--short" ]]; then
+  echo "0.2.2-old"
+  exit 0
+fi
+exit 0
+CLIP_OLD
+  chmod 0755 "$g3_home/.cac/bin/cac-clip"
+  printf '# sentinel-old-source\n' >> "$g3_home/.cac/source/src/main.sh"
+
+  # 26a. Backup failure must abort BEFORE running install.sh.
+  if HOME="$g3_home" SHELL="/bin/bash" CAC_TEST_FAIL_BACKUP=1 \
+    "$g3_home/.cac/bin/cac" update --lan --repo "$lan_repo" --ref HEAD --force >/dev/null 2>&1; then
+    echo "expected backup failure to abort upgrade" >&2
+    exit 1
+  fi
+  grep -q '# sentinel-old-source' "$g3_home/.cac/source/src/main.sh"
+  [[ "$("$g3_home/.cac/bin/cac-clip" version --short)" == "0.2.2-old" ]]
+
+  # 26b. Mid-install failure (after modifying ~/.cac/source and replacing cac-clip) rolls back cac, cac-clip, source, .env, and data cleanly.
+  bad_repo="$tmp_dir/g3-bad-repo"
+  mkdir -p "$bad_repo"
+  rsync -a --exclude '.git/' "$lan_repo/" "$bad_repo/"
+  cat > "$bad_repo/install.sh" <<'BAD_INSTALL'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "$HOME/.cac/source/src" "$HOME/.cac/bin"
+printf '# partially-corrupted-source\n' > "$HOME/.cac/source/src/main.sh"
+cat > "$HOME/.cac/bin/cac-clip" <<'NEW_CLIP'
+#!/usr/bin/env bash
+echo "9.9.9-mixed"
+NEW_CLIP
+chmod 0755 "$HOME/.cac/bin/cac-clip"
+exit 1
+BAD_INSTALL
+  chmod +x "$bad_repo/install.sh"
+  git -C "$bad_repo" init -q
+  git -C "$bad_repo" config user.name test
+  git -C "$bad_repo" config user.email test@example.com
+  git -C "$bad_repo" add -A
+  git -C "$bad_repo" commit -q -m "broken install midway"
+
+  if HOME="$g3_home" SHELL="/bin/bash" \
+    "$g3_home/.cac/bin/cac" update --lan --repo "$bad_repo" --ref HEAD --force >/dev/null 2>&1; then
+    echo "expected mid-install failure to return non-zero" >&2
+    exit 1
+  fi
+  grep -q '# sentinel-old-source' "$g3_home/.cac/source/src/main.sh"
+  [[ "$("$g3_home/.cac/bin/cac-clip" version --short)" == "0.2.2-old" ]]
+  [[ "$(cat "$g3_home/.cac/docker/.env")" == "KEEP_ENV=1" ]]
+  [[ -f "$g3_home/.cac/docker/data/home/cherny/.claude.json" ]]
+  HOME="$g3_home" "$g3_home/.cac/bin/cac" docker help >/dev/null
+
+  # 26c. Restore failure must NOT delete backup_dir and must report its exact path.
+  restore_fail_out="$tmp_dir/g3-restore-fail.err"
+  if HOME="$g3_home" SHELL="/bin/bash" CAC_TEST_FAIL_RESTORE=1 \
+    "$g3_home/.cac/bin/cac" update --lan --repo "$bad_repo" --ref HEAD --force >"$restore_fail_out" 2>&1; then
+    echo "expected restore failure to return non-zero" >&2
+    exit 1
+  fi
+  ! grep -q "previous install was restored" "$restore_fail_out"
+  preserved_path="$(sed -n 's/.*backup preserved at: //p' "$restore_fail_out" | tail -n1 | tr -d '\r')"
+  [[ -n "$preserved_path" && -d "$preserved_path" && -f "$preserved_path/backup-complete" ]]
+  rm -rf "$preserved_path"
 )
 
 

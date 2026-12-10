@@ -110,17 +110,7 @@ if [[ "$HOST_ONLY" -eq 1 ]]; then
       ;;
     Linux)
       case "$HOST_ARCH" in
-        x86_64|amd64) if [[ "$DARWIN_ONLY" -eq 1 ]]; then
-  if [[ "$HOST_OS" != "Darwin" ]]; then
-    echo "error: --darwin-only requires macOS" >&2
-    exit 1
-  fi
-  build_target darwin arm64 1 "cac-clip-darwin-arm64"
-  build_target darwin amd64 1 "cac-clip-darwin-amd64"
-  exit 0
-fi
-
-build_target linux amd64 0 "cac-clip-linux-amd64" ;;
+        x86_64|amd64) build_target linux amd64 0 "cac-clip-linux-amd64" ;;
         arm64|aarch64) build_target linux arm64 0 "cac-clip-linux-arm64" ;;
         *) echo "error: unsupported host arch: $HOST_ARCH" >&2; exit 1 ;;
       esac

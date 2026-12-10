@@ -1211,9 +1211,9 @@ _dk_cmd_enter() {
 _dk_cmd_root() {
   _dk_init || return 1
   if [[ $# -gt 0 ]]; then
-    _dk_compose exec -u root "$_dk_service" "$@"
+    _dk_compose exec -u root -e HOME=/root -e USER=root -e LOGNAME=root "$_dk_service" "$@"
   else
-    _dk_compose exec -u root "$_dk_service" /bin/bash -l
+    _dk_compose exec -u root -e HOME=/root -e USER=root -e LOGNAME=root "$_dk_service" /bin/bash -l
   fi
 }
 
@@ -1443,7 +1443,7 @@ _dk_cmd_destroy() {
 }
 
 _dk_cmd_update() {
-  local repo="" ref="" force=0 use_lan=0
+  local repo="" ref="" force=0 use_lan=0 expected_sha256="" verify_pubkey="" ca_bundle=""
   [[ "${CAC_UPDATE_SOURCE:-}" == "lan" ]] && use_lan=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1453,24 +1453,54 @@ _dk_cmd_update() {
         ;;
       --ref|--branch|--tag)
         ref="${2:-}"
-        [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
+        [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--sha256 <hex>] [--verify-pubkey <key>] [--ca-cert <pem>] [--force]"; return 1; }
         use_lan=1
         shift 2
         ;;
       --ref=*|--branch=*|--tag=*)
         ref="${1#*=}"
-        [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
+        [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--sha256 <hex>] [--verify-pubkey <key>] [--ca-cert <pem>] [--force]"; return 1; }
         use_lan=1
         shift
         ;;
       --repo)
         repo="${2:-}"
-        [[ -n "$repo" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
+        [[ -n "$repo" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--sha256 <hex>] [--verify-pubkey <key>] [--ca-cert <pem>] [--force]"; return 1; }
         shift 2
         ;;
       --repo=*)
         repo="${1#--repo=}"
-        [[ -n "$repo" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
+        [[ -n "$repo" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--sha256 <hex>] [--verify-pubkey <key>] [--ca-cert <pem>] [--force]"; return 1; }
+        shift
+        ;;
+      --sha256)
+        expected_sha256="${2:-}"
+        [[ -n "$expected_sha256" ]] || { _err "--sha256 requires a 64-char hex digest"; return 1; }
+        shift 2
+        ;;
+      --sha256=*)
+        expected_sha256="${1#--sha256=}"
+        [[ -n "$expected_sha256" ]] || { _err "--sha256 requires a 64-char hex digest"; return 1; }
+        shift
+        ;;
+      --verify-pubkey)
+        verify_pubkey="${2:-}"
+        [[ -n "$verify_pubkey" ]] || { _err "--verify-pubkey requires an SSH public key or file path"; return 1; }
+        shift 2
+        ;;
+      --verify-pubkey=*)
+        verify_pubkey="${1#--verify-pubkey=}"
+        [[ -n "$verify_pubkey" ]] || { _err "--verify-pubkey requires an SSH public key or file path"; return 1; }
+        shift
+        ;;
+      --ca-cert)
+        ca_bundle="${2:-}"
+        [[ -n "$ca_bundle" ]] || { _err "--ca-cert requires a PEM file path"; return 1; }
+        shift 2
+        ;;
+      --ca-cert=*)
+        ca_bundle="${1#--ca-cert=}"
+        [[ -n "$ca_bundle" ]] || { _err "--ca-cert requires a PEM file path"; return 1; }
         shift
         ;;
       --force)
@@ -1485,19 +1515,25 @@ Usage: cac update [options]
 Update the local ~/.cac install with atomic backup and automatic rollback.
 
 Options:
-  --lan, --gitea        Update from internal Gitea (HTTP 3300 with SSH 2222 fallback)
-  --ref <branch|tag>    Branch, tag, or commit to install via LAN/Git (default: main)
-  --repo <target>       GitHub owner/repo (default: ZMK112/cac-docker-claude) or Git/Gitea URL
-  --force               Reinstall even if version matches
+  --lan, --gitea          Update from internal Gitea/Git over verified SSH (2222) or HTTPS
+  --ref <branch|tag>      Branch, tag, or commit to install via LAN/Git (default: main)
+  --repo <target>         GitHub owner/repo (default: ZMK112/cac-docker-claude) or SSH/HTTPS Git URL
+  --sha256 <hex>          Expected SHA-256 digest for archive downloads
+  --verify-pubkey <spec>  SSH signing public key (file or inline) to verify .sig / signed Git ref
+  --ca-cert <pem>         Custom TLS CA bundle for internal HTTPS Gitea
+  --force                 Reinstall even if version matches
 
 Environment overrides:
-  CAC_UPDATE_SOURCE=lan Default 'cac update' to internal Gitea
-  GITEA_TOKEN           Optional token for private Gitea HTTP access
+  CAC_UPDATE_SOURCE=lan   Default 'cac update' to internal Gitea
+  CAC_LAN_HTTPS_URL       Optional verified HTTPS Gitea URL
+  CAC_VERIFY_PUBKEY       SSH public key for signature verification
+  CAC_HTTPS_CA_BUNDLE     Custom TLS CA bundle path for HTTPS
+  GITEA_TOKEN             Optional token for private HTTPS Gitea (never sent over HTTP or cross-origin)
 EOF
         return 0
         ;;
       *)
-        _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"
+        _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--sha256 <hex>] [--verify-pubkey <key>] [--ca-cert <pem>] [--force]"
         return 1
         ;;
     esac
@@ -1506,9 +1542,9 @@ EOF
     http://*|https://*|ssh://*|git@*|/*) use_lan=1 ;;
   esac
   if [[ "$use_lan" -eq 1 ]]; then
-    _self_cmd_update_lan "$repo" "${ref:-${CAC_LAN_REF:-main}}" "$force"
+    _self_cmd_update_lan "$repo" "${ref:-${CAC_LAN_REF:-main}}" "$force" "$expected_sha256" "$verify_pubkey" "$ca_bundle"
   else
-    _self_cmd_update_stable "$repo" "$force"
+    _self_cmd_update_stable "$repo" "$force" "$verify_pubkey"
   fi
 }
 

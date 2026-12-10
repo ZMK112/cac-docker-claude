@@ -68,6 +68,7 @@ def _encode(value: str) -> str:
         "'" not in value
         and "\n" not in value
         and "\r" not in value
+        and "\t" not in value
         and "\\\\" not in value
         and not value.endswith("\\")
     ):
@@ -75,8 +76,10 @@ def _encode(value: str) -> str:
     escaped = (
         value.replace("\\", "\\\\")
         .replace('"', '\\"')
+        .replace("$", "\\$")
         .replace("\n", "\\n")
         .replace("\r", "\\r")
+        .replace("\t", "\\t")
     )
     return f'"{escaped}"'
 

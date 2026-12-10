@@ -9,7 +9,8 @@ When using terminal AI agents (`claude`, `codex`, `agy`) over SSH, terminal past
 `cac-clip`:
 - **Image-only**: Normalizes screenshots / copied images (macOS PNG/TIFF, Windows `PNG`/`CF_DIB`, Linux X11/Wayland) to `image/png`. Non-image clipboards (text/files) are ignored cleanly.
 - **Zero polling, zero idle CPU**: Uses OS-native global hotkey events (`Ctrl+Option+V` on macOS, `Ctrl+Alt+V` on Windows/Linux; customizable).
-- **No remote daemon needed**: Writes directly to standard `xclip` on the remote Linux X11 display and closes its stdio immediately—zero background daemon processes added to the container/server, zero extra exposed ports.
+- **No remote daemon needed**: Enforces payload size, PNG dimension/trailer/SHA-256 integrity, and X11 `XAUTHORITY` on the remote target, writes directly via standard `xclip`, and verifies X11 selection readback before returning a unique `OK <display> <bytes> <sha256>` receipt—zero background daemon processes added to the container/server, zero extra exposed ports.
+- **Hardened SSH transport**: Enforces fail-closed TOFU `known_hosts` persistence (`--known-hosts`, `--host-key-mode accept-new|strict`), bounded handshake and channel deadlines with clean cancellation, and `--ssh-cmd` native OpenSSH mode (`ssh -T -- <alias>`) preserving `Include`, `Match`, `ProxyJump`, `IdentityAgent`, and `HostKeyAlias`.
 - **Single-file binary**: Runs natively on Windows (`amd64`/`arm64`), Linux (`amd64`/`arm64`), and macOS (`arm64`/`amd64`).
 
 ## Quick Start

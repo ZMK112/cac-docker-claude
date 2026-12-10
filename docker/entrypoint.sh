@@ -2,6 +2,7 @@
 # Clean workstation container entrypoint.
 # All proxy/TUN/routing logic lives strictly inside the separate net-gateway container.
 set -euo pipefail
+trap 'printf "[entrypoint] failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
 HEALTHCHECK="${HEALTHCHECK:-1}"
@@ -29,6 +30,9 @@ CAC_FAKE_TERM="${CAC_FAKE_TERM:-xterm-256color}"
 CAC_FAKE_CGROUP_TEXT="${CAC_FAKE_CGROUP_TEXT:-0::/}"
 CAC_FAKE_MOUNTINFO_TEXT="${CAC_FAKE_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
 PROFILE_HOME="$CAC_FAKE_HOME"
+CAC_SYSTEM_ENV_DIR="${CAC_SYSTEM_ENV_DIR:-/etc/cac}"
+CAC_SYSTEM_RUNTIME_ENV_FILE="${CAC_SYSTEM_ENV_DIR}/runtime.env"
+CAC_ROOT_ENV_FILE="${CAC_SYSTEM_ENV_DIR}/root.env"
 CAC_RUNTIME_ENV_FILE="${PROFILE_HOME}/.cac-env"
 CAC_RUNTIME_ENV_TMP=""
 PROFILE_BASHRC="${PROFILE_HOME}/.bashrc"
@@ -46,6 +50,17 @@ _OPENBOX_PID=""
 DESKTOP_XDG_RUNTIME_DIR=""
 DESKTOP_DBUS_SOCKET=""
 DESKTOP_DBUS_ADDR=""
+DESKTOP_XAUTHORITY=""
+
+SCRIPT_SELF="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)/$(basename "${BASH_SOURCE[0]:-$0}")"
+
+# Keep PID 1 (root) completely isolated from the runtime user's home and PATH.
+if [[ "${1:-}" != "--source-only" ]]; then
+  export HOME="/root"
+  export USER="root"
+  export LOGNAME="root"
+  export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
 
 normalize_desktop_display() {
   local raw="${CAC_DISPLAY:-:99}" num=""
@@ -61,9 +76,6 @@ normalize_desktop_display
 # Guarantee zero proxy env vars leak into the workstation environment.
 unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy \
       NO_PROXY no_proxy PROXY_URI CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE 2>/dev/null || true
-
-mkdir -p /workspace /run/cac
-rm -f "$CAC_RUNTIME_READY_FILE"
 
 shell_quote() {
   printf "'%s'" "${1//\'/\'\\\'\'}"
@@ -153,9 +165,45 @@ accept_language_for_locale() {
   esac
 }
 
+ensure_profile_home_root() {
+  if [[ -L "$PROFILE_HOME" ]]; then
+    rm -f "$PROFILE_HOME"
+  fi
+  mkdir -p "$PROFILE_HOME"
+  chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME" 2>/dev/null || true
+  chmod 0750 "$PROFILE_HOME" 2>/dev/null || true
+}
+
+run_as_runtime_user() {
+  if [[ "$(/usr/bin/id -u)" == "$CURRENT_RUNTIME_UID" && "$(/usr/bin/id -g)" == "$CURRENT_RUNTIME_GID" ]]; then
+    env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$@"
+  else
+    setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
+      env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$@"
+  fi
+}
+
 ensure_profile_home() {
-  mkdir -p "$PROFILE_HOME" "$PROFILE_HOME/.local/bin"
-  touch "$PROFILE_BASHRC" "$PROFILE_PROFILE" "$PROFILE_BASH_PROFILE" "$PROFILE_ZSHRC" "$PROFILE_ZPROFILE" "$PROFILE_ZSHENV"
+  ensure_profile_home_root
+  run_as_runtime_user /bin/bash -c '
+    set -euo pipefail
+    home="$1"
+    if [[ -L "$home/.local" ]]; then rm -f "$home/.local"; fi
+    mkdir -p "$home/.local"
+    if [[ -L "$home/.local/bin" ]]; then rm -f "$home/.local/bin"; fi
+    mkdir -p "$home/.local/bin"
+    shift
+    for rc in "$@"; do
+      if [[ -L "$rc" && ! -e "$rc" ]]; then
+        rm -f "$rc"
+      fi
+      touch "$rc"
+    done
+  ' _ "$PROFILE_HOME" \
+    "$PROFILE_BASHRC" "$PROFILE_PROFILE" "$PROFILE_BASH_PROFILE" \
+    "$PROFILE_ZSHRC" "$PROFILE_ZPROFILE" "$PROFILE_ZSHENV"
 }
 
 ensure_claude_binary() {
@@ -250,65 +298,129 @@ PY
 migrate_root_state() {
   [[ "$PROFILE_HOME" == "/root" ]] && return 0
 
-  if [[ -d /root/.cac && ! -L /root/.cac && ! -e "$PROFILE_HOME/.cac" ]]; then
+  # Never leave symlinks or user-writable env files in /root.
+  local root_item
+  for root_item in /root/.cac /root/.claude /root/.claude.json /root/.cac-env; do
+    if [[ -L "$root_item" ]]; then
+      rm -f "$root_item"
+    fi
+  done
+  rm -f /root/.cac-env 2>/dev/null || true
+
+  ensure_profile_home_root
+  if [[ -d /root/.cac && ! -L /root/.cac && ! -e "$PROFILE_HOME/.cac" && ! -L "$PROFILE_HOME/.cac" ]]; then
+    chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" /root/.cac 2>/dev/null || true
     mv /root/.cac "$PROFILE_HOME/.cac"
   fi
-  if [[ -d /root/.claude && ! -L /root/.claude && ! -e "$PROFILE_HOME/.claude" ]]; then
+  if [[ -d /root/.claude && ! -L /root/.claude && ! -e "$PROFILE_HOME/.claude" && ! -L "$PROFILE_HOME/.claude" ]]; then
+    chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" /root/.claude 2>/dev/null || true
     mv /root/.claude "$PROFILE_HOME/.claude"
   fi
-  if [[ -f /root/.claude.json && ! -L /root/.claude.json && ! -e "$PROFILE_HOME/.claude.json" ]]; then
+  if [[ -f /root/.claude.json && ! -L /root/.claude.json && ! -e "$PROFILE_HOME/.claude.json" && ! -L "$PROFILE_HOME/.claude.json" ]]; then
+    chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" /root/.claude.json 2>/dev/null || true
     mv /root/.claude.json "$PROFILE_HOME/.claude.json"
   fi
-  if [[ -f /root/.cac-env && ! -L /root/.cac-env && ! -e "$CAC_RUNTIME_ENV_FILE" ]]; then
-    mv /root/.cac-env "$CAC_RUNTIME_ENV_FILE"
-  fi
+}
 
-  if [[ -e "$PROFILE_HOME/.cac" && ( ! -d /root/.cac || -L /root/.cac ) ]]; then
-    ln -sfn "$PROFILE_HOME/.cac" /root/.cac 2>/dev/null || true
-  fi
-  if [[ -e "$PROFILE_HOME/.claude" && ( ! -d /root/.claude || -L /root/.claude ) ]]; then
-    ln -sfn "$PROFILE_HOME/.claude" /root/.claude 2>/dev/null || true
-  fi
-  if [[ -e "$PROFILE_HOME/.claude.json" && ( ! -e /root/.claude.json || -L /root/.claude.json ) ]]; then
-    ln -sfn "$PROFILE_HOME/.claude.json" /root/.claude.json 2>/dev/null || true
-  fi
-  if [[ ! -e /root/.cac-env || -L /root/.cac-env ]]; then
-    ln -sfn "$CAC_RUNTIME_ENV_FILE" /root/.cac-env 2>/dev/null || true
-  fi
+write_root_env_file() {
+  local root_tmp
+  mkdir -p "$CAC_SYSTEM_ENV_DIR"
+  chown root:root "$CAC_SYSTEM_ENV_DIR"
+  chmod 0755 "$CAC_SYSTEM_ENV_DIR"
+  root_tmp="$(mktemp "${CAC_SYSTEM_ENV_DIR}/.root.env.XXXXXX")"
+  {
+    printf '# Generated by workstation entrypoint for root shells only.\n'
+    printf 'export HOME=%s\n' "$(shell_quote "/root")"
+    printf 'export USER=%s\n' "$(shell_quote "root")"
+    printf 'export LOGNAME=%s\n' "$(shell_quote "root")"
+    printf 'export PATH=%s\n' "$(shell_quote "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")"
+    printf 'export TERM="${TERM:-xterm-256color}"\n'
+    printf 'export TZ=%s\n' "$(shell_quote "${TZ:-Asia/Tokyo}")"
+    printf 'export LANG=%s\n' "$(shell_quote "${LANG:-ja_JP.UTF-8}")"
+    printf 'export LC_ALL=%s\n' "$(shell_quote "${LC_ALL:-ja_JP.UTF-8}")"
+    printf 'export LANGUAGE=%s\n' "$(shell_quote "${LANGUAGE:-ja_JP:ja}")"
+    local _u
+    for _u in \
+      HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
+      PROXY_URI CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH CAC_GATEWAY_IP
+    do
+      printf 'unset %s\n' "$_u"
+    done
+  } > "$root_tmp"
+  chown root:root "$root_tmp"
+  chmod 0600 "$root_tmp"
+  mv -f "$root_tmp" "$CAC_ROOT_ENV_FILE"
 }
 
 sync_shell_rc() {
   local rc
-  for rc in \
-    "$PROFILE_BASHRC" \
-    "$PROFILE_PROFILE" \
-    "$PROFILE_BASH_PROFILE" \
-    "$PROFILE_ZSHRC" \
-    "$PROFILE_ZPROFILE" \
-    "$PROFILE_ZSHENV" \
-    /root/.bashrc \
-    /root/.profile \
-    /root/.zshrc \
-    /root/.zprofile
-  do
+  # Root shell rc files only ever source root-owned /etc/cac/root.env.
+  for rc in /root/.bashrc /root/.profile /root/.zshrc /root/.zprofile; do
+    if [[ -L "$rc" ]]; then
+      rm -f "$rc"
+    fi
     touch "$rc"
-    grep -q 'cac-env' "$rc" 2>/dev/null || \
-      echo '[ -f ~/.cac-env ] && . ~/.cac-env' >> "$rc"
+    sed -i '/\.cac-env/d' "$rc" 2>/dev/null || true
+    grep -q '/etc/cac/root\.env' "$rc" 2>/dev/null || \
+      printf '[ -r /etc/cac/root.env ] && . /etc/cac/root.env\n' >> "$rc"
+    chown root:root "$rc" 2>/dev/null || true
+    chmod 0600 "$rc" 2>/dev/null || true
   done
-  printf '[ -f "%s" ] && . "%s"\n' "$CAC_RUNTIME_ENV_FILE" "$CAC_RUNTIME_ENV_FILE" > /etc/profile.d/cac-env.sh
+
+  # Runtime user shell rc files are modified strictly as the runtime user.
+  # Prepend /etc/cac/runtime.env at the very top of ~/.bashrc and ~/.zshenv so
+  # non-interactive `ssh user@host 'cmd'` loads runtime env before /etc/skel/.bashrc's
+  # non-interactive early `return`.
+  run_as_runtime_user /bin/bash -c '
+    set -euo pipefail
+    top_hook='\''[ "$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
+    for top_rc in "$1" "$2"; do
+      if [[ -L "$top_rc" && ! -e "$top_rc" ]]; then
+        rm -f "$top_rc"
+      fi
+      touch "$top_rc"
+      if ! grep -Fq "/etc/cac/runtime.env" "$top_rc" 2>/dev/null; then
+        tmp_rc="${top_rc}.tmp.$$"
+        {
+          printf "%s\n" "$top_hook"
+          cat "$top_rc"
+        } > "$tmp_rc"
+        mv -f "$tmp_rc" "$top_rc"
+      fi
+    done
+    shift 2
+    for rc in "$@"; do
+      if [[ -L "$rc" && ! -e "$rc" ]]; then
+        rm -f "$rc"
+      fi
+      touch "$rc"
+      grep -q "cac-env" "$rc" 2>/dev/null || \
+        printf "%s\n" "[ -f ~/.cac-env ] && . ~/.cac-env" >> "$rc"
+    done
+  ' _ "$PROFILE_BASHRC" "$PROFILE_ZSHENV" \
+      "$PROFILE_PROFILE" "$PROFILE_BASH_PROFILE" "$PROFILE_ZSHRC" "$PROFILE_ZPROFILE"
+
+  cat > /etc/profile.d/cac-env.sh <<EOF
+if [ "\$(/usr/bin/id -u 2>/dev/null)" = "0" ]; then
+  [ -r "${CAC_ROOT_ENV_FILE}" ] && . "${CAC_ROOT_ENV_FILE}"
+else
+  [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ] && . "${CAC_SYSTEM_RUNTIME_ENV_FILE}"
+fi
+EOF
+  chown root:root /etc/profile.d/cac-env.sh
+  chmod 0644 /etc/profile.d/cac-env.sh
+
   {
-    printf 'PATH="%s/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n' "$PROFILE_HOME"
+    printf 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
     printf 'PLAYWRIGHT_BROWSERS_PATH="%s"\n' "${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
     printf 'NODE_PATH="%s"\n' "${NODE_PATH:-/usr/local/lib/node_modules}"
     printf 'CHROME_DEVEL_SANDBOX="%s"\n' "${CHROME_DEVEL_SANDBOX:-/usr/local/libexec/chrome-sandbox}"
     if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
       printf 'DISPLAY="%s"\n' "$CAC_DISPLAY"
-      printf 'XDG_RUNTIME_DIR="%s"\n' "$DESKTOP_XDG_RUNTIME_DIR"
-      printf 'DBUS_SESSION_BUS_ADDRESS="%s"\n' "$DESKTOP_DBUS_ADDR"
-      printf 'XDG_SESSION_TYPE="x11"\n'
-      printf 'XDG_CURRENT_DESKTOP="Openbox"\n'
     fi
   } > /etc/environment
+  chown root:root /etc/environment
+  chmod 0644 /etc/environment
 }
 
 write_default_tmux_conf() {
@@ -703,9 +815,13 @@ ensure_hostname_hosts_entry() {
 
 configure_ssh_password() {
   [[ "$CAC_ENABLE_SSH" == "1" ]] || return 0
-  mkdir -p "${PROFILE_HOME}/.ssh"
-  chmod 700 "${PROFILE_HOME}/.ssh"
-  chown -R "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "${PROFILE_HOME}/.ssh" 2>/dev/null || true
+  run_as_runtime_user /bin/bash -c '
+    set -euo pipefail
+    ssh_dir="$1/.ssh"
+    if [[ -L "$ssh_dir" ]]; then rm -f "$ssh_dir"; fi
+    mkdir -p "$ssh_dir"
+    chmod 0700 "$ssh_dir"
+  ' _ "$PROFILE_HOME"
   printf '%s:%s\n' "$CAC_FAKE_USER" "$CAC_SSH_PASSWORD" | chpasswd
   unset CAC_SSH_PASSWORD
 }
@@ -787,32 +903,73 @@ prepare_desktop_dirs() {
   DESKTOP_XDG_RUNTIME_DIR="/run/user/${CURRENT_RUNTIME_UID}"
   DESKTOP_DBUS_SOCKET="${DESKTOP_XDG_RUNTIME_DIR}/bus"
   DESKTOP_DBUS_ADDR="unix:path=${DESKTOP_DBUS_SOCKET}"
+  DESKTOP_XAUTHORITY="${DESKTOP_XDG_RUNTIME_DIR}/Xauthority"
   mkdir -p /tmp/.X11-unix /run/user /run/dbus /var/lib/dbus
   chown root:root /tmp/.X11-unix 2>/dev/null || true
   chmod 1777 /tmp/.X11-unix 2>/dev/null || true
-  mkdir -p "$DESKTOP_XDG_RUNTIME_DIR" "$PROFILE_HOME/.config/openbox"
-  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$DESKTOP_XDG_RUNTIME_DIR" "$PROFILE_HOME/.config/openbox" 2>/dev/null || true
+  if [[ -L "$DESKTOP_XDG_RUNTIME_DIR" ]]; then
+    rm -f "$DESKTOP_XDG_RUNTIME_DIR"
+  fi
+  mkdir -p "$DESKTOP_XDG_RUNTIME_DIR"
+  chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$DESKTOP_XDG_RUNTIME_DIR" 2>/dev/null || true
   chmod 0700 "$DESKTOP_XDG_RUNTIME_DIR" 2>/dev/null || true
+  run_as_runtime_user /bin/bash -c '
+    set -euo pipefail
+    if [[ -L "$1/.config" ]]; then rm -f "$1/.config"; fi
+    mkdir -p "$1/.config"
+    if [[ -L "$1/.config/openbox" ]]; then rm -f "$1/.config/openbox"; fi
+    mkdir -p "$1/.config/openbox"
+  ' _ "$PROFILE_HOME"
+}
+
+ensure_desktop_xauthority() {
+  command -v xauth >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but xauth is not installed" >&2; return 1; }
+  local cookie=""
+  if [[ ! -s "$DESKTOP_XAUTHORITY" || -L "$DESKTOP_XAUTHORITY" ]]; then
+    cookie="$(mcookie 2>/dev/null || openssl rand -hex 16)"
+    run_as_runtime_user /bin/bash -c '
+      set -euo pipefail
+      xauth_file="$1"
+      disp="$2"
+      cookie="$3"
+      rm -f "$xauth_file"
+      umask 077
+      : > "$xauth_file"
+      chmod 0600 "$xauth_file"
+      xauth -f "$xauth_file" add "$disp" MIT-MAGIC-COOKIE-1 "$cookie" >/dev/null 2>&1
+    ' _ "$DESKTOP_XAUTHORITY" "$CAC_DISPLAY" "$cookie"
+  fi
+  run_as_runtime_user /bin/bash -c '
+    set -euo pipefail
+    src="$1"
+    dst="$2/.Xauthority"
+    rm -f "$dst"
+    umask 077
+    cp -f "$src" "$dst"
+    chmod 0600 "$dst"
+  ' _ "$DESKTOP_XAUTHORITY" "$PROFILE_HOME"
 }
 
 start_desktop_xvfb() {
   local disp_num="${CAC_DISPLAY#:}"
   disp_num="${disp_num%%.*}"
   command -v Xvfb >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but Xvfb is not installed" >&2; return 1; }
+  ensure_desktop_xauthority || return 1
   rm -f "/tmp/.X${disp_num}-lock" "/tmp/.X11-unix/X${disp_num}"
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups \
+  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
     env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
         XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
+        XAUTHORITY="$DESKTOP_XAUTHORITY" \
         TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" \
     /usr/bin/Xvfb "$CAC_DISPLAY" -screen 0 "$CAC_SCREEN_RESOLUTION" \
-        -ac +extension GLX +render -noreset -nolisten tcp \
+        -auth "$DESKTOP_XAUTHORITY" +extension GLX +render -noreset -nolisten tcp \
     >"${DESKTOP_XDG_RUNTIME_DIR}/xvfb.log" 2>&1 &
   _XVFB_PID=$!
 
   local _i
   for _i in $(seq 1 50); do
     kill -0 "$_XVFB_PID" 2>/dev/null || { echo "Xvfb exited unexpectedly" >&2; return 1; }
-    if xdpyinfo -display "$CAC_DISPLAY" >/dev/null 2>&1; then
+    if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xdpyinfo -display "$CAC_DISPLAY" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.1
@@ -824,9 +981,10 @@ start_desktop_xvfb() {
 start_desktop_dbus() {
   command -v dbus-daemon >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but dbus-daemon is not installed" >&2; return 1; }
   rm -f "$DESKTOP_DBUS_SOCKET"
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups \
+  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
     env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
         XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
+        XAUTHORITY="$DESKTOP_XAUTHORITY" \
         DISPLAY="$CAC_DISPLAY" \
         TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" \
     /usr/bin/dbus-daemon --session --address="$DESKTOP_DBUS_ADDR" --nofork --nopidfile \
@@ -847,10 +1005,11 @@ start_desktop_dbus() {
 
 start_desktop_openbox() {
   command -v openbox >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but openbox is not installed" >&2; return 1; }
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups \
+  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
     env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
-        PATH="${CAC_DIR}/shim-bin:${PROFILE_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        PATH="${PROFILE_HOME}/.cac/shim-bin:${PROFILE_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
+        XAUTHORITY="$DESKTOP_XAUTHORITY" \
         DBUS_SESSION_BUS_ADDRESS="$DESKTOP_DBUS_ADDR" \
         DISPLAY="$CAC_DISPLAY" \
         XDG_SESSION_TYPE="x11" \
@@ -863,7 +1022,7 @@ start_desktop_openbox() {
   local _i
   for _i in $(seq 1 30); do
     kill -0 "$_OPENBOX_PID" 2>/dev/null || { echo "Openbox exited unexpectedly" >&2; return 1; }
-    if xprop -display "$CAC_DISPLAY" -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
+    if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xprop -display "$CAC_DISPLAY" -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.1
@@ -918,54 +1077,73 @@ prepare_runtime_user() {
   printf 'Defaults !fqdn\nDefaults rootpw\nDefaults timestamp_timeout=0\n%s ALL=(ALL:ALL) ALL\n' "$CAC_FAKE_USER" > /etc/sudoers.d/90-cac-runtime-user
   chmod 0440 /etc/sudoers.d/90-cac-runtime-user
 
+  ensure_profile_home_root
   owner_marker="$PROFILE_HOME/.cac-runtime-owner"
   desired_owner="${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}"
-  current_owner="$(cat "$owner_marker" 2>/dev/null || true)"
+  current_owner=""
+  if [[ -f "$owner_marker" && ! -L "$owner_marker" ]]; then
+    current_owner="$(cat "$owner_marker" 2>/dev/null || true)"
+  fi
   if [[ "$current_owner" != "$desired_owner" ]]; then
     echo "Preparing runtime home ownership: ${PROFILE_HOME} -> ${desired_owner}"
-    chown -R "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME" 2>/dev/null || true
-    printf '%s\n' "$desired_owner" > "$owner_marker" 2>/dev/null || true
-    chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$owner_marker" 2>/dev/null || true
+    chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME" 2>/dev/null || true
+    run_as_runtime_user /bin/bash -c '
+      set -euo pipefail
+      rm -f "$1"
+      printf "%s\n" "$2" > "$1"
+    ' _ "$owner_marker" "$desired_owner"
   fi
-  [[ -f "$CAC_RUNTIME_ENV_FILE" ]] && chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$CAC_RUNTIME_ENV_FILE" 2>/dev/null || true
 }
 
 repair_runtime_home_permissions() {
-  local uid_gid="${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}" path
-  mkdir -p \
-    "$PROFILE_HOME" "$PROFILE_HOME/.local" "$PROFILE_HOME/.local/bin" \
-    "$PROFILE_HOME/.cache" "$PROFILE_HOME/.config" "$PROFILE_HOME/.claude" "$PROFILE_HOME/.codex" "$PROFILE_HOME/.gemini" "$PROFILE_HOME/.cac"
+  local uid_gid="${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}"
+  ensure_profile_home_root
+  # Repair any root-owned leftovers without traversing or dereferencing symlinks.
+  find "$PROFILE_HOME" -xdev \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) \
+    -exec chown -h "$uid_gid" {} + 2>/dev/null || true
 
-  chown -R "$uid_gid" \
-    "$PROFILE_HOME/.local" "$PROFILE_HOME/.cache" "$PROFILE_HOME/.config" \
-    "$PROFILE_HOME/.claude" "$PROFILE_HOME/.codex" "$PROFILE_HOME/.gemini" "$PROFILE_HOME/.cac" 2>/dev/null || true
-  [[ -d "$PROFILE_HOME/.ssh" ]] && chown -R "$uid_gid" "$PROFILE_HOME/.ssh" 2>/dev/null || true
-
-  for path in \
-    "$PROFILE_HOME" "$PROFILE_BASHRC" "$PROFILE_PROFILE" "$PROFILE_BASH_PROFILE" \
-    "$PROFILE_ZSHRC" "$PROFILE_ZPROFILE" "$PROFILE_ZSHENV" \
-    "$PROFILE_HOME/.tmux.conf" "$PROFILE_HOME/.claude.json" "$CAC_RUNTIME_ENV_FILE"
-  do
-    [[ -e "$path" || -L "$path" ]] || continue
-    chown -h "$uid_gid" "$path" 2>/dev/null || true
-  done
-
-  chmod 0750 "$PROFILE_HOME" 2>/dev/null || true
-  chmod -R u+rwX,g+rwX \
-    "$PROFILE_HOME/.local" "$PROFILE_HOME/.cache" "$PROFILE_HOME/.config" \
-    "$PROFILE_HOME/.claude" "$PROFILE_HOME/.codex" "$PROFILE_HOME/.gemini" "$PROFILE_HOME/.cac" 2>/dev/null || true
-
-  [[ -f "$CAC_RUNTIME_ENV_FILE" ]] && chmod 0600 "$CAC_RUNTIME_ENV_FILE" 2>/dev/null || true
-  [[ -f "$PROFILE_HOME/.claude.json" ]] && chmod 0600 "$PROFILE_HOME/.claude.json" 2>/dev/null || true
-  [[ -f "$PROFILE_HOME/.claude/.credentials.json" ]] && chmod 0600 "$PROFILE_HOME/.claude/.credentials.json" 2>/dev/null || true
-  [[ -f "$PROFILE_HOME/.codex/auth.json" ]] && chmod 0600 "$PROFILE_HOME/.codex/auth.json" 2>/dev/null || true
-  [[ -d "$PROFILE_HOME/.ssh" ]] && chmod 0700 "$PROFILE_HOME/.ssh" 2>/dev/null || true
-  [[ -f "$PROFILE_HOME/.ssh/authorized_keys" ]] && chmod 0600 "$PROFILE_HOME/.ssh/authorized_keys" 2>/dev/null || true
+  # All directory creations and chmod calls inside PROFILE_HOME execute with runtime user privileges.
+  run_as_runtime_user /bin/bash -c '
+    set -euo pipefail
+    home="$1"
+    for sub in .local .local/bin .cache .config .claude .codex .gemini .cac; do
+      if [[ -L "$home/$sub" && ! -d "$home/$sub" ]]; then
+        rm -f "$home/$sub"
+      fi
+      mkdir -p "$home/$sub"
+    done
+    chmod 0750 "$home" 2>/dev/null || true
+    for sub in .local .cache .config .claude .codex .gemini .cac; do
+      [[ -L "$home/$sub" ]] && continue
+      chmod -R u+rwX,g+rwX "$home/$sub" 2>/dev/null || true
+    done
+    for secret in \
+      "$home/.cac-env" \
+      "$home/.claude.json" \
+      "$home/.claude/.credentials.json" \
+      "$home/.codex/auth.json" \
+      "$home/.Xauthority"
+    do
+      [[ -f "$secret" && ! -L "$secret" ]] && chmod 0600 "$secret" 2>/dev/null || true
+    done
+    if [[ -d "$home/.ssh" && ! -L "$home/.ssh" ]]; then
+      chmod 0700 "$home/.ssh" 2>/dev/null || true
+      [[ -f "$home/.ssh/authorized_keys" && ! -L "$home/.ssh/authorized_keys" ]] && \
+        chmod 0600 "$home/.ssh/authorized_keys" 2>/dev/null || true
+    fi
+  ' _ "$PROFILE_HOME"
 }
 
 hide_container_traces() {
   rm -f /.dockerenv /run/.containerenv 2>/dev/null || true
 }
+
+if [[ "${1:-}" == "--source-only" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+mkdir -p /workspace /run/cac
+rm -f "$CAC_RUNTIME_READY_FILE"
 
 if [[ "$DISABLE_IPV6" == "1" ]]; then
   sysctl -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
@@ -977,7 +1155,7 @@ if [[ "$DISABLE_IPV6" == "1" ]]; then
 fi
 
 configure_lan_gateway
-ensure_profile_home
+detect_runtime_identity
 
 if [[ "$CAC_ENABLE_SSH" == "1" && ( -z "$CAC_SSH_PASSWORD" || "$CAC_SSH_PASSWORD" == "cherny" ) ]]; then
   echo "CAC_SSH_PASSWORD is missing or still uses the legacy default; run cac docker setup or start to persist a generated password" >&2
@@ -986,21 +1164,27 @@ fi
 
 hide_container_traces
 
-export HOME="$PROFILE_HOME"
-export CAC_DIR="$HOME/.cac"
-export ENVS_DIR="$CAC_DIR/envs"
-export USER="$CAC_FAKE_USER"
-export LOGNAME="$CAC_FAKE_USER"
-export SHELL="$CAC_FAKE_SHELL"
+CAC_DIR="${PROFILE_HOME}/.cac"
+ENVS_DIR="${CAC_DIR}/envs"
 export TERM="$CAC_FAKE_TERM"
 
-detect_runtime_identity
-migrate_root_state
 prepare_runtime_user
+migrate_root_state
+ensure_profile_home
 configure_root_password
 repair_runtime_home_permissions
-ensure_claude_binary
-ensure_agy_binary
+rm -f /usr/local/bin/claude /usr/local/bin/agy 2>/dev/null || true
+chmod -R a+rX /usr/local/share/cac-claude-seed /usr/local/share/cac-agy-seed 2>/dev/null || true
+run_as_runtime_user /bin/bash -c '
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$1" --source-only
+  PROFILE_HOME="$2"
+  CURRENT_RUNTIME_UID="$3"
+  CURRENT_RUNTIME_GID="$4"
+  ensure_claude_binary
+  ensure_agy_binary
+' _ "$SCRIPT_SELF" "$PROFILE_HOME" "$CURRENT_RUNTIME_UID" "$CURRENT_RUNTIME_GID"
 
 _GEO_TZ="" _GEO_LANG=""
 if [[ -n "$CAC_GATEWAY_IP" ]]; then
@@ -1017,45 +1201,87 @@ if [[ -n "$CAC_GATEWAY_IP" ]]; then
 fi
 
 _env_dir="$ENVS_DIR/$CAC_PROFILE"
-if [[ ! -f "$_env_dir/uuid" ]]; then
-  echo "Creating profile: $CAC_PROFILE"
-  mkdir -p "$_env_dir"
-  uuidgen | tr '[:lower:]' '[:upper:]'                > "$_env_dir/uuid"
-  uuidgen | tr '[:upper:]' '[:lower:]'                > "$_env_dir/stable_id"
-  python3 -c "import os; print(os.urandom(32).hex())" > "$_env_dir/user_id"
-  uuidgen | tr -d '-' | tr '[:upper:]' '[:lower:]'    > "$_env_dir/machine_id"
-  echo "boris-$(uuidgen | cut -d- -f1 | tr '[:upper:]' '[:lower:]')" > "$_env_dir/hostname"
-  printf 'd8:bb:c1:%02x:%02x:%02x' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) > "$_env_dir/mac_address"
-  echo "${_GEO_TZ:-Asia/Tokyo}"    > "$_env_dir/tz"
-  echo "${_GEO_LANG:-ja_JP.UTF-8}" > "$_env_dir/lang"
-fi
+run_as_runtime_user /bin/bash -c '
+  set -euo pipefail
+  cac_dir="$1"
+  env_dir="$2"
+  profile="$3"
+  geo_tz="$4"
+  geo_lang="$5"
+  fake_user="$6"
+  fake_uid="$7"
+  fake_gid="$8"
+  fake_home="$9"
+  fake_shell="${10}"
+  fake_os_type="${11}"
+  fake_os_release="${12}"
+  fake_os_version="${13}"
+  fake_os_pretty="${14}"
+  fake_distro_id="${15}"
+  fake_distro_ver="${16}"
+  fake_proc_ver="${17}"
+  fake_cgroup="${18}"
+  fake_mountinfo="${19}"
 
-# Refresh persisted tz/lang when live geo detection succeeded
-[[ -n "$_GEO_TZ" ]] && echo "$_GEO_TZ" > "$_env_dir/tz"
-[[ -n "$_GEO_LANG" ]] && echo "$_GEO_LANG" > "$_env_dir/lang"
+  if [[ -L "$cac_dir" ]]; then rm -f "$cac_dir"; fi
+  mkdir -p "$cac_dir"
+  if [[ -L "$cac_dir/envs" ]]; then rm -f "$cac_dir/envs"; fi
+  mkdir -p "$cac_dir/envs"
+  if [[ -L "$env_dir" ]]; then rm -f "$env_dir"; fi
 
-printf '%s\n' "$CAC_FAKE_USER" > "$_env_dir/username"
-printf '%s\n' "$CAC_FAKE_UID" > "$_env_dir/uid"
-printf '%s\n' "$CAC_FAKE_GID" > "$_env_dir/gid"
-printf '%s\n' "$CAC_FAKE_HOME" > "$_env_dir/home_dir"
-printf '%s\n' "$CAC_FAKE_SHELL" > "$_env_dir/shell_path"
-printf '%s\n' "$CAC_FAKE_OS_TYPE" > "$_env_dir/os_type"
-printf '%s\n' "$CAC_FAKE_OS_RELEASE" > "$_env_dir/os_release"
-printf '%s\n' "$CAC_FAKE_OS_VERSION" > "$_env_dir/os_version"
-printf '%s\n' "$CAC_FAKE_OS_PRETTY_NAME" > "$_env_dir/os_pretty_name"
-printf '%s\n' "$CAC_FAKE_DISTRO_ID" > "$_env_dir/linux_distro_id"
-printf '%s\n' "$CAC_FAKE_DISTRO_VERSION" > "$_env_dir/linux_distro_version"
-printf '%s\n' "$CAC_FAKE_PROC_VERSION" > "$_env_dir/proc_version"
-printf '%s\n' "$CAC_FAKE_CGROUP_TEXT" > "$_env_dir/cgroup_text"
-printf '%s\n' "$CAC_FAKE_MOUNTINFO_TEXT" > "$_env_dir/mountinfo_text"
-rm -f "$_env_dir/proxy"
+  if [[ ! -f "$env_dir/uuid" ]]; then
+    echo "Creating profile: $profile"
+    mkdir -p "$env_dir"
+    uuidgen | tr "[:lower:]" "[:upper:]"                > "$env_dir/uuid"
+    uuidgen | tr "[:upper:]" "[:lower:]"                > "$env_dir/stable_id"
+    python3 -c "import os; print(os.urandom(32).hex())" > "$env_dir/user_id"
+    uuidgen | tr -d "-" | tr "[:upper:]" "[:lower:]"    > "$env_dir/machine_id"
+    echo "boris-$(uuidgen | cut -d- -f1 | tr "[:upper:]" "[:lower:]")" > "$env_dir/hostname"
+    printf "d8:bb:c1:%02x:%02x:%02x" $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) > "$env_dir/mac_address"
+    echo "${geo_tz:-Asia/Tokyo}"    > "$env_dir/tz"
+    echo "${geo_lang:-ja_JP.UTF-8}" > "$env_dir/lang"
+  fi
 
-echo "$CAC_PROFILE" > "$CAC_DIR/current"
-rm -f "$CAC_DIR/stopped"
+  [[ -n "$geo_tz" ]] && echo "$geo_tz" > "$env_dir/tz"
+  [[ -n "$geo_lang" ]] && echo "$geo_lang" > "$env_dir/lang"
 
-CAC_HOSTNAME="$(cat "$_env_dir/hostname" 2>/dev/null)"
-CAC_MAC="$(cat "$_env_dir/mac_address" 2>/dev/null)"
-CAC_MACHINE_ID="$(cat "$_env_dir/machine_id" 2>/dev/null)"
+  printf "%s\n" "$fake_user" > "$env_dir/username"
+  printf "%s\n" "$fake_uid" > "$env_dir/uid"
+  printf "%s\n" "$fake_gid" > "$env_dir/gid"
+  printf "%s\n" "$fake_home" > "$env_dir/home_dir"
+  printf "%s\n" "$fake_shell" > "$env_dir/shell_path"
+  printf "%s\n" "$fake_os_type" > "$env_dir/os_type"
+  printf "%s\n" "$fake_os_release" > "$env_dir/os_release"
+  printf "%s\n" "$fake_os_version" > "$env_dir/os_version"
+  printf "%s\n" "$fake_os_pretty" > "$env_dir/os_pretty_name"
+  printf "%s\n" "$fake_distro_id" > "$env_dir/linux_distro_id"
+  printf "%s\n" "$fake_distro_ver" > "$env_dir/linux_distro_version"
+  printf "%s\n" "$fake_proc_ver" > "$env_dir/proc_version"
+  printf "%s\n" "$fake_cgroup" > "$env_dir/cgroup_text"
+  printf "%s\n" "$fake_mountinfo" > "$env_dir/mountinfo_text"
+  rm -f "$env_dir/proxy" "$cac_dir/stopped"
+  rm -f "$cac_dir/current"
+  printf "%s\n" "$profile" > "$cac_dir/current"
+' _ "$CAC_DIR" "$_env_dir" "$CAC_PROFILE" "$_GEO_TZ" "$_GEO_LANG" \
+    "$CAC_FAKE_USER" "$CAC_FAKE_UID" "$CAC_FAKE_GID" "$CAC_FAKE_HOME" "$CAC_FAKE_SHELL" \
+    "$CAC_FAKE_OS_TYPE" "$CAC_FAKE_OS_RELEASE" "$CAC_FAKE_OS_VERSION" "$CAC_FAKE_OS_PRETTY_NAME" \
+    "$CAC_FAKE_DISTRO_ID" "$CAC_FAKE_DISTRO_VERSION" "$CAC_FAKE_PROC_VERSION" \
+    "$CAC_FAKE_CGROUP_TEXT" "$CAC_FAKE_MOUNTINFO_TEXT"
+
+read_user_profile_field() {
+  local f="$1" fallback="${2:-}"
+  if [[ -f "$_env_dir/$f" && ! -L "$_env_dir/$f" ]]; then
+    cat "$_env_dir/$f" 2>/dev/null || printf '%s' "$fallback"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+CAC_HOSTNAME="$(read_user_profile_field hostname "boris-workstation")"
+[[ "$CAC_HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || CAC_HOSTNAME="boris-workstation"
+CAC_MAC="$(read_user_profile_field mac_address "d8:bb:c1:00:00:01")"
+CAC_MACHINE_ID="$(read_user_profile_field machine_id "")"
+[[ "$CAC_MACHINE_ID" =~ ^[0-9a-f]{32}$ ]] || CAC_MACHINE_ID=""
 export CAC_HOSTNAME CAC_MAC CAC_MACHINE_ID
 export CAC_USERNAME="$CAC_FAKE_USER"
 export CAC_UID="$CAC_FAKE_UID"
@@ -1069,8 +1295,10 @@ export CAC_OS_PRETTY_NAME="$CAC_FAKE_OS_PRETTY_NAME"
 export CAC_LINUX_DISTRO_ID="$CAC_FAKE_DISTRO_ID"
 export CAC_LINUX_DISTRO_VERSION="$CAC_FAKE_DISTRO_VERSION"
 export CAC_PROC_VERSION="$CAC_FAKE_PROC_VERSION"
-TZ="$(cat "$_env_dir/tz" 2>/dev/null || echo Asia/Tokyo)"
-LANG="$(cat "$_env_dir/lang" 2>/dev/null || echo ja_JP.UTF-8)"
+TZ="$(read_user_profile_field tz "Asia/Tokyo")"
+[[ "$TZ" =~ ^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+){0,3}$ && "$TZ" != *".."* ]] || TZ="Asia/Tokyo"
+LANG="$(read_user_profile_field lang "ja_JP.UTF-8")"
+[[ "$LANG" =~ ^[A-Za-z0-9_.@-]+$ ]] || LANG="ja_JP.UTF-8"
 export TZ LANG
 export LC_ALL="$LANG"
 case "$LANG" in
@@ -1100,8 +1328,11 @@ if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
   prepare_desktop_dirs
 fi
 
-CAC_RUNTIME_ENV_TMP="$(mktemp "${PROFILE_HOME}/.cac-env.XXXXXX")"
-printf '# Generated by workstation entrypoint.\n' > "$CAC_RUNTIME_ENV_TMP"
+mkdir -p "$CAC_SYSTEM_ENV_DIR"
+chown root:root "$CAC_SYSTEM_ENV_DIR"
+chmod 0755 "$CAC_SYSTEM_ENV_DIR"
+CAC_RUNTIME_ENV_TMP="$(mktemp "${CAC_SYSTEM_ENV_DIR}/.runtime.env.XXXXXX")"
+printf '# Generated by workstation entrypoint (root-owned; sourced for non-root runtime user).\n' > "$CAC_RUNTIME_ENV_TMP"
 
 append_runtime_export CAC_HOSTNAME "$CAC_HOSTNAME"
 append_runtime_export CAC_MAC "$CAC_MAC"
@@ -1120,10 +1351,10 @@ append_runtime_export CAC_LINUX_DISTRO_VERSION "$CAC_LINUX_DISTRO_VERSION"
 append_runtime_export CAC_PROC_VERSION "$CAC_PROC_VERSION"
 append_runtime_export CAC_CGROUP_TEXT "$CAC_FAKE_CGROUP_TEXT"
 append_runtime_export CAC_MOUNTINFO_TEXT "$CAC_FAKE_MOUNTINFO_TEXT"
-append_runtime_export HOME "$HOME"
-append_runtime_export USER "$USER"
-append_runtime_export LOGNAME "$LOGNAME"
-append_runtime_export SHELL "$SHELL"
+append_runtime_export HOME "$PROFILE_HOME"
+append_runtime_export USER "$CAC_FAKE_USER"
+append_runtime_export LOGNAME "$CAC_FAKE_USER"
+append_runtime_export SHELL "$CAC_FAKE_SHELL"
 printf 'export TERM="${TERM:-%s}"\n' "${TERM:-xterm-256color}" >> "$CAC_RUNTIME_ENV_TMP"
 append_runtime_export TZ "$TZ"
 append_runtime_export LANG "$LANG"
@@ -1140,12 +1371,14 @@ printf 'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-5
 append_runtime_export CAC_ENABLE_DESKTOP "$CAC_ENABLE_DESKTOP"
 if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
   append_runtime_export DISPLAY "$CAC_DISPLAY"
+  append_runtime_export XAUTHORITY "$DESKTOP_XAUTHORITY"
   append_runtime_export XDG_RUNTIME_DIR "$DESKTOP_XDG_RUNTIME_DIR"
   append_runtime_export DBUS_SESSION_BUS_ADDRESS "$DESKTOP_DBUS_ADDR"
   append_runtime_export XDG_SESSION_TYPE "x11"
   append_runtime_export XDG_CURRENT_DESKTOP "Openbox"
 else
   append_runtime_unset DISPLAY
+  append_runtime_unset XAUTHORITY
   append_runtime_unset DBUS_SESSION_BUS_ADDRESS
   append_runtime_unset XDG_SESSION_TYPE
   append_runtime_unset XDG_CURRENT_DESKTOP
@@ -1171,10 +1404,20 @@ done
 echo "Preparing runtime user..."
 prepare_runtime_user
 echo "Writing runtime shims..."
-write_runtime_shims
-export PATH="$CAC_DIR/shim-bin:$PROFILE_HOME/.local/bin:$PATH"
 prepend_fingerprint_options
-configure_zsh_defaults_if_selected
+run_as_runtime_user /bin/bash -c '
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$1" --source-only
+  PROFILE_HOME="$2"
+  PROFILE_ZSHRC="$3"
+  CAC_DIR="$4"
+  CAC_FAKE_SHELL="$5"
+  CURRENT_RUNTIME_UID="$6"
+  CURRENT_RUNTIME_GID="$7"
+  write_runtime_shims
+  configure_zsh_defaults_if_selected
+' _ "$SCRIPT_SELF" "$PROFILE_HOME" "$PROFILE_ZSHRC" "$CAC_DIR" "$CAC_FAKE_SHELL" "$CURRENT_RUNTIME_UID" "$CURRENT_RUNTIME_GID"
 append_runtime_export CAC_EFFECTIVE_UID "$CURRENT_RUNTIME_UID"
 append_runtime_export CAC_EFFECTIVE_GID "$CURRENT_RUNTIME_GID"
 append_runtime_export CAC_RUNTIME_USER "$CAC_FAKE_USER"
@@ -1182,10 +1425,21 @@ append_runtime_export WORKSPACES_ROOT "/workspace"
 append_runtime_export NODE_OPTIONS "${NODE_OPTIONS:-}"
 append_runtime_export BUN_OPTIONS "${BUN_OPTIONS:-}"
 
-chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$CAC_RUNTIME_ENV_TMP" 2>/dev/null || true
-chmod 0600 "$CAC_RUNTIME_ENV_TMP" 2>/dev/null || true
-mv -f "$CAC_RUNTIME_ENV_TMP" "$CAC_RUNTIME_ENV_FILE"
+chown root:root "$CAC_RUNTIME_ENV_TMP"
+chmod 0644 "$CAC_RUNTIME_ENV_TMP"
+mv -f "$CAC_RUNTIME_ENV_TMP" "$CAC_SYSTEM_RUNTIME_ENV_FILE"
 CAC_RUNTIME_ENV_TMP=""
+
+write_root_env_file
+run_as_runtime_user /bin/bash -c '
+  set -euo pipefail
+  src="$1"
+  dst="$2"
+  rm -f "$dst"
+  umask 077
+  cp "$src" "$dst"
+  chmod 0600 "$dst"
+' _ "$CAC_SYSTEM_RUNTIME_ENV_FILE" "$CAC_RUNTIME_ENV_FILE"
 
 migrate_root_state
 sync_shell_rc

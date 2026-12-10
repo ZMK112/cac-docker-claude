@@ -1,13 +1,13 @@
 # ── utils: shared constants, colors, checksum, progress, timers ─────────
 
 # shellcheck disable=SC2034  # referenced across sourced src/*.sh modules
-CAC_VERSION="0.2.3"
+CAC_VERSION="0.2.4"
 # shellcheck disable=SC2034
 CAC_DOCKER_IMAGE_REPO="${CAC_DOCKER_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude}"
 # shellcheck disable=SC2034
 CAC_NET_IMAGE_REPO="${CAC_NET_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-net}"
 # shellcheck disable=SC2034
-CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.3}"
+CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.4}"
 
 _die()        { printf '%b\n' "$(_red "error:") $*" >&2; exit 1; }
 _bold()       { printf '\033[1m%s\033[0m' "$*"; }
@@ -30,6 +30,8 @@ import hashlib, os, sys
 base, sha_name = sys.argv[1:3]
 with open(os.path.join(base, sha_name), "r", encoding="utf-8") as fh:
     lines = [line.strip() for line in fh if line.strip()]
+if not lines:
+    raise SystemExit(1)
 for line in lines:
     parts = line.split(None, 1)
     if len(parts) != 2:
@@ -43,6 +45,146 @@ for line in lines:
         raise SystemExit(1)
 PY
   fi
+}
+
+_verify_sha256_value() {
+  local file_path="$1" expected_hex="$2"
+  [[ -f "$file_path" && -n "$expected_hex" ]] || return 1
+  python3 - "$file_path" "$expected_hex" <<'PY'
+import hashlib, re, sys
+path, raw_expected = sys.argv[1:3]
+expected = raw_expected.strip().split()[0].lower()
+if not re.fullmatch(r"[0-9a-f]{64}", expected):
+    raise SystemExit(1)
+h = hashlib.sha256()
+with open(path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+if h.hexdigest().lower() != expected:
+    raise SystemExit(1)
+PY
+}
+
+_extract_ssh_pubkey_line() {
+  local spec="$1" raw=""
+  [[ -n "$spec" ]] || return 1
+  if [[ -f "$spec" ]]; then
+    raw="$(grep -v '^[[:space:]]*#' "$spec" | head -n1 || true)"
+  else
+    raw="$spec"
+  fi
+  python3 - "$raw" <<'PY'
+import sys
+fields = sys.argv[1].strip().split()
+if len(fields) < 2 or not (fields[0].startswith("ssh-") or fields[0].startswith("ecdsa-") or fields[0].startswith("sk-")):
+    raise SystemExit(1)
+print(f"{fields[0]} {fields[1]}")
+PY
+}
+
+_verify_ssh_signature() {
+  local artifact_path="$1" sig_path="$2" pubkey_spec="$3" namespace="${4:-cac-release}"
+  local pub_line="" allowed_file="" rc=0
+  command -v ssh-keygen >/dev/null 2>&1 || return 1
+  [[ -f "$artifact_path" && -s "$sig_path" && -n "$pubkey_spec" ]] || return 1
+  pub_line="$(_extract_ssh_pubkey_line "$pubkey_spec")" || return 1
+  allowed_file="$(mktemp "${TMPDIR:-/tmp}/cac-allowed-signers.XXXXXX")" || return 1
+  printf '%s %s\n' "$namespace" "$pub_line" > "$allowed_file"
+  ssh-keygen -Y verify \
+    -f "$allowed_file" \
+    -I "$namespace" \
+    -n "$namespace" \
+    -s "$sig_path" < "$artifact_path" >/dev/null 2>&1 || rc=$?
+  rm -f "$allowed_file"
+  return "$rc"
+}
+
+_verify_git_ref_signature() {
+  local repo_dir="$1" ref_target="${2:-HEAD}" pubkey_spec="$3"
+  local pub_line="" allowed_file="" obj_type="" rc=0
+  [[ -d "$repo_dir" && -n "$pubkey_spec" ]] || return 1
+  pub_line="$(_extract_ssh_pubkey_line "$pubkey_spec")" || return 1
+  allowed_file="$(mktemp "${TMPDIR:-/tmp}/cac-git-signers.XXXXXX")" || return 1
+  printf 'cac-release %s\n' "$pub_line" > "$allowed_file"
+  obj_type="$(git -C "$repo_dir" cat-file -t "$ref_target" 2>/dev/null || true)"
+  if [[ "$obj_type" == "tag" ]]; then
+    git -C "$repo_dir" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=${allowed_file}" verify-tag "$ref_target" >/dev/null 2>&1 || rc=$?
+  else
+    git -C "$repo_dir" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=${allowed_file}" verify-commit "$ref_target" >/dev/null 2>&1 || rc=$?
+  fi
+  rm -f "$allowed_file"
+  return "$rc"
+}
+
+_secure_https_download() {
+  local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-${CAC_HTTPS_CA_BUNDLE:-}}" same_origin_only="${5:-1}"
+  python3 - "$url" "$output" "$token_header" "$ca_bundle" "$same_origin_only" <<'PY'
+import os
+import shutil
+import ssl
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+url, out_path, token_header, ca_bundle, same_origin_flag = sys.argv[1:6]
+same_origin_only = same_origin_flag == "1"
+
+parsed = urllib.parse.urlsplit(url)
+if parsed.scheme.lower() != "https" or not parsed.netloc:
+    sys.stderr.write(f"error: refusing insecure or invalid HTTPS URL: {url}\n")
+    raise SystemExit(2)
+
+authorized_origin = (parsed.scheme.lower(), parsed.netloc.lower())
+
+
+class ConstrainedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        abs_url = urllib.parse.urljoin(req.full_url, newurl)
+        target = urllib.parse.urlsplit(abs_url)
+        if target.scheme.lower() != "https" or not target.netloc:
+            raise urllib.error.URLError(f"blocked redirect to non-HTTPS URL: {abs_url}")
+        target_origin = (target.scheme.lower(), target.netloc.lower())
+        has_auth = req.has_header("Authorization") or req.has_header("authorization")
+        if target_origin != authorized_origin and (has_auth or same_origin_only):
+            raise urllib.error.URLError(
+                f"blocked cross-origin redirect from {authorized_origin[1]} to {target_origin[1]}"
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, abs_url)
+        if new_req is not None and target_origin != authorized_origin:
+            new_req.remove_header("Authorization")
+            new_req.remove_header("authorization")
+        return new_req
+
+
+ctx = ssl.create_default_context(cafile=ca_bundle if ca_bundle else None)
+ctx.check_hostname = True
+ctx.verify_mode = ssl.CERT_REQUIRED
+
+opener = urllib.request.build_opener(
+    urllib.request.HTTPSHandler(context=ctx),
+    ConstrainedHTTPSRedirectHandler(),
+)
+
+headers = {"User-Agent": "cac-updater/1.0"}
+if token_header:
+    k, sep, v = token_header.partition(":")
+    if not sep:
+        raise SystemExit(2)
+    headers[k.strip()] = v.strip()
+
+req = urllib.request.Request(url, headers=headers)
+try:
+    with opener.open(req, timeout=60) as resp, open(out_path, "wb") as out_fh:
+        shutil.copyfileobj(resp, out_fh)
+except Exception as exc:
+    try:
+        os.unlink(out_path)
+    except OSError:
+        pass
+    sys.stderr.write(f"https download error ({url}): {exc}\n")
+    raise SystemExit(1)
+PY
 }
 
 _timer_now() {

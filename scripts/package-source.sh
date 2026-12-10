@@ -12,6 +12,7 @@ TMP_DIR="$(mktemp -d)"
 PKG_ROOT="${TMP_DIR}/${PKG_NAME}"
 ZIP_PATH="${OUT_DIR}/${PKG_NAME}.zip"
 SHA_PATH="${OUT_DIR}/${PKG_NAME}.sha256"
+SIG_PATH="${ZIP_PATH}.sig"
 
 cleanup() {
   rm -rf "$TMP_DIR"
@@ -43,7 +44,7 @@ rsync -a \
   "${ROOT_DIR}/" "${PKG_ROOT}/"
 
 echo "Creating source zip archive ..."
-rm -f "$ZIP_PATH" "$SHA_PATH"
+rm -f "$ZIP_PATH" "$SHA_PATH" "$SIG_PATH"
 (cd "$TMP_DIR" && zip -qry "$ZIP_PATH" "$PKG_NAME")
 
 echo "Writing checksum ..."
@@ -64,6 +65,15 @@ with open(sha_path, "w", encoding="utf-8") as fh:
 PY
 fi
 
+if [[ -n "${CAC_SIGNING_KEY:-}" ]]; then
+  command -v ssh-keygen >/dev/null 2>&1 || { echo "error: ssh-keygen is required when CAC_SIGNING_KEY is set" >&2; exit 1; }
+  [[ -f "$CAC_SIGNING_KEY" ]] || { echo "error: CAC_SIGNING_KEY not found: $CAC_SIGNING_KEY" >&2; exit 1; }
+  echo "Signing release archive ..."
+  ssh-keygen -q -Y sign -f "$CAC_SIGNING_KEY" -n "cac-release" "$ZIP_PATH"
+  [[ -s "$SIG_PATH" ]] || { echo "error: expected signature file was not created: $SIG_PATH" >&2; exit 1; }
+fi
+
 echo "Created:"
 echo "  $ZIP_PATH"
 echo "  $SHA_PATH"
+[[ -s "$SIG_PATH" ]] && echo "  $SIG_PATH" || true
