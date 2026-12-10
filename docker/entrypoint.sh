@@ -710,6 +710,22 @@ configure_ssh_password() {
   unset CAC_SSH_PASSWORD
 }
 
+configure_root_password() {
+  mkdir -p /run/cac
+  if [[ -n "${CAC_ROOT_PASSWORD_HASH:-}" ]]; then
+    printf 'root:%s\n' "$CAC_ROOT_PASSWORD_HASH" | chpasswd -e
+    printf 'password-protected\n' > /run/cac/sudo-mode
+  elif [[ -n "${CAC_ROOT_PASSWORD:-}" ]]; then
+    printf 'root:%s\n' "$CAC_ROOT_PASSWORD" | chpasswd
+    printf 'password-protected\n' > /run/cac/sudo-mode
+  else
+    passwd -l root >/dev/null 2>&1 || true
+    printf 'locked\n' > /run/cac/sudo-mode
+  fi
+  chmod 0644 /run/cac/sudo-mode
+  unset CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH
+}
+
 write_sshd_config() {
   mkdir -p /etc/ssh/sshd_config.d
   cat > /etc/ssh/sshd_config.d/cac.conf <<EOF
@@ -899,7 +915,7 @@ prepare_runtime_user() {
   [[ "$CURRENT_RUNTIME_UID" != "$current_uid" ]] && usermod -o -u "$CURRENT_RUNTIME_UID" "$CAC_FAKE_USER" 2>/dev/null || true
 
   usermod -d "$PROFILE_HOME" -s "$CAC_FAKE_SHELL" "$CAC_FAKE_USER" 2>/dev/null || true
-  printf 'Defaults !fqdn\n%s ALL=(ALL) NOPASSWD:ALL\n' "$CAC_FAKE_USER" > /etc/sudoers.d/90-cac-runtime-user
+  printf 'Defaults !fqdn\nDefaults rootpw\nDefaults timestamp_timeout=0\n%s ALL=(ALL:ALL) ALL\n' "$CAC_FAKE_USER" > /etc/sudoers.d/90-cac-runtime-user
   chmod 0440 /etc/sudoers.d/90-cac-runtime-user
 
   owner_marker="$PROFILE_HOME/.cac-runtime-owner"
@@ -981,6 +997,7 @@ export TERM="$CAC_FAKE_TERM"
 detect_runtime_identity
 migrate_root_state
 prepare_runtime_user
+configure_root_password
 repair_runtime_home_permissions
 ensure_claude_binary
 ensure_agy_binary
@@ -1142,7 +1159,7 @@ EOF
 
 for _u in \
   HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
-  PROXY_URI CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_GATEWAY_IP \
+  PROXY_URI CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH CAC_GATEWAY_IP \
   TERM_PROGRAM STY KONSOLE_VERSION GNOME_TERMINAL_SERVICE XTERM_VERSION VTE_VERSION \
   TERMINATOR_UUID KITTY_WINDOW_ID ALACRITTY_LOG TILIX_ID WT_SESSION SESSIONNAME \
   MSYSTEM ConEmuANSI ConEmuPID ConEmuTask WSL_DISTRO_NAME TERMINAL_EMULATOR \

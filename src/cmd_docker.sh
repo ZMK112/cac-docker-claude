@@ -222,6 +222,7 @@ _dk_cmd_mount() {
         _err "Host directory does not exist or is not a directory: $host_input"
         return 1
       }
+      _dk_assert_safe_host_mount_path "$host_path" "extra mount" CAC_ALLOW_UNSAFE_MOUNT || return 1
 
       if [[ -n "$target_input" ]]; then
         target_path="$(_dk_mount_target_normalize "$target_input" 2>/dev/null)" || {
@@ -486,6 +487,7 @@ _dk_cmd_setup() {
   local container_name net_container_name runtime_hostname image_ref net_image_ref ssh_enabled ssh_bind ssh_port ssh_password
   local lan_subnet gateway_ip main_ip
   local prior_ssh_bind prior_ssh_port prior_ssh_password ssh_password_input ssh_password_generated=0 ssh_changed=0 ssh_password_changed=0
+  local prior_root_password prior_root_password_hash root_password="" root_password_hash="" root_password_input="" root_password_changed=0 root_password_locked=0
   local current_state prior_proxy prior_proxy_kind proxy_kind="uri" proxy_chain_yaml="" proxy_changed=0 proxy_probe_ok=0
   local running_workspace new_workspace preferred_shell shell_choice shell_changed=0 data_dir_changed=0
   local restart_reason="saved settings" direct_keywords direct_dns runtime_user build_local
@@ -601,6 +603,42 @@ _dk_cmd_setup() {
     ssh_password="$(_dk_random_secret)"
   fi
 
+  prior_root_password="$(_dk_read_env CAC_ROOT_PASSWORD)"
+  prior_root_password_hash="$(_dk_read_env CAC_ROOT_PASSWORD_HASH)"
+  root_password="${CAC_ROOT_PASSWORD:-$prior_root_password}"
+  root_password_hash="${CAC_ROOT_PASSWORD_HASH:-$prior_root_password_hash}"
+  if [[ -n "$root_password" || -n "$root_password_hash" ]]; then
+    root_password_input="$(_dk_prompt_secret "Container root/sudo password (Enter to keep current; 'lock' to disable sudo)" 1)" || return 1
+    if [[ "$root_password_input" == "lock" ]]; then
+      root_password=""
+      root_password_hash=""
+      root_password_locked=1
+      root_password_changed=1
+    elif [[ -n "$root_password_input" ]]; then
+      if [[ "$root_password_input" == "cherny" ]]; then
+        _err "Refusing trivial root password 'cherny'; choose a strong password."
+        return 1
+      fi
+      root_password="$root_password_input"
+      root_password_hash=""
+      [[ "$root_password" != "$prior_root_password" || -n "$prior_root_password_hash" ]] && root_password_changed=1
+    fi
+  else
+    root_password_input="$(_dk_prompt_secret "Container root/sudo password (known only to you; Enter to lock/disable sudo)" 1)" || return 1
+    if [[ -n "$root_password_input" && "$root_password_input" != "lock" ]]; then
+      if [[ "$root_password_input" == "cherny" ]]; then
+        _err "Refusing trivial root password 'cherny'; choose a strong password."
+        return 1
+      fi
+      root_password="$root_password_input"
+      root_password_hash=""
+      root_password_changed=1
+    fi
+  fi
+  if [[ -n "$root_password" && -n "$ssh_password" && "$root_password" == "$ssh_password" ]]; then
+    _warn "Root/sudo password matches SSH password; consider using a distinct password known only to you."
+  fi
+
   preferred_shell="${CAC_FAKE_SHELL:-$(_dk_read_env CAC_FAKE_SHELL)}"
   preferred_shell="${preferred_shell:-/bin/zsh}"
   shell_choice="$(_dk_prompt_value "Default interactive shell (bash or zsh)" "${preferred_shell##*/}" 1)" || return 1
@@ -677,6 +715,17 @@ _dk_cmd_setup() {
   _dk_write_env CAC_HOST_SSH_BIND "$ssh_bind"
   _dk_write_env CAC_HOST_SSH_PORT "$ssh_port"
   _dk_write_env CAC_SSH_PASSWORD "$ssh_password"
+  if [[ "$root_password_locked" -eq 1 ]]; then
+    _dk_delete_env_keys CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH
+  elif [[ -n "$root_password_hash" ]]; then
+    _dk_write_env CAC_ROOT_PASSWORD_HASH "$root_password_hash"
+    _dk_delete_env_keys CAC_ROOT_PASSWORD
+  elif [[ -n "$root_password" ]]; then
+    _dk_write_env CAC_ROOT_PASSWORD "$root_password"
+    _dk_delete_env_keys CAC_ROOT_PASSWORD_HASH
+  else
+    _dk_delete_env_keys CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH
+  fi
   _dk_write_env CAC_FAKE_SHELL "$preferred_shell"
   _dk_write_env CAC_DIRECT_DOMAIN_KEYWORDS "$direct_keywords"
   [[ -n "$direct_dns" ]] && _dk_write_env CAC_DIRECT_DNS_SERVER "$direct_dns"
@@ -716,6 +765,11 @@ _dk_cmd_setup() {
       _info "Generated SSH password: \033[1m${ssh_password}\033[0m (saved in ${_dk_env_file})"
     fi
   fi
+  if [[ -n "$root_password" || -n "$root_password_hash" ]]; then
+    _info "Root/sudo: \033[1mpassword-protected\033[0m (interactive sudo prompts for root password; passwordless sudo disabled)"
+  else
+    _info "Root/sudo: \033[1mlocked\033[0m (in-container sudo disabled; use \033[1mcac docker root\033[0m from host)"
+  fi
   _info "Workspace mount: \033[1m$(_dk_workspace_host_abs)\033[0m → /workspace (current directory at start time)"
   _dk_warn_ssh_exposure
   echo ""
@@ -729,7 +783,7 @@ _dk_cmd_setup() {
     _info "The final runtime validation is still \033[1mcac docker check\033[0m."
   fi
 
-  if [[ "$current_state" == "running" && ( "$proxy_changed" -eq 1 || "$shell_changed" -eq 1 || "$data_dir_changed" -eq 1 || "$ssh_changed" -eq 1 ) ]]; then
+  if [[ "$current_state" == "running" && ( "$proxy_changed" -eq 1 || "$shell_changed" -eq 1 || "$data_dir_changed" -eq 1 || "$ssh_changed" -eq 1 || "$root_password_changed" -eq 1 ) ]]; then
     echo ""
     if [[ "$proxy_changed" -eq 1 && "$proxy_probe_ok" -eq 0 ]]; then
       _warn "Skipping automatic restart because the new proxy did not pass the quick check."
@@ -739,7 +793,7 @@ _dk_cmd_setup() {
 
     # If only gateway-side settings changed (proxy or SSH host port/bind), restart ONLY `net`
     # so the workstation container and active Claude/tmux sessions stay running uninterrupted.
-    if [[ "$shell_changed" -eq 0 && "$data_dir_changed" -eq 0 && "$ssh_password_changed" -eq 0 ]]; then
+    if [[ "$shell_changed" -eq 0 && "$data_dir_changed" -eq 0 && "$ssh_password_changed" -eq 0 && "$root_password_changed" -eq 0 ]]; then
       _info "Only network gateway settings changed; the main container does not need to restart."
       if _dk_prompt_yes_no "Restart ONLY the network gateway now (keeps main container running)?" "Y"; then
         _dk_restart_net_only || return 1
@@ -756,7 +810,9 @@ _dk_cmd_setup() {
     _warn "Workstation settings changed; restarting both containers is required to apply them."
     [[ -n "$running_workspace" ]] && _info "Current running workspace: \033[1m${running_workspace}\033[0m"
     _info "If you restart now from this shell, /workspace will mount: \033[1m${new_workspace}\033[0m"
-    if [[ "$ssh_password_changed" -eq 1 ]]; then
+    if [[ "$root_password_changed" -eq 1 ]]; then
+      restart_reason="saved root/sudo password"
+    elif [[ "$ssh_password_changed" -eq 1 ]]; then
       restart_reason="saved SSH password"
     elif [[ "$shell_changed" -eq 1 ]]; then
       restart_reason="saved shell settings"
@@ -822,7 +878,12 @@ _dk_cmd_start() {
     return 0
   fi
   _dk_prepare_host_ports "$current_state" || return 1
-  local target_platform
+  local target_platform start_workspace=""
+  start_workspace="$(_dk_workspace_host_abs)" || {
+    _err "Workspace directory does not exist: ${CAC_WORKSPACE_HOST:-$(pwd)}"
+    return 1
+  }
+  _dk_assert_safe_host_mount_path "$start_workspace" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
   target_platform="$(_dk_docker_platform)" || return 1
   _info "Starting isolated stack (gateway + workstation, ${target_platform})..."
   if _dk_should_build_local; then
@@ -889,6 +950,7 @@ _dk_cmd_restart() {
   esac
   local workspace_host
   workspace_host="$(_dk_workspace_host_abs 2>/dev/null || echo "")"
+  [[ -n "$workspace_host" ]] && { _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1; }
   [[ -n "$workspace_host" ]] && _info "Restarting with workspace: \033[1m${workspace_host}\033[0m → /workspace"
   _dk_cmd_stop || return 1
   _dk_cmd_start
@@ -1137,6 +1199,15 @@ _dk_cmd_enter() {
   shell_path="${CAC_FAKE_SHELL:-$(_dk_read_env CAC_FAKE_SHELL)}"
   shell_path="${shell_path:-/bin/bash}"
   _dk_compose exec -u "$runtime_user" "$_dk_service" "$shell_path" -l
+}
+
+_dk_cmd_root() {
+  _dk_init || return 1
+  if [[ $# -gt 0 ]]; then
+    _dk_compose exec -u root "$_dk_service" "$@"
+  else
+    _dk_compose exec -u root "$_dk_service" /bin/bash -l
+  fi
 }
 
 _dk_cmd_check() {
@@ -1392,6 +1463,7 @@ cmd_docker() {
     restart)  _dk_cmd_restart "$@" ;;
     net|network) _dk_cmd_net "$@" ;;
     enter)    _dk_cmd_enter ;;
+    root)     _dk_cmd_root "$@" ;;
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
     check)    _dk_cmd_check ;;
@@ -1412,6 +1484,7 @@ Usage: cac docker <subcommand>
   restart    Restart and remount the current directory as /workspace (or 'restart net' for gateway only)
   net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only
   enter      Shell into the container
+  root       Run an admin shell or command as root inside the container (from host)
   mount      Manage extra host-directory mounts
   direct     Manage domain keywords that use direct DNS and direct route
   check      Diagnostics (network + identity)

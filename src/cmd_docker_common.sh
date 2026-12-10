@@ -152,6 +152,74 @@ print(path)
 PY
 }
 
+_dk_validate_host_mount_path() {
+  local path="$1" allow_env="${2:-CAC_ALLOW_UNSAFE_WORKSPACE}"
+  if [[ "${!allow_env:-0}" == "1" ]]; then
+    return 0
+  fi
+  python3 - "$path" "${HOME:-}" <<'PY'
+import os, sys
+
+raw_path, home_env = sys.argv[1:3]
+target = os.path.realpath(raw_path)
+home = os.path.realpath(home_env) if home_env else ""
+
+blocked = {}
+for base, desc in (
+    ("/", "host filesystem root '/'"),
+    ("/Users", "host /Users directory"),
+    ("/home", "host /home directory"),
+    ("/etc", "host /etc"),
+    ("/proc", "host /proc"),
+    ("/sys", "host /sys"),
+    ("/dev", "host /dev"),
+    ("/run", "host /run"),
+    ("/var/run", "host /var/run"),
+):
+    blocked[base] = desc
+    blocked[os.path.realpath(base)] = desc
+
+sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".cac")
+if home:
+    blocked[home] = f"host home directory ({home})"
+    for sub in sensitive_home_subs:
+        sub_abs = os.path.realpath(os.path.join(home, sub))
+        blocked[sub_abs] = f"host sensitive directory (~/{sub})"
+
+if target in blocked:
+    print(blocked[target])
+    raise SystemExit(1)
+
+for sys_dir in ("/etc", "/proc", "/sys", "/dev"):
+    for prefix in {sys_dir, os.path.realpath(sys_dir)}:
+        if target.startswith(prefix.rstrip("/") + "/"):
+            print(f"path under {sys_dir}")
+            raise SystemExit(1)
+
+if home:
+    for sub in sensitive_home_subs:
+        sub_abs = os.path.realpath(os.path.join(home, sub))
+        if target.startswith(sub_abs.rstrip("/") + "/"):
+            print(f"path inside sensitive directory (~/{sub})")
+            raise SystemExit(1)
+PY
+}
+
+_dk_assert_safe_host_mount_path() {
+  local path="$1" kind="${2:-/workspace}" allow_env="${3:-CAC_ALLOW_UNSAFE_WORKSPACE}" reason=""
+  if reason="$(_dk_validate_host_mount_path "$path" "$allow_env")"; then
+    return 0
+  fi
+  _err "Refusing to mount ${reason} as ${kind}: ${path}"
+  if [[ "$kind" == "/workspace" ]]; then
+    _info "Run from a project directory instead (or pass CAC_WORKSPACE_HOST=/path/to/project)."
+    _info "Override only if intentional: ${allow_env}=1 cac docker start"
+  else
+    _info "Choose a project or data subdirectory instead, or override with: ${allow_env}=1"
+  fi
+  return 1
+}
+
 _dk_mount_default_target() {
   python3 - "$1" <<'PY'
 import os, re, sys

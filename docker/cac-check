@@ -378,9 +378,28 @@ check_runtime_user_exec() {
 }
 
 check_sudo_access() {
-  command -v sudo >/dev/null 2>&1 || return 1
-  [[ "$(sudo -n /usr/bin/id -u 2>/dev/null || true)" == "0" ]] || return 1
-  echo "passwordless sudo available"
+  local sudo_err="" sudo_mode="unknown" cap_eff=""
+  command -v sudo >/dev/null 2>&1 || { echo "sudo binary missing"; return 1; }
+  if timeout 3 sudo -n /usr/bin/id -u >/dev/null 2>&1; then
+    echo "passwordless sudo is enabled (security risk)"
+    return 1
+  fi
+  sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null || true)"
+  if grep -qi 'unable to resolve host' <<<"$sudo_err"; then
+    echo "sudo failed hostname resolution: ${sudo_err}"
+    return 1
+  fi
+  if [[ -n "${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}" ]]; then
+    echo "root password env leaked into runtime shell"
+    return 1
+  fi
+  cap_eff="$(awk '/^CapEff:/{print $2}' /proc/self/status 2>/dev/null || true)"
+  if [[ -n "$cap_eff" && "$cap_eff" != "0000000000000000" ]]; then
+    echo "non-zero runtime CapEff: ${cap_eff}"
+    return 1
+  fi
+  sudo_mode="$(cat /run/cac/sudo-mode 2>/dev/null || echo "password-protected")"
+  echo "${sudo_mode} (passwordless sudo blocked, CapEff=0)"
 }
 
 check_sshd() {
@@ -452,7 +471,7 @@ run_check "HOST"  "Hostname not spoofed" check_hostname
 run_check "USER"  "User/home persona not spoofed" check_persona
 run_info_check "PID1"  "PID 1 unavailable" check_pid1_supervisor
 run_check "RUSER" "Runtime shell user is not the configured persona" check_runtime_user_exec
-run_check "SUDO"  "Runtime user cannot sudo without a password" check_sudo_access
+run_check "SUDO"  "Passwordless sudo is enabled or runtime privilege hardening failed" check_sudo_access
 if [ "${CAC_ENABLE_SSH:-1}" = "1" ]; then
   run_check "SSHD"  "SSH server is not listening inside the container" check_sshd
 fi

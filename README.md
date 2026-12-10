@@ -146,7 +146,8 @@ cac docker restart
 | `cac docker restart [net]` | Restart stack & remount `/workspace`, or pass `net` to restart ONLY the gateway without stopping the workstation. | 重启栈并重挂 `/workspace`；加 `net` 只重启网关容器，主容器不断会话自动重连。 |
 | `cac docker net <restart\|proxy\|status\|logs>` | Hot-restart ONLY the network gateway (auto-reloading Mihomo YAML), switch proxy URI/YAML on the fly, or inspect gateway TUN/kill-switch/logs without stopping the main container. | 独立管理/热重启网络网关容器（支持直接 `net restart`、`net proxy <代理\|YAML>` 热切换代理、`net status` 与 `net logs`），主容器不断会话。 |
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
-| `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, DNS, exit IP, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、DNS、出口 IP、单路径 `claude` 与 SSH。 |
+| `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
+| `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、单路径 `claude` 与 SSH。 |
 | `cac docker status` | Show platform, images, gateway/main state, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、挂载、SSH 与端口。 |
 | `cac docker logs [main\|net]` | Follow workstation (default) or gateway (`net`) logs. | 跟随主容器或网关容器（`net`）日志。 |
 | `cac docker mount` | Manage extra host-directory mounts (`add` / `ls` / `rm`). | 管理额外挂载目录。 |
@@ -186,6 +187,13 @@ cac docker direct rm timeresearch
 Proxy and direct-domain config changes only recreate the `net` gateway container (`cac docker restart net`). During the brief gateway restart, the workstation stays on the `internal: true` LAN (fail-closed, zero direct leak) while keeping `claude` and `tmux` sessions alive, then reconnects automatically via gratuitous ARP once the new gateway is up.
 
 IPv6 is disabled on `all`/`default`/`lo` in both containers, on both Compose networks, and blocked via `nftables` on the gateway; QUIC (UDP/443) and STUN/WebRTC probing ports are rejected, and a gateway forward-chain kill-switch prevents any direct `LAN -> WAN` bypass.
+
+## Security Hardening
+
+- **Password-protected `root` / `sudo`**: Passwordless `sudo` (`NOPASSWD:ALL`) is disabled so in-container agents cannot escalate privileges. Interactive `sudo` / `sudo -i` prompts for the container `root` password (`Defaults rootpw`, `Defaults timestamp_timeout=0`, never cached and never exposed in container env). Set the password during `cac docker setup` (or leave empty to lock `root` completely and use `cac docker root` from the host for admin tasks).
+- **Minimal SUID/SGID surface**: Unnecessary SUID/SGID bits (`su`, `mount`, `umount`, `passwd`, etc.) are stripped at build time; only `bwrap`, `chrome-sandbox`, and `sudo` retain SUID root.
+- **Capability & PID limits**: Workstation drops `MKNOD`, `NET_RAW`, and `SETFCAP`, and sets `pids_limit: 2048` (`CAC_PIDS_LIMIT`).
+- **Host mount guardrails**: `cac docker start`, `restart`, and `mount add` refuse to mount `/` or `$HOME` (or sensitive paths like `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.cac`, `/etc`) into the container unless explicitly overridden with `CAC_ALLOW_UNSAFE_WORKSPACE=1` / `CAC_ALLOW_UNSAFE_MOUNT=1`.
 
 ## SSH Access
 

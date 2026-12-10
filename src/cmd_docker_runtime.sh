@@ -354,6 +354,33 @@ _dk_prompt_yes_no() {
   done
 }
 
+_dk_prompt_secret() {
+  local label="$1" confirm="${2:-0}" first="" second=""
+  while true; do
+    if [[ -t 0 ]]; then
+      read -r -s -p "  ${label}: " first || return 1
+      printf '\n' >&2
+    else
+      read -r first || return 1
+    fi
+    if [[ -z "$first" || "$confirm" != "1" ]]; then
+      printf '%s\n' "$first"
+      return 0
+    fi
+    if [[ -t 0 ]]; then
+      read -r -s -p "  Confirm ${label}: " second || return 1
+      printf '\n' >&2
+    else
+      read -r second || return 1
+    fi
+    if [[ "$first" == "$second" ]]; then
+      printf '%s\n' "$first"
+      return 0
+    fi
+    _warn "Passwords did not match; please try again." >&2
+  done
+}
+
 _dk_proxy_parse_tsv() {
   local uri="$1" docker_dir
   docker_dir="$(_docker_dir)"

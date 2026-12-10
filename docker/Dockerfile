@@ -65,8 +65,10 @@ RUN set -eux; \
     usermod -aG sudo "${CAC_FAKE_USER}"; \
     mkdir -p /home/"${CAC_FAKE_USER}"/.local/bin; \
     mkdir -p /run/sshd /etc/ssh/sshd_config.d; \
-    printf 'Defaults !fqdn\n%s ALL=(ALL) NOPASSWD:ALL\n' "${CAC_FAKE_USER}" > /etc/sudoers.d/90-cac-runtime-user; \
+    printf 'Defaults !fqdn\nDefaults rootpw\nDefaults timestamp_timeout=0\n%s ALL=(ALL:ALL) ALL\n' "${CAC_FAKE_USER}" > /etc/sudoers.d/90-cac-runtime-user; \
     chmod 0440 /etc/sudoers.d/90-cac-runtime-user; \
+    visudo -cf /etc/sudoers.d/90-cac-runtime-user; \
+    passwd -l root >/dev/null 2>&1 || true; \
     printf '%s\n' \
       'Port 22' \
       'AddressFamily inet' \
@@ -202,7 +204,13 @@ RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /ho
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/cac-check /usr/local/bin/cac-check
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check \
+    && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f \
+      ! -path '/usr/bin/sudo' \
+      ! -path '/usr/bin/bwrap' \
+      ! -path '/usr/local/libexec/chrome-sandbox' \
+      ! -path '/usr/sbin/unix_chkpwd' \
+      -exec chmod a-s {} +
 
 EXPOSE 22
 

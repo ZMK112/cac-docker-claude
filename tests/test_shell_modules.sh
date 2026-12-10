@@ -556,3 +556,42 @@ subprocess.run(["bash", "-c", script], check=True)
 assert "alias cc='claude -r'" in zshrc.read_text(encoding="utf-8")
 PY
 
+# 22. Security hardening: no passwordless sudo, SUID stripping, cap_drop/pids_limit, and host mount guardrails.
+! grep -q 'NOPASSWD:ALL' "$repo_root/docker/Dockerfile"
+! grep -q 'NOPASSWD:ALL' "$repo_root/docker/entrypoint.sh"
+grep -q 'Defaults rootpw' "$repo_root/docker/Dockerfile"
+grep -q 'Defaults timestamp_timeout=0' "$repo_root/docker/Dockerfile"
+grep -q 'Defaults rootpw' "$repo_root/docker/entrypoint.sh"
+grep -q 'Defaults timestamp_timeout=0' "$repo_root/docker/entrypoint.sh"
+grep -q 'chmod a-s' "$repo_root/docker/Dockerfile"
+grep -q 'pids_limit:' "$repo_root/docker/docker-compose.yml"
+grep -q 'MKNOD' "$repo_root/docker/docker-compose.yml"
+grep -q 'NET_RAW' "$repo_root/docker/docker-compose.yml"
+grep -q 'SETFCAP' "$repo_root/docker/docker-compose.yml"
+
+(
+  guard_home="$tmp_dir/guard-home"
+  mkdir -p "$guard_home/.ssh/keys" "$guard_home/.cac/docker" "$guard_home/projects/demo"
+  HOME="$guard_home"
+  export HOME
+  unset CAC_ALLOW_UNSAFE_WORKSPACE CAC_ALLOW_UNSAFE_MOUNT
+  ! _dk_validate_host_mount_path "/" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+  ! _dk_validate_host_mount_path "$guard_home" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+  ! _dk_validate_host_mount_path "$guard_home/.ssh" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+  ! _dk_validate_host_mount_path "$guard_home/.ssh/keys" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+  ! _dk_validate_host_mount_path "$guard_home/.cac" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+  ! _dk_validate_host_mount_path "$guard_home/.cac/docker" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+  ! _dk_validate_host_mount_path "/etc" CAC_ALLOW_UNSAFE_MOUNT >/dev/null
+  _dk_validate_host_mount_path "$guard_home/projects/demo" CAC_ALLOW_UNSAFE_WORKSPACE
+  CAC_ALLOW_UNSAFE_WORKSPACE=1 _dk_validate_host_mount_path "$guard_home" CAC_ALLOW_UNSAFE_WORKSPACE
+
+  # Restart must fail BEFORE stopping containers if cwd is $HOME.
+  stopped=0
+  _dk_cmd_stop() { stopped=1; return 0; }
+  if (cd "$guard_home" && _dk_cmd_restart >/dev/null 2>&1); then
+    echo "expected restart from HOME to fail" >&2
+    exit 1
+  fi
+  [[ "$stopped" -eq 0 ]]
+)
+

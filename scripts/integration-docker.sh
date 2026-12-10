@@ -84,8 +84,24 @@ ssh_probe() {
       codex --version >/dev/null
       test "$(type -aP agy | awk '\''!seen[$0]++'\'')" = "/home/cherny/.local/bin/agy"
       agy --version >/dev/null
-      sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null)"
-      test -z "$sudo_err"
+      # Root/sudo hardening: passwordless sudo must fail fast without DNS errors; only configured root password works with zero caching.
+      test -z "${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}"
+      ! cat /proc/1/environ >/dev/null 2>&1
+      test "$(awk '\''/^CapEff:/{print $2}'\'' /proc/self/status)" = "0000000000000000"
+      python3 -c "
+bnd = int([l.split()[1] for l in open(\"/proc/self/status\") if l.startswith(\"CapBnd:\")][0], 16)
+for bit, name in ((13, \"NET_RAW\"), (27, \"MKNOD\"), (31, \"SETFCAP\")):
+    assert (bnd & (1 << bit)) == 0, f\"{name} still in CapBnd\"
+"
+      ! timeout 3 sudo -n /usr/bin/id -u >/dev/null 2>&1
+      sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null || true)"
+      ! printf "%s" "$sudo_err" | grep -qi "unable to resolve host"
+      test "$(printf "integration-root-secret\n" | timeout 5 sudo -S -k /usr/bin/id -u 2>/dev/null)" = "0"
+      ! timeout 3 sudo -n /usr/bin/id -u >/dev/null 2>&1
+      ! (printf "wrong-root-secret\n" | timeout 5 sudo -S -k /usr/bin/id -u >/dev/null 2>&1)
+      # SUID whitelist check: only bwrap, sudo, and chrome-sandbox may retain SUID root.
+      suid_list="$(find / -xdev -perm -4000 -type f 2>/dev/null | sort | paste -sd " " -)"
+      test "$suid_list" = "/usr/bin/bwrap /usr/bin/sudo /usr/local/libexec/chrome-sandbox"
     '
 }
 
@@ -145,6 +161,10 @@ docker run -d \
   --name "$main_container" \
   --restart unless-stopped \
   --shm-size 1g \
+  --pids-limit 2048 \
+  --cap-drop MKNOD \
+  --cap-drop NET_RAW \
+  --cap-drop SETFCAP \
   --cap-add NET_ADMIN \
   --cap-add SYS_ADMIN \
   --cap-add SYS_PTRACE \
@@ -157,6 +177,7 @@ docker run -d \
   --ip "$main_ip" \
   -e CAC_GATEWAY_IP="$gw_ip" \
   -e CAC_SSH_PASSWORD=integration-secret \
+  -e CAC_ROOT_PASSWORD=integration-root-secret \
   "$main_image" >/dev/null
 
 first_instance="$(wait_ready)"
