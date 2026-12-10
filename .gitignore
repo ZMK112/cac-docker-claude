@@ -29,4 +29,7 @@ docker/mounts.json
 docker/docker-compose.mounts.yml
 /data/
 /docker/data/
+cac-clip/dist/
+cac-clip/cac-clip
+cac-clip/cac-clip.exe
 CLAUDE.local.md

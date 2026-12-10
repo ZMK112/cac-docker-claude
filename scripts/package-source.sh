@@ -26,6 +26,9 @@ rsync -a \
   --exclude '.git/' \
   --exclude '.cac/' \
   --exclude '.cac-dist/' \
+  --exclude 'cac-clip/dist/' \
+  --exclude 'cac-clip/cac-clip' \
+  --exclude 'cac-clip/cac-clip.exe' \
   --exclude 'dist/' \
   --exclude 'release/' \
   --exclude 'tmp/' \

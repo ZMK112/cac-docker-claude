@@ -90,7 +90,7 @@ If the LAN Gitea repository is **private** via SSH:
 git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
 ```
 
-Pin a specific tag/branch on LAN by appending `| bash -s -- --ref v0.2.2`.
+Pin a specific tag/branch on LAN by appending `| bash -s -- --ref v0.2.3`.
 
 Or install from a local checkout:
 
@@ -148,7 +148,8 @@ cac docker rebuild
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、单路径 `claude` 与 SSH。 |
-| `cac docker status` | Show platform, images, gateway/main state, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、挂载、SSH 与端口。 |
+| `cac docker status` | Show platform, images, gateway/main state, clipboard sync, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、剪贴板同步、挂载、SSH 与端口。 |
+| `cac clip` / `cac docker clip` | Manage host hotkey image clipboard sync (`status`/`start`/`stop`/`push`/`build`). | 管理宿主机快捷键图片剪贴板同步（`status`/`start`/`stop`/`push`/`build`）。 |
 | `cac docker logs [main\|net]` | Follow workstation (default) or gateway (`net`) logs. | 跟随主容器或网关容器（`net`）日志。 |
 | `cac docker mount` | Manage extra host-directory mounts (`add` / `ls` / `rm`). | 管理额外挂载目录。 |
 | `cac docker direct` | Manage domain keywords using direct DNS and direct route (`add` / `ls` / `rm`). | 管理直连 DNS 与直连路由的域名关键词。 |
@@ -209,6 +210,17 @@ Restrict SSH to the local machine by setting `CAC_HOST_SSH_BIND=127.0.0.1` in `~
 
 The workstation container runs an internal virtual X11 desktop (`Xvfb` on `DISPLAY=:99`, `1920x1080x24`, `-nolisten tcp`) with `Openbox`, a persistent user `D-Bus` session (`XDG_RUNTIME_DIR=/run/user/<uid>`), `xclip`/`xsel`/`xdotool`, Japanese/CJK & Emoji fonts (`fonts-noto-cjk`, `fonts-noto-color-emoji`), and preinstalled **Playwright + Chromium** (`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `NODE_PATH=/usr/local/lib/node_modules`, `shm_size: 2g`) so headed or headless browsers work immediately without being shadowed by `/home` mounts. No VNC/noVNC port is exposed. Set `CAC_ENABLE_DESKTOP=0` in `~/.cac/docker/.env` if you want to disable the virtual desktop.
 
+### Image Clipboard Sync (`cac-clip`)
+
+Because terminal SSH paste transfers text only (while agents inside the container read screenshots/images from the container's X11 clipboard via `Ctrl+V`), the standalone [`cac-clip/`](cac-clip/README.md) subproject provides zero-polling, hotkey-triggered **image-only** clipboard sync (`0%` idle CPU, zero extra exposed ports, zero background daemons added inside the container):
+
+- **Host machine (automatic)**: On desktop macOS/Linux hosts, `cac docker start` automatically launches `~/.cac/bin/cac-clip` (default hotkey: **`Ctrl+Option+V`** on macOS, **`Ctrl+Alt+V`** on Linux) using `docker exec`, and `cac docker stop` stops it automatically. Customize via `CAC_CLIP_HOTKEY` or disable via `CAC_CLIP_AUTOSTART=0`. Manage manually with `cac clip <status|start|stop|push|build|logs>`.
+- **Remote machines (Windows / Linux / macOS — SSH reachable is enough)**: Run the single-file `cac-clip` binary (`cac-clip/scripts/build.sh` or Release assets):
+  ```bash
+  cac-clip --ssh cherny@HOST_IP:2222
+  ```
+  Copy/screenshot an image locally, press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows/Linux; customizable via `--hotkey`), then press **`Ctrl+V`** in your SSH agent session (`claude`, `codex`, `agy`) to paste. Non-image clipboards (text/files) are ignored cleanly.
+
 ## zsh and tmux
 
 Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 clipboard (`set-clipboard on`), mouse support, `C-a` prefix, `%`/`"` and `|`/`-` splits, `h`/`u` pane hide/restore, vim-style resize, vi copy mode, top pane borders (`pane_id | pane_current_command`), and a compact status bar. Selecting `zsh` in `cac docker setup` also enables Oh My Zsh (`agnoster`), `zsh-autosuggestions`, `zsh-syntax-highlighting`, tmux/Claude shortcuts (`tl`, `tll`, `tn`, `tk`, `ta`, `tt`, `tkw`, `cc`), `CLAUDE_CODE_SHELL=/usr/bin/bash`, `AGY_CLI_AUTO_COMPACT_OVERRIDE=500K`, CMake/ccache defaults, and preserves user edits across restarts.
@@ -218,7 +230,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.2 bash scripts/package-source.sh
+PKG_VERSION=v0.2.3 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.2.zip`, `dist/cac-docker-claude-source-v0.2.2.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.3.zip`, `dist/cac-docker-claude-source-v0.2.3.sha256`, and `scripts/install-stable.sh` to the GitHub release.

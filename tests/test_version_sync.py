@@ -46,6 +46,8 @@ class VersionSyncTests(unittest.TestCase):
             "docker/lib/mihomo.py",
             "docker/lib/geo.py",
             "src/fingerprint-hook.js",
+            "src/cmd_docker_clip.sh",
+            "cac-clip/go.mod",
         ):
             self.assertTrue((ROOT / rel).is_file(), f"missing {rel}")
 

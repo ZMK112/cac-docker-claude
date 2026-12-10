@@ -185,6 +185,9 @@ install_source_tree() {
     --exclude 'tests/' \
     --exclude '.cac/' \
     --exclude '.cac-dist/' \
+    --exclude 'cac-clip/dist/' \
+    --exclude 'cac-clip/cac-clip' \
+    --exclude 'cac-clip/cac-clip.exe' \
     --exclude 'dist/' \
     --exclude 'release/' \
     --exclude 'docker/.env' \
@@ -211,6 +214,38 @@ link_entrypoints() {
   if [[ -d "$LEGACY_DIST_DIR" ]]; then
     ln -sfn "${SOURCE_DIR}/cac" "${LEGACY_DIST_DIR}/cac"
   fi
+}
+
+install_prebuilt_clip_binary() {
+  local raw_os raw_arch host_os host_arch art="" candidate=""
+  raw_os="$(uname -s)"
+  raw_arch="$(uname -m)"
+  case "$raw_os" in
+    Darwin) host_os="darwin" ;;
+    Linux)  host_os="linux" ;;
+    *) return 0 ;;
+  esac
+  case "$raw_arch" in
+    x86_64|amd64)
+      if [[ "$host_os" == "darwin" && "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" == "1" ]]; then
+        host_arch="arm64"
+      else
+        host_arch="amd64"
+      fi
+      ;;
+    arm64|aarch64) host_arch="arm64" ;;
+    *) return 0 ;;
+  esac
+  art="cac-clip-${host_os}-${host_arch}"
+  for candidate in "${SCRIPT_DIR}/dist/clip/${art}" "${SCRIPT_DIR}/cac-clip/dist/${art}"; do
+    if [[ -s "$candidate" ]]; then
+      mkdir -p "$BIN_DIR"
+      cp "$candidate" "${BIN_DIR}/cac-clip"
+      chmod 0755 "${BIN_DIR}/cac-clip"
+      green "✓ installed clipboard helper → ${BIN_DIR}/cac-clip"
+      return 0
+    fi
+  done
 }
 
 link_docker_resources() {
@@ -397,6 +432,7 @@ main() {
   detect_host_platform
   install_source_tree
   link_entrypoints
+  install_prebuilt_clip_binary
   install_shell_path_config
   link_docker_resources
   print_docker_data_preserve_notice

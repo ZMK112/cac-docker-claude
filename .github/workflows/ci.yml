@@ -30,7 +30,9 @@ jobs:
             src/cmd_docker_env.sh \
             src/cmd_docker_runtime.sh \
             src/cmd_docker_ports.sh \
+            src/cmd_docker_clip.sh \
             src/cmd_docker.sh \
+            cac-clip/scripts/build.sh \
             src/cmd_version.sh \
             src/cmd_help.sh \
             src/main.sh
@@ -46,6 +48,10 @@ jobs:
         with:
           node-version: '22'
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cac-clip/go.mod
+
       - name: Verify Docker availability
         run: |
           docker version
@@ -54,3 +60,21 @@ jobs:
 
       - name: Run validation suite
         run: bash scripts/validate.sh --suite full
+
+  cac-clip:
+    name: Build & test cac-clip
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cac-clip/go.mod
+
+      - name: Test and cross-compile cac-clip (Linux & Windows)
+        run: |
+          cd cac-clip
+          go test -v -race ./...
+          go vet ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+          bash scripts/build.sh

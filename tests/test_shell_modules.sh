@@ -9,6 +9,7 @@ source "$repo_root/src/utils.sh"
 source "$repo_root/src/cmd_docker_common.sh"
 source "$repo_root/src/cmd_docker_env.sh"
 source "$repo_root/src/cmd_docker_runtime.sh"
+source "$repo_root/src/cmd_docker_clip.sh"
 source "$repo_root/src/cmd_docker.sh"
 
 _dk_is_legacy_default_image_ref ghcr.io/zmk112/claude-docker:v0.1.28
@@ -613,4 +614,107 @@ grep -q "Upgraded" <<<"$update_out"
 [[ -f "$update_home/.cac/docker/.env" ]]
 [[ -f "$update_home/.cac/docker/data/home/cherny/.claude.json" ]]
 [[ ! -e "$update_home/bin" && ! -e "$update_home/.cac-dist" ]]
+
+# 24. Host clipboard sync lifecycle (cmd_docker_clip.sh): defaults, desktop/headless detection, autostart toggle, start/status/stop.
+(
+  clip_home="$tmp_dir/clip-home"
+  mkdir -p "$clip_home/bin" "$clip_home/docker/lib"
+  cp "$repo_root/docker/lib/dotenv.py" "$clip_home/docker/lib/dotenv.py"
+  touch "$clip_home/docker/docker-compose.yml"
+  printf 'PROXY_URI=socks5h://host.docker.internal:7890\nCAC_CONTAINER_NAME=boris-main\n' > "$clip_home/docker/.env"
+
+  HOME="$clip_home"
+  CAC_DIR="$clip_home"
+  export HOME CAC_DIR
+  _dk_env_file="$clip_home/docker/.env"
+
+  _cac_host_os() { printf 'macos\n'; }
+  [[ "$(_dk_clip_default_hotkey)" == "ctrl+opt+v" ]]
+  _cac_host_os() { printf 'linux\n'; }
+  [[ "$(_dk_clip_default_hotkey)" == "ctrl+alt+v" ]]
+  _cac_host_arch() { printf 'amd64\n'; }
+
+  unset DISPLAY WAYLAND_DISPLAY CAC_CLIP_ASSUME_HEADLESS
+  ! _dk_clip_host_has_desktop
+  DISPLAY=":0" _dk_clip_host_has_desktop
+  CAC_CLIP_ASSUME_HEADLESS=1 DISPLAY=":0" bash -c '
+    source "'"$repo_root"'/src/utils.sh"
+    source "'"$repo_root"'/src/cmd_docker_common.sh"
+    source "'"$repo_root"'/src/cmd_docker_clip.sh"
+    ! _dk_clip_host_has_desktop
+  '
+
+  cat > "$clip_home/bin/cac-clip" <<STUB
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "version" && "\${2:-}" == "--short" ]]; then
+  printf '%s\n' "${CAC_VERSION}"
+  exit 0
+fi
+sock=""
+while [[ \$# -gt 0 ]]; do
+  if [[ "\$1" == "--socket" ]]; then
+    shift
+    sock="\${1:-}"
+  fi
+  shift 2>/dev/null || true
+done
+child=""
+cleanup_stub() {
+  [[ -n "\$child" ]] && kill -TERM "\$child" 2>/dev/null || true
+  wait "\$child" 2>/dev/null || true
+  exit 0
+}
+trap cleanup_stub TERM INT
+python3 - "\$sock" <<'PY' &
+import os, socket, signal, sys, time
+sock_path = sys.argv[1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv.bind(sock_path)
+srv.listen(1)
+print("[00:00:00] connected target=docker:boris-main display=:99 hotkey=ctrl+alt+v (image-only mode)", flush=True)
+def stop(_signum, _frame):
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while True:
+    time.sleep(1)
+PY
+child=\$!
+wait "\$child"
+STUB
+  chmod +x "$clip_home/bin/cac-clip"
+
+  _dk_init() {
+    _dk_env_file="$clip_home/docker/.env"
+    _dk_load_env
+    return 0
+  }
+  _dk_container_state() { printf 'running\n'; }
+
+  # Explicit autostart disable skips without starting.
+  CAC_CLIP_AUTOSTART=0 _dk_clip_autostart_if_supported
+  ! _dk_clip_read_pid >/dev/null 2>&1
+
+  # Start writes clip.pid and sock inside ~/.cac only, status sees running, stop cleans up.
+  DISPLAY=":0" _dk_clip_start --hotkey ctrl+alt+y >/dev/null
+  started_pid="$(_dk_clip_read_pid)"
+  [[ -n "$started_pid" ]]
+  [[ -f "$clip_home/clip.pid" && -S "$clip_home/clip.sock" ]]
+  status_out="$(DISPLAY=":0" _dk_clip_cmd_status)"
+  grep -q 'running' <<<"$status_out"
+  grep -q 'ctrl+alt+y' <<<"$status_out"
+
+  _dk_clip_stop >/dev/null
+  ! _dk_clip_read_pid >/dev/null 2>&1
+  [[ ! -e "$clip_home/clip.pid" && ! -e "$clip_home/clip.sock" && ! -e "$clip_home/clip.hotkey" ]]
+)
+
 

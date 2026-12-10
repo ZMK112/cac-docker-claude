@@ -105,6 +105,97 @@ for bit, name in ((13, \"NET_RAW\"), (27, \"MKNOD\"), (31, \"SETFCAP\")):
     '
 }
 
+clipboard_sync_probe() {
+  if ! command -v go >/dev/null 2>&1; then
+    printf '[SKIP] clipboard-sync-probe (go toolchain not installed)\n'
+    return 0
+  fi
+  local port clip_bin sha1 sha2 sha3 got_sha rc=0
+  port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
+  clip_bin="$key_dir/cac-clip"
+  (cd "$repo_root/cac-clip" && go build -o "$clip_bin" .)
+
+  mkdir -p "$key_dir/empty-home/.ssh"
+  python3 - "$key_dir" <<'PY'
+import os, struct, sys, zlib
+
+def write_png(path, rgb):
+    w, h = 2, 2
+    r, g, b = rgb
+    row = b"\x00" + bytes([r, g, b, 255]) * w
+    raw = row * h
+    def chunk(tag, data):
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    with open(path, "wb") as fh:
+        fh.write(png)
+
+d = sys.argv[1]
+write_png(os.path.join(d, "img1.png"), (220, 40, 30))
+write_png(os.path.join(d, "img2.png"), (20, 180, 90))
+write_png(os.path.join(d, "img3.png"), (40, 90, 230))
+with open(os.path.join(d, "not-image.txt"), "w", encoding="utf-8") as fh:
+    fh.write("plain text must not overwrite image clipboard\n")
+PY
+
+  file_sha256() {
+    python3 - "$1" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+PY
+  }
+  container_clip_sha256() {
+    docker exec -u cherny "$main_container" sh -lc \
+      'DISPLAY=:99 xclip -selection clipboard -t image/png -o | sha256sum | awk "{print \$1}"'
+  }
+
+  # Workstation container must stay free of any cac-clip binary or daemon process.
+  ! docker exec "$main_container" pgrep -f cac-clip >/dev/null 2>&1
+  ! docker exec "$main_container" sh -c 'command -v cac-clip >/dev/null 2>&1'
+
+  sha1="$(file_sha256 "$key_dir/img1.png")"
+  sha2="$(file_sha256 "$key_dir/img2.png")"
+  sha3="$(file_sha256 "$key_dir/img3.png")"
+
+  "$clip_bin" check --docker "$main_container" --docker-user cherny | grep -q 'READY '
+  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
+    "$clip_bin" check --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key \
+    | grep -q 'READY '
+
+  # 1. Host Docker transport
+  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/img1.png" | grep -q 'OK '
+  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xclip -selection clipboard -t TARGETS -o' | grep -Fxq 'image/png'
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha1"
+
+  # 2. Remote SSH transport (password auth)
+  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" CAC_CLIP_SSH_PASSWORD=integration-secret \
+    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img2.png" \
+    | grep -q 'OK '
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha2"
+
+  # 3. Remote SSH transport (key auth) + verify single xclip owner process (zero accumulation)
+  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
+    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img3.png" \
+    | grep -q 'OK '
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha3"
+  test "$(docker exec "$main_container" pgrep -u cherny -x xclip | wc -l | tr -d ' ')" = "1"
+
+  # 4. Non-image payloads are skipped without overwriting the remote image clipboard
+  rc=0
+  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt" >/dev/null 2>&1 || rc=$?
+  test "$rc" -eq 3
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha3"
+
+  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xsel -b -c'
+  ! docker exec "$main_container" pgrep -f cac-clip >/dev/null 2>&1
+  printf '[PASS] clipboard-sync-probe\n'
+}
+
 playwright_headed_probe() {
   local port
   port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
@@ -129,6 +220,97 @@ playwright_headed_probe() {
         })().catch((err) => { console.error(err); process.exit(1); });
       "
     '
+}
+
+clipboard_sync_probe() {
+  if ! command -v go >/dev/null 2>&1; then
+    printf '[SKIP] clipboard-sync-probe (go toolchain not installed)\n'
+    return 0
+  fi
+  local port clip_bin sha1 sha2 sha3 got_sha rc=0
+  port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
+  clip_bin="$key_dir/cac-clip"
+  (cd "$repo_root/cac-clip" && go build -o "$clip_bin" .)
+
+  mkdir -p "$key_dir/empty-home/.ssh"
+  python3 - "$key_dir" <<'PY'
+import os, struct, sys, zlib
+
+def write_png(path, rgb):
+    w, h = 2, 2
+    r, g, b = rgb
+    row = b"\x00" + bytes([r, g, b, 255]) * w
+    raw = row * h
+    def chunk(tag, data):
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    with open(path, "wb") as fh:
+        fh.write(png)
+
+d = sys.argv[1]
+write_png(os.path.join(d, "img1.png"), (220, 40, 30))
+write_png(os.path.join(d, "img2.png"), (20, 180, 90))
+write_png(os.path.join(d, "img3.png"), (40, 90, 230))
+with open(os.path.join(d, "not-image.txt"), "w", encoding="utf-8") as fh:
+    fh.write("plain text must not overwrite image clipboard\n")
+PY
+
+  file_sha256() {
+    python3 - "$1" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+PY
+  }
+  container_clip_sha256() {
+    docker exec -u cherny "$main_container" sh -lc \
+      'DISPLAY=:99 xclip -selection clipboard -t image/png -o | sha256sum | awk "{print \$1}"'
+  }
+
+  # Workstation container must stay free of any cac-clip binary or daemon process.
+  ! docker exec "$main_container" pgrep -f cac-clip >/dev/null 2>&1
+  ! docker exec "$main_container" sh -c 'command -v cac-clip >/dev/null 2>&1'
+
+  sha1="$(file_sha256 "$key_dir/img1.png")"
+  sha2="$(file_sha256 "$key_dir/img2.png")"
+  sha3="$(file_sha256 "$key_dir/img3.png")"
+
+  "$clip_bin" check --docker "$main_container" --docker-user cherny | grep -q 'READY '
+  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
+    "$clip_bin" check --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key \
+    | grep -q 'READY '
+
+  # 1. Host Docker transport
+  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/img1.png" | grep -q 'OK '
+  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xclip -selection clipboard -t TARGETS -o' | grep -Fxq 'image/png'
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha1"
+
+  # 2. Remote SSH transport (password auth)
+  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" CAC_CLIP_SSH_PASSWORD=integration-secret \
+    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img2.png" \
+    | grep -q 'OK '
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha2"
+
+  # 3. Remote SSH transport (key auth) + verify single xclip owner process (zero accumulation)
+  env HOME="$key_dir/empty-home" SSH_AUTH_SOCK="" \
+    "$clip_bin" push --ssh "cherny@127.0.0.1:${port}" -i "$key_dir/id_ed25519" --ssh-config /dev/null --insecure-ignore-host-key --file "$key_dir/img3.png" \
+    | grep -q 'OK '
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha3"
+  test "$(docker exec "$main_container" pgrep -u cherny -x xclip | wc -l | tr -d ' ')" = "1"
+
+  # 4. Non-image payloads are skipped without overwriting the remote image clipboard
+  rc=0
+  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt" >/dev/null 2>&1 || rc=$?
+  test "$rc" -eq 3
+  got_sha="$(container_clip_sha256)"
+  test "$got_sha" = "$sha3"
+
+  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xsel -b -c'
+  ! docker exec "$main_container" pgrep -f cac-clip >/dev/null 2>&1
+  printf '[PASS] clipboard-sync-probe\n'
 }
 
 cd "$repo_root"
@@ -193,6 +375,7 @@ docker exec "$main_container" install -o cherny -g cherny -m 0600 \
   /tmp/integration-key.pub /home/cherny/.ssh/authorized_keys
 ssh_probe
 playwright_headed_probe
+clipboard_sync_probe
 
 # Killing Xvfb should self-heal in-place without restarting the container or breaking SSH.
 old_xvfb_pid="$(docker exec "$main_container" pgrep -xo Xvfb)"
@@ -208,6 +391,7 @@ done
 [[ "$(docker inspect "$main_container" --format '{{.RestartCount}}')" == "0" ]]
 ssh_probe
 playwright_headed_probe
+clipboard_sync_probe
 
 docker restart "$main_container" >/dev/null
 second_instance="$(wait_ready "$first_instance")"

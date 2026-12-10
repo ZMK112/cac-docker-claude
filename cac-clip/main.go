@@ -1,0 +1,497 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Version is set at build time via -ldflags "-X main.Version=...".
+var Version = "dev"
+
+func init() {
+	// Keep goroutine 0 pinned to OS thread 0 so macOS Carbon RunApplicationEventLoop works reliably.
+	runtime.LockOSThread()
+}
+
+type cliOptions struct {
+	sshTarget        string
+	sshUser          string
+	sshPort          int
+	sshIdentity      string
+	sshConfig        string
+	hostKeyMode      string
+	insecureHostKey  bool
+	passwordStdin    bool
+	useSystemSSH     bool
+	dockerContainer  string
+	dockerUser       string
+	cleanDockerEnv   bool
+	display          string
+	hotkey           string
+	allowPasteHotkey bool
+	maxBytes         int
+	socketPath       string
+	filePath         string
+	useStdin         bool
+	shortVersion     bool
+	allowNoImage     bool
+}
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	subcmd := "daemon"
+	rest := args
+
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "daemon", "push", "check", "version", "help":
+			subcmd = args[0]
+			rest = args[1:]
+		default:
+			fmt.Fprintf(os.Stderr, "error: unknown subcommand %q\n\n", args[0])
+			printUsage()
+			return 2
+		}
+	} else {
+		for _, a := range args {
+			if a == "-h" || a == "--help" {
+				printUsage()
+				return 0
+			}
+			if a == "-v" || a == "--version" {
+				fmt.Printf("cac-clip %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+				return 0
+			}
+		}
+	}
+
+	if subcmd == "help" {
+		printUsage()
+		return 0
+	}
+
+	opts, err := parseFlags(subcmd, rest)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	if subcmd == "version" {
+		if opts.shortVersion {
+			fmt.Println(Version)
+		} else {
+			fmt.Printf("cac-clip %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		}
+		return 0
+	}
+
+	// Fast path: allow `cac-clip push --socket <path>` without configuring a sender.
+	if subcmd == "push" && opts.socketPath != "" && opts.filePath == "" && !opts.useStdin && opts.sshTarget == "" && opts.dockerContainer == "" {
+		reply, used, err := tryTriggerViaSocket(opts.socketPath)
+		if !used {
+			fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
+			return 1
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Println(reply)
+		return 0
+	}
+
+	if subcmd == "push" && opts.socketPath != "" && opts.filePath == "" && !opts.useStdin {
+		if reply, used, err := tryTriggerViaSocket(opts.socketPath); used {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			fmt.Println(reply)
+			return 0
+		}
+	}
+
+	sender, err := buildSender(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	defer sender.Close()
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	switch subcmd {
+	case "check":
+		return runCheck(ctx, sender)
+	case "push":
+		return runPushOnce(ctx, sender, opts)
+	case "daemon":
+		return runDaemon(ctx, sender, opts)
+	default:
+		return 2
+	}
+}
+
+func parseFlags(subcmd string, args []string) (cliOptions, error) {
+	var opts cliOptions
+	fs := flag.NewFlagSet("cac-clip "+subcmd, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = printUsage
+
+	defaultHotkey := os.Getenv("CAC_CLIP_HOTKEY")
+	if strings.TrimSpace(defaultHotkey) == "" {
+		defaultHotkey = DefaultHotkey(runtime.GOOS)
+	}
+
+	fs.StringVar(&opts.sshTarget, "ssh", os.Getenv("CAC_CLIP_SSH"), "SSH target ([user@]host[:port] or ~/.ssh/config alias)")
+	fs.StringVar(&opts.sshUser, "user", "", "SSH username override (default: cherny or ~/.ssh/config)")
+	fs.StringVar(&opts.sshUser, "l", "", "SSH username override (shorthand)")
+	fs.IntVar(&opts.sshPort, "port", 0, "SSH port override")
+	fs.IntVar(&opts.sshPort, "p", 0, "SSH port override (shorthand)")
+	fs.StringVar(&opts.sshIdentity, "identity", "", "SSH private key path")
+	fs.StringVar(&opts.sshIdentity, "i", "", "SSH private key path (shorthand)")
+	fs.StringVar(&opts.sshConfig, "ssh-config", "", "Path to SSH config (default: ~/.ssh/config)")
+	fs.StringVar(&opts.hostKeyMode, "host-key-mode", string(HostKeyAcceptNew), "SSH host key policy: accept-new, strict, or ignore")
+	fs.BoolVar(&opts.insecureHostKey, "insecure-ignore-host-key", false, "Shorthand for --host-key-mode=ignore")
+	fs.BoolVar(&opts.passwordStdin, "password-stdin", false, "Read SSH password from stdin")
+	fs.BoolVar(&opts.useSystemSSH, "ssh-cmd", false, "Use local system ssh command instead of persistent Go SSH client")
+
+	fs.StringVar(&opts.dockerContainer, "docker", os.Getenv("CAC_CLIP_DOCKER"), "Target local Docker container name (host mode)")
+	fs.StringVar(&opts.dockerUser, "docker-user", "cherny", "Container user for docker exec")
+	fs.BoolVar(&opts.cleanDockerEnv, "clean-docker-env", false, "Clear DOCKER_HOST/DOCKER_CONTEXT when invoking docker exec")
+
+	fs.StringVar(&opts.display, "display", "", "Remote X11 DISPLAY override (default: auto-detect :99)")
+	fs.StringVar(&opts.hotkey, "hotkey", defaultHotkey, "Global hotkey trigger (e.g. ctrl+opt+v, ctrl+alt+v, cmd+shift+y)")
+	fs.BoolVar(&opts.allowPasteHotkey, "allow-paste-override", false, "Allow hotkeys like ctrl+v / cmd+v / ctrl+shift+v")
+	fs.IntVar(&opts.maxBytes, "max-bytes", MaxImageBytes, "Maximum PNG payload size in bytes")
+	fs.StringVar(&opts.socketPath, "socket", "", "Optional Unix domain socket path for local triggers (macOS/Linux)")
+
+	if subcmd == "push" {
+		fs.StringVar(&opts.filePath, "file", "", "Read image from file instead of local clipboard")
+		fs.BoolVar(&opts.useStdin, "stdin", false, "Read image bytes from stdin instead of local clipboard")
+		fs.BoolVar(&opts.allowNoImage, "quiet-no-image", false, "Exit 0 when local clipboard does not contain an image")
+	}
+	if subcmd == "version" {
+		fs.BoolVar(&opts.shortVersion, "short", false, "Print version string only")
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	if opts.insecureHostKey {
+		opts.hostKeyMode = string(HostKeyIgnore)
+	}
+	return opts, nil
+}
+
+func buildSender(opts cliOptions) (Sender, error) {
+	if opts.sshTarget != "" && opts.dockerContainer != "" {
+		return nil, errors.New("specify either --ssh or --docker, not both")
+	}
+	if opts.dockerContainer != "" {
+		return NewDockerSender(DockerConfig{
+			Container:      opts.dockerContainer,
+			User:           opts.dockerUser,
+			Display:        opts.display,
+			CleanDockerEnv: opts.cleanDockerEnv,
+		})
+	}
+	if opts.sshTarget != "" {
+		return NewSSHSender(SSHConfig{
+			Target:        opts.sshTarget,
+			User:          opts.sshUser,
+			Port:          opts.sshPort,
+			IdentityFile:  opts.sshIdentity,
+			SSHConfigPath: opts.sshConfig,
+			Display:       opts.display,
+			HostKeyMode:   HostKeyMode(opts.hostKeyMode),
+			PasswordStdin: opts.passwordStdin,
+			UseSystemSSH:  opts.useSystemSSH,
+		})
+	}
+	return nil, errors.New("target required: pass --ssh <[user@]host[:port]> or --docker <container>")
+}
+
+func runCheck(ctx context.Context, sender Sender) int {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	disp, err := sender.Check(checkCtx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "check failed (%s): %v\n", sender.Name(), err)
+		return 1
+	}
+	fmt.Printf("READY target=%s display=%s\n", sender.Name(), disp)
+	return 0
+}
+
+func runPushOnce(ctx context.Context, sender Sender, opts cliOptions) int {
+	pngData, err := readImageForPush(opts)
+	if err != nil {
+		if errors.Is(err, ErrNoImage) {
+			fmt.Fprintf(os.Stderr, "skipped: %v\n", err)
+			if opts.allowNoImage {
+				return 0
+			}
+			return 3
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := sender.PushPNG(pushCtx, pngData)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "push failed: %v\n", err)
+		return 1
+	}
+	fmt.Printf("OK target=%s display=%s bytes=%d\n", sender.Name(), res.Display, res.Bytes)
+	return 0
+}
+
+func readImageForPush(opts cliOptions) ([]byte, error) {
+	if opts.filePath != "" {
+		raw, err := os.ReadFile(opts.filePath)
+		if err != nil {
+			return nil, err
+		}
+		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+	}
+	if opts.useStdin {
+		limit := int64(opts.maxBytes) * 4
+		if limit <= 0 {
+			limit = 100 * 1024 * 1024
+		}
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, limit))
+		if err != nil {
+			return nil, err
+		}
+		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+	}
+	return ReadClipboardImagePNG(opts.maxBytes)
+}
+
+func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
+	spec, err := ParseHotkeyWithOptions(opts.hotkey, opts.allowPasteHotkey)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	disp, err := sender.Check(checkCtx)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: failed to connect to %s: %v\n", sender.Name(), err)
+		return 1
+	}
+
+	daemonCtx, cancelDaemon := context.WithCancel(ctx)
+	defer cancelDaemon()
+
+	var (
+		pushMu       sync.Mutex
+		lastTrigger  time.Time
+		triggerCh    = make(chan chan string, 1)
+		workerDoneCh = make(chan struct{})
+		readyMu      sync.Mutex
+		stopSock     func()
+		sockErr      error
+	)
+
+	syncNow := func() string {
+		start := time.Now()
+		pngData, err := ReadClipboardImagePNG(opts.maxBytes)
+		if err != nil {
+			if errors.Is(err, ErrNoImage) {
+				msg := "skipped: clipboard has no image"
+				logLine("%s", msg)
+				return "SKIP no-image"
+			}
+			logLine("read clipboard error: %v", err)
+			return fmt.Sprintf("ERR %v", err)
+		}
+
+		pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
+		defer cancelPush()
+		res, err := sender.PushPNG(pushCtx, pngData)
+		if err != nil {
+			logLine("push failed: %v", err)
+			return fmt.Sprintf("ERR %v", err)
+		}
+		dur := time.Since(start).Round(time.Millisecond)
+		logLine("synced PNG (%s -> %s in %s)", formatBytes(res.Bytes), res.Display, dur)
+		return fmt.Sprintf("OK display=%s bytes=%d", res.Display, res.Bytes)
+	}
+
+	go func() {
+		defer close(workerDoneCh)
+		for {
+			select {
+			case <-daemonCtx.Done():
+				return
+			case replyCh := <-triggerCh:
+				res := syncNow()
+				if replyCh != nil {
+					replyCh <- res
+				}
+			}
+		}
+	}()
+
+	onHotkey := func() {
+		pushMu.Lock()
+		now := time.Now()
+		if now.Sub(lastTrigger) < 250*time.Millisecond {
+			pushMu.Unlock()
+			return
+		}
+		lastTrigger = now
+		pushMu.Unlock()
+
+		select {
+		case triggerCh <- nil:
+		default:
+		}
+	}
+
+	onSocketTrigger := func() string {
+		replyCh := make(chan string, 1)
+		select {
+		case triggerCh <- replyCh:
+		default:
+			return "ERR sync already in progress"
+		}
+		select {
+		case reply := <-replyCh:
+			return reply
+		case <-daemonCtx.Done():
+			return "ERR daemon stopping"
+		}
+	}
+
+	initSocketAndLog := func(modeDesc string) {
+		stop, serr := startTriggerSocket(daemonCtx, opts.socketPath, onSocketTrigger)
+		if serr != nil {
+			readyMu.Lock()
+			sockErr = serr
+			readyMu.Unlock()
+			cancelDaemon()
+			return
+		}
+		readyMu.Lock()
+		stopSock = stop
+		readyMu.Unlock()
+		logLine("%s", modeDesc)
+	}
+	defer func() {
+		readyMu.Lock()
+		fn := stopSock
+		readyMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}()
+
+	hkErr := ListenHotkey(daemonCtx, spec, func() {
+		initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=%s (image-only mode)", sender.Name(), disp, spec.FormatForOS(runtime.GOOS)))
+	}, onHotkey)
+	if errors.Is(hkErr, errWaylandNoX11) {
+		initSocketAndLog(fmt.Sprintf("connected target=%s display=%s (Wayland socket mode)", sender.Name(), disp))
+		if opts.socketPath != "" {
+			logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac-clip push --socket %s`", opts.socketPath)
+		} else {
+			logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac-clip push --ssh %s`", opts.sshTarget)
+		}
+		<-daemonCtx.Done()
+		hkErr = nil
+	}
+	cancelDaemon()
+	<-workerDoneCh
+
+	readyMu.Lock()
+	sErr := sockErr
+	readyMu.Unlock()
+	if sErr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", sErr)
+		return 1
+	}
+	if hkErr != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", hkErr)
+		return 1
+	}
+	return 0
+}
+
+var errWaylandNoX11 = errors.New("Wayland session without X11 DISPLAY")
+
+func logLine(format string, args ...any) {
+	ts := time.Now().Format("15:04:05")
+	fmt.Fprintf(os.Stderr, "[%s] %s\n", ts, fmt.Sprintf(format, args...))
+}
+
+func formatBytes(n int) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func printUsage() {
+	fmt.Printf(`cac-clip %s — Hotkey-triggered image clipboard sync to Linux X11/Xvfb over SSH or Docker
+
+Usage:
+  cac-clip [daemon] --ssh <[user@]host[:port]> [options]
+  cac-clip [daemon] --docker <container> [options]
+  cac-clip push     (--ssh <target> | --docker <container> | --socket <path>) [--file <img.png>]
+  cac-clip check    (--ssh <target> | --docker <container>)
+  cac-clip version  [--short]
+
+Examples:
+  # Remote client (Windows / Linux / macOS) connecting over SSH:
+  cac-clip --ssh cherny@192.168.31.100:2222
+  cac-clip --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v
+
+  # Push a clipboard image once (useful for Linux Wayland custom shortcuts):
+  cac-clip push --ssh cherny@192.168.31.100:2222
+
+  # Local host Docker workstation container:
+  cac-clip --docker boris-main --docker-user cherny
+
+Options:
+  --ssh <target>             SSH destination ([user@]host[:port], ssh://..., or ~/.ssh/config alias)
+  --user, -l <user>          SSH user override (default: cherny or ~/.ssh/config)
+  --port, -p <port>          SSH port override
+  --identity, -i <path>      SSH private key path
+  --host-key-mode <mode>     accept-new (default), strict, or ignore
+  --insecure-ignore-host-key Shorthand for --host-key-mode=ignore
+  --ssh-cmd                  Use local system ssh binary instead of built-in persistent client
+  --docker <container>       Local Docker container target (uses docker exec -i)
+  --docker-user <user>       Container user for docker exec (default: cherny)
+  --hotkey <combo>           Global hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Win/Linux)
+  --display <display>        Remote X11 display override (default: auto-detect :99)
+  --socket <path>            Local Unix socket path for triggering running daemon (macOS/Linux)
+  --max-bytes <n>            Max PNG size in bytes (default: 26214400)
+`, Version)
+}

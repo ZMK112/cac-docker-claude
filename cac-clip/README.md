@@ -1,0 +1,53 @@
+# `cac-clip`
+
+Standalone, hotkey-triggered **image-only** clipboard synchronization over SSH or `docker exec` for remote Linux X11 / `Xvfb` environments (such as `cac-docker-claude`).
+
+## Why?
+
+When using terminal AI agents (`claude`, `codex`, `agy`) over SSH, terminal paste works for text but cannot transfer copied screenshots/images—agents read `image/png` from the container/server's X11 clipboard (`DISPLAY=:99`).
+
+`cac-clip`:
+- **Image-only**: Normalizes screenshots / copied images (macOS PNG/TIFF, Windows `PNG`/`CF_DIB`, Linux X11/Wayland) to `image/png`. Non-image clipboards (text/files) are ignored cleanly.
+- **Zero polling, zero idle CPU**: Uses OS-native global hotkey events (`Ctrl+Option+V` on macOS, `Ctrl+Alt+V` on Windows/Linux; customizable).
+- **No remote daemon needed**: Writes directly to standard `xclip` on the remote Linux X11 display and closes its stdio immediately—zero background daemon processes added to the container/server, zero extra exposed ports.
+- **Single-file binary**: Runs natively on Windows (`amd64`/`arm64`), Linux (`amd64`/`arm64`), and macOS (`arm64`/`amd64`).
+
+## Quick Start
+
+### Remote Client (Windows / Linux / macOS — SSH reachable is all you need)
+
+```bash
+# Connect via SSH (reads ~/.ssh/config aliases, ssh-agent, keys, or prompts once for password)
+cac-clip --ssh cherny@192.168.31.100:2222
+
+# Custom hotkey
+cac-clip --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v
+
+# Check connectivity and remote xclip/X11 display
+cac-clip check --ssh cherny@192.168.31.100:2222
+
+# One-shot image push (useful on Linux Wayland desktop custom shortcuts)
+cac-clip push --ssh cherny@192.168.31.100:2222
+```
+
+Workflow:
+1. Screenshot or copy an image locally.
+2. Press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows / Linux).
+3. Press **`Ctrl+V`** in your SSH terminal agent (`claude` / `codex` / `agy`) to paste the image.
+
+### Local Docker Host Mode
+
+```bash
+cac-clip --docker boris-main --docker-user cherny
+```
+
+## Build From Source
+
+```bash
+cd cac-clip
+go test -v ./...
+bash scripts/build.sh --host-only   # current platform
+bash scripts/build.sh               # Linux + Windows (+ macOS on Darwin)
+```
+
+Outputs are written to `cac-clip/dist/` with `.sha256` checksums.

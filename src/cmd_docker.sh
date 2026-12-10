@@ -867,12 +867,16 @@ _dk_cmd_start() {
   if [[ "$current_state" == "running" && "$net_state" == "running" ]]; then
     running_workspace="$(_dk_workspace_host_current 2>/dev/null || echo "")"
     requested_workspace="$(_dk_workspace_host_abs 2>/dev/null || echo "")"
+    ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
+    ssh_enabled="${ssh_enabled:-1}"
     _ok "Container already running"
+    _dk_clip_autostart_if_supported
     [[ -n "$running_workspace" ]] && _info "Workspace:    \033[1m/workspace\033[0m (host: ${running_workspace})"
     if [[ -n "$requested_workspace" && -n "$running_workspace" && "$requested_workspace" != "$running_workspace" ]]; then
       _info "Current directory would mount as /workspace after restart: \033[1m${requested_workspace}\033[0m"
       _info "Use: \033[1mcac docker restart\033[0m"
     fi
+    [[ "$ssh_enabled" != "0" ]] && _info "Remote clip:  \033[1m$(_dk_clip_remote_command_hint)\033[0m"
     _info "Enter with:   \033[1mcac docker enter\033[0m"
     _info "Check with:   \033[1mcac docker check\033[0m"
     return 0
@@ -906,10 +910,12 @@ _dk_cmd_start() {
     ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
     ssh_port="${ssh_port:-2222}"
     _ok "Container running"
+    _dk_clip_autostart_if_supported
     _info "Enter with:   \033[1mcac docker enter\033[0m"
     _info "Check with:   \033[1mcac docker check\033[0m"
     if [[ "$ssh_enabled" != "0" ]]; then
       _info "SSH with:     \033[1mssh -p ${ssh_port} ${runtime_user}@$(_dk_ssh_connect_host)\033[0m"
+      _info "Remote clip:  \033[1m$(_dk_clip_remote_command_hint)\033[0m"
     fi
     _dk_warn_ssh_exposure
     _info "Forward port: \033[1mcac docker port <port>\033[0m"
@@ -926,6 +932,7 @@ _dk_cmd_start() {
 _dk_cmd_stop() {
   _dk_init || return 1
   _dk_port_stop_all
+  _dk_clip_stop --quiet || true
   _info "Stopping container..."
   _dk_compose down
   _ok "Stopped"
@@ -1402,6 +1409,19 @@ _dk_cmd_status() {
   health=$(_dk_compose ps --format '{{.Health}}' "$_dk_service" 2>/dev/null || echo "")
   [[ -n "$health" ]] && printf "  Health:     %s\n" "$health"
 
+  local clip_mode clip_hotkey clip_pid=""
+  clip_mode="$(_dk_clip_autostart_mode)"
+  clip_hotkey="$(_dk_clip_effective_hotkey)"
+  if clip_pid="$(_dk_clip_read_pid 2>/dev/null)"; then
+    printf "  Clipboard:  \033[32mrunning\033[0m (pid %s, hotkey: %s, image-only)\n" "$clip_pid" "$(_dk_clip_running_hotkey)"
+  elif [[ "$clip_mode" == "0" || "$clip_mode" == "false" || "$clip_mode" == "off" || "$clip_mode" == "disabled" ]]; then
+    printf "  Clipboard:  disabled (hotkey: %s)\n" "$clip_hotkey"
+  elif ! _dk_clip_host_has_desktop; then
+    printf "  Clipboard:  headless host (remote: %s)\n" "$(_dk_clip_remote_command_hint)"
+  else
+    printf "  Clipboard:  \033[33mstopped\033[0m (hotkey: %s; run: cac clip start)\n" "$clip_hotkey"
+  fi
+
   echo ""
   _dk_warn_ssh_exposure
   echo ""
@@ -1416,6 +1436,7 @@ _dk_cmd_destroy() {
   read -rp "Remove container and image? [y/N]: " confirm
   if [[ "$confirm" == [yY] ]]; then
     _dk_port_stop_all
+    _dk_clip_stop --quiet || true
     _dk_compose down --rmi local --volumes 2>/dev/null || true
     _ok "Removed"
   fi
@@ -1509,6 +1530,7 @@ cmd_docker() {
     root)     _dk_cmd_root "$@" ;;
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
+    clip)     _dk_cmd_clip "$@" ;;
     check)    _dk_cmd_check ;;
     port)     _dk_cmd_port "$@" ;;
     status)   _dk_cmd_status ;;
@@ -1528,6 +1550,7 @@ Usage: cac docker <subcommand>
   net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only
   enter      Shell into the container
   root       Run an admin shell or command as root inside the container (from host)
+  clip       Manage host/remote image clipboard sync (hotkey -> container)
   mount      Manage extra host-directory mounts
   direct     Manage domain keywords that use direct DNS and direct route
   check      Diagnostics (network + identity)

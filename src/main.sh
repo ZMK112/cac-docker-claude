@@ -5,6 +5,7 @@ cac_main() {
 
   case "$1" in
     docker)         cmd_docker "${@:2}" ;;
+    clip)           cmd_docker clip "${@:2}" ;;
     update)         cmd_docker update "${@:2}" ;;
     -v|--version)   cmd_version         ;;
     help|--help|-h) cmd_help            ;;

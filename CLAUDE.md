@@ -10,3 +10,4 @@ This repository is the Docker-only split of the original cac project.
 - `./cac` is a thin launcher that directly sources `src/*.sh` (no build/concatenation step).
 - Stable release assets use `cac-docker-claude-source-<version>.zip`.
 - The installer keeps full source under `~/.cac/source` so Docker images can build locally.
+- Standalone `cac-clip/` top-level Go subproject provides cross-platform (Windows/Linux/macOS), hotkey-triggered, image-only clipboard sync into the workstation's X11 clipboard (`Xvfb :99` via `xclip`) over `docker exec` (host autostart managed by `src/cmd_docker_clip.sh` strictly under `~/.cac/`) or persistent SSH, with zero new exposed ports and zero background daemons inside the container.
