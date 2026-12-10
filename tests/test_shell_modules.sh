@@ -1204,4 +1204,168 @@ JSON
   ! grep -q '10.10.0.2' "$remote_home/.cac/clip.env" 2>/dev/null
 )
 
+# 28. Hysteria2 CLI probe avoids false TCP connect failure on UDP-only ports and redacts query secrets.
+(
+  masked="$(_dk_mask_proxy_display "hysteria2://my-pass@198.51.100.10:33335?obfs=salamander&obfs-password=my-obfs#node")"
+  [[ "$masked" == "hysteria2://***@198.51.100.10:33335?obfs=salamander&obfs-password=***#node" ]]
+  masked_q="$(_dk_mask_proxy_display "hy2://198.51.100.10:443?auth=query-secret&alpn=h3")"
+  [[ "$masked_q" == "hy2://198.51.100.10:443?auth=***&alpn=h3" ]]
+
+  # Port 65439 is out of range -> fails parse; unused loopback UDP port 65432 (no TCP listener) -> passes UDP endpoint probe!
+  _dk_probe_proxy_uri "hysteria2://test-secret@127.0.0.1:65432?alpn=h3&insecure=1" >/dev/null
+  ! _dk_probe_proxy_uri "socks5://127.0.0.1:65432" >/dev/null 2>&1
+  ! _dk_probe_proxy_uri "hysteria2://test-secret@nonexistent.invalid:33335?alpn=h3" >/dev/null 2>&1
+)
+
+# 29. Security audit hardening: zero compose env secrets (N1), unprivileged gateway + no SYS_PTRACE + mem_limit (A2/M4),
+#     persisted mount & CAC_DATA validation (A4), and redacted build hints / no Dockerfile xtrace on BUILD_PROXY (N4).
+(
+  ! grep -q 'privileged:[[:space:]]*true' "$repo_root/docker/docker-compose.yml"
+  grep -q 'SYS_PTRACE' "$repo_root/docker/docker-compose.yml"
+  ! grep -qE '^[[:space:]]+(CAC_SSH_PASSWORD|CAC_ROOT_PASSWORD|CAC_ROOT_PASSWORD_HASH|PROXY_URI|CAC_SINGBOX_CONFIG_B64):' "$repo_root/docker/docker-compose.yml"
+  [[ "$(grep -c 'mem_limit:' "$repo_root/docker/docker-compose.yml")" -ge 2 ]]
+  [[ "$(grep -c 'pids_limit:' "$repo_root/docker/docker-compose.yml")" -ge 2 ]]
+  ! grep -q 'set -eux' "$repo_root/docker/Dockerfile.net"
+
+  sec_test_dir="$tmp_dir/sec-audit/docker"
+  mkdir -p "$sec_test_dir/lib"
+  cp "$repo_root/docker/docker-compose.yml" "$sec_test_dir/docker-compose.yml"
+  cp "$repo_root/docker/lib/dotenv.py" "$sec_test_dir/lib/dotenv.py"
+  _docker_dir() { printf '%s\n' "$sec_test_dir"; }
+  _dk_env_file="$sec_test_dir/.env"
+  _dk_write_env PROXY_URI "socks5://u:p\$w@198.51.100.8:1080"
+  _dk_write_env CAC_SSH_PASSWORD "ssh\$secret\"pw"
+  _dk_write_env CAC_ROOT_PASSWORD "root\$secret"
+  _dk_sync_secret_files
+
+  [[ -f "$sec_test_dir/.secrets/net.env" && -f "$sec_test_dir/.secrets/cac.env" ]]
+  net_perm="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$sec_test_dir/.secrets/net.env")"
+  cac_perm="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$sec_test_dir/.secrets/cac.env")"
+  [[ "$net_perm" == "0o600" && "$cac_perm" == "0o600" ]]
+  [[ "$(python3 "$sec_test_dir/lib/dotenv.py" "$sec_test_dir/.secrets/net.env" get PROXY_URI)" == 'socks5://u:p$w@198.51.100.8:1080' ]]
+  [[ "$(python3 "$sec_test_dir/lib/dotenv.py" "$sec_test_dir/.secrets/cac.env" get CAC_SSH_PASSWORD)" == 'ssh$secret"pw' ]]
+  [[ "$(python3 "$sec_test_dir/lib/dotenv.py" "$sec_test_dir/.secrets/cac.env" get CAC_ROOT_PASSWORD)" == 'root$secret' ]]
+
+  # CAC_DATA validation allows ./data under docker_dir, but blocks /, $HOME, ~/.ssh, docker_dir itself, and .secrets.
+  _dk_assert_safe_data_dir_path "$sec_test_dir/data"
+  ! _dk_assert_safe_data_dir_path "/" >/dev/null 2>&1
+  ! _dk_assert_safe_data_dir_path "$HOME" >/dev/null 2>&1
+  ! _dk_assert_safe_data_dir_path "$HOME/.ssh" >/dev/null 2>&1
+  ! _dk_assert_safe_data_dir_path "$HOME/.cac" >/dev/null 2>&1
+  ! _dk_assert_safe_data_dir_path "$sec_test_dir" >/dev/null 2>&1
+  ! _dk_assert_safe_data_dir_path "$sec_test_dir/.secrets" >/dev/null 2>&1
+
+  # Tampered mounts.json with sensitive host path or reserved container target must fail _dk_mounts_refresh_compose.
+  printf '[{"host_path": "/etc", "container_path": "/mnt/etc", "mode": "rw"}]\n' > "$sec_test_dir/mounts.json"
+  ! _dk_mounts_refresh_compose >/dev/null 2>&1
+  printf '[{"host_path": "%s/safe-extra", "container_path": "/root/hijack", "mode": "rw"}]\n' "$tmp_dir" > "$sec_test_dir/mounts.json"
+  ! _dk_mounts_refresh_compose >/dev/null 2>&1
+  rm -f "$sec_test_dir/mounts.json"
+
+  # Build failure hint must redact proxy credentials.
+  hint_out="$(_dk_build_proxy_hint "socks5://alice:ultra-secret-build-pw@198.51.100.9:1080" 2>&1)"
+  ! grep -Fq "ultra-secret-build-pw" <<<"$hint_out"
+  grep -Fq "socks5://***@198.51.100.9:1080" <<<"$hint_out"
+)
+
+# 30. Clipboard compression threshold CLI/env wiring (default 1MB, custom threshold, 0 disable, socket override).
+(
+  ct_home="$(mktemp -d /tmp/cac-ct.XXXXXX)"
+  trap 'rm -rf "$ct_home"' EXIT
+  mkdir -p "$ct_home/.cac/bin"
+  touch "$ct_home/.bashrc"
+  HOME="$ct_home" SHELL="/bin/bash" bash "$repo_root/install.sh" --yes >/dev/null
+
+  ct_log="$ct_home/clip-ct-calls.log"
+  cat > "$ct_home/.cac/bin/cac-clip" <<'CT_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+sub="daemon"
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  sub="$1"
+  shift
+fi
+if [[ "$sub" == "version" ]]; then
+  ver_file="$(dirname "$0")/../source/src/utils.sh"
+  sed -n 's/^CAC_VERSION="\([^"]*\)".*/\1/p' "$ver_file" | head -n1
+  exit 0
+fi
+[[ -n "${CAC_TEST_CT_LOG:-}" ]] && printf 'SUB=%s ARGS=%s\n' "$sub" "$*" >> "$CAC_TEST_CT_LOG"
+if [[ "$sub" == "check" ]]; then
+  echo "READY target=ssh display=:99"
+  exit 0
+fi
+if [[ "$sub" == "push" ]]; then
+  echo "OK target=ssh display=:99 bytes=512"
+  exit 0
+fi
+sock=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--socket" ]]; then
+    shift
+    sock="${1:-}"
+  fi
+  shift 2>/dev/null || true
+done
+python3 - "$sock" <<'PY' &
+import os, signal, socket, sys, time
+sp = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    os.unlink(sp)
+except FileNotFoundError:
+    pass
+s.bind(sp)
+s.listen(1)
+print("[00:00:00] connected target=ssh:cherny@10.20.0.1:2222 display=:99 hotkey=disabled (socket-only mode)", flush=True)
+def stop(_a, _b):
+    try:
+        os.unlink(sp)
+    except FileNotFoundError:
+        pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while True:
+    time.sleep(1)
+PY
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM INT
+wait "$child"
+CT_STUB
+  chmod 0755 "$ct_home/.cac/bin/cac-clip"
+
+  ct_env=(HOME="$ct_home" CAC_DIR="$ct_home/.cac" CAC_TEST_CT_LOG="$ct_log")
+
+  # Default threshold is 1MB.
+  st_def="$(env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip status)"
+  grep -q 'auto above 1MB (PNG)' <<<"$st_def"
+
+  # Invalid --compress-threshold fails closed.
+  ! env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip start --ssh cherny@10.20.0.1:2222 --compress-threshold 99GB >/dev/null 2>&1
+
+  # Start daemon with default 1MB threshold, verify flag passed to daemon.
+  : > "$ct_log"
+  env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip start --ssh cherny@10.20.0.1:2222 --no-hotkey >/dev/null
+  grep -q -- '--compress-threshold 1MB' "$ct_log"
+
+  # Push with matching threshold uses daemon socket without redundant override; push with --compress-threshold 0 passes explicit override on socket push.
+  : > "$ct_log"
+  env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip push >/dev/null
+  grep -q 'SUB=push ARGS=--socket ' "$ct_log"
+  ! grep -q -- '--compress-threshold' "$ct_log"
+
+  : > "$ct_log"
+  env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip push --compress-threshold 0 >/dev/null
+  grep -q -- '--compress-threshold 0' "$ct_log"
+
+  # Restart with --compress-threshold 0 persists to clip.env and status reports disabled.
+  env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip restart --compress-threshold 0 >/dev/null
+  st_dis="$(env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip status)"
+  grep -q 'Compress:[[:space:]]*disabled' <<<"$st_dis"
+  env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip stop >/dev/null
+)
+
+
+
 

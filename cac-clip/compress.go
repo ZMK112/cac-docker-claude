@@ -1,0 +1,512 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"golang.org/x/image/draw"
+)
+
+const (
+	// DefaultCompressThresholdBytes (1 MiB) triggers adaptive client-side PNG compression
+	// when a normalized clipboard/file/stdin PNG exceeds this size. Set 0 to disable.
+	DefaultCompressThresholdBytes = 1024 * 1024
+	DefaultCompressThresholdSpec  = "1MB"
+)
+
+// ParseByteSize parses a human-readable byte threshold such as "1MB", "1.5m", "512KB", "1048576", or "0"/"off".
+func ParseByteSize(spec string) (int, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return DefaultCompressThresholdBytes, nil
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "0", "off", "none", "false", "disabled":
+		return 0, nil
+	}
+
+	numEnd := 0
+	for numEnd < len(lower) {
+		ch := lower[numEnd]
+		if (ch >= '0' && ch <= '9') || ch == '.' {
+			numEnd++
+			continue
+		}
+		break
+	}
+	if numEnd == 0 {
+		return 0, fmt.Errorf("invalid byte size %q", spec)
+	}
+	numStr := lower[:numEnd]
+	unit := strings.TrimSpace(lower[numEnd:])
+
+	var mult float64
+	switch unit {
+	case "", "b":
+		mult = 1
+	case "k", "kb", "kib":
+		mult = 1024
+	case "m", "mb", "mib":
+		mult = 1024 * 1024
+	default:
+		return 0, fmt.Errorf("unsupported size unit in %q (use B, KB, or MB, or 0 to disable)", spec)
+	}
+
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, fmt.Errorf("invalid byte size %q", spec)
+	}
+	bytesFloat := math.Round(val * mult)
+	if bytesFloat > float64(MaxHardRawInputBytes) {
+		return 0, fmt.Errorf("byte size %q exceeds hard limit (%d bytes)", spec, MaxHardRawInputBytes)
+	}
+	return int(bytesFloat), nil
+}
+
+// CompressPNGIfNeeded keeps PNG payloads <= thresholdBytes untouched, and progressively
+// compresses larger PNG payloads while keeping canonical image/png output for X11 CLIPBOARD consumers.
+// If thresholdBytes <= 0, compression is disabled and pngBytes is returned unchanged.
+// It never returns an output larger than pngBytes.
+func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]byte, bool, error) {
+	if thresholdBytes <= 0 || len(pngBytes) <= thresholdBytes {
+		return pngBytes, false, nil
+	}
+
+	cfg, err := png.DecodeConfig(bytes.NewReader(pngBytes))
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: invalid png header", ErrNoImage)
+	}
+	if err := validateImageDimensions(cfg.Width, cfg.Height); err != nil {
+		return nil, false, err
+	}
+
+	srcImg, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrNoImage, err)
+	}
+	bounds := srcImg.Bounds()
+	if err := validateImageDimensions(bounds.Dx(), bounds.Dy()); err != nil {
+		return nil, false, err
+	}
+
+	effLimit := effectiveMaxPNGBytes(maxBytes)
+	best := pngBytes
+	hasAlpha := imageHasTransparency(srcImg)
+
+	type stage struct {
+		maxLongEdge int
+		bitMask     uint8 // 0xff = full 8-bit, 0xf8 = 5-bit/ch, 0 = 256-color indexed PNG8
+		level       png.CompressionLevel
+	}
+
+	stages := []stage{
+		{maxLongEdge: 2048, bitMask: 0xff, level: png.DefaultCompression},
+		{maxLongEdge: 1600, bitMask: 0xf8, level: png.DefaultCompression},
+		{maxLongEdge: 1600, bitMask: 0x00, level: png.DefaultCompression},
+		{maxLongEdge: 1280, bitMask: 0x00, level: png.DefaultCompression},
+	}
+	if thresholdBytes < 400*1024 {
+		stages = append(stages, stage{maxLongEdge: 960, bitMask: 0x00, level: png.DefaultCompression})
+	}
+
+	var (
+		cachedEdge   int
+		cachedImg    *image.NRGBA
+		skip24BitSub bool
+	)
+	getScaled := func(maxEdge int) *image.NRGBA {
+		w, h := bounds.Dx(), bounds.Dy()
+		tw, th := scaledDimensions(w, h, maxEdge)
+		if cachedImg != nil && cachedEdge == maxEdge {
+			return cachedImg
+		}
+		if cachedImg != nil && cachedImg.Bounds().Dx() == tw && cachedImg.Bounds().Dy() == th {
+			cachedEdge = maxEdge
+			return cachedImg
+		}
+		// Downscale progressively from cachedImg when cachedImg is already larger than target.
+		scaleSrc := srcImg
+		if cachedImg != nil && cachedImg.Bounds().Dx() >= tw && cachedImg.Bounds().Dy() >= th {
+			scaleSrc = cachedImg
+		}
+		cachedImg = resizeToNRGBA(scaleSrc, tw, th)
+		cachedEdge = maxEdge
+		return cachedImg
+	}
+
+	for i, st := range stages {
+		if skip24BitSub && st.bitMask != 0x00 {
+			continue
+		}
+		base := getScaled(st.maxLongEdge)
+		var candidateImg image.Image
+		switch st.bitMask {
+		case 0xff:
+			if !hasAlpha {
+				candidateImg = nrgbaToOpaqueRGBA(base)
+			} else {
+				candidateImg = base
+			}
+		case 0x00:
+			candidateImg = quantizeNRGBAToPaletted(base, hasAlpha)
+		default:
+			candidateImg = maskNRGBABits(base, st.bitMask, hasAlpha)
+		}
+
+		encoded, encErr := encodePNGBounded(candidateImg, st.level, effLimit)
+		if encErr != nil {
+			continue
+		}
+		if len(encoded) < len(best) {
+			best = encoded
+		}
+		if len(best) <= thresholdBytes {
+			return best, len(best) < len(pngBytes), nil
+		}
+		// If 2048px 24-bit PNG is still > 2x threshold (high-entropy photo/noise),
+		// jump directly to 8-bit indexed PNG8 stages instead of spending time on 24-bit bit-masking.
+		if i == 0 && len(encoded) > thresholdBytes*2 {
+			skip24BitSub = true
+		}
+	}
+
+	return best, len(best) < len(pngBytes), nil
+}
+
+func encodePNGBounded(img image.Image, level png.CompressionLevel, maxBytes int) ([]byte, error) {
+	encBuf := newLimitedBuffer(maxBytes, nil)
+	enc := png.Encoder{CompressionLevel: level}
+	if err := enc.Encode(encBuf, img); err != nil {
+		if encBuf.Overflowed() || errors.Is(err, ErrOutputOverflow) {
+			return nil, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxBytes)
+		}
+		return nil, err
+	}
+	out := encBuf.Bytes()
+	if len(out) > maxBytes {
+		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(out), maxBytes)
+	}
+	return out, nil
+}
+
+func scaledDimensions(w, h, maxLongEdge int) (int, int) {
+	if maxLongEdge <= 0 || (w <= maxLongEdge && h <= maxLongEdge) {
+		return w, h
+	}
+	if w >= h {
+		nh := int(math.Round(float64(h) * float64(maxLongEdge) / float64(w)))
+		if nh < 1 {
+			nh = 1
+		}
+		return maxLongEdge, nh
+	}
+	nw := int(math.Round(float64(w) * float64(maxLongEdge) / float64(h)))
+	if nw < 1 {
+		nw = 1
+	}
+	return nw, maxLongEdge
+}
+
+func resizeToNRGBA(src image.Image, tw, th int) *image.NRGBA {
+	sb := src.Bounds()
+	dst := image.NewNRGBA(image.Rect(0, 0, tw, th))
+	if sb.Dx() == tw && sb.Dy() == th {
+		draw.Copy(dst, image.Point{}, src, sb, draw.Src, nil)
+		return dst
+	}
+	draw.BiLinear.Scale(dst, dst.Bounds(), src, sb, draw.Src, nil)
+	return dst
+}
+
+func imageHasTransparency(img image.Image) bool {
+	if op, ok := img.(interface{ Opaque() bool }); ok {
+		return !op.Opaque()
+	}
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a != 0xffff {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// nrgbaToOpaqueRGBA forces A=255 in an *image.RGBA so Go's image/png writer
+// emits 24-bit RGB (cbTC8, 3 bytes/pixel) instead of 32-bit RGBA (4 bytes/pixel).
+func nrgbaToOpaqueRGBA(src *image.NRGBA) *image.RGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		sOff := y * src.Stride
+		dOff := y * dst.Stride
+		sRow := src.Pix[sOff : sOff+w*4]
+		dRow := dst.Pix[dOff : dOff+w*4]
+		for i := 0; i < w*4; i += 4 {
+			dRow[i+0] = sRow[i+0]
+			dRow[i+1] = sRow[i+1]
+			dRow[i+2] = sRow[i+2]
+			dRow[i+3] = 0xff
+		}
+	}
+	return dst
+}
+
+func maskNRGBABits(src *image.NRGBA, mask uint8, preserveAlpha bool) image.Image {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	half := (^mask >> 1) & 0x7f
+	clampMask := func(v uint8) uint8 {
+		m := v & mask
+		if int(m)+int(half) <= 255 {
+			return m + half
+		}
+		return m
+	}
+
+	if !preserveAlpha {
+		dst := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			sRow := src.Pix[y*src.Stride : y*src.Stride+w*4]
+			dRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			for i := 0; i < w*4; i += 4 {
+				dRow[i+0] = clampMask(sRow[i+0])
+				dRow[i+1] = clampMask(sRow[i+1])
+				dRow[i+2] = clampMask(sRow[i+2])
+				dRow[i+3] = 0xff
+			}
+		}
+		return dst
+	}
+
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		sRow := src.Pix[y*src.Stride : y*src.Stride+w*4]
+		dRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+		for i := 0; i < w*4; i += 4 {
+			dRow[i+0] = clampMask(sRow[i+0])
+			dRow[i+1] = clampMask(sRow[i+1])
+			dRow[i+2] = clampMask(sRow[i+2])
+			dRow[i+3] = sRow[i+3] & mask
+		}
+	}
+	return dst
+}
+
+type histEntry struct {
+	r5, g5, b5 uint8
+	count      uint32
+}
+
+type colorBox struct {
+	entries              []histEntry
+	rMin, rMax           uint8
+	gMin, gMax           uint8
+	bMin, bMax           uint8
+	totalPixels          uint64
+}
+
+func newColorBox(entries []histEntry) colorBox {
+	box := colorBox{
+		entries: entries,
+		rMin:    31, gMin: 31, bMin: 31,
+	}
+	for _, e := range entries {
+		if e.r5 < box.rMin {
+			box.rMin = e.r5
+		}
+		if e.r5 > box.rMax {
+			box.rMax = e.r5
+		}
+		if e.g5 < box.gMin {
+			box.gMin = e.g5
+		}
+		if e.g5 > box.gMax {
+			box.gMax = e.g5
+		}
+		if e.b5 < box.bMin {
+			box.bMin = e.b5
+		}
+		if e.b5 > box.bMax {
+			box.bMax = e.b5
+		}
+		box.totalPixels += uint64(e.count)
+	}
+	return box
+}
+
+func (b colorBox) canSplit() bool {
+	return len(b.entries) > 1 && (b.rMax > b.rMin || b.gMax > b.gMin || b.bMax > b.bMin)
+}
+
+func (b colorBox) score() uint64 {
+	dr := uint64(b.rMax - b.rMin)
+	dg := uint64(b.gMax - b.gMin)
+	db := uint64(b.bMax - b.bMin)
+	span := dr
+	if dg > span {
+		span = dg
+	}
+	if db > span {
+		span = db
+	}
+	return span * (1 + uint64(math.Sqrt(float64(b.totalPixels))))
+}
+
+// quantizeNRGBAToPaletted converts an *image.NRGBA into an 8-bit *image.Paletted (PNG8)
+// using fast 5-bit RGB histogram median-cut and a 32768-entry O(1) per-pixel lookup table.
+func quantizeNRGBAToPaletted(src *image.NRGBA, hasAlpha bool) *image.Paletted {
+	const histSize = 32 * 32 * 32
+	var hist [histSize]uint32
+
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	hasTransparentPixel := false
+
+	for y := 0; y < h; y++ {
+		row := src.Pix[y*src.Stride : y*src.Stride+w*4]
+		for i := 0; i < w*4; i += 4 {
+			if hasAlpha && row[i+3] < 128 {
+				hasTransparentPixel = true
+				continue
+			}
+			idx := (int(row[i+0]>>3) << 10) | (int(row[i+1]>>3) << 5) | int(row[i+2]>>3)
+			hist[idx]++
+		}
+	}
+
+	entries := make([]histEntry, 0, 2048)
+	for idx, cnt := range hist {
+		if cnt == 0 {
+			continue
+		}
+		entries = append(entries, histEntry{
+			r5:    uint8((idx >> 10) & 31),
+			g5:    uint8((idx >> 5) & 31),
+			b5:    uint8(idx & 31),
+			count: cnt,
+		})
+	}
+
+	maxOpaqueColors := 256
+	if hasTransparentPixel {
+		maxOpaqueColors = 255
+	}
+
+	var palette color.Palette
+	if hasTransparentPixel {
+		palette = append(palette, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+	}
+
+	if len(entries) == 0 {
+		if len(palette) == 0 {
+			palette = append(palette, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+		}
+		return image.NewPaletted(image.Rect(0, 0, w, h), palette)
+	}
+
+	boxes := []colorBox{newColorBox(entries)}
+	for len(boxes) < maxOpaqueColors {
+		bestIdx := -1
+		var bestScore uint64
+		for i := range boxes {
+			if !boxes[i].canSplit() {
+				continue
+			}
+			sc := boxes[i].score()
+			if bestIdx == -1 || sc > bestScore {
+				bestIdx = i
+				bestScore = sc
+			}
+		}
+		if bestIdx == -1 {
+			break
+		}
+
+		target := boxes[bestIdx]
+		dr := target.rMax - target.rMin
+		dg := target.gMax - target.gMin
+		db := target.bMax - target.bMin
+
+		// Weight green slightly higher for perceptual luma sensitivity when ranges tie.
+		switch {
+		case dg >= dr && dg >= db:
+			sort.Slice(target.entries, func(i, j int) bool { return target.entries[i].g5 < target.entries[j].g5 })
+		case dr >= dg && dr >= db:
+			sort.Slice(target.entries, func(i, j int) bool { return target.entries[i].r5 < target.entries[j].r5 })
+		default:
+			sort.Slice(target.entries, func(i, j int) bool { return target.entries[i].b5 < target.entries[j].b5 })
+		}
+
+		halfPixels := target.totalPixels / 2
+		var acc uint64
+		splitAt := 1
+		for i := 0; i < len(target.entries)-1; i++ {
+			acc += uint64(target.entries[i].count)
+			if acc >= halfPixels {
+				splitAt = i + 1
+				break
+			}
+		}
+
+		left := newColorBox(target.entries[:splitAt])
+		right := newColorBox(target.entries[splitAt:])
+		boxes[bestIdx] = left
+		boxes = append(boxes, right)
+	}
+
+	baseIdx := len(palette)
+	var lut [histSize]uint8
+
+	for pIdx, box := range boxes {
+		var sr, sg, sb, sw uint64
+		palSlot := uint8(baseIdx + pIdx)
+		for _, e := range box.entries {
+			r8 := uint64((e.r5 << 3) | (e.r5 >> 2))
+			g8 := uint64((e.g5 << 3) | (e.g5 >> 2))
+			b8 := uint64((e.b5 << 3) | (e.b5 >> 2))
+			c := uint64(e.count)
+			sr += r8 * c
+			sg += g8 * c
+			sb += b8 * c
+			sw += c
+			idx := (int(e.r5) << 10) | (int(e.g5) << 5) | int(e.b5)
+			lut[idx] = palSlot
+		}
+		if sw == 0 {
+			sw = 1
+		}
+		rc := uint8((sr + sw/2) / sw)
+		gc := uint8((sg + sw/2) / sw)
+		bc := uint8((sb + sw/2) / sw)
+		palette = append(palette, color.RGBA{R: rc, G: gc, B: bc, A: 255})
+	}
+
+	dst := image.NewPaletted(image.Rect(0, 0, w, h), palette)
+	for y := 0; y < h; y++ {
+		sRow := src.Pix[y*src.Stride : y*src.Stride+w*4]
+		dRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+		for x := 0; x < w; x++ {
+			si := x * 4
+			if hasTransparentPixel && sRow[si+3] < 128 {
+				dRow[x] = 0
+				continue
+			}
+			idx := (int(sRow[si+0]>>3) << 10) | (int(sRow[si+1]>>3) << 5) | int(sRow[si+2]>>3)
+			dRow[x] = lut[idx]
+		}
+	}
+	return dst
+}

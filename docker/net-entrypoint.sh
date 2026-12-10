@@ -7,9 +7,11 @@ SINGBOX_ENABLE="${SINGBOX_ENABLE:-1}"
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
 CAC_ENABLE_SSH="${CAC_ENABLE_SSH:-1}"
 CAC_SSH_CONTAINER_PORT="${CAC_SSH_CONTAINER_PORT:-22}"
+CAC_SSH_MAX_CONN="${CAC_SSH_MAX_CONN:-64}"
 CAC_GATEWAY_IP="${CAC_GATEWAY_IP:-192.168.188.2}"
 CAC_MAIN_IP="${CAC_MAIN_IP:-192.168.188.10}"
 CAC_LAN_SUBNET="${CAC_LAN_SUBNET:-192.168.188.0/24}"
+CAC_NET_SECRET_FILE="${CAC_NET_SECRET_FILE:-/run/cac-secrets/net.env}"
 CAC_NET_READY_FILE="/run/cac-net/ready"
 CAC_NET_INSTANCE_ID="$(awk '{print $22}' /proc/1/stat)"
 
@@ -18,12 +20,44 @@ _SOCAT_PID=""
 _KEEPALIVE_PID=""
 _PROXY_ROUTE_SPECS=()
 _WAN_ROUTE_SPECS=()
+_NET_PROXY_URI="${PROXY_URI:-}"
+_NET_SINGBOX_B64="${CAC_SINGBOX_CONFIG_B64:-}"
 
 unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy \
-      NO_PROXY no_proxy 2>/dev/null || true
+      NO_PROXY no_proxy PROXY_URI CAC_SINGBOX_CONFIG_B64 2>/dev/null || true
+
+read_net_secret_key() {
+  local key="$1"
+  [[ -r "$CAC_NET_SECRET_FILE" && -f "$CAC_NET_SECRET_FILE" ]] || return 0
+  python3 - "$CAC_NET_SECRET_FILE" "$key" <<'PY' 2>/dev/null || true
+import sys
+from ccimage.dotenv import read_dotenv
+data = read_dotenv(sys.argv[1])
+if sys.argv[2] in data:
+    sys.stdout.write(data[sys.argv[2]])
+PY
+}
+
+if [[ -z "$_NET_PROXY_URI" ]]; then
+  _NET_PROXY_URI="$(read_net_secret_key PROXY_URI)"
+fi
+if [[ -z "$_NET_SINGBOX_B64" ]]; then
+  _NET_SINGBOX_B64="$(read_net_secret_key CAC_SINGBOX_CONFIG_B64)"
+fi
 
 mkdir -p /run/cac-net /etc/sing-box
+chmod 0700 /etc/sing-box
 rm -f "$CAC_NET_READY_FILE"
+
+if ! command -v nft >/dev/null 2>&1; then
+  echo "nftables binary is required in gateway container for fail-closed kill-switch" >&2
+  exit 1
+fi
+
+# Hold IPv4 forwarding closed whenever /proc/sys is writable until nftables kill-switch is verified active.
+if [[ -w /proc/sys/net/ipv4/ip_forward ]]; then
+  printf '0\n' > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+fi
 
 if [[ "$DISABLE_IPV6" == "1" ]]; then
   sysctl -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
@@ -32,23 +66,23 @@ if [[ "$DISABLE_IPV6" == "1" ]]; then
   for _v6 in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
     [[ -w "$_v6" ]] && printf '1\n' > "$_v6" 2>/dev/null || true
   done
-  if command -v nft >/dev/null 2>&1; then
-    nft delete table ip6 cac_block_v6 2>/dev/null || true
-    nft -f - <<'EOF' 2>/dev/null || true
+  nft delete table ip6 cac_block_v6 2>/dev/null || true
+  nft -f - <<'EOF' || { echo "Failed to install IPv6 block nftables rules" >&2; exit 1; }
 table ip6 cac_block_v6 {
   chain input   { type filter hook input priority filter; policy drop; }
   chain forward { type filter hook forward priority filter; policy drop; }
   chain output  { type filter hook output priority filter; policy drop; }
 }
 EOF
-  fi
+  nft list table ip6 cac_block_v6 >/dev/null 2>&1 || {
+    echo "IPv6 block nftables table verification failed" >&2
+    exit 1
+  }
 fi
 
-# Install hard forward-chain kill-switch BEFORE enabling ip_forward so LAN traffic can
-# NEVER forward directly to WAN (only via tun0 or local sing-box redirect/dns-in).
-if command -v nft >/dev/null 2>&1; then
-  nft delete table inet cac_killswitch 2>/dev/null || true
-  nft -f - <<'EOF' 2>/dev/null || true
+# Install and verify hard forward-chain kill-switch (fail-closed) BEFORE forwarding traffic.
+nft delete table inet cac_killswitch 2>/dev/null || true
+nft -f - <<'EOF' || { echo "Failed to install gateway forward kill-switch" >&2; exit 1; }
 table inet cac_killswitch {
   chain forward {
     type filter hook forward priority filter; policy drop;
@@ -57,10 +91,19 @@ table inet cac_killswitch {
   }
 }
 EOF
-fi
+nft list chain inet cac_killswitch forward >/dev/null 2>&1 || {
+  echo "Gateway forward kill-switch verification failed" >&2
+  exit 1
+}
 
-# Enable IPv4 forwarding and loose rp_filter so forwarded LAN traffic traverses tun0 cleanly.
-sysctl -w net.ipv4.ip_forward=1 2>/dev/null || true
+# Enable IPv4 forwarding and loose rp_filter (pre-set via compose sysctls when non-privileged).
+if [[ -w /proc/sys/net/ipv4/ip_forward ]]; then
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null || { echo "Failed to enable net.ipv4.ip_forward" >&2; exit 1; }
+fi
+if [[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" != "1" ]]; then
+  echo "Gateway net.ipv4.ip_forward is not enabled" >&2
+  exit 1
+fi
 sysctl -w net.ipv4.conf.all.rp_filter=0 2>/dev/null || true
 sysctl -w net.ipv4.conf.default.rp_filter=0 2>/dev/null || true
 for _rp in /proc/sys/net/ipv4/conf/*/rp_filter; do
@@ -187,10 +230,10 @@ EOF
 }
 
 proxy_host_targets() {
-  if [[ -n "${CAC_SINGBOX_CONFIG_B64:-}" ]]; then
-    python3 - <<'PY' 2>/dev/null || true
-import base64, json, os
-raw = os.environ.get("CAC_SINGBOX_CONFIG_B64", "")
+  if [[ -n "$_NET_SINGBOX_B64" ]]; then
+    python3 - "$_NET_SINGBOX_B64" <<'PY' 2>/dev/null || true
+import base64, json, sys
+raw = sys.argv[1]
 cfg = json.loads(base64.b64decode(raw).decode("utf-8"))
 seen = set()
 for out in cfg.get("outbounds") or []:
@@ -204,7 +247,7 @@ PY
     return 0
   fi
 
-  local proxy="${PROXY_URI:-}"
+  local proxy="$_NET_PROXY_URI"
   [[ -z "$proxy" ]] && return 0
   python3 - "$proxy" <<'PY' 2>/dev/null || true
 import sys
@@ -259,11 +302,11 @@ pin_named_route() {
 
 patch_gateway_singbox_config() {
   # Ensure base64 Mihomo configs also expose LAN DNS (CAC_GATEWAY_IP:53), exclude CAC_LAN_SUBNET
-  # from tun0, and allow internal-direct traffic to CAC_LAN_SUBNET.
-  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" <<'PY'
-import json, sys
+  # from tun0, and reject unapproved private/link-local destinations (N3).
+  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ALLOW_LAN_CIDRS:-}" <<'PY'
+import ipaddress, json, sys
 
-path, gw_ip, lan_subnet = sys.argv[1:4]
+path, gw_ip, lan_subnet, raw_allow = sys.argv[1:5]
 with open(path, "r", encoding="utf-8") as fh:
     cfg = json.load(fh)
 
@@ -289,10 +332,31 @@ if not any(r.get("inbound") == "dns-in" for r in rules):
     rules.insert(0, {"inbound": "dns-in", "action": "hijack-dns"})
 
 direct_tag = next((o.get("tag") for o in cfg.get("outbounds", []) if o.get("type") == "direct"), "direct")
-if lan_subnet and not any(lan_subnet in (r.get("ip_cidr") or []) for r in rules):
-    insert_at = 2 if len(rules) >= 2 else len(rules)
-    rules.insert(insert_at, {"ip_cidr": [lan_subnet], "outbound": direct_tag})
-route["rules"] = rules
+allow_cidrs = []
+for part in raw_allow.split(","):
+    part = part.strip()
+    if part:
+        allow_cidrs.append(str(ipaddress.ip_network(part, strict=False)))
+if allow_cidrs:
+    rules.insert(min(3, len(rules)), {"ip_cidr": allow_cidrs, "outbound": direct_tag})
+
+# Strip legacy broad private/metadata direct rules and enforce reject on unapproved private/link-local IPs.
+filtered_rules = []
+for r in rules:
+    cidrs = r.get("ip_cidr")
+    if isinstance(cidrs, list) and r.get("outbound") in {"direct", "internal-direct"} and r.get("ip_cidr") != allow_cidrs:
+        kept = [c for c in cidrs if c not in {"169.254.0.0/16", lan_subnet}]
+        if not kept:
+            continue
+        r = dict(r)
+        r["ip_cidr"] = kept
+    if r.get("ip_is_private") is True and r.get("outbound"):
+        continue
+    filtered_rules.append(r)
+
+if not any(r.get("ip_is_private") is True and r.get("action") == "reject" for r in filtered_rules):
+    filtered_rules.append({"ip_is_private": True, "action": "reject"})
+route["rules"] = filtered_rules
 
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, ensure_ascii=False, indent=2)
@@ -308,12 +372,12 @@ while IFS= read -r _proxy_target; do
 done < <(proxy_host_targets)
 
 if [[ "$SINGBOX_ENABLE" == "1" ]]; then
-  if [[ -n "${CAC_SINGBOX_CONFIG_B64:-}" ]]; then
-    python3 - <<'PY' > /etc/sing-box/config.json
-import base64, os, sys
-raw = os.environ.get("CAC_SINGBOX_CONFIG_B64", "")
+  umask 077
+  if [[ -n "$_NET_SINGBOX_B64" ]]; then
+    python3 - "$_NET_SINGBOX_B64" <<'PY' > /etc/sing-box/config.json
+import base64, sys
 try:
-    sys.stdout.write(base64.b64decode(raw).decode("utf-8"))
+    sys.stdout.write(base64.b64decode(sys.argv[1]).decode("utf-8"))
 except Exception as exc:
     print(f"Failed to decode CAC_SINGBOX_CONFIG_B64: {exc}", file=sys.stderr)
     raise SystemExit(1)
@@ -325,9 +389,13 @@ PY
       [[ -n "$_orig_ns" ]] && export CAC_DIRECT_DNS_SERVER="$_orig_ns"
     fi
     export CAC_GATEWAY_IP CAC_LAN_SUBNET
-    python3 -m ccimage > /etc/sing-box/config.json \
+    PROXY_URI="$_NET_PROXY_URI" python3 -m ccimage > /etc/sing-box/config.json \
       || { echo "Failed to generate sing-box config" >&2; exit 1; }
   fi
+  chmod 0600 /etc/sing-box/config.json
+  _NET_PROXY_URI=""
+  _NET_SINGBOX_B64=""
+  umask 022
 
   sing-box run -c /etc/sing-box/config.json &
   _SINGBOX_PID=$!
@@ -362,11 +430,13 @@ else
 fi
 
 if [[ "$CAC_ENABLE_SSH" == "1" ]]; then
-  socat "TCP4-LISTEN:${CAC_SSH_CONTAINER_PORT},reuseaddr,fork" "TCP4:${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT}" &
+  _max_conn="${CAC_SSH_MAX_CONN:-64}"
+  [[ "$_max_conn" =~ ^[0-9]+$ ]] && (( _max_conn > 0 )) || _max_conn=64
+  socat "TCP4-LISTEN:${CAC_SSH_CONTAINER_PORT},reuseaddr,fork,max-children=${_max_conn}" "TCP4:${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT}" &
   _SOCAT_PID=$!
   sleep 0.2
   kill -0 "$_SOCAT_PID" 2>/dev/null || { echo "SSH port forwarder failed to start" >&2; exit 1; }
-  echo "Gateway SSH forwarder active (:${CAC_SSH_CONTAINER_PORT} -> ${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT})"
+  echo "Gateway SSH forwarder active (:${CAC_SSH_CONTAINER_PORT} -> ${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT}, max-children=${_max_conn})"
 fi
 
 announce_gateway_arp() {
@@ -425,6 +495,14 @@ _shutdown() {
 trap _shutdown EXIT INT TERM
 
 while true; do
+  if ! nft list chain inet cac_killswitch forward >/dev/null 2>&1; then
+    echo "Gateway nftables kill-switch missing; stopping gateway immediately" >&2
+    exit 1
+  fi
+  if [[ "$DISABLE_IPV6" == "1" ]] && ! nft list table ip6 cac_block_v6 >/dev/null 2>&1; then
+    echo "Gateway IPv6 block nftables table missing; stopping gateway immediately" >&2
+    exit 1
+  fi
   if [[ "$SINGBOX_ENABLE" == "1" ]] && ! kill -0 "$_SINGBOX_PID" 2>/dev/null; then
     echo "sing-box exited; stopping gateway for automatic recovery" >&2
     exit 1

@@ -16,10 +16,15 @@ from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from lib.protocols import ProxyConfig  # type: ignore[no-redef]
+    from lib.protocols import (  # type: ignore[no-redef]
+        ProxyConfig,
+        normalize_hop_interval,
+        normalize_hy2_ports,
+        parse_mbps_value,
+    )
     from lib.singbox import build_outbound, dns_inbound, dns_section, tun_inbound  # type: ignore[no-redef]
 else:
-    from .protocols import ProxyConfig
+    from .protocols import ProxyConfig, normalize_hop_interval, normalize_hy2_ports, parse_mbps_value
     from .singbox import build_outbound, dns_inbound, dns_section, tun_inbound
 
 try:
@@ -31,12 +36,9 @@ except ImportError:  # pragma: no cover - optional dependency
 DEFAULT_POLICY = "Claude-专用链路"
 DEFAULT_INTERNAL_CIDRS = [
     "127.0.0.0/8",
-    "169.254.0.0/16",
-    "192.168.188.0/24",
 ]
 DEFAULT_INTERNAL_DOMAINS = [
     "localhost",
-    "host.docker.internal",
 ]
 
 
@@ -285,6 +287,10 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     server = str(proxy.get("server", "")).strip()
     port = int(proxy.get("port", 0) or 0)
     detour = str(proxy["dialer-proxy"]) if proxy.get("dialer-proxy") else None
+    raw_ports = str(proxy.get("ports") or proxy.get("mport") or "").strip()
+    server_ports: list[str] = []
+    if typ in {"hysteria2", "hy2"} and raw_ports:
+        port, server_ports = normalize_hy2_ports(str(port) if port > 0 else "", raw_ports)
 
     if not tag:
         raise SystemExit("proxy without name")
@@ -294,6 +300,34 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     extra = _transport_extra(proxy)
     if bool(proxy.get("skip-cert-verify", False)):
         extra["insecure"] = True
+    raw_alpn = proxy.get("alpn")
+    if isinstance(raw_alpn, list):
+        alpn_items = [str(item).strip() for item in raw_alpn if str(item).strip()]
+        if alpn_items:
+            extra["alpn"] = alpn_items
+    elif isinstance(raw_alpn, str) and raw_alpn.strip():
+        extra["alpn"] = [part.strip() for part in raw_alpn.split(",") if part.strip()]
+    if typ in {"hysteria2", "hy2"}:
+        if server_ports:
+            extra["server_ports"] = server_ports
+        hop_interval = normalize_hop_interval(proxy.get("hop-interval") or proxy.get("hop_interval"))
+        if hop_interval:
+            extra["hop_interval"] = hop_interval
+        obfs = str(proxy.get("obfs") or "").strip().lower()
+        if obfs and obfs != "none":
+            if obfs != "salamander":
+                raise SystemExit(f"unsupported hysteria2 obfs for {tag}: {obfs}")
+            obfs_pw = str(proxy.get("obfs-password") or proxy.get("obfs_password") or "")
+            if not obfs_pw:
+                raise SystemExit(f"hysteria2 salamander obfs requires obfs-password for {tag}")
+            extra["obfs"] = obfs
+            extra["obfs_password"] = obfs_pw
+        up_mbps = parse_mbps_value(proxy.get("up"))
+        down_mbps = parse_mbps_value(proxy.get("down"))
+        if up_mbps > 0:
+            extra["up_mbps"] = up_mbps
+        if down_mbps > 0:
+            extra["down_mbps"] = down_mbps
     fp = proxy.get("client-fingerprint") or proxy.get("fingerprint")
     if fp:
         extra["fp"] = str(fp)
@@ -310,6 +344,8 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     sni = str(proxy.get("sni") or proxy.get("servername") or server)
     type_map = {
         "trojan": "trojan",
+        "hysteria2": "hysteria2",
+        "hy2": "hysteria2",
         "ss": "shadowsocks",
         "shadowsocks": "shadowsocks",
         "vmess": "vmess",
@@ -324,16 +360,19 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
         raise SystemExit(f"unsupported proxy type for {tag}: {typ}")
 
     tls_enabled = (
-        typ in {"trojan", "https"}
+        typ in {"trojan", "https", "hysteria2", "hy2"}
         or bool(proxy.get("tls", False))
         or (typ == "vless" and bool(reality_opts))
     )
+    password = str(proxy.get("password", ""))
+    if typ in {"hysteria2", "hy2"} and not password:
+        password = str(proxy.get("auth-str") or proxy.get("auth") or "")
     cfg = ProxyConfig(
         type=mapped,
         server=server,
         port=port,
         username=str(proxy.get("username", "")),
-        password=str(proxy.get("password", "")),
+        password=password,
         uuid=str(proxy.get("uuid", "")),
         alter_id=int(proxy.get("alterId", proxy.get("alter-id", 0)) or 0),
         security=str(proxy.get("cipher", proxy.get("security", "auto")) or "auto"),
@@ -487,6 +526,7 @@ def build_config(
         internal_rules.append({"ip_cidr": internal_cidrs, "outbound": "internal-direct"})
     if internal_domains:
         internal_rules.append({"domain": internal_domains, "outbound": "internal-direct"})
+    internal_rules.append({"ip_is_private": True, "action": "reject"})
     if direct_domain_keywords:
         internal_rules.append({"domain_keyword": direct_domain_keywords, "outbound": "internal-direct"})
 
@@ -562,6 +602,8 @@ def verify_no_bypass(config: dict[str, Any], summary: dict[str, Any]) -> None:
         raise SystemExit("route.final is not the chain policy")
 
     for rule in config.get("route", {}).get("rules", []):
+        if rule.get("action") == "reject":
+            continue
         outbound = rule.get("outbound")
         if outbound is None or outbound == policy:
             continue

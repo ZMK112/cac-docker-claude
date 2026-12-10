@@ -315,9 +315,16 @@ func execSSHSession(ctx context.Context, client *ssh.Client, command string, std
 	if stdinData != nil {
 		session.Stdin = bytes.NewReader(stdinData)
 	}
-	var stdout, stderr bytes.Buffer
-	session.Stdout = &stdout
-	session.Stderr = &stderr
+	stdout := newLimitedBuffer(MaxRemoteOutputBytes, func() {
+		_ = session.Close()
+		_ = client.Close()
+	})
+	stderr := newLimitedBuffer(MaxRemoteOutputBytes, func() {
+		_ = session.Close()
+		_ = client.Close()
+	})
+	session.Stdout = stdout
+	session.Stderr = stderr
 
 	done := make(chan error, 1)
 	go func() {
@@ -330,6 +337,10 @@ func execSSHSession(ctx context.Context, client *ssh.Client, command string, std
 		_ = client.Close()
 		return "", sshStageRemoteRunning, ctx.Err()
 	case err := <-done:
+		if stdout.Overflowed() || stderr.Overflowed() {
+			_ = client.Close()
+			return "", sshStageRemoteRunning, fmt.Errorf("%w (SSH output > %d bytes)", ErrOutputOverflow, MaxRemoteOutputBytes)
+		}
 		if err != nil {
 			msg := strings.TrimSpace(stderr.String())
 			if msg != "" {
@@ -982,16 +993,27 @@ func (s *SystemSSHSender) sshArgs(remoteCmd string) []string {
 }
 
 func (s *SystemSSHSender) runScript(ctx context.Context, script string, stdinData []byte) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	args := s.sshArgs("sh -c " + shellSingleQuote(script))
-	cmd := exec.CommandContext(ctx, s.cfg.SystemSSHBinary, args...)
+	cmd := exec.CommandContext(runCtx, s.cfg.SystemSSHBinary, args...)
 	if stdinData != nil {
 		cmd.Stdin = bytes.NewReader(stdinData)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx != nil && ctx.Err() != nil {
+	stdout := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
+	stderr := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if stdout.Overflowed() || stderr.Overflowed() {
+		return "", fmt.Errorf("system ssh failed: %w (> %d bytes)", ErrOutputOverflow, MaxRemoteOutputBytes)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		msg := strings.TrimSpace(stderr.String())

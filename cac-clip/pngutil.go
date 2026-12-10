@@ -89,13 +89,17 @@ func NormalizeToPNGWithLimit(raw []byte, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	effLimit := effectiveMaxPNGBytes(maxBytes)
+	encBuf := newLimitedBuffer(effLimit, nil)
+	if err := png.Encode(encBuf, img); err != nil {
+		if encBuf.Overflowed() || errors.Is(err, ErrOutputOverflow) {
+			return nil, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, effLimit)
+		}
 		return nil, fmt.Errorf("encode png: %w", err)
 	}
-	out := buf.Bytes()
-	if maxBytes > 0 && len(out) > maxBytes {
-		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(out), maxBytes)
+	out := encBuf.Bytes()
+	if len(out) > effLimit {
+		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(out), effLimit)
 	}
 	return out, nil
 }

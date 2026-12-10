@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,7 +20,11 @@ const ipcSocketTimeout = 35 * time.Second
 func sanitizeSocketReply(s string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.TrimSpace(s)
+	s = strings.TrimSpace(s)
+	if len(s) > MaxIPCLineBytes-32 {
+		s = s[:MaxIPCLineBytes-32]
+	}
+	return s
 }
 
 func handleTriggerConn(
@@ -28,13 +33,34 @@ func handleTriggerConn(
 	onTrigger func() string,
 	onPushPNG func([]byte) string,
 ) {
+	handleTriggerConnWithQuota(c, maxBytes, nil, onTrigger, onPushPNG)
+}
+
+func handleTriggerConnWithQuota(
+	c net.Conn,
+	maxBytes int,
+	payloadQuota chan struct{},
+	onTrigger func() string,
+	onPushPNG func([]byte) string,
+) {
 	defer c.Close()
-	if maxBytes <= 0 {
-		maxBytes = MaxImageBytes
-	}
+	effMax := effectiveMaxPNGBytes(maxBytes)
 	_ = c.SetDeadline(time.Now().Add(ipcSocketTimeout))
-	r := bufio.NewReader(c)
-	line, _ := r.ReadString('\n')
+	r := bufio.NewReaderSize(c, 1024)
+	line, err := readBoundedLine(r, MaxIPCLineBytes)
+	if err != nil {
+		if errors.Is(err, ErrIPCLineTooLong) {
+			_, _ = fmt.Fprintln(c, "ERR command line too long")
+			return
+		}
+		if errors.Is(err, io.EOF) && strings.TrimSpace(line) == "" {
+			reply := sanitizeSocketReply(onTrigger())
+			_, _ = fmt.Fprintln(c, reply)
+			return
+		}
+		_, _ = fmt.Fprintf(c, "ERR failed reading IPC command: %s\n", sanitizeSocketReply(err.Error()))
+		return
+	}
 	cmd := strings.TrimSpace(line)
 	switch {
 	case cmd == "", cmd == "push":
@@ -53,9 +79,18 @@ func handleTriggerConn(
 			_, _ = fmt.Fprintln(c, "ERR invalid PNG byte length")
 			return
 		}
-		if n > maxBytes {
-			_, _ = fmt.Fprintf(c, "ERR image size %d exceeds maximum %d bytes\n", n, maxBytes)
+		if n > effMax {
+			_, _ = fmt.Fprintf(c, "ERR image size %d exceeds maximum %d bytes\n", n, effMax)
 			return
+		}
+		if payloadQuota != nil {
+			select {
+			case payloadQuota <- struct{}{}:
+				defer func() { <-payloadQuota }()
+			default:
+				_, _ = fmt.Fprintln(c, "ERR sync already in progress")
+				return
+			}
 		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(r, buf); err != nil {
@@ -79,10 +114,9 @@ func startTriggerSocket(
 	if sockPath == "" || runtime.GOOS == "windows" {
 		return func() {}, nil
 	}
-	if maxBytes <= 0 {
-		maxBytes = MaxImageBytes
-	}
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0700); err != nil {
+	effMax := effectiveMaxPNGBytes(maxBytes)
+	dir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
 	_ = os.Remove(sockPath)
@@ -90,7 +124,14 @@ func startTriggerSocket(
 	if err != nil {
 		return nil, fmt.Errorf("listen trigger socket %s: %w", sockPath, err)
 	}
-	_ = os.Chmod(sockPath, 0600)
+	if err := os.Chmod(sockPath, 0600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, fmt.Errorf("chmod trigger socket %s: %w", sockPath, err)
+	}
+
+	connSem := make(chan struct{}, MaxConcurrentIPCConns)
+	payloadQuota := make(chan struct{}, 1)
 
 	go func() {
 		for {
@@ -98,7 +139,17 @@ func startTriggerSocket(
 			if err != nil {
 				return
 			}
-			go handleTriggerConn(conn, maxBytes, onTrigger, onPushPNG)
+			select {
+			case connSem <- struct{}{}:
+				go func(c net.Conn) {
+					defer func() { <-connSem }()
+					handleTriggerConnWithQuota(c, effMax, payloadQuota, onTrigger, onPushPNG)
+				}(conn)
+			default:
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				_, _ = fmt.Fprintln(conn, "ERR too many concurrent IPC connections")
+				_ = conn.Close()
+			}
 		}
 	}()
 
@@ -157,7 +208,7 @@ func tryPushPNGViaSocket(sockPath string, pngData []byte) (string, bool, error) 
 }
 
 func readSocketReply(conn net.Conn) (string, bool, error) {
-	reply, err := bufio.NewReader(conn).ReadString('\n')
+	reply, err := readBoundedLine(bufio.NewReaderSize(conn, 1024), MaxIPCLineBytes)
 	if err != nil {
 		return "", true, err
 	}

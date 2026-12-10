@@ -96,6 +96,7 @@ _self_backup_current_install() {
       rsync -a \
         --exclude 'docker/data/' \
         --exclude 'docker/.env' \
+        --exclude 'docker/.secrets/' \
         --exclude 'docker/mounts.json' \
         --exclude 'docker/docker-compose.mounts.yml' \
         "${source_dir}/" "${backup_dir}/source/" &
@@ -110,7 +111,7 @@ _self_backup_current_install() {
     readlink "$docker_dir" > "${backup_dir}/docker-link-target" || return 1
     if [[ "$in_place" -ne 1 ]]; then
       mkdir -p "${backup_dir}/docker-state" || return 1
-      for item in .env data mounts.json docker-compose.mounts.yml; do
+      for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
         _self_copy_if_present "${docker_dir}/${item}" "${backup_dir}/docker-state/${item}" || return 1
       done
     fi
@@ -139,6 +140,7 @@ _self_restore_install_backup() {
     rsync -a --delete \
       --exclude 'docker/data/' \
       --exclude 'docker/.env' \
+      --exclude 'docker/.secrets/' \
       --exclude 'docker/mounts.json' \
       --exclude 'docker/docker-compose.mounts.yml' \
       "${backup_dir}/source/" "${source_dir}/" || rc=1
@@ -163,7 +165,7 @@ _self_restore_install_backup() {
         ln -s "$target" "$docker_dir" || rc=1
       fi
       if [[ -e "$docker_dir" && -d "${backup_dir}/docker-state" ]]; then
-        for item in .env data mounts.json docker-compose.mounts.yml; do
+        for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
           _self_copy_if_present "${backup_dir}/docker-state/${item}" "${docker_dir}/${item}" || rc=1
         done
       fi

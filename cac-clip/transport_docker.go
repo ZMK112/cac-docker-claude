@@ -40,6 +40,12 @@ func (d *DockerSender) Name() string {
 }
 
 func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData []byte) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	args := []string{"exec"}
 	if stdinData != nil {
 		args = append(args, "-i")
@@ -49,7 +55,7 @@ func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData
 	}
 	args = append(args, d.cfg.Container, "sh", "-c", script)
 
-	cmd := exec.CommandContext(ctx, d.cfg.DockerBin, args...)
+	cmd := exec.CommandContext(runCtx, d.cfg.DockerBin, args...)
 	if d.cfg.CleanDockerEnv {
 		var env []string
 		for _, kv := range os.Environ() {
@@ -63,11 +69,19 @@ func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData
 	if stdinData != nil {
 		cmd.Stdin = bytes.NewReader(stdinData)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
+	stderr := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if stdout.Overflowed() || stderr.Overflowed() {
+		return "", fmt.Errorf("docker exec failed: %w (> %d bytes)", ErrOutputOverflow, MaxRemoteOutputBytes)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg == "" {
 			errMsg = err.Error()

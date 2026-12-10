@@ -168,7 +168,8 @@ _dk_init() {
   _dk_compose_base=(-f "${docker_dir}/docker-compose.yml")
   _dk_refresh_image_ref
   _dk_refresh_build_mode
-  _dk_mounts_refresh_compose
+  _dk_mounts_refresh_compose || return 1
+  _dk_sync_secret_files || return 1
 }
 
 _dk_can_build_local() {
@@ -250,14 +251,15 @@ _dk_guess_build_proxy_url() {
 }
 
 _dk_build_proxy_hint() {
-  local proxy_uri="$1" suggestion=""
+  local proxy_uri="$1" suggestion="" masked=""
   suggestion="$(_dk_guess_build_proxy_url "$proxy_uri")"
 
   _warn "Docker image builds use the host/build network by default."
   _warn "If the build failed while downloading external assets, set \033[1mBUILD_PROXY\033[0m in \033[1m$_dk_env_file\033[0m and retry."
   if [[ -n "$suggestion" ]]; then
-    _info "Suggested setting:"
-    printf '  BUILD_PROXY=%s\n' "$suggestion"
+    masked="$(_dk_mask_proxy_display "$suggestion")"
+    _info "Suggested setting (fill in credentials privately inside $_dk_env_file if required):"
+    printf '  BUILD_PROXY=%s\n' "$masked"
   else
     _info "Suggested setting:"
     printf '  BUILD_PROXY=socks5h://host.docker.internal:7890\n'
@@ -459,6 +461,24 @@ except OSError:
 PY
 }
 
+_dk_udp_endpoint_resolvable() {
+  python3 - "$1" "$2" <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+try:
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+    if not infos:
+        raise SystemExit(1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(infos[0][4])
+    finally:
+        sock.close()
+except OSError:
+    raise SystemExit(1)
+PY
+}
+
 _dk_proxy_http_probe() {
   local proxy_url="$1" url
   for url in "https://api.ipify.org" "https://www.google.com/generate_204"; do
@@ -484,6 +504,16 @@ _dk_probe_proxy_uri() {
   if [[ -z "$proxy_type" || -z "$server" || -z "$port" ]]; then
     _warn "Proxy probe failed: incomplete proxy endpoint information"
     return 1
+  fi
+
+  if [[ "$proxy_type" == "hysteria2" ]]; then
+    if ! _dk_udp_endpoint_resolvable "$server" "$port"; then
+      _warn "Proxy probe failed: cannot resolve or route to UDP/QUIC endpoint \033[1m${server}:${port}\033[0m from the host"
+      return 1
+    fi
+    _ok "Proxy probe resolved Hysteria2 UDP/QUIC endpoint: \033[1m${server}:${port}\033[0m"
+    _info "QUIC handshake is verified inside the gateway; run \033[1mcac docker check\033[0m after start for end-to-end validation"
+    return 0
   fi
 
   if ! _dk_tcp_probe "$server" "$port"; then
@@ -559,13 +589,25 @@ _dk_compose_files() {
 }
 
 _dk_compose() {
-  local workspace_host platform
+  local workspace_host platform data_dir_abs subcmd="${1:-}"
   local -a files=()
+  _dk_mounts_refresh_compose || return 1
+  _dk_sync_secret_files || return 1
   _dk_compose_files
   files=("${_dk_compose_files_result[@]}")
   workspace_host=$(_dk_workspace_host_abs) || return 1
   platform="$(_dk_docker_platform)" || return 1
+  case "$subcmd" in
+    up|create|run)
+      data_dir_abs="$(_dk_data_dir_abs)" || return 1
+      _dk_assert_safe_data_dir_path "$data_dir_abs" || return 1
+      _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+      mkdir -p "${data_dir_abs}/root" "${data_dir_abs}/home" 2>/dev/null || true
+      ;;
+  esac
   env -u DOCKER_HOST -u DOCKER_CONTEXT \
+    -u PROXY_URI -u CAC_SINGBOX_CONFIG_B64 \
+    -u CAC_SSH_PASSWORD -u CAC_ROOT_PASSWORD -u CAC_ROOT_PASSWORD_HASH \
     BUILDKIT_PROGRESS="${BUILDKIT_PROGRESS:-plain}" \
     COMPOSE_PROGRESS="${COMPOSE_PROGRESS:-plain}" \
     CAC_DOCKER_PLATFORM="$platform" \

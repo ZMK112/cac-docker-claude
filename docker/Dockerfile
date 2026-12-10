@@ -14,7 +14,7 @@ LABEL com.cac-docker-claude.project="true" \
       org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
 
 # Clean Linux workstation packages + uv (no sing-box, no nftables, no proxy binaries)
-RUN set -eux; \
+RUN set -eu; \
     CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     apt-get update && apt-get install -y --no-install-recommends \
@@ -46,7 +46,7 @@ RUN set -eux; \
     && rm -rf /var/lib/apt/lists/* \
     && fc-cache -f
 
-RUN set -eux; \
+RUN set -eu; \
     CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     mkdir -p /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins/plugins; \
@@ -85,11 +85,20 @@ RUN set -eux; \
       'ClientAliveInterval 60' \
       'ClientAliveCountMax 3' \
       'X11Forwarding no' \
+      'AllowAgentForwarding no' \
+      'AllowStreamLocalForwarding no' \
+      'AllowTcpForwarding yes' \
+      'GatewayPorts no' \
+      'PermitTunnel no' \
+      'PermitUserEnvironment no' \
+      'MaxAuthTries 4' \
+      'MaxSessions 16' \
+      'MaxStartups 10:30:30' \
       'PrintMotd no' \
       > /etc/ssh/sshd_config.d/cac.conf
 
 # Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude
-RUN set -eux; \
+RUN set -eu; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     TMP_CLAUDE_HOME="$(mktemp -d /tmp/claude-install.XXXXXX)"; \
     HOME="$TMP_CLAUDE_HOME" curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | HOME="$TMP_CLAUDE_HOME" bash; \
@@ -113,7 +122,7 @@ RUN set -eux; \
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     NODE_PATH=/usr/local/lib/node_modules \
     CHROME_DEVEL_SANDBOX=/usr/local/libexec/chrome-sandbox
-RUN set -eux; \
+RUN set -eu; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
              HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
@@ -135,7 +144,7 @@ RUN set -eux; \
     fi
 
 # OpenAI Codex CLI
-RUN set -eux; \
+RUN set -eu; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
              HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
@@ -146,7 +155,7 @@ RUN set -eux; \
     codex --version
 
 # Antigravity CLI (agy) — stage seed outside PATH so runtime keeps a single writable ~/.local/bin/agy
-RUN set -eux; \
+RUN set -eu; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
              HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \

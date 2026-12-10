@@ -392,8 +392,8 @@ check_sudo_access() {
     echo "sudo failed hostname resolution: ${sudo_err}"
     return 1
   fi
-  if [[ -n "${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}" ]]; then
-    echo "root password env leaked into runtime shell"
+  if [[ -n "${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}" ]]; then
+    echo "auth secret env leaked into runtime shell"
     return 1
   fi
   cap_eff="$(awk '/^CapEff:/{print $2}' /proc/self/status 2>/dev/null || true)"
@@ -439,14 +439,19 @@ check_desktop() {
 }
 
 check_container_traces() {
-  local cgroup_text mountinfo_text
+  local cgroup_text mountinfo_text raw_cgroup raw_mountinfo shim_note=""
   [ ! -e /.dockerenv ] || return 1
   [ ! -e /run/.containerenv ] || return 1
   cgroup_text="$(cat /proc/1/cgroup 2>/dev/null || true)"
   mountinfo_text="$(cat /proc/1/mountinfo 2>/dev/null || true)"
   ! grep -qiE 'docker|containerd|kubepods|libpod' <<<"$cgroup_text" || return 1
   ! grep -qiE 'docker|containerd|kubepods|libpod|overlay' <<<"$mountinfo_text" || return 1
-  echo "no docker markers in cgroup/mountinfo"
+  raw_cgroup="$(/bin/cat /proc/1/cgroup 2>/dev/null || true)"
+  raw_mountinfo="$(/bin/cat /proc/1/mountinfo 2>/dev/null || true)"
+  if [[ "$raw_cgroup" != "$cgroup_text" || "$raw_mountinfo" != "$mountinfo_text" ]]; then
+    shim_note=" (persona shim active; raw kernel /proc differs)"
+  fi
+  echo "no docker markers in runtime view${shim_note}"
 }
 
 # ── Run all checks ──────────────────────────────────────────────────

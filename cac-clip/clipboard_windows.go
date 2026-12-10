@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"syscall"
 	"time"
 	"unsafe"
@@ -60,8 +61,12 @@ func readClipboardFormatBytes(format uint32, maxRead int) ([]byte, error) {
 	if size == 0 {
 		return nil, ErrNoImage
 	}
-	if maxRead > 0 && int(size) > maxRead {
-		return nil, fmt.Errorf("%w (%d bytes)", ErrImageTooLarge, size)
+	limitU64 := uint64(MaxHardRawInputBytes)
+	if maxRead > 0 && uint64(maxRead) < limitU64 {
+		limitU64 = uint64(maxRead)
+	}
+	if uint64(size) > limitU64 || uint64(size) > math.MaxInt32 {
+		return nil, fmt.Errorf("%w (%d bytes)", ErrImageTooLarge, uint64(size))
 	}
 	ptr, _, err := procGlobalLock.Call(handle)
 	if ptr == 0 {
@@ -69,7 +74,7 @@ func readClipboardFormatBytes(format uint32, maxRead int) ([]byte, error) {
 	}
 	defer procGlobalUnlock.Call(handle)
 
-	out := make([]byte, int(size))
+	out := make([]byte, int(uint64(size)))
 	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&out[0])), ptr, size)
 	return out, nil
 }
@@ -80,11 +85,8 @@ func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 	}
 	defer procCloseClipboard.Call()
 
-	// Allow slightly larger raw DIB headers/padding before PNG encoding, then enforce maxBytes on PNG.
-	rawLimit := maxBytes
-	if rawLimit > 0 {
-		rawLimit = maxBytes*4 + 64*1024
-	}
+	effMax := effectiveMaxPNGBytes(maxBytes)
+	rawLimit := int(rawInputCapBytes(effMax))
 
 	for _, fmtName := range []string{"PNG", "image/png"} {
 		fmtID := registerClipboardFormat(fmtName)
@@ -93,7 +95,7 @@ func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 		}
 		raw, err := readClipboardFormatBytes(fmtID, rawLimit)
 		if err == nil {
-			return NormalizeToPNGWithLimit(raw, maxBytes)
+			return NormalizeToPNGWithLimit(raw, effMax)
 		}
 	}
 
@@ -105,5 +107,5 @@ func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NormalizeToPNGWithLimit(pngBytes, maxBytes)
+	return NormalizeToPNGWithLimit(pngBytes, effMax)
 }

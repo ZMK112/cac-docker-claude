@@ -1,0 +1,164 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+)
+
+const (
+	// MaxRemoteOutputBytes caps stdout/stderr buffered from remote SSH or docker exec commands (M3).
+	MaxRemoteOutputBytes = 64 * 1024
+	// MaxHardRawInputBytes is the non-disableable ceiling for raw uncompressed clipboard/file/stdin reads (M2).
+	MaxHardRawInputBytes = 128 * 1024 * 1024
+	// MaxIPCLineBytes caps single-line IPC command headers and replies on the local Unix socket (M1).
+	MaxIPCLineBytes = 4096
+	// MaxConcurrentIPCConns caps concurrent Unix socket connections handled simultaneously (M1).
+	MaxConcurrentIPCConns = 8
+)
+
+var (
+	ErrOutputOverflow = errors.New("command output exceeded safety limit")
+	ErrIPCLineTooLong = errors.New("IPC line exceeded maximum length")
+)
+
+func effectiveMaxPNGBytes(maxBytes int) int {
+	if maxBytes <= 0 || maxBytes > MaxHardRawInputBytes {
+		return MaxImageBytes
+	}
+	return maxBytes
+}
+
+func rawInputCapBytes(maxBytes int) int64 {
+	eff := int64(effectiveMaxPNGBytes(maxBytes))
+	rawCap := eff*4 + 64*1024
+	if rawCap <= 0 || rawCap > MaxHardRawInputBytes {
+		rawCap = MaxHardRawInputBytes
+	}
+	return rawCap
+}
+
+// limitedBuffer is a thread-safe bounded io.Writer that aborts once limit bytes are exceeded.
+type limitedBuffer struct {
+	mu         sync.Mutex
+	buf        bytes.Buffer
+	limit      int
+	overflowed bool
+	onOverflow func()
+}
+
+func newLimitedBuffer(limit int, onOverflow func()) *limitedBuffer {
+	if limit <= 0 {
+		limit = MaxRemoteOutputBytes
+	}
+	return &limitedBuffer{
+		limit:      limit,
+		onOverflow: onOverflow,
+	}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	b.mu.Lock()
+	if b.overflowed {
+		b.mu.Unlock()
+		return 0, ErrOutputOverflow
+	}
+	rem := b.limit - b.buf.Len()
+	if len(p) <= rem {
+		n, err := b.buf.Write(p)
+		b.mu.Unlock()
+		return n, err
+	}
+	if rem > 0 {
+		_, _ = b.buf.Write(p[:rem])
+	}
+	b.overflowed = true
+	cb := b.onOverflow
+	b.onOverflow = nil
+	b.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
+	return rem, ErrOutputOverflow
+}
+
+func (b *limitedBuffer) Overflowed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.overflowed
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out
+}
+
+func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes > MaxHardRawInputBytes {
+		maxBytes = MaxHardRawInputBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w (exceeds %d bytes)", ErrImageTooLarge, maxBytes)
+	}
+	return data, nil
+}
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes > MaxHardRawInputBytes {
+		maxBytes = MaxHardRawInputBytes
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() && info.Size() > maxBytes {
+		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, info.Size(), maxBytes)
+	}
+	return readAllBounded(f, maxBytes)
+}
+
+func readBoundedLine(r *bufio.Reader, maxLen int) (string, error) {
+	if maxLen <= 0 {
+		maxLen = MaxIPCLineBytes
+	}
+	var line []byte
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(line) > 0 {
+				return string(line), nil
+			}
+			return "", err
+		}
+		if len(line)+1 > maxLen {
+			return "", ErrIPCLineTooLong
+		}
+		line = append(line, b)
+		if b == '\n' {
+			return string(line), nil
+		}
+	}
+}

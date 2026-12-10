@@ -38,11 +38,26 @@ proxies:
       public-key: PUB123
       short-id: abcd
   - {name: exit-h2, type: vmess, server: h2.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, network: h2, dialer-proxy: jump}
+  - name: exit-hy2
+    type: hysteria2
+    server: hy2.example.com
+    ports: 20000-30000
+    hop-interval: 25
+    password: hy2-password
+    up: "100 Mbps"
+    down: "200 Mbps"
+    obfs: salamander
+    obfs-password: hy2-obfs-secret
+    sni: sni.hy2.example.com
+    skip-cert-verify: true
+    alpn:
+      - h3
+    dialer-proxy: jump
 
 proxy-groups:
   - name: Claude-专用链路
     type: select
-    proxies: [exit-vless, exit-h2]
+    proxies: [exit-vless, exit-h2, exit-hy2]
 
 rules:
   - 'IP-CIDR,198.51.100.0/24,Claude-专用链路,no-resolve'
@@ -67,7 +82,9 @@ class MihomoConverterTests(unittest.TestCase):
         self.assertEqual(proxies["exit-vless"]["ws-opts"]["headers"]["Host"], "ws.example.com")
         self.assertEqual(proxies["exit-vless"]["reality-opts"]["public-key"], "PUB123")
         self.assertEqual(proxies["exit-h2"]["type"], "vmess")
-        self.assertEqual(data["proxy-groups"][0]["proxies"], ["exit-vless", "exit-h2"])
+        self.assertEqual(proxies["exit-hy2"]["type"], "hysteria2")
+        self.assertEqual(proxies["exit-hy2"]["alpn"], ["h3"])
+        self.assertEqual(data["proxy-groups"][0]["proxies"], ["exit-vless", "exit-h2", "exit-hy2"])
 
     def test_build_config_singbox_1_12_compliance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -103,9 +120,20 @@ class MihomoConverterTests(unittest.TestCase):
         self.assertEqual(outbounds["exit-vless"]["tls"]["reality"]["public_key"], "PUB123")
         self.assertEqual(outbounds["exit-vless"]["transport"], {"type": "ws", "path": "/vless", "headers": {"Host": "ws.example.com"}})
         self.assertEqual(outbounds["exit-h2"]["transport"]["type"], "http")
+        self.assertEqual(outbounds["exit-hy2"]["type"], "hysteria2")
+        self.assertEqual(outbounds["exit-hy2"]["server_ports"], ["20000:30000"])
+        self.assertNotIn("server_port", outbounds["exit-hy2"])
+        self.assertEqual(outbounds["exit-hy2"]["hop_interval"], "25s")
+        self.assertEqual(outbounds["exit-hy2"]["obfs"], {"type": "salamander", "password": "hy2-obfs-secret"})
+        self.assertEqual((outbounds["exit-hy2"]["up_mbps"], outbounds["exit-hy2"]["down_mbps"]), (100, 200))
+        self.assertEqual(outbounds["exit-hy2"]["tls"]["alpn"], ["h3"])
+        self.assertTrue(outbounds["exit-hy2"]["tls"]["insecure"])
 
         route_rules = cfg["route"]["rules"]
         self.assertFalse(any("geoip" in r or "geosite" in r for r in route_rules))
+        self.assertNotIn("169.254.0.0/16", mcs.DEFAULT_INTERNAL_CIDRS)
+        self.assertNotIn("host.docker.internal", mcs.DEFAULT_INTERNAL_DOMAINS)
+        self.assertIn({"ip_is_private": True, "action": "reject"}, route_rules)
         self.assertTrue(any(r.get("ip_cidr") == ["198.51.100.0/24"] and r.get("outbound") == "Claude-专用链路" for r in route_rules))
 
     def test_cli_direct_invocation_and_direct_dns_default(self) -> None:

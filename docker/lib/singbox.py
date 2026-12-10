@@ -20,6 +20,7 @@ def render(
     tun_mtu: int,
     gateway_listen_ip: str = "",
     lan_subnet: str = "",
+    allow_private_cidrs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a complete sing-box TUN (+ optional LAN DNS gateway) config dict."""
     inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet)]
@@ -33,6 +34,7 @@ def render(
         "route": _route_section(
             direct_domain_keywords,
             has_dns_inbound=bool(gateway_listen_ip),
+            allow_private_cidrs=allow_private_cidrs,
         ),
     }
 
@@ -128,7 +130,27 @@ def dns_inbound(listen_ip: str, port: int = 53) -> dict[str, Any]:
     }
 
 
-def _route_section(direct_domain_keywords: list[str], *, has_dns_inbound: bool = False) -> dict[str, Any]:
+def _normalize_cidrs(cidrs: list[str] | None) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in cidrs or []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        net = ipaddress.ip_network(text, strict=False)
+        norm = str(net)
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
+
+
+def _route_section(
+    direct_domain_keywords: list[str],
+    *,
+    has_dns_inbound: bool = False,
+    allow_private_cidrs: list[str] | None = None,
+) -> dict[str, Any]:
     rules: list[dict[str, Any]] = []
     if has_dns_inbound:
         rules.append({"inbound": "dns-in", "action": "hijack-dns"})
@@ -138,9 +160,13 @@ def _route_section(direct_domain_keywords: list[str], *, has_dns_inbound: bool =
         # Reject QUIC/HTTP3 (forces clean TCP HTTPS over proxy) and STUN/WebRTC probing ports.
         {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
     ])
+    allowed_cidrs = _normalize_cidrs(allow_private_cidrs)
+    if allowed_cidrs:
+        rules.append({"ip_cidr": allowed_cidrs, "outbound": "direct"})
+    # Reject unapproved RFC1918, loopback, and link-local (169.254.0.0/16 metadata) targets by default (N3).
+    rules.append({"ip_is_private": True, "action": "reject"})
     if direct_domain_keywords:
         rules.append({"domain_keyword": direct_domain_keywords, "outbound": "direct"})
-    rules.append({"ip_is_private": True, "outbound": "direct"})
     return {
         "rules": rules,
         "final": "proxy",
@@ -157,6 +183,9 @@ def apply_tls(out: dict[str, Any], p: ProxyConfig) -> None:
         tls["server_name"] = p.sni
     if p.extra.get("insecure"):
         tls["insecure"] = True
+    alpn = p.extra.get("alpn")
+    if isinstance(alpn, list) and alpn:
+        tls["alpn"] = [str(item) for item in alpn if str(item)]
     fp = p.extra.get("fp", "")
     if fp:
         tls["utls"] = {"enabled": True, "fingerprint": fp}
@@ -314,6 +343,38 @@ def _outbound_trojan(p: ProxyConfig, tag: str) -> dict[str, Any]:
     return out
 
 
+def _outbound_hysteria2(p: ProxyConfig, tag: str) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "type": "hysteria2",
+        "tag": tag,
+        "server": p.server,
+    }
+    server_ports = p.extra.get("server_ports")
+    if isinstance(server_ports, list) and server_ports:
+        out["server_ports"] = [str(item) for item in server_ports]
+        hop_interval = str(p.extra.get("hop_interval") or "").strip()
+        if hop_interval:
+            out["hop_interval"] = hop_interval
+    else:
+        out["server_port"] = p.port
+    if p.password:
+        out["password"] = p.password
+    up_mbps = int(p.extra.get("up_mbps") or 0)
+    down_mbps = int(p.extra.get("down_mbps") or 0)
+    if up_mbps > 0:
+        out["up_mbps"] = up_mbps
+    if down_mbps > 0:
+        out["down_mbps"] = down_mbps
+    obfs = str(p.extra.get("obfs") or "").strip().lower()
+    if obfs and obfs != "none":
+        out["obfs"] = {
+            "type": obfs,
+            "password": str(p.extra.get("obfs_password") or ""),
+        }
+    apply_tls(out, p)
+    return out
+
+
 _OUTBOUND_BUILDERS: dict[str, Any] = {
     "socks5": _outbound_socks5,
     "http": _outbound_http,
@@ -321,4 +382,5 @@ _OUTBOUND_BUILDERS: dict[str, Any] = {
     "vmess": _outbound_vmess,
     "vless": _outbound_vless,
     "trojan": _outbound_trojan,
+    "hysteria2": _outbound_hysteria2,
 }

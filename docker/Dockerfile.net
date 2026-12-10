@@ -10,7 +10,7 @@ LABEL com.cac-docker-claude.project="true" \
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN set -eux; \
+RUN set -eu; \
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl iproute2 nftables procps socat tar \
     && rm -rf /var/lib/apt/lists/* \

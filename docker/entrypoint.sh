@@ -6,10 +6,14 @@ trap 'printf "[entrypoint] failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&
 
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
 HEALTHCHECK="${HEALTHCHECK:-1}"
+CAC_AUTO_GEO="${CAC_AUTO_GEO:-1}"
 CAC_PROFILE="${CAC_PROFILE:-default}"
 CAC_GATEWAY_IP="${CAC_GATEWAY_IP:-}"
 CAC_ENABLE_SSH="${CAC_ENABLE_SSH:-1}"
-CAC_SSH_PASSWORD="${CAC_SSH_PASSWORD:-}"
+CAC_AUTH_SECRET_FILE="${CAC_AUTH_SECRET_FILE:-/root/.cac-auth.secret}"
+_SECRET_SSH_PW="${CAC_SSH_PASSWORD:-}"
+_SECRET_ROOT_PW="${CAC_ROOT_PASSWORD:-}"
+_SECRET_ROOT_HASH="${CAC_ROOT_PASSWORD_HASH:-}"
 CAC_SSH_CONTAINER_PORT="${CAC_SSH_CONTAINER_PORT:-22}"
 CAC_ENABLE_DESKTOP="${CAC_ENABLE_DESKTOP:-1}"
 CAC_DISPLAY="${CAC_DISPLAY:-:99}"
@@ -60,6 +64,8 @@ if [[ "${1:-}" != "--source-only" ]]; then
   export USER="root"
   export LOGNAME="root"
   export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  chown -h 0:0 /root 2>/dev/null || true
+  chmod 0700 /root 2>/dev/null || true
 fi
 
 normalize_desktop_display() {
@@ -73,9 +79,65 @@ normalize_desktop_display() {
 }
 normalize_desktop_display
 
-# Guarantee zero proxy env vars leak into the workstation environment.
+# Guarantee zero proxy or auth secret env vars remain in PID 1 or child environments (N1).
 unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy \
-      NO_PROXY no_proxy PROXY_URI CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE 2>/dev/null || true
+      NO_PROXY no_proxy PROXY_URI CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE \
+      CAC_SSH_PASSWORD CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH 2>/dev/null || true
+
+read_auth_secret_key() {
+  local key="$1"
+  [[ -r "$CAC_AUTH_SECRET_FILE" && -f "$CAC_AUTH_SECRET_FILE" ]] || return 0
+  python3 - "$CAC_AUTH_SECRET_FILE" "$key" <<'PY' 2>/dev/null || true
+import sys
+
+path, target_key = sys.argv[1], sys.argv[2]
+ESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+
+def unquote(val: str) -> str:
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1]
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        out, i = [], 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in ESCAPE_MAP:
+                    out.append(ESCAPE_MAP[nxt])
+                    i += 2
+                    continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    for idx, ch in enumerate(val):
+        if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+            return val[:idx].rstrip()
+    return val.strip()
+
+result = {}
+with open(path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export ") and "=" in s[7:]:
+            s = s[7:].lstrip()
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        result[k.strip()] = unquote(v.strip())
+
+if target_key in result:
+    sys.stdout.write(result[target_key])
+PY
+}
+
+if [[ "${1:-}" != "--source-only" ]]; then
+  [[ -z "$_SECRET_SSH_PW" ]] && _SECRET_SSH_PW="$(read_auth_secret_key CAC_SSH_PASSWORD)"
+  [[ -z "$_SECRET_ROOT_PW" ]] && _SECRET_ROOT_PW="$(read_auth_secret_key CAC_ROOT_PASSWORD)"
+  [[ -z "$_SECRET_ROOT_HASH" ]] && _SECRET_ROOT_HASH="$(read_auth_secret_key CAC_ROOT_PASSWORD_HASH)"
+fi
 
 shell_quote() {
   printf "'%s'" "${1//\'/\'\\\'\'}"
@@ -92,20 +154,36 @@ append_runtime_unset() {
 }
 
 configure_lan_gateway() {
-  local gw="${CAC_GATEWAY_IP:-}" lan_dev=""
+  local gw="${CAC_GATEWAY_IP:-}" lan_dev="" lan_cidr="" bridge_ip=""
   [[ -n "$gw" ]] || return 0
   lan_dev="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {print $2; exit}' || true)"
+  lan_cidr="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {print $4; exit}' || true)"
   if [[ -n "$lan_dev" ]]; then
     ip -4 route replace default via "$gw" dev "$lan_dev" 2>/dev/null || true
+    # Block direct L2 probing of the Docker internal bridge's host-side IP (typically .1) (N3).
+    if [[ -n "$lan_cidr" ]]; then
+      bridge_ip="$(python3 - "$lan_cidr" <<'PY' 2>/dev/null || true
+import ipaddress, sys
+net = ipaddress.ip_interface(sys.argv[1]).network
+if net.prefixlen <= 30:
+    print(str(net.network_address + 1))
+PY
+)"
+      if [[ -n "$bridge_ip" && "$bridge_ip" != "$gw" && "$bridge_ip" != "${lan_cidr%/*}" ]]; then
+        ip -4 route replace unreachable "${bridge_ip}/32" 2>/dev/null || true
+      fi
+    fi
   fi
   printf 'nameserver %s\noptions ndots:0\n' "$gw" > /etc/resolv.conf
 }
 
 detect_exit_geo() {
-  python3 - <<'PY' 2>/dev/null || true
+  setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --bounding-set=-all -- \
+    env -i PATH="/usr/local/bin:/usr/bin:/bin" python3 - <<'PY' 2>/dev/null || true
 import json, os, re, shlex, urllib.request
 
 DEFAULT_TZ, DEFAULT_LANG = "Asia/Tokyo", "ja_JP.UTF-8"
+MAX_GEO_BYTES = 65536
 TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,3}$")
 CC_LANG = {
     "JP": "ja_JP.UTF-8", "US": "en_US.UTF-8", "GB": "en_GB.UTF-8",
@@ -125,7 +203,10 @@ def sanitize_tz(raw: str) -> str:
 def fetch(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
     with urllib.request.urlopen(req, timeout=4) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        body = resp.read(MAX_GEO_BYTES + 1)
+        if len(body) > MAX_GEO_BYTES:
+            raise ValueError("geolocation response exceeded 64KiB")
+        return json.loads(body.decode("utf-8"))
 
 info = None
 for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
@@ -175,13 +256,21 @@ ensure_profile_home_root() {
 }
 
 run_as_runtime_user() {
+  local -a clean_env=(
+    HOME="$PROFILE_HOME"
+    USER="$CAC_FAKE_USER"
+    LOGNAME="$CAC_FAKE_USER"
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    TERM="${CAC_FAKE_TERM:-xterm-256color}"
+    TZ="${TZ:-Asia/Tokyo}"
+    LANG="${LANG:-ja_JP.UTF-8}"
+    LC_ALL="${LC_ALL:-ja_JP.UTF-8}"
+  )
   if [[ "$(/usr/bin/id -u)" == "$CURRENT_RUNTIME_UID" && "$(/usr/bin/id -g)" == "$CURRENT_RUNTIME_GID" ]]; then
-    env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
-      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$@"
+    env -i "${clean_env[@]}" "$@"
   else
     setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
-      env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
-      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$@"
+      env -i "${clean_env[@]}" "$@"
   fi
 }
 
@@ -219,6 +308,10 @@ ensure_claude_binary() {
   seed_bin="${seed_dir}/versions/${seed_ver}"
   [[ -x "$seed_bin" ]] || return 0
 
+  [[ -L "$PROFILE_HOME/.local/bin" ]] && rm -f "$PROFILE_HOME/.local/bin"
+  [[ -L "$PROFILE_HOME/.local/share" ]] && rm -f "$PROFILE_HOME/.local/share"
+  [[ -L "$PROFILE_HOME/.local/share/claude" ]] && rm -f "$PROFILE_HOME/.local/share/claude"
+  [[ -L "$target_dir" ]] && rm -f "$target_dir"
   mkdir -p "$PROFILE_HOME/.local/bin" "$target_dir"
   local target_dir_real
   target_dir_real="$(readlink -f "$target_dir" 2>/dev/null || printf '%s' "$target_dir")"
@@ -247,6 +340,7 @@ PY
 
   if [[ "$need_seed" == "1" ]]; then
     local target_bin="${target_dir}/${seed_ver}"
+    [[ -L "$target_bin" ]] && rm -f "$target_bin"
     if [[ ! -x "$target_bin" ]]; then
       cp "$seed_bin" "${target_bin}.tmp.$$"
       chmod 0755 "${target_bin}.tmp.$$"
@@ -254,8 +348,6 @@ PY
     fi
     ln -sfn "$target_bin" "$target_link"
   fi
-
-  chown -R "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.local/bin" "$PROFILE_HOME/.local/share/claude" 2>/dev/null || true
 }
 
 ensure_agy_binary() {
@@ -267,12 +359,22 @@ ensure_agy_binary() {
 
   [[ -x "$seed_bin" ]] || return 0
   seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version" 2>/dev/null || true)"
+  [[ -L "$PROFILE_HOME/.local/bin" ]] && rm -f "$PROFILE_HOME/.local/bin"
   mkdir -p "$PROFILE_HOME/.local/bin"
 
-  if [[ ! -x "$target_bin" ]]; then
+  if [[ -L "$target_bin" ]]; then
+    rm -f "$target_bin"
+    need_seed=1
+  elif [[ ! -x "$target_bin" ]]; then
     need_seed=1
   elif [[ -n "$seed_ver" ]]; then
-    cur_ver="$("$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+    if declare -F run_as_runtime_user >/dev/null 2>&1; then
+      cur_ver="$(run_as_runtime_user "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+    elif [[ "$(/usr/bin/id -u)" != "0" ]]; then
+      cur_ver="$(env -i HOME="$PROFILE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+    else
+      cur_ver="$(setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- env -i HOME="$PROFILE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+    fi
     if [[ -n "$cur_ver" ]] && python3 - "$seed_ver" "$cur_ver" <<'PY'
 import re, sys
 def parse_ver(raw: str):
@@ -287,12 +389,11 @@ PY
   fi
 
   if [[ "$need_seed" == "1" ]]; then
+    [[ -L "$target_bin" ]] && rm -f "$target_bin"
     cp "$seed_bin" "${target_bin}.tmp.$$"
     chmod 0755 "${target_bin}.tmp.$$"
     mv -f "${target_bin}.tmp.$$" "$target_bin"
   fi
-
-  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.local/bin" "$target_bin" 2>/dev/null || true
 }
 
 migrate_root_state() {
@@ -631,29 +732,32 @@ should_initialize_zshrc() {
 
 configure_zsh_defaults_if_selected() {
   mkdir -p "$PROFILE_HOME"
+  [[ -L "$PROFILE_HOME/.tmux.conf" ]] && rm -f "$PROFILE_HOME/.tmux.conf"
   write_default_tmux_conf "$PROFILE_HOME/.tmux.conf"
-  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.tmux.conf" 2>/dev/null || true
 
   case "$(basename "$CAC_FAKE_SHELL")" in
     zsh) ;;
     *) return 0 ;;
   esac
 
-  if [[ ! -e "$PROFILE_HOME/.oh-my-zsh" && -d /usr/local/share/oh-my-zsh ]]; then
+  if [[ ! -e "$PROFILE_HOME/.oh-my-zsh" && ! -L "$PROFILE_HOME/.oh-my-zsh" && -d /usr/local/share/oh-my-zsh ]]; then
     ln -s /usr/local/share/oh-my-zsh "$PROFILE_HOME/.oh-my-zsh"
   fi
 
   if should_initialize_zshrc "$PROFILE_ZSHRC"; then
+    [[ -L "$PROFILE_ZSHRC" ]] && rm -f "$PROFILE_ZSHRC"
     write_default_zshrc "$PROFILE_ZSHRC"
   fi
-
-  chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME/.oh-my-zsh" 2>/dev/null || true
-  chown "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_ZSHRC" 2>/dev/null || true
 }
 
 write_runtime_shims() {
   local shim_dir="$CAC_DIR/shim-bin"
+  [[ -L "$shim_dir" ]] && rm -f "$shim_dir"
   mkdir -p "$shim_dir"
+  local _s
+  for _s in uname cat hostname whoami id; do
+    [[ -L "$shim_dir/$_s" ]] && rm -f "$shim_dir/$_s"
+  done
 
   cat > "$shim_dir/uname" <<'EOF'
 #!/usr/bin/env bash
@@ -779,7 +883,6 @@ exec /usr/bin/id "$@"
 EOF
 
   chmod 0755 "$shim_dir"/uname "$shim_dir"/cat "$shim_dir"/hostname "$shim_dir"/whoami "$shim_dir"/id
-  chown -R "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$shim_dir" 2>/dev/null || true
 }
 
 prepend_fingerprint_options() {
@@ -822,23 +925,26 @@ configure_ssh_password() {
     mkdir -p "$ssh_dir"
     chmod 0700 "$ssh_dir"
   ' _ "$PROFILE_HOME"
-  printf '%s:%s\n' "$CAC_FAKE_USER" "$CAC_SSH_PASSWORD" | chpasswd
+  printf '%s:%s\n' "$CAC_FAKE_USER" "$_SECRET_SSH_PW" | chpasswd
+  _SECRET_SSH_PW=""
   unset CAC_SSH_PASSWORD
 }
 
 configure_root_password() {
   mkdir -p /run/cac
-  if [[ -n "${CAC_ROOT_PASSWORD_HASH:-}" ]]; then
-    printf 'root:%s\n' "$CAC_ROOT_PASSWORD_HASH" | chpasswd -e
+  if [[ -n "${_SECRET_ROOT_HASH:-}" ]]; then
+    printf 'root:%s\n' "$_SECRET_ROOT_HASH" | chpasswd -e
     printf 'password-protected\n' > /run/cac/sudo-mode
-  elif [[ -n "${CAC_ROOT_PASSWORD:-}" ]]; then
-    printf 'root:%s\n' "$CAC_ROOT_PASSWORD" | chpasswd
+  elif [[ -n "${_SECRET_ROOT_PW:-}" ]]; then
+    printf 'root:%s\n' "$_SECRET_ROOT_PW" | chpasswd
     printf 'password-protected\n' > /run/cac/sudo-mode
   else
     passwd -l root >/dev/null 2>&1 || true
     printf 'locked\n' > /run/cac/sudo-mode
   fi
   chmod 0644 /run/cac/sudo-mode
+  _SECRET_ROOT_PW=""
+  _SECRET_ROOT_HASH=""
   unset CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH
 }
 
@@ -860,6 +966,15 @@ UseDNS no
 ClientAliveInterval 60
 ClientAliveCountMax 3
 X11Forwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+AllowTcpForwarding yes
+GatewayPorts no
+PermitTunnel no
+PermitUserEnvironment no
+MaxAuthTries 4
+MaxSessions 16
+MaxStartups 10:30:30
 PrintMotd no
 EOF
 }
@@ -904,8 +1019,9 @@ prepare_desktop_dirs() {
   DESKTOP_DBUS_SOCKET="${DESKTOP_XDG_RUNTIME_DIR}/bus"
   DESKTOP_DBUS_ADDR="unix:path=${DESKTOP_DBUS_SOCKET}"
   DESKTOP_XAUTHORITY="${DESKTOP_XDG_RUNTIME_DIR}/Xauthority"
+  [[ -L /tmp/.X11-unix ]] && rm -f /tmp/.X11-unix
   mkdir -p /tmp/.X11-unix /run/user /run/dbus /var/lib/dbus
-  chown root:root /tmp/.X11-unix 2>/dev/null || true
+  chown -h root:root /tmp/.X11-unix 2>/dev/null || true
   chmod 1777 /tmp/.X11-unix 2>/dev/null || true
   if [[ -L "$DESKTOP_XDG_RUNTIME_DIR" ]]; then
     rm -f "$DESKTOP_XDG_RUNTIME_DIR"
@@ -955,15 +1071,30 @@ start_desktop_xvfb() {
   disp_num="${disp_num%%.*}"
   command -v Xvfb >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but Xvfb is not installed" >&2; return 1; }
   ensure_desktop_xauthority || return 1
-  rm -f "/tmp/.X${disp_num}-lock" "/tmp/.X11-unix/X${disp_num}"
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
-    env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+  run_as_runtime_user rm -f "/tmp/.X${disp_num}-lock" "/tmp/.X11-unix/X${disp_num}" 2>/dev/null || true
+  if [[ -e "/tmp/.X${disp_num}-lock" || -L "/tmp/.X${disp_num}-lock" ]]; then
+    find /tmp -maxdepth 1 -name ".X${disp_num}-lock" -delete 2>/dev/null || true
+  fi
+  if [[ -d /tmp/.X11-unix && ! -L /tmp/.X11-unix ]]; then
+    find /tmp/.X11-unix -maxdepth 1 -name "X${disp_num}" -delete 2>/dev/null || true
+  fi
+  # Open xvfb.log strictly AFTER dropping to runtime UID/GID with no_new_privs and empty bounding set (A1/A2).
+  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups \
+    --no-new-privs --bounding-set=-all -- \
+    env -i HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
         XAUTHORITY="$DESKTOP_XAUTHORITY" \
         TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" \
-    /usr/bin/Xvfb "$CAC_DISPLAY" -screen 0 "$CAC_SCREEN_RESOLUTION" \
-        -auth "$DESKTOP_XAUTHORITY" +extension GLX +render -noreset -nolisten tcp \
-    >"${DESKTOP_XDG_RUNTIME_DIR}/xvfb.log" 2>&1 &
+    /bin/bash --noprofile --norc -c '
+      log="$1"; shift
+      [[ -L "$log" ]] && rm -f "$log"
+      umask 077
+      exec >"$log" 2>&1
+      exec "$@"
+    ' _ "${DESKTOP_XDG_RUNTIME_DIR}/xvfb.log" \
+      /usr/bin/Xvfb "$CAC_DISPLAY" -screen 0 "$CAC_SCREEN_RESOLUTION" \
+      -auth "$DESKTOP_XAUTHORITY" +extension GLX +render -noreset -nolisten tcp &
   _XVFB_PID=$!
 
   local _i
@@ -980,15 +1111,24 @@ start_desktop_xvfb() {
 
 start_desktop_dbus() {
   command -v dbus-daemon >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but dbus-daemon is not installed" >&2; return 1; }
-  rm -f "$DESKTOP_DBUS_SOCKET"
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
-    env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+  run_as_runtime_user rm -f "$DESKTOP_DBUS_SOCKET" 2>/dev/null || true
+  # Open dbus.log strictly AFTER dropping to runtime UID/GID with no_new_privs and empty bounding set (A1/A2).
+  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups \
+    --no-new-privs --bounding-set=-all -- \
+    env -i HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
         XAUTHORITY="$DESKTOP_XAUTHORITY" \
         DISPLAY="$CAC_DISPLAY" \
         TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" \
-    /usr/bin/dbus-daemon --session --address="$DESKTOP_DBUS_ADDR" --nofork --nopidfile \
-    >"${DESKTOP_XDG_RUNTIME_DIR}/dbus.log" 2>&1 &
+    /bin/bash --noprofile --norc -c '
+      log="$1"; shift
+      [[ -L "$log" ]] && rm -f "$log"
+      umask 077
+      exec >"$log" 2>&1
+      exec "$@"
+    ' _ "${DESKTOP_XDG_RUNTIME_DIR}/dbus.log" \
+      /usr/bin/dbus-daemon --session --address="$DESKTOP_DBUS_ADDR" --nofork --nopidfile &
   _DBUS_PID=$!
 
   local _i
@@ -1005,8 +1145,9 @@ start_desktop_dbus() {
 
 start_desktop_openbox() {
   command -v openbox >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but openbox is not installed" >&2; return 1; }
+  # Open openbox.log strictly AFTER dropping to runtime UID/GID with clean env whitelist (A1/N1).
   setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
-    env HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+    env -i HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
         PATH="${PROFILE_HOME}/.cac/shim-bin:${PROFILE_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
         XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
         XAUTHORITY="$DESKTOP_XAUTHORITY" \
@@ -1015,8 +1156,14 @@ start_desktop_openbox() {
         XDG_SESSION_TYPE="x11" \
         XDG_CURRENT_DESKTOP="Openbox" \
         TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" LANGUAGE="${LANGUAGE:-ja_JP:ja}" \
-    /usr/bin/openbox \
-    >"${DESKTOP_XDG_RUNTIME_DIR}/openbox.log" 2>&1 &
+    /bin/bash --noprofile --norc -c '
+      log="$1"; shift
+      [[ -L "$log" ]] && rm -f "$log"
+      umask 077
+      exec >"$log" 2>&1
+      exec "$@"
+    ' _ "${DESKTOP_XDG_RUNTIME_DIR}/openbox.log" \
+      /usr/bin/openbox &
   _OPENBOX_PID=$!
 
   local _i
@@ -1157,7 +1304,7 @@ fi
 configure_lan_gateway
 detect_runtime_identity
 
-if [[ "$CAC_ENABLE_SSH" == "1" && ( -z "$CAC_SSH_PASSWORD" || "$CAC_SSH_PASSWORD" == "cherny" ) ]]; then
+if [[ "$CAC_ENABLE_SSH" == "1" && ( -z "$_SECRET_SSH_PW" || "$_SECRET_SSH_PW" == "cherny" ) ]]; then
   echo "CAC_SSH_PASSWORD is missing or still uses the legacy default; run cac docker setup or start to persist a generated password" >&2
   exit 1
 fi
@@ -1187,7 +1334,7 @@ run_as_runtime_user /bin/bash -c '
 ' _ "$SCRIPT_SELF" "$PROFILE_HOME" "$CURRENT_RUNTIME_UID" "$CURRENT_RUNTIME_GID"
 
 _GEO_TZ="" _GEO_LANG=""
-if [[ -n "$CAC_GATEWAY_IP" ]]; then
+if [[ -n "$CAC_GATEWAY_IP" && "$CAC_AUTO_GEO" == "1" ]]; then
   echo "Detecting exit geolocation..."
   _geo_tmp="$(mktemp)"
   if detect_exit_geo > "$_geo_tmp"; then

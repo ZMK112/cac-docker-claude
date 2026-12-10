@@ -135,6 +135,75 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertTrue(out["tls"]["insecure"])
         self.assertEqual(out["transport"], {"type": "ws", "path": "/tr", "headers": {"Host": "cdn.example.com"}})
 
+    def test_hysteria2_and_hy2_variants(self) -> None:
+        uri = (
+            "hysteria2://00000000-0000-0000-0000-000000000000@198.51.100.49:33335"
+            "?alpn=h3&insecure=1&allowInsecure=1"
+            "&pinSHA256=AA:BB:CC:DD:EE:FF:00:11#hy2-sample"
+        )
+        proxy = parse(uri)
+        self.assertEqual(proxy.type, "hysteria2")
+        self.assertEqual(proxy.server, "198.51.100.49")
+        self.assertEqual(proxy.port, 33335)
+        self.assertEqual(proxy.password, "00000000-0000-0000-0000-000000000000")
+        self.assertEqual(proxy.extra.get("pin_sha256"), "aabbccddeeff0011")
+        cfg = render(
+            proxy,
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="127.0.0.11",
+            direct_domain_keywords=[],
+            tun_address="172.19.0.1/30",
+            tun_mtu=9000,
+        )
+        out = cfg["outbounds"][0]
+        self.assertEqual(out["type"], "hysteria2")
+        self.assertEqual(out["server"], "198.51.100.49")
+        self.assertEqual(out["server_port"], 33335)
+        self.assertNotIn("server_ports", out)
+        self.assertEqual(out["password"], "00000000-0000-0000-0000-000000000000")
+        self.assertEqual(
+            out["tls"],
+            {
+                "enabled": True,
+                "server_name": "198.51.100.49",
+                "insecure": True,
+                "alpn": ["h3"],
+            },
+        )
+
+        hop_uri = (
+            "hy2://alice:pa%3Ass@hy2.example.com:443"
+            "?sni=cdn.example.com&mport=20000-30000&hop_interval=30"
+            "&obfs=salamander&obfs-password=obfs-secret&upmbps=100&downmbps=250&alpn=h3,h3-29"
+        )
+        hop_cfg = render(
+            parse(hop_uri),
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="127.0.0.11",
+            direct_domain_keywords=[],
+            tun_address="172.19.0.1/30",
+            tun_mtu=9000,
+        )
+        hop_out = hop_cfg["outbounds"][0]
+        self.assertEqual(hop_out["type"], "hysteria2")
+        self.assertEqual(hop_out["password"], "alice:pa:ss")
+        self.assertNotIn("server_port", hop_out)
+        self.assertEqual(hop_out["server_ports"], ["20000:30000"])
+        self.assertEqual(hop_out["hop_interval"], "30s")
+        self.assertEqual(hop_out["obfs"], {"type": "salamander", "password": "obfs-secret"})
+        self.assertEqual((hop_out["up_mbps"], hop_out["down_mbps"]), (100, 250))
+        self.assertEqual(hop_out["domain_resolver"], "direct-dns")
+        self.assertEqual(hop_out["tls"]["server_name"], "cdn.example.com")
+        self.assertEqual(hop_out["tls"]["alpn"], ["h3", "h3-29"])
+
+        auth_ports_proxy = parse("hy2://sec@[2001:db8::2]:443,5000-6000/?sni=v6.example.com")
+        self.assertEqual(auth_ports_proxy.server, "2001:db8::2")
+        self.assertEqual(auth_ports_proxy.port, 443)
+        self.assertEqual(auth_ports_proxy.extra.get("server_ports"), ["443:443", "5000:6000"])
+
+        with self.assertRaises(ValueError):
+            parse("hysteria2://sec@hy2.example.com:443?obfs=salamander")
+
     def test_config_cli_honors_empty_direct_keywords_and_preserves_domain(self) -> None:
         env = os.environ.copy()
         env.update(
@@ -169,6 +238,34 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertEqual(cc_config.resolve_local_proxy_host("localhost"), "127.0.0.1")
         self.assertEqual(cc_config.resolve_local_proxy_host("10.0.0.1"), "10.0.0.1")
         self.assertEqual(cc_config.resolve_local_proxy_host("proxy.example.com"), "proxy.example.com")
+
+    def test_private_lan_rejected_by_default_unless_explicitly_allowlisted(self) -> None:
+        proxy = parse("socks5://198.51.100.20:1080")
+        default_cfg = render(
+            proxy,
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="127.0.0.11",
+            direct_domain_keywords=[],
+            tun_address="172.19.0.1/30",
+            tun_mtu=9000,
+        )
+        default_rules = default_cfg["route"]["rules"]
+        self.assertIn({"ip_is_private": True, "action": "reject"}, default_rules)
+        self.assertFalse(any(r.get("ip_is_private") is True and r.get("outbound") == "direct" for r in default_rules))
+
+        allow_cfg = render(
+            proxy,
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="127.0.0.11",
+            direct_domain_keywords=[],
+            tun_address="172.19.0.1/30",
+            tun_mtu=9000,
+            allow_private_cidrs=["192.168.31.173/32"],
+        )
+        allow_rules = allow_cfg["route"]["rules"]
+        allow_idx = allow_rules.index({"ip_cidr": ["192.168.31.173/32"], "outbound": "direct"})
+        reject_idx = allow_rules.index({"ip_is_private": True, "action": "reject"})
+        self.assertLess(allow_idx, reject_idx)
 
 
 if __name__ == "__main__":

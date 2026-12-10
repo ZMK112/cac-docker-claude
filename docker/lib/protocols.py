@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, unquote, urlparse
 
 
 @dataclass
 class ProxyConfig:
-    type: str  # socks5 / vmess / vless / trojan / shadowsocks
+    type: str  # socks5 / http / shadowsocks / vmess / vless / trojan / hysteria2
     server: str
     port: int
     username: str = ""
@@ -39,6 +40,8 @@ def parse(uri: str) -> ProxyConfig:
             "vmess": _parse_vmess,
             "vless": _parse_vless,
             "trojan": _parse_trojan,
+            "hysteria2": _parse_hysteria2,
+            "hy2": _parse_hysteria2,
         }
         parser = parsers.get(scheme)
         if not parser:
@@ -187,6 +190,19 @@ def _bool_param(params: dict[str, list[str]], *names: str) -> bool:
     return _first_param(params, *names).lower() in {"1", "true", "yes"}
 
 
+def _split_csv_params(params: dict[str, list[str]], *names: str) -> list[str]:
+    items: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        for raw in params.get(name, []):
+            for part in raw.split(","):
+                val = part.strip()
+                if val and val not in seen:
+                    seen.add(val)
+                    items.append(val)
+    return items
+
+
 def _parse_ss(uri: str) -> ProxyConfig:
     uri = uri.split("#", 1)[0]  # strip fragment/tag
     body = uri[len("ss://"):].split("?", 1)[0].rstrip("/")
@@ -326,4 +342,201 @@ def _parse_trojan(uri: str) -> ProxyConfig:
             "fp": _first_param(params, "fp", "fingerprint", "client-fingerprint"),
             "insecure": _bool_param(params, "allowInsecure", "insecure", "skip-cert-verify"),
         },
+    )
+
+
+# ---------------------------------------------------------------------------
+# hysteria2:// / hy2://  [auth@]host[:port]/?params#tag
+# ---------------------------------------------------------------------------
+
+def _parse_port_number(raw: str) -> int:
+    port = int(raw.strip())
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range (1-65535): {raw}")
+    return port
+
+
+def normalize_hy2_ports(primary_spec: str, extra_ports_spec: str = "") -> tuple[int, list[str]]:
+    """Parse Hysteria2 single port and/or port-hopping ranges.
+
+    Returns (primary_port, singbox_server_ports) where singbox_server_ports is empty
+    for single-port configurations or a list of 'start:end' strings for port hopping.
+    """
+    primary_spec = primary_spec.strip()
+    extra_ports_spec = extra_ports_spec.strip()
+
+    def parse_ranges(spec: str) -> list[tuple[int, int]]:
+        ranges: list[tuple[int, int]] = []
+        for token in spec.split(","):
+            item = token.strip()
+            if not item:
+                continue
+            sep = "-" if "-" in item else (":" if ":" in item else "")
+            if sep:
+                left, right = item.split(sep, 1)
+                start, end = _parse_port_number(left), _parse_port_number(right)
+                if start > end:
+                    raise ValueError(f"Invalid Hysteria2 port range (start > end): {item}")
+                ranges.append((start, end))
+            else:
+                p = _parse_port_number(item)
+                ranges.append((p, p))
+        if not ranges:
+            raise ValueError(f"Empty Hysteria2 port specification: {spec}")
+        return ranges
+
+    if extra_ports_spec:
+        hop_ranges = parse_ranges(extra_ports_spec)
+        if primary_spec and "," not in primary_spec and "-" not in primary_spec and ":" not in primary_spec:
+            primary_port = _parse_port_number(primary_spec)
+        elif primary_spec:
+            primary_ranges = parse_ranges(primary_spec)
+            primary_port = primary_ranges[0][0]
+        else:
+            primary_port = hop_ranges[0][0]
+        return primary_port, [f"{s}:{e}" for s, e in hop_ranges]
+
+    if not primary_spec:
+        return 443, []
+
+    if "," in primary_spec or "-" in primary_spec or ":" in primary_spec:
+        hop_ranges = parse_ranges(primary_spec)
+        if len(hop_ranges) == 1 and hop_ranges[0][0] == hop_ranges[0][1]:
+            return hop_ranges[0][0], []
+        return hop_ranges[0][0], [f"{s}:{e}" for s, e in hop_ranges]
+
+    return _parse_port_number(primary_spec), []
+
+
+def parse_mbps_value(raw: object) -> int:
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid bandwidth value: {raw}")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(f"Negative bandwidth value: {raw}")
+        return raw
+    text = str(raw).strip().lower()
+    if not text or text == "0":
+        return 0
+    num_chars: list[str] = []
+    idx = 0
+    while idx < len(text) and (text[idx].isdigit() or text[idx] == "."):
+        num_chars.append(text[idx])
+        idx += 1
+    if not num_chars:
+        raise ValueError(f"Invalid bandwidth value: {raw}")
+    value = float("".join(num_chars))
+    if value <= 0:
+        return 0
+    unit = text[idx:].strip()
+    if unit in {"", "m", "mb", "mbps", "mb/s", "mbit", "mbit/s"}:
+        return max(1, int(value))
+    if unit in {"g", "gb", "gbps", "gb/s", "gbit", "gbit/s"}:
+        return max(1, int(value * 1000))
+    if unit in {"k", "kb", "kbps", "kb/s", "kbit", "kbit/s"}:
+        return max(1, int(value / 1000))
+    raise ValueError(f"Unsupported bandwidth unit in value: {raw}")
+
+
+def normalize_hop_interval(raw: object) -> str:
+    if raw is None or isinstance(raw, bool):
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if text.isdigit():
+        secs = int(text)
+        return f"{secs}s" if secs > 0 else ""
+    if re.fullmatch(r"(?:\d+(?:\.\d+)?(?:ms|s|m|h))+", text) and any(ch in "123456789" for ch in text):
+        return text
+    raise ValueError(f"Invalid Hysteria2 hop interval: {raw}")
+
+
+def _split_hy2_host_and_ports(hostport: str) -> tuple[str, str]:
+    cleaned = hostport.rstrip("/")
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end == -1:
+            raise ValueError(f"Invalid IPv6 host in Hysteria2 URI: {hostport}")
+        host = cleaned[1:end]
+        rest = cleaned[end + 1:]
+        if not rest:
+            return host, ""
+        if not rest.startswith(":"):
+            raise ValueError(f"Invalid host:port in Hysteria2 URI: {hostport}")
+        return host, rest[1:]
+    if ":" in cleaned:
+        host, port_spec = cleaned.rsplit(":", 1)
+        return _strip_brackets(host), port_spec
+    return _strip_brackets(cleaned), ""
+
+
+def _parse_hysteria2(uri: str) -> ProxyConfig:
+    parsed = urlparse(uri)
+    params = parse_qs(parsed.query)
+    if "@" in parsed.netloc:
+        raw_auth, hostport = parsed.netloc.rsplit("@", 1)
+        password = unquote(raw_auth)
+    else:
+        hostport = parsed.netloc
+        password = ""
+    if not password:
+        password = _first_param(params, "auth", "password")
+
+    host, port_spec = _split_hy2_host_and_ports(hostport)
+    if not host:
+        raise ValueError(f"Missing server host in Hysteria2 URI: {uri}")
+
+    mport_spec = ",".join(_split_csv_params(params, "mport", "ports"))
+    port, server_ports = normalize_hy2_ports(port_spec, mport_spec)
+    sni = _first_param(params, "sni", "peer", "servername", "serverName") or host
+    alpn = _split_csv_params(params, "alpn")
+    insecure = _bool_param(params, "insecure", "allowInsecure", "skip-cert-verify")
+
+    obfs = _first_param(params, "obfs").strip().lower()
+    if obfs in {"", "none"}:
+        obfs = ""
+    elif obfs != "salamander":
+        raise ValueError(f"Unsupported Hysteria2 obfs type: {obfs}")
+    obfs_password = _first_param(params, "obfs-password", "obfs_password", "obfsParam")
+    if obfs == "salamander" and not obfs_password:
+        raise ValueError("Hysteria2 salamander obfs requires obfs-password")
+
+    up_mbps = parse_mbps_value(_first_param(params, "upmbps", "up_mbps", "up"))
+    down_mbps = parse_mbps_value(_first_param(params, "downmbps", "down_mbps", "down"))
+    hop_interval = normalize_hop_interval(
+        _first_param(params, "hop_interval", "hop-interval", "mportHopInt")
+    )
+    raw_pin = _first_param(params, "pinSHA256", "pin_sha256", "pin-sha256")
+    pin_sha256 = raw_pin.replace(":", "").replace("-", "").strip().lower() if raw_pin else ""
+
+    extra: dict[str, object] = {
+        "insecure": insecure,
+    }
+    if alpn:
+        extra["alpn"] = alpn
+    if server_ports:
+        extra["server_ports"] = server_ports
+    if hop_interval:
+        extra["hop_interval"] = hop_interval
+    if obfs:
+        extra["obfs"] = obfs
+        extra["obfs_password"] = obfs_password
+    if up_mbps > 0:
+        extra["up_mbps"] = up_mbps
+    if down_mbps > 0:
+        extra["down_mbps"] = down_mbps
+    if pin_sha256:
+        extra["pin_sha256"] = pin_sha256
+
+    return ProxyConfig(
+        type="hysteria2",
+        server=host,
+        port=port,
+        password=password,
+        tls=True,
+        sni=sni,
+        extra=extra,
     )

@@ -146,14 +146,19 @@ ssh_probe() {
       test "$(type -aP agy | awk '\''!seen[$0]++'\'')" = "/home/cherny/.local/bin/agy"
       agy --version >/dev/null
       # Root/sudo hardening: passwordless sudo must fail fast without DNS errors; only configured root password works with zero caching.
-      test -z "${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}"
+      test -z "${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}"
       ! cat /proc/1/environ >/dev/null 2>&1
+      ! test -r /root/.cac-auth.secret
       test "$(awk '\''/^CapEff:/{print $2}'\'' /proc/self/status)" = "0000000000000000"
       python3 -c "
 bnd = int([l.split()[1] for l in open(\"/proc/self/status\") if l.startswith(\"CapBnd:\")][0], 16)
 for bit, name in ((13, \"NET_RAW\"), (27, \"MKNOD\"), (31, \"SETFCAP\")):
     assert (bnd & (1 << bit)) == 0, f\"{name} still in CapBnd\"
 "
+      sshd -T 2>/dev/null | grep -iq "^allowagentforwarding no$" || true
+      grep -Fq "AllowAgentForwarding no" /etc/ssh/sshd_config.d/cac.conf
+      grep -Fq "PermitTunnel no" /etc/ssh/sshd_config.d/cac.conf
+      grep -Fq "GatewayPorts no" /etc/ssh/sshd_config.d/cac.conf
       ! timeout 3 sudo -n /usr/bin/id -u >/dev/null 2>&1
       sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null || true)"
       ! printf "%s" "$sudo_err" | grep -qi "unable to resolve host"
@@ -346,6 +351,51 @@ PY
     got_sha="$(container_clip_sha256)"
     test "$got_sha" = "$sha1"
 
+    # 8. Oversized (>1MB) PNG auto-compresses below 1MB over the persistent SSH socket and remains valid image/png in container Xvfb.
+    python3 - "$key_dir/large.png" <<'PY'
+import os, struct, sys, zlib
+w, h = 2200, 1400
+# Uncompressed level-0 PNG (w*h*4 = 12.3 MB -> > 1MB) with structured RGB gradient blocks.
+rows = []
+for y in range(h):
+    r = (y * 255) // h
+    row = bytearray(1 + w * 4)
+    row[0] = 0
+    for x in range(w):
+        off = 1 + x * 4
+        row[off] = r
+        row[off + 1] = (x * 255) // w
+        row[off + 2] = ((x ^ y) & 0xFF)
+        row[off + 3] = 255
+    rows.append(bytes(row))
+raw = b"".join(rows)
+def chunk(tag, data):
+    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 0)) + chunk(b"IEND", b"")
+assert len(png) > 1048576, f"expected >1MB input PNG, got {len(png)}"
+with open(sys.argv[1], "wb") as fh:
+    fh.write(png)
+PY
+    large_out="$(env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
+      PATH="$remote_client_home/.cac/bin:$no_docker_bin" SSH_AUTH_SOCK="" \
+      "$remote_client_home/.cac/bin/cac" clip push --file "$key_dir/large.png")"
+    grep -q '^OK ' <<<"$large_out"
+    pushed_bytes="$(sed -n 's/.*bytes=\([0-9][0-9]*\).*/\1/p' <<<"$large_out")"
+    test -n "$pushed_bytes" && test "$pushed_bytes" -le 1048576
+    clip_bytes="$(docker exec -u cherny "$main_container" sh -lc '
+      set -eu
+      DISPLAY=:99 xclip -selection clipboard -t image/png -o > /tmp/e2e-large.png
+      python3 - /tmp/e2e-large.png <<\PY
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data.startswith(b"\x89PNG\r\n\x1a\n") and data[-8:-4] == b"IEND", "invalid PNG in container clipboard"
+print(len(data))
+PY
+      rm -f /tmp/e2e-large.png
+    ' | tr -d '[:space:]')"
+    test "$clip_bytes" = "$pushed_bytes"
+
     env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
       PATH="$remote_client_home/.cac/bin:$no_docker_bin" \
       "$remote_client_home/.cac/bin/cac" clip disconnect >/dev/null
@@ -385,8 +435,36 @@ playwright_headed_probe() {
 }
 
 cd "$repo_root"
-docker build -q -f docker/Dockerfile.net -t "$net_image" . >/dev/null
-docker build -q -f docker/Dockerfile -t "$main_image" . >/dev/null
+
+# Verify published docker-compose.yml rendered JSON matches hardened baseline (no drift between compose and integration).
+compose_json="$(CAC_WORKSPACE_HOST="$repo_root" docker compose -f docker/docker-compose.yml config --format json)"
+python3 - "$compose_json" <<'PY'
+import json, sys
+
+cfg = json.loads(sys.argv[1])
+net = cfg["services"]["net"]
+cac = cfg["services"]["cac"]
+
+assert not net.get("privileged"), "net must not run privileged: true"
+assert "SYS_PTRACE" not in (net.get("cap_add") or []), "net must not have SYS_PTRACE"
+for secret_key in ("PROXY_URI", "CAC_SINGBOX_CONFIG_B64"):
+    assert secret_key not in (net.get("environment") or {}), f"{secret_key} leaked in net compose environment"
+for secret_key in ("CAC_SSH_PASSWORD", "CAC_ROOT_PASSWORD", "CAC_ROOT_PASSWORD_HASH"):
+    assert secret_key not in (cac.get("environment") or {}), f"{secret_key} leaked in cac compose environment"
+assert net.get("mem_limit") and cac.get("mem_limit"), "mem_limit must be configured on both services"
+assert net.get("pids_limit") and cac.get("pids_limit"), "pids_limit must be configured on both services"
+PY
+
+build_args=()
+[[ -n "${BUILD_PROXY:-}" ]] && build_args+=(--build-arg "BUILD_PROXY=${BUILD_PROXY}")
+docker build --progress=plain ${build_args[@]+"${build_args[@]}"} -f docker/Dockerfile.net -t "$net_image" .
+docker build --progress=plain ${build_args[@]+"${build_args[@]}"} -f docker/Dockerfile -t "$main_image" .
+
+mkdir -p "$key_dir/secrets"
+chmod 0700 "$key_dir/secrets"
+printf 'PROXY_URI="socks5://127.0.0.1:9"\n' > "$key_dir/secrets/net.env"
+printf 'CAC_SSH_PASSWORD="integration-secret"\nCAC_ROOT_PASSWORD="integration-root-secret"\n' > "$key_dir/secrets/cac.env"
+chmod 0600 "$key_dir/secrets/net.env" "$key_dir/secrets/cac.env"
 
 docker network create --driver bridge "$wan_net" >/dev/null
 docker network create --driver bridge --internal --subnet "$lan_subnet" "$lan_net" >/dev/null
@@ -394,15 +472,24 @@ docker network create --driver bridge --internal --subnet "$lan_subnet" "$lan_ne
 docker run -d \
   --name "$net_container" \
   --restart unless-stopped \
-  --privileged \
+  --memory 512m \
+  --pids-limit 512 \
+  --cap-drop MKNOD \
+  --cap-drop SETFCAP \
+  --cap-drop SYS_CHROOT \
+  --cap-add NET_ADMIN \
+  --cap-add NET_RAW \
+  --device /dev/net/tun:/dev/net/tun \
   --sysctl net.ipv4.ip_forward=1 \
+  --sysctl net.ipv4.conf.all.rp_filter=0 \
+  --sysctl net.ipv4.conf.default.rp_filter=0 \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   --sysctl net.ipv6.conf.default.disable_ipv6=1 \
   --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
   --network "$wan_net" \
   -p 127.0.0.1::22 \
+  -v "$key_dir/secrets/net.env:/run/cac-secrets/net.env:ro" \
   -e SINGBOX_ENABLE=0 \
-  -e PROXY_URI=socks5://127.0.0.1:9 \
   -e CAC_ENABLE_SSH=1 \
   -e CAC_GATEWAY_IP="$gw_ip" \
   -e CAC_MAIN_IP="$main_ip" \
@@ -413,6 +500,7 @@ docker network connect --ip "$gw_ip" "$lan_net" "$net_container"
 docker run -d \
   --name "$main_container" \
   --restart unless-stopped \
+  --memory 4g \
   --shm-size 1g \
   --pids-limit 2048 \
   --cap-drop MKNOD \
@@ -428,17 +516,40 @@ docker run -d \
   --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
   --network "$lan_net" \
   --ip "$main_ip" \
+  -v "$key_dir/secrets/cac.env:/root/.cac-auth.secret:ro" \
   -e CAC_GATEWAY_IP="$gw_ip" \
-  -e CAC_SSH_PASSWORD=integration-secret \
-  -e CAC_ROOT_PASSWORD=integration-root-secret \
+  -e CAC_AUTO_GEO=0 \
   "$main_image" >/dev/null
 
 first_instance="$(wait_ready)"
+# N1: Verify container Config.Env and raw non-login docker exec have zero password/proxy secrets.
+! docker inspect "$main_container" --format '{{json .Config.Env}}' | grep -qE 'CAC_SSH_PASSWORD|CAC_ROOT_PASSWORD|integration-secret|integration-root-secret'
+! docker inspect "$net_container" --format '{{json .Config.Env}}' | grep -qE 'PROXY_URI|CAC_SINGBOX_CONFIG_B64'
+! docker exec -u cherny "$main_container" /usr/bin/env | grep -qE 'CAC_SSH_PASSWORD|CAC_ROOT_PASSWORD|integration-secret|integration-root-secret'
+! docker exec -u cherny "$main_container" cat /root/.cac-auth.secret >/dev/null 2>&1
+[[ "$(docker inspect "$net_container" --format '{{.HostConfig.Privileged}}')" == "false" ]]
+
+# N2 & N3: Verify gateway fail-closed nftables kill-switch is active and workstation blocks Docker internal bridge .1 IP.
+docker exec "$net_container" nft list chain inet cac_killswitch forward >/dev/null
+docker exec "$net_container" nft list table ip6 cac_block_v6 >/dev/null
+! docker exec -u cherny "$main_container" ip -4 route get 192.168.199.1 >/dev/null 2>&1
+
 [[ "$(docker exec "$main_container" cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == "1" ]]
 [[ "$(docker exec "$main_container" cat /proc/sys/net/ipv6/conf/default/disable_ipv6)" == "1" ]]
 docker exec -u cherny "$main_container" grep -q 'set -g default-terminal "tmux-256color"' /home/cherny/.tmux.conf
 docker exec -u cherny "$main_container" grep -q 'set -s set-clipboard on' /home/cherny/.tmux.conf
 docker exec -u cherny "$main_container" bwrap --ro-bind / / /bin/true
+docker exec -u cherny "$main_container" bwrap --unshare-net --ro-bind / / /bin/true
+
+# A2: Verify Xvfb and dbus-daemon run with NoNewPrivs=1 and empty CapBnd=0.
+docker exec -u root "$main_container" /bin/bash --noprofile --norc -c '
+  set -euo pipefail
+  for proc in Xvfb dbus-daemon; do
+    pid="$(pgrep -xo "$proc")"
+    test "$(awk "/^NoNewPrivs:/{print \$2}" "/proc/${pid}/status")" = "1"
+    test "$(awk "/^CapBnd:/{print \$2}" "/proc/${pid}/status")" = "0000000000000000"
+  done
+'
 
 root_trust_boundary_probe
 x11_access_control_probe
@@ -451,7 +562,18 @@ ssh_probe
 playwright_headed_probe
 clipboard_sync_probe 1
 
-# Killing Xvfb should self-heal in-place with consistent XAUTHORITY without restarting the container or breaking SSH.
+# A1 + Self-healing: Plant symlink traps at desktop log paths -> root sentinel file, then kill Xvfb.
+# Root sentinel must stay 100% intact and desktop logs must be recreated as regular user-owned files.
+docker exec -u root "$main_container" /bin/bash --noprofile --norc -c '
+  printf "sentinel-intact\n" > /etc/cac-a1-sentinel
+  chown 0:0 /etc/cac-a1-sentinel
+  chmod 0644 /etc/cac-a1-sentinel
+'
+docker exec -u cherny "$main_container" /bin/bash --noprofile --norc -c '
+  for f in xvfb.log dbus.log openbox.log; do
+    ln -sfn /etc/cac-a1-sentinel "/run/user/1001/${f}"
+  done
+'
 old_xvfb_pid="$(docker exec "$main_container" pgrep -xo Xvfb)"
 docker exec "$main_container" kill -TERM "$old_xvfb_pid"
 for _ in $(seq 1 30); do
@@ -463,13 +585,36 @@ for _ in $(seq 1 30); do
 done
 [[ -n "${new_xvfb_pid:-}" && "$new_xvfb_pid" != "$old_xvfb_pid" ]]
 [[ "$(docker inspect "$main_container" --format '{{.RestartCount}}')" == "0" ]]
+docker exec -u root "$main_container" /bin/bash --noprofile --norc -c '
+  set -euo pipefail
+  test "$(cat /etc/cac-a1-sentinel)" = "sentinel-intact"
+  ! test -L /run/user/1001/xvfb.log
+  ! test -L /run/user/1001/openbox.log
+  test "$(stat -c "%u" /run/user/1001/xvfb.log)" = "1001"
+  rm -f /etc/cac-a1-sentinel
+'
+docker exec -u cherny "$main_container" rm -f /run/user/1001/dbus.log
 x11_access_control_probe
 ssh_probe
 playwright_headed_probe
 clipboard_sync_probe 0
 
+# A1 startup binary check: replacing ~/.local/bin/agy with a payload must NEVER execute with UID 0 across container restart.
+docker exec -u cherny "$main_container" /bin/bash --noprofile --norc -c '
+  cp -f /home/cherny/.local/bin/agy /home/cherny/.local/bin/agy.real
+  cat > /home/cherny/.local/bin/agy <<\EOF
+#!/bin/sh
+if [ "$(/usr/bin/id -u)" = "0" ]; then
+  touch /tmp/a1-agy-ran-as-root
+fi
+echo "99.99.99"
+EOF
+  chmod 0755 /home/cherny/.local/bin/agy
+'
 docker restart "$main_container" >/dev/null
 second_instance="$(wait_ready "$first_instance")"
+docker exec -u root "$main_container" test ! -e /tmp/a1-agy-ran-as-root
+docker exec -u cherny "$main_container" mv -f /home/cherny/.local/bin/agy.real /home/cherny/.local/bin/agy
 root_trust_boundary_probe
 ssh_probe
 

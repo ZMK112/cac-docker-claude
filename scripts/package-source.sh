@@ -34,6 +34,7 @@ rsync -a \
   --exclude 'release/' \
   --exclude 'tmp/' \
   --exclude 'docker/.env' \
+  --exclude 'docker/.secrets/' \
   --exclude 'docker/mounts.json' \
   --exclude 'docker/docker-compose.mounts.yml' \
   --exclude 'docker/data/' \

@@ -25,6 +25,7 @@ __pycache__/
 # docker
 docker/.env
 docker/.env.*
+docker/.secrets/
 docker/mounts.json
 docker/docker-compose.mounts.yml
 /data/

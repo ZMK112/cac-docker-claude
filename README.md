@@ -81,10 +81,10 @@ git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scri
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.5
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.6
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.5 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.6 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -164,6 +164,7 @@ ss://...
 vmess://...
 vless://...
 trojan://...
+hysteria2://...   (or hy2://...)
 /path/to/config.yaml
 ```
 
@@ -224,7 +225,7 @@ Because terminal SSH paste transfers text only (while agents inside the containe
   ```powershell
   .\cac-clip-windows-amd64.exe --ssh cherny@HOST_IP:2222
   ```
-  Copy/screenshot an image locally, press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows/Linux; customizable via `--hotkey`, or run `cac clip push`), then press **`Ctrl+V`** in your SSH agent session (`claude`, `codex`, `agy`) to paste. Non-image clipboards (text/files) are ignored cleanly.
+  Copy/screenshot an image locally, press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows/Linux; customizable via `--hotkey`, or run `cac clip push`), then press **`Ctrl+V`** in your SSH agent session (`claude`, `codex`, `agy`) to paste. Images larger than **`1MB`** are automatically compressed on the client as valid `image/png` before transfer (configurable via `--compress-threshold <size>` or `CAC_CLIP_COMPRESS_THRESHOLD`, e.g. `512KB`, `2MB`, or `0` to disable). Non-image clipboards (text/files) are ignored cleanly.
 
 ## zsh and tmux
 
@@ -235,7 +236,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.5 bash scripts/package-source.sh
+PKG_VERSION=v0.2.6 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.5.zip`, `dist/cac-docker-claude-source-v0.2.5.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.6.zip`, `dist/cac-docker-claude-source-v0.2.6.sha256`, and `scripts/install-stable.sh` to the GitHub release.

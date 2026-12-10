@@ -1,0 +1,208 @@
+package main
+
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func makeLargeNoisyPNG(t *testing.T, w, h int, withAlpha bool) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	rng := rand.New(rand.NewSource(42))
+	for y := 0; y < h; y++ {
+		row := img.Pix[y*img.Stride : y*img.Stride+w*4]
+		for x := 0; x < w; x++ {
+			i := x * 4
+			// Mix structured gradient blocks + natural noise so PNG > 1MB initially
+			// while still compressing cleanly when downscaled/quantized.
+			baseR := uint8((x * 255) / w)
+			baseG := uint8((y * 255) / h)
+			baseB := uint8(((x ^ y) * 3) & 0xff)
+			noise := uint8(rng.Intn(48))
+			row[i+0] = baseR ^ noise
+			row[i+1] = baseG ^ uint8(rng.Intn(48))
+			row[i+2] = baseB ^ uint8(rng.Intn(48))
+			if withAlpha && x < w/8 && y < h/8 {
+				row[i+3] = 0
+			} else {
+				row[i+3] = 255
+			}
+		}
+	}
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestParseByteSize(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    int
+		wantErr bool
+	}{
+		{"", DefaultCompressThresholdBytes, false},
+		{"1MB", 1024 * 1024, false},
+		{"1m", 1024 * 1024, false},
+		{"1.5MB", 1572864, false},
+		{"512KB", 512 * 1024, false},
+		{"512kib", 512 * 1024, false},
+		{"1048576", 1048576, false},
+		{"4096B", 4096, false},
+		{"0", 0, false},
+		{"off", 0, false},
+		{"none", 0, false},
+		{"disabled", 0, false},
+		{"false", 0, false},
+		{"-5MB", 0, true},
+		{"10GB", 0, true},
+		{"abc", 0, true},
+	}
+	for _, tc := range cases {
+		got, err := ParseByteSize(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("ParseByteSize(%q): expected error, got %d", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseByteSize(%q): unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseByteSize(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCompressPNGIfNeeded_BelowThresholdUntouched(t *testing.T) {
+	small := makeTestPNG(120, 80, color.RGBA{R: 30, G: 140, B: 220, A: 255})
+	if len(small) >= DefaultCompressThresholdBytes {
+		t.Fatalf("expected small test PNG < 1MB, got %d", len(small))
+	}
+
+	out, compressed, err := CompressPNGIfNeeded(small, DefaultCompressThresholdBytes, MaxImageBytes)
+	if err != nil {
+		t.Fatalf("CompressPNGIfNeeded(small): %v", err)
+	}
+	if compressed {
+		t.Fatalf("expected compressed=false for image below threshold")
+	}
+	if !bytes.Equal(out, small) {
+		t.Fatalf("expected exact byte pass-through when <= threshold")
+	}
+}
+
+func TestCompressPNGIfNeeded_DisabledPassThrough(t *testing.T) {
+	large := makeLargeNoisyPNG(t, 1600, 1200, false)
+	if len(large) <= DefaultCompressThresholdBytes {
+		t.Fatalf("expected synthetic PNG > 1MB, got %d bytes", len(large))
+	}
+
+	out, compressed, err := CompressPNGIfNeeded(large, 0, MaxImageBytes)
+	if err != nil {
+		t.Fatalf("CompressPNGIfNeeded(disabled): %v", err)
+	}
+	if compressed || !bytes.Equal(out, large) {
+		t.Fatalf("expected disabled threshold (0) to return untouched original PNG")
+	}
+}
+
+func TestCompressPNGIfNeeded_CompressesAbove1MBAndPreservesValidPNG(t *testing.T) {
+	large := makeLargeNoisyPNG(t, 2800, 1800, false)
+	if len(large) <= DefaultCompressThresholdBytes {
+		t.Fatalf("expected synthetic Retina PNG > 1MB, got %d bytes", len(large))
+	}
+
+	out, compressed, err := CompressPNGIfNeeded(large, DefaultCompressThresholdBytes, MaxImageBytes)
+	if err != nil {
+		t.Fatalf("CompressPNGIfNeeded(large): %v", err)
+	}
+	if !compressed {
+		t.Fatalf("expected compressed=true for %d-byte PNG above 1MB", len(large))
+	}
+	if len(out) > DefaultCompressThresholdBytes {
+		t.Fatalf("expected compressed PNG <= %d bytes, got %d bytes (from %d)", DefaultCompressThresholdBytes, len(out), len(large))
+	}
+
+	dec, err := png.Decode(bytes.NewReader(out))
+	if err != nil {
+		t.Fatalf("compressed output is not valid PNG: %v", err)
+	}
+	if dec.Bounds().Dx() > 2048 || dec.Bounds().Dy() > 2048 {
+		t.Fatalf("expected long edge <= 2048 after compression, got %v", dec.Bounds())
+	}
+}
+
+func TestCompressPNGIfNeeded_PreservesTransparency(t *testing.T) {
+	largeAlpha := makeLargeNoisyPNG(t, 2200, 1500, true)
+	if len(largeAlpha) <= DefaultCompressThresholdBytes {
+		t.Fatalf("expected alpha PNG > 1MB, got %d bytes", len(largeAlpha))
+	}
+
+	out, compressed, err := CompressPNGIfNeeded(largeAlpha, DefaultCompressThresholdBytes, MaxImageBytes)
+	if err != nil {
+		t.Fatalf("CompressPNGIfNeeded(alpha): %v", err)
+	}
+	if !compressed || len(out) > DefaultCompressThresholdBytes {
+		t.Fatalf("expected alpha PNG compressed <= 1MB, got compressed=%v size=%d", compressed, len(out))
+	}
+	dec, err := png.Decode(bytes.NewReader(out))
+	if err != nil {
+		t.Fatalf("decode compressed alpha PNG: %v", err)
+	}
+	_, _, _, a := dec.At(4, 4).RGBA()
+	if a != 0 {
+		t.Fatalf("expected top-left transparent corner to remain transparent, got alpha=%d", a)
+	}
+}
+
+func TestReadImageForPush_Default1MBAndFlagOverride(t *testing.T) {
+	large := makeLargeNoisyPNG(t, 2400, 1600, false)
+	if len(large) <= DefaultCompressThresholdBytes {
+		t.Fatalf("expected test file > 1MB, got %d", len(large))
+	}
+	tmpFile := filepath.Join(t.TempDir(), "big.png")
+	if err := os.WriteFile(tmpFile, large, 0600); err != nil {
+		t.Fatalf("write temp png: %v", err)
+	}
+
+	t.Setenv("CAC_CLIP_COMPRESS_THRESHOLD", "")
+	optsDefault, err := parseFlags("push", []string{"--ssh", "cherny@127.0.0.1:2222", "--file", tmpFile})
+	if err != nil {
+		t.Fatalf("parseFlags(default): %v", err)
+	}
+	if optsDefault.compressThreshold != DefaultCompressThresholdBytes {
+		t.Fatalf("default compressThreshold = %d, want %d", optsDefault.compressThreshold, DefaultCompressThresholdBytes)
+	}
+	gotCompressed, err := readImageForPush(optsDefault)
+	if err != nil {
+		t.Fatalf("readImageForPush(default): %v", err)
+	}
+	if len(gotCompressed) > DefaultCompressThresholdBytes {
+		t.Fatalf("expected default push to compress <= 1MB, got %d bytes", len(gotCompressed))
+	}
+
+	optsDisabled, err := parseFlags("push", []string{"--ssh", "cherny@127.0.0.1:2222", "--file", tmpFile, "--compress-threshold", "0"})
+	if err != nil {
+		t.Fatalf("parseFlags(disabled): %v", err)
+	}
+	if !optsDisabled.compressThresholdExplicit || optsDisabled.compressThreshold != 0 {
+		t.Fatalf("unexpected disabled options: explicit=%v threshold=%d", optsDisabled.compressThresholdExplicit, optsDisabled.compressThreshold)
+	}
+	gotRaw, err := readImageForPush(optsDisabled)
+	if err != nil {
+		t.Fatalf("readImageForPush(disabled): %v", err)
+	}
+	if len(gotRaw) != len(large) {
+		t.Fatalf("expected --compress-threshold 0 to preserve %d bytes, got %d", len(large), len(gotRaw))
+	}
+}

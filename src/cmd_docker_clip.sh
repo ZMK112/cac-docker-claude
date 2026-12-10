@@ -149,6 +149,20 @@ _dk_clip_default_hotkey() {
   fi
 }
 
+_dk_clip_default_compress_threshold() {
+  printf '1MB\n'
+}
+
+_dk_clip_validate_compress_threshold() {
+  local raw="$1" norm=""
+  norm="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [[ -n "$norm" ]] || return 1
+  case "$norm" in
+    0|off|none|false|disabled) return 0 ;;
+  esac
+  [[ "$norm" =~ ^[0-9]+(\.[0-9]+)?(b|k|kb|kib|m|mb|mib)?$ ]]
+}
+
 _dk_clip_read_docker_env_optional() {
   local key="$1"
   if [[ -n "${_dk_env_file:-}" && -f "${_dk_env_file}" ]]; then
@@ -177,6 +191,27 @@ _dk_clip_effective_hotkey() {
   [[ -n "$hk" ]] || hk="$(_dk_clip_read_docker_env_optional CAC_CLIP_HOTKEY)"
   [[ -n "$hk" ]] && { printf '%s\n' "$hk"; return 0; }
   _dk_clip_default_hotkey
+}
+
+_dk_clip_effective_compress_threshold() {
+  local ct=""
+  ct="${CAC_CLIP_COMPRESS_THRESHOLD:-$(_dk_clip_conf_get CAC_CLIP_COMPRESS_THRESHOLD)}"
+  [[ -n "$ct" ]] || ct="$(_dk_clip_read_docker_env_optional CAC_CLIP_COMPRESS_THRESHOLD)"
+  [[ -n "$ct" ]] && { printf '%s\n' "$ct"; return 0; }
+  _dk_clip_default_compress_threshold
+}
+
+_dk_clip_running_compress_threshold() {
+  local tf="" line2=""
+  tf="$(_dk_clip_target_file)"
+  if [[ -s "$tf" ]]; then
+    line2="$(sed -n '2p' "$tf" 2>/dev/null | tr -d '\r\n')"
+    if [[ -n "$line2" ]]; then
+      printf '%s\n' "$line2"
+      return 0
+    fi
+  fi
+  _dk_clip_effective_compress_threshold
 }
 
 _dk_clip_autostart_mode() {
@@ -514,6 +549,7 @@ _dk_clip_reset_parsed_opts() {
   _clip_opt_hotkey=""
   _clip_opt_no_hotkey=""
   _clip_opt_allow_paste=""
+  _clip_opt_compress_threshold=""
   _clip_opt_no_save=0
   _clip_opt_no_check=0
   _clip_opt_quiet=0
@@ -700,6 +736,18 @@ _dk_clip_parse_opts() {
         _clip_opt_allow_paste="1"
         shift
         ;;
+      --compress-threshold)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--compress-threshold requires a size (e.g. 1MB, 512KB, or 0)"; return 1; }
+        _dk_clip_validate_compress_threshold "$1" || { _err "Invalid --compress-threshold '$1' (use e.g. 1MB, 512KB, or 0 to disable)"; return 1; }
+        _clip_opt_compress_threshold="$1"
+        shift
+        ;;
+      --compress-threshold=*)
+        _clip_opt_compress_threshold="${1#--compress-threshold=}"
+        _dk_clip_validate_compress_threshold "$_clip_opt_compress_threshold" || { _err "Invalid --compress-threshold '$_clip_opt_compress_threshold' (use e.g. 1MB, 512KB, or 0 to disable)"; return 1; }
+        shift
+        ;;
       --no-save)
         _clip_opt_no_save=1
         shift
@@ -871,6 +919,7 @@ _dk_clip_resolve_effective_config() {
     [[ -n "$_clip_eff_hotkey" ]] || _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
     _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-$(_dk_clip_conf_get CAC_CLIP_ALLOW_PASTE_OVERRIDE)}}"
     _clip_eff_allow_paste="${_clip_eff_allow_paste:-0}"
+    _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
     _clip_eff_container=""
     _clip_eff_docker_user=""
     _clip_eff_target_key="ssh:${_clip_eff_ssh}|u=${_clip_eff_user}|p=${_clip_eff_port}|i=${_clip_eff_identity}|c=${_clip_eff_ssh_config}|k=${_clip_eff_known_hosts}|m=${_clip_eff_host_key_mode}|cmd=${_clip_eff_ssh_cmd}|d=${_clip_eff_display}"
@@ -904,6 +953,7 @@ _dk_clip_resolve_effective_config() {
     _clip_eff_hotkey="${_clip_opt_hotkey:-$(_dk_clip_effective_hotkey)}"
     [[ "$_clip_eff_hotkey" == "disabled" ]] && _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
     _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-0}}"
+    _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
     _clip_eff_target_key="docker:${_clip_eff_container}|u=${_clip_eff_docker_user}|d=${_clip_eff_display}"
     return 0
   fi
@@ -984,6 +1034,9 @@ _dk_clip_persist_ssh_config() {
   fi
   if [[ "$_clip_opt_allow_paste" == "1" ]]; then
     _dk_clip_conf_set CAC_CLIP_ALLOW_PASTE_OVERRIDE "1" || return 1
+  fi
+  if [[ -n "$_clip_opt_compress_threshold" ]]; then
+    _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || return 1
   fi
   return 0
 }
@@ -1077,20 +1130,23 @@ _dk_clip_start() {
     fi
     rm -f "$probe_err_file"
 
-    if [[ "$_clip_eff_should_save_ssh" -eq 1 || ( "$_clip_opt_no_save" -eq 0 && ( -n "$_clip_opt_hotkey" || -n "$_clip_opt_no_hotkey" ) ) ]]; then
+    if [[ "$_clip_eff_should_save_ssh" -eq 1 || ( "$_clip_opt_no_save" -eq 0 && ( -n "$_clip_opt_hotkey" || -n "$_clip_opt_no_hotkey" || -n "$_clip_opt_compress_threshold" ) ) ]]; then
       _dk_clip_persist_ssh_config || {
         ssh_pw=""
         unset ssh_pw
         return 1
       }
     fi
-  elif [[ "$_clip_opt_mode" == "docker" && "$_clip_opt_no_save" -eq 0 ]]; then
-    if [[ -n "$(_dk_clip_conf_get CAC_CLIP_MODE)" ]]; then
+  elif [[ "$_clip_eff_mode" == "docker" && "$_clip_opt_no_save" -eq 0 ]]; then
+    if [[ "$_clip_opt_mode" == "docker" && -n "$(_dk_clip_conf_get CAC_CLIP_MODE)" ]]; then
       _dk_clip_conf_set CAC_CLIP_MODE "docker" || true
+    fi
+    if [[ -n "$_clip_opt_compress_threshold" ]]; then
+      _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || return 1
     fi
   fi
 
-  local -a daemon_args=("${_clip_target_args[@]}" --socket "$sock_file")
+  local -a daemon_args=("${_clip_target_args[@]}" --socket "$sock_file" --compress-threshold "$_clip_eff_compress_threshold")
   local hk_label="$_clip_eff_hotkey"
   if [[ "$_clip_eff_no_hotkey" == "1" ]]; then
     daemon_args+=(--no-hotkey)
@@ -1134,7 +1190,7 @@ _dk_clip_start() {
       hk_label="disabled"
     fi
     printf '%s\n' "$hk_label" > "$hk_file"
-    printf '%s\n' "$_clip_eff_target_key" > "$target_file"
+    printf '%s\n%s\n' "$_clip_eff_target_key" "$_clip_eff_compress_threshold" > "$target_file"
     if [[ "$quiet" != "1" ]]; then
       if [[ "$hk_label" == "disabled" ]]; then
         _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, command mode: \033[1mcac clip push\033[0m)"
@@ -1278,12 +1334,13 @@ _dk_clip_cmd_status() {
   _cac_host_os >/dev/null || return 1
   _cac_host_arch >/dev/null || return 1
 
-  local bin_path pid="" mode hotkey sock_file log_file conf_file desktop_status
+  local bin_path pid="" mode hotkey compress_th="" compress_lower="" sock_file log_file conf_file desktop_status
   local saved_mode="" saved_ssh="" active_target="" mode_summary=""
   bin_path="$(_dk_clip_bin_path)"
   conf_file="$(_dk_clip_conf_file)"
   mode="$(_dk_clip_autostart_mode)"
   hotkey="$(_dk_clip_effective_hotkey)"
+  compress_th="$(_dk_clip_effective_compress_threshold)"
   sock_file="$(_dk_clip_sock_file)"
   log_file="$(_dk_clip_log_file)"
   saved_mode="$(_dk_clip_conf_get CAC_CLIP_MODE)"
@@ -1291,6 +1348,7 @@ _dk_clip_cmd_status() {
 
   if pid="$(_dk_clip_read_pid 2>/dev/null)"; then
     hotkey="$(_dk_clip_running_hotkey)"
+    compress_th="$(_dk_clip_running_compress_threshold)"
     active_target="$(_dk_clip_running_target_display)"
   fi
 
@@ -1322,6 +1380,15 @@ _dk_clip_cmd_status() {
   [[ -f "$conf_file" ]] && printf "  Config:     %s\n" "$conf_file"
   [[ "$saved_mode" != "ssh" && "$_clip_local_docker_has_env" -eq 1 ]] && printf "  Autostart:  %s (host GUI: %s)\n" "$mode" "$desktop_status"
   printf "  Hotkey:     %s (image-only -> remote Xvfb)\n" "$hotkey"
+  compress_lower="$(printf '%s' "$compress_th" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$compress_lower" in
+    0|off|none|false|disabled)
+      printf "  Compress:   disabled\n"
+      ;;
+    *)
+      printf "  Compress:   auto above %s (PNG)\n" "$compress_th"
+      ;;
+  esac
   if [[ -x "$bin_path" ]]; then
     printf "  Binary:     %s (%s)\n" "$bin_path" "$("$bin_path" version --short 2>/dev/null || echo installed)"
   else
@@ -1355,7 +1422,7 @@ _dk_clip_cmd_push() {
   bin_path="$(_dk_clip_bin_path)"
   sock_file="$(_dk_clip_sock_file)"
 
-  local -a push_extra=()
+  local -a push_extra=() socket_extra=()
   [[ -n "$_clip_opt_file" ]] && push_extra+=(--file "$_clip_opt_file")
   [[ "$_clip_opt_stdin" -eq 1 ]] && push_extra+=(--stdin)
   [[ "$_clip_opt_quiet_no_image" -eq 1 ]] && push_extra+=(--quiet-no-image)
@@ -1363,7 +1430,12 @@ _dk_clip_cmd_push() {
   if [[ "$_clip_opt_password_stdin" -eq 0 && -S "$sock_file" ]] && _dk_clip_read_pid >/dev/null 2>&1; then
     active_target="$(_dk_clip_running_target)"
     if [[ -n "$active_target" && "$active_target" == "$_clip_eff_target_key" ]]; then
-      if "$bin_path" push --socket "$sock_file" ${push_extra[@]+"${push_extra[@]}"}; then
+      local running_ct=""
+      running_ct="$(_dk_clip_running_compress_threshold)"
+      if [[ -n "$_clip_opt_compress_threshold" || "$_clip_eff_compress_threshold" != "$running_ct" ]]; then
+        socket_extra+=(--compress-threshold "$_clip_eff_compress_threshold")
+      fi
+      if "$bin_path" push --socket "$sock_file" ${push_extra[@]+"${push_extra[@]}"} ${socket_extra[@]+"${socket_extra[@]}"}; then
         if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
           _dk_clip_persist_ssh_config || true
         fi
@@ -1377,7 +1449,7 @@ _dk_clip_cmd_push() {
 
   _dk_clip_build_target_args
   [[ "$_clip_opt_password_stdin" -eq 1 ]] && _clip_target_args+=(--password-stdin)
-  if "$bin_path" push "${_clip_target_args[@]}" ${push_extra[@]+"${push_extra[@]}"}; then
+  if "$bin_path" push "${_clip_target_args[@]}" --compress-threshold "$_clip_eff_compress_threshold" ${push_extra[@]+"${push_extra[@]}"}; then
     if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
       _dk_clip_persist_ssh_config || true
     fi
@@ -1498,6 +1570,7 @@ Common SSH & Hotkey Options:
   --ssh-cmd                      Use native system 'ssh -T' (key/agent/ControlMaster)
   --hotkey <combo>               Custom hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Linux)
   --no-hotkey                    Run persistent background SSH session without grabbing a global hotkey
+  --compress-threshold <size>    Auto-compress PNGs larger than threshold (default: 1MB; 0 to disable)
   --local                        Target local Docker container instead of saved remote SSH target
   --no-save                      Do not persist --ssh options to ~/.cac/clip.env
 

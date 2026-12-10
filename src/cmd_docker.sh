@@ -503,7 +503,7 @@ _dk_cmd_setup() {
   current_state="$(_dk_container_state)"
   prompt_proxy_default="$prior_proxy"
   [[ "$prior_proxy_kind" == "mihomo-chain" ]] && prompt_proxy_default=""
-  proxy=$(_dk_prompt_value "Proxy URI (host:port, http:// / socks5h://, YAML path, or share links socks:// / ss:// / vmess:// / vless:// / trojan://)" "$prompt_proxy_default" 1) || return 1
+  proxy=$(_dk_prompt_value "Proxy URI (host:port, http:// / socks5h://, YAML path, or share links socks:// / ss:// / vmess:// / vless:// / trojan:// / hysteria2://)" "$prompt_proxy_default" 1) || return 1
 
   if proxy_chain_yaml="$(_dk_yaml_file_abs "$proxy" 2>/dev/null)"; then
     proxy_kind="mihomo-chain"
@@ -534,6 +534,7 @@ _dk_cmd_setup() {
   data_dir="${data_dir:-./data}"
   prior_data_dir_abs="$(_dk_data_dir_abs "$prior_data_dir")"
   data_dir_abs="$(_dk_data_dir_abs "$data_dir")"
+  _dk_assert_safe_data_dir_path "$data_dir_abs" || return 1
   if [[ "$data_dir_abs" != "$prior_data_dir_abs" ]]; then
     data_dir_changed=1
     echo ""
@@ -741,6 +742,7 @@ _dk_cmd_setup() {
     CAC_CHILD_PROXY_BRIDGE_PORT CAC_CHILD_PROXY_BRIDGE_USER CAC_CHILD_PROXY_BRIDGE_PASSWORD \
     CAC_PROXY_BRIDGE_CONFIG_B64 DOCKER_HOST CAC_WORKSPACE_HOST
 
+  _dk_sync_secret_files || return 1
   _ok "Config saved"
   echo ""
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
@@ -762,7 +764,7 @@ _dk_cmd_setup() {
   if [[ "$ssh_enabled" != "0" ]]; then
     _info "SSH: \033[1mssh -p ${ssh_port} ${runtime_user}@$(_dk_ssh_connect_host)\033[0m (bind: ${ssh_bind})"
     if [[ "$ssh_password_generated" -eq 1 ]]; then
-      _info "Generated SSH password: \033[1m${ssh_password}\033[0m (saved in ${_dk_env_file})"
+      _info "Generated SSH password: \033[1msaved in ${_dk_env_file}\033[0m (reveal with: \033[1mcac docker ssh-password\033[0m)"
     fi
   fi
   if [[ -n "$root_password" || -n "$root_password_hash" ]]; then
@@ -882,7 +884,9 @@ _dk_cmd_start() {
     return 0
   fi
   _dk_prepare_host_ports "$current_state" || return 1
-  local target_platform start_workspace=""
+  local target_platform start_workspace="" data_dir_abs=""
+  data_dir_abs="$(_dk_data_dir_abs)" || return 1
+  _dk_assert_safe_data_dir_path "$data_dir_abs" || return 1
   start_workspace="$(_dk_workspace_host_abs)" || {
     _err "Workspace directory does not exist: ${CAC_WORKSPACE_HOST:-$(pwd)}"
     return 1
@@ -988,6 +992,10 @@ _dk_net_set_proxy() {
     _ok "Saved Mihomo chain proxy (policy: ${chain_policy})"
   else
     proxy="$(_dk_normalize_proxy_uri "$raw_proxy")"
+    if [[ -f "$(_docker_dir)/lib/protocols.py" ]] && ! _dk_proxy_parse_tsv "$proxy" >/dev/null 2>&1; then
+      _err "Unsupported or invalid proxy URI: $(_dk_mask_proxy_display "$raw_proxy")"
+      return 1
+    fi
     case "$proxy" in
       host.docker.internal:*|*://*host.docker.internal:*)
         _info "Rewrote loopback proxy to \033[1m${proxy}\033[0m for gateway access"
@@ -1548,6 +1556,18 @@ EOF
   fi
 }
 
+_dk_cmd_ssh_password() {
+  _dk_init || return 1
+  _dk_load_env
+  local pw=""
+  pw="${CAC_SSH_PASSWORD:-$(_dk_read_env CAC_SSH_PASSWORD)}"
+  if [[ -z "$pw" ]]; then
+    _err "CAC_SSH_PASSWORD is not configured yet. Run 'cac docker setup' or 'cac docker start' first."
+    return 1
+  fi
+  printf '%s\n' "$pw"
+}
+
 # ── Docker command dispatcher ────────────────────────────────────────
 
 cmd_docker() {
@@ -1564,6 +1584,7 @@ cmd_docker() {
     net|network) _dk_cmd_net "$@" ;;
     enter)    _dk_cmd_enter ;;
     root)     _dk_cmd_root "$@" ;;
+    ssh-password) _dk_cmd_ssh_password ;;
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
     clip)     _dk_cmd_clip "$@" ;;
@@ -1586,6 +1607,7 @@ Usage: cac docker <subcommand>
   net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only
   enter      Shell into the container
   root       Run an admin shell or command as root inside the container (from host)
+  ssh-password Print the configured SSH password from host .env
   clip       Manage host/remote image clipboard sync (hotkey -> container)
   mount      Manage extra host-directory mounts
   direct     Manage domain keywords that use direct DNS and direct route

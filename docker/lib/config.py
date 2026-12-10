@@ -88,6 +88,7 @@ def main() -> None:
     tun_mtu = int(os.environ.get("TUN_MTU", "9000"))
     gateway_listen_ip = os.environ.get("CAC_GATEWAY_IP", "").strip()
     lan_subnet = os.environ.get("CAC_LAN_SUBNET", "").strip()
+    allow_private_cidrs = split_csv(os.environ.get("CAC_ALLOW_LAN_CIDRS", ""))
     print(render_json(
         proxy,
         dns_server=dns,
@@ -97,6 +98,7 @@ def main() -> None:
         tun_mtu=tun_mtu,
         gateway_listen_ip=gateway_listen_ip,
         lan_subnet=lan_subnet,
+        allow_private_cidrs=allow_private_cidrs,
     ))
 
 

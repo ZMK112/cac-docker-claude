@@ -50,10 +50,27 @@ func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 	return readX11ClipboardImagePNGPureGo(maxBytes)
 }
 
-func readWaylandClipboardImagePNG(maxBytes int) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func runBoundedClipboardCmd(parentCtx context.Context, timeout time.Duration, limit int64, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "wl-paste", "--list-types").Output()
+	if limit <= 0 || limit > MaxHardRawInputBytes {
+		limit = MaxHardRawInputBytes
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	out := newLimitedBuffer(int(limit), cancel)
+	cmd.Stdout = out
+	err := cmd.Run()
+	if out.Overflowed() {
+		return nil, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func readWaylandClipboardImagePNG(maxBytes int) ([]byte, error) {
+	out, err := runBoundedClipboardCmd(context.Background(), 2*time.Second, MaxRemoteOutputBytes, "wl-paste", "--list-types")
 	if err != nil {
 		return nil, ErrNoImage
 	}
@@ -61,19 +78,21 @@ func readWaylandClipboardImagePNG(maxBytes int) ([]byte, error) {
 	if mime == "" {
 		return nil, ErrNoImage
 	}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel2()
-	raw, err := exec.CommandContext(ctx2, "wl-paste", "--no-newline", "--type", mime).Output()
-	if err != nil || len(raw) == 0 {
+	raw, err := runBoundedClipboardCmd(context.Background(), 5*time.Second, rawInputCapBytes(maxBytes), "wl-paste", "--no-newline", "--type", mime)
+	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return nil, err
+		}
+		return nil, ErrNoImage
+	}
+	if len(raw) == 0 {
 		return nil, ErrNoImage
 	}
 	return NormalizeToPNGWithLimit(raw, maxBytes)
 }
 
 func readXclipImagePNG(maxBytes int) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o").Output()
+	out, err := runBoundedClipboardCmd(context.Background(), 2*time.Second, MaxRemoteOutputBytes, "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o")
 	if err != nil {
 		return nil, ErrNoImage
 	}
@@ -81,10 +100,14 @@ func readXclipImagePNG(maxBytes int) ([]byte, error) {
 	if mime == "" {
 		return nil, ErrNoImage
 	}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel2()
-	raw, err := exec.CommandContext(ctx2, "xclip", "-selection", "clipboard", "-t", mime, "-o").Output()
-	if err != nil || len(raw) == 0 {
+	raw, err := runBoundedClipboardCmd(context.Background(), 5*time.Second, rawInputCapBytes(maxBytes), "xclip", "-selection", "clipboard", "-t", mime, "-o")
+	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return nil, err
+		}
+		return nil, ErrNoImage
+	}
+	if len(raw) == 0 {
 		return nil, ErrNoImage
 	}
 	return NormalizeToPNGWithLimit(raw, maxBytes)
@@ -252,7 +275,7 @@ func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom) ([
 		}
 		propType = rep.Type
 		buf.Write(rep.Value)
-		if buf.Len() > MaxImageBytes*2 {
+		if int64(buf.Len()) > rawInputCapBytes(MaxImageBytes) {
 			return nil, 0, ErrImageTooLarge
 		}
 	}

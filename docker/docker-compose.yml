@@ -3,23 +3,28 @@
 # - `cac` attaches ONLY to the internal LAN network (no direct internet, no tun0, no sing-box, no proxy env).
 services:
   net:
-    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.5}
+    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.6}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_NET_CONTAINER_NAME:-boris-net}
-    privileged: true
+    mem_limit: ${CAC_NET_MEM_LIMIT:-512m}
+    pids_limit: ${CAC_NET_PIDS_LIMIT:-512}
+    cap_drop:
+      - MKNOD
+      - SETFCAP
+      - SYS_CHROOT
     cap_add:
       - NET_ADMIN
+      - NET_RAW
     devices:
       - /dev/net/tun:/dev/net/tun
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      PROXY_URI: ${PROXY_URI:?Set PROXY_URI in .env}
-      CAC_SINGBOX_CONFIG_B64: ${CAC_SINGBOX_CONFIG_B64:-}
       SINGBOX_ENABLE: ${SINGBOX_ENABLE:-1}
       DNS_SERVER: ${DNS_SERVER:-https://1.1.1.1/dns-query}
       CAC_DIRECT_DOMAIN_KEYWORDS: ${CAC_DIRECT_DOMAIN_KEYWORDS-akamai-access.com,timeresearch,rockbund}
       CAC_DIRECT_DNS_SERVER: ${CAC_DIRECT_DNS_SERVER:-}
+      CAC_ALLOW_LAN_CIDRS: ${CAC_ALLOW_LAN_CIDRS:-}
       TUN_ADDRESS: ${TUN_ADDRESS:-172.19.0.1/30}
       TUN_MTU: ${TUN_MTU:-9000}
       DISABLE_IPV6: ${DISABLE_IPV6:-1}
@@ -32,13 +37,18 @@ services:
       CAC_TCP_KEEPALIVE_PROBES: ${CAC_TCP_KEEPALIVE_PROBES:-5}
       CAC_ENABLE_SSH: ${CAC_ENABLE_SSH:-1}
       CAC_SSH_CONTAINER_PORT: ${CAC_SSH_CONTAINER_PORT:-22}
+      CAC_SSH_MAX_CONN: ${CAC_SSH_MAX_CONN:-64}
       CAC_GATEWAY_IP: ${CAC_GATEWAY_IP:-192.168.188.2}
       CAC_MAIN_IP: ${CAC_MAIN_IP:-192.168.188.10}
       CAC_LAN_SUBNET: ${CAC_LAN_SUBNET:-192.168.188.0/24}
+    volumes:
+      - ${CAC_DOCKER_SECRETS_DIR:-./.secrets}/net.env:/run/cac-secrets/net.env:ro
     ports:
       - "${CAC_HOST_SSH_BIND:-0.0.0.0}:${CAC_HOST_SSH_PORT:-2222}:${CAC_SSH_CONTAINER_PORT:-22}"
     sysctls:
       net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
       net.ipv6.conf.all.disable_ipv6: "${DISABLE_IPV6:-1}"
       net.ipv6.conf.default.disable_ipv6: "${DISABLE_IPV6:-1}"
       net.ipv6.conf.lo.disable_ipv6: "${DISABLE_IPV6:-1}"
@@ -48,20 +58,21 @@ services:
         ipv4_address: ${CAC_GATEWAY_IP:-192.168.188.2}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "test -f /run/cac-net/ready && test \"$$(cat /run/cac-net/ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -x socat >/dev/null; }"]
+      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "test -f /run/cac-net/ready && test \"$$(cat /run/cac-net/ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && nft list chain inet cac_killswitch forward >/dev/null 2>&1 && { [ \"${DISABLE_IPV6:-1}\" != 1 ] || nft list table ip6 cac_block_v6 >/dev/null 2>&1; } && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -x socat >/dev/null; }"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 5s
 
   cac:
-    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.5}
+    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.6}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_CONTAINER_NAME:-boris-main}
     hostname: ${CAC_CONTAINER_RUNTIME_HOSTNAME:-boris-main}
     depends_on:
       net:
         condition: service_healthy
+    mem_limit: ${CAC_MEM_LIMIT:-8g}
     shm_size: ${CAC_SHM_SIZE:-2g}
     pids_limit: ${CAC_PIDS_LIMIT:-2048}
     cap_drop:
@@ -71,19 +82,18 @@ services:
     cap_add:
       - NET_ADMIN
       - SYS_ADMIN
-      - SYS_PTRACE
+      - SYS_PTRACE # required in CapBnd by Debian SUID /usr/bin/bwrap acquire_privs() capset()
     security_opt:
       - seccomp:unconfined
       - apparmor:unconfined
     environment:
       CAC_GATEWAY_IP: ${CAC_GATEWAY_IP:-192.168.188.2}
+      CAC_LAN_SUBNET: ${CAC_LAN_SUBNET:-192.168.188.0/24}
       DISABLE_IPV6: ${DISABLE_IPV6:-1}
       HEALTHCHECK: ${HEALTHCHECK:-1}
+      CAC_AUTO_GEO: ${CAC_AUTO_GEO:-1}
       CAC_ENABLE_SSH: ${CAC_ENABLE_SSH:-1}
-      CAC_SSH_PASSWORD: ${CAC_SSH_PASSWORD:?Set CAC_SSH_PASSWORD in .env}
       CAC_SSH_CONTAINER_PORT: ${CAC_SSH_CONTAINER_PORT:-22}
-      CAC_ROOT_PASSWORD: ${CAC_ROOT_PASSWORD:-}
-      CAC_ROOT_PASSWORD_HASH: ${CAC_ROOT_PASSWORD_HASH:-}
       CAC_ENABLE_DESKTOP: ${CAC_ENABLE_DESKTOP:-1}
       CAC_DISPLAY: ${CAC_DISPLAY:-:99}
       CAC_SCREEN_RESOLUTION: ${CAC_SCREEN_RESOLUTION:-1920x1080x24}
@@ -108,6 +118,7 @@ services:
       TERM: ${CAC_FAKE_TERM:-xterm-256color}
     volumes:
       - ${CAC_DATA:-./data}/root:/root
+      - ${CAC_DOCKER_SECRETS_DIR:-./.secrets}/cac.env:/root/.cac-auth.secret:ro
       - ${CAC_DATA:-./data}/home:/home
       - ${CAC_WORKSPACE_HOST:?Set CAC_WORKSPACE_HOST in .env}:/workspace
     sysctls:

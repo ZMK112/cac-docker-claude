@@ -168,7 +168,7 @@ copy_if_present() {
 
 docker_state_exists() {
   local dir="$1" item
-  for item in .env data mounts.json docker-compose.mounts.yml; do
+  for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
     [[ -e "${dir}/${item}" || -L "${dir}/${item}" ]] && return 0
   done
   return 1
@@ -199,6 +199,7 @@ install_source_tree() {
     --exclude 'dist/' \
     --exclude 'release/' \
     --exclude 'docker/.env' \
+    --exclude 'docker/.secrets/' \
     --exclude 'docker/mounts.json' \
     --exclude 'docker/docker-compose.mounts.yml' \
     --exclude 'docker/data/' \
@@ -279,6 +280,7 @@ link_docker_resources() {
   if [[ -e "$target_dir" || -L "$target_dir" ]]; then
     [[ -L "$target_dir" ]] && old_link_target="$(readlink "$target_dir" || true)"
     copy_if_present "${target_dir}/.env" "${state_dir}/.env"
+    copy_if_present "${target_dir}/.secrets" "${state_dir}/.secrets"
     copy_if_present "${target_dir}/data" "${state_dir}/data" "Backing up Docker data"
     copy_if_present "${target_dir}/mounts.json" "${state_dir}/mounts.json"
     copy_if_present "${target_dir}/docker-compose.mounts.yml" "${state_dir}/docker-compose.mounts.yml"
@@ -295,6 +297,7 @@ link_docker_resources() {
 
   if ! {
     copy_if_present "${state_dir}/.env" "${source_abs}/.env" &&
+    copy_if_present "${state_dir}/.secrets" "${source_abs}/.secrets" &&
     copy_if_present "${state_dir}/data" "${source_abs}/data" "Restoring Docker data" &&
     copy_if_present "${state_dir}/mounts.json" "${source_abs}/mounts.json" &&
     copy_if_present "${state_dir}/docker-compose.mounts.yml" "${source_abs}/docker-compose.mounts.yml"

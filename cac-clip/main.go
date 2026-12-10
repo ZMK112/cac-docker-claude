@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"runtime"
@@ -42,8 +41,11 @@ type cliOptions struct {
 	hotkey              string
 	noHotkey            bool
 	allowPasteHotkey    bool
-	maxBytes            int
-	socketPath          string
+	maxBytes                  int
+	compressThresholdSpec     string
+	compressThreshold         int
+	compressThresholdExplicit bool
+	socketPath                string
 	filePath            string
 	useStdin            bool
 	shortVersion        bool
@@ -106,7 +108,7 @@ func run(args []string) int {
 
 	var preloadedPNG []byte
 	if subcmd == "push" && opts.socketPath != "" {
-		if opts.filePath != "" || opts.useStdin {
+		if opts.filePath != "" || opts.useStdin || opts.compressThresholdExplicit {
 			pngData, readErr := readImageForPush(opts)
 			if readErr != nil {
 				return reportPushReadError(readErr, opts.allowNoImage)
@@ -177,6 +179,10 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	if strings.TrimSpace(defaultHotkey) == "" {
 		defaultHotkey = DefaultHotkey(runtime.GOOS)
 	}
+	defaultThreshold := strings.TrimSpace(os.Getenv("CAC_CLIP_COMPRESS_THRESHOLD"))
+	if defaultThreshold == "" {
+		defaultThreshold = DefaultCompressThresholdSpec
+	}
 
 	fs.StringVar(&opts.sshTarget, "ssh", os.Getenv("CAC_CLIP_SSH"), "SSH target ([user@]host[:port] or ~/.ssh/config alias)")
 	fs.StringVar(&opts.sshUser, "user", "", "SSH username override (default: cherny or ~/.ssh/config)")
@@ -201,6 +207,7 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	fs.BoolVar(&opts.noHotkey, "no-hotkey", false, "Disable global hotkey grab and run in Unix socket trigger mode only")
 	fs.BoolVar(&opts.allowPasteHotkey, "allow-paste-override", false, "Allow hotkeys like ctrl+v / cmd+v / ctrl+shift+v")
 	fs.IntVar(&opts.maxBytes, "max-bytes", MaxImageBytes, "Maximum PNG payload size in bytes")
+	fs.StringVar(&opts.compressThresholdSpec, "compress-threshold", defaultThreshold, "Auto-compress PNG images above size threshold (e.g. 1MB, 512KB, or 0 to disable)")
 	fs.StringVar(&opts.socketPath, "socket", "", "Optional Unix domain socket path for local triggers (macOS/Linux)")
 
 	if subcmd == "push" {
@@ -219,7 +226,15 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 		if f.Name == "host-key-mode" || f.Name == "insecure-ignore-host-key" {
 			opts.hostKeyModeExplicit = true
 		}
+		if f.Name == "compress-threshold" {
+			opts.compressThresholdExplicit = true
+		}
 	})
+	ct, err := ParseByteSize(opts.compressThresholdSpec)
+	if err != nil {
+		return opts, fmt.Errorf("invalid --compress-threshold: %w", err)
+	}
+	opts.compressThreshold = ct
 	if opts.insecureHostKey {
 		opts.hostKeyMode = string(HostKeyIgnore)
 		opts.hostKeyModeExplicit = true
@@ -309,25 +324,35 @@ func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloadedP
 }
 
 func readImageForPush(opts cliOptions) ([]byte, error) {
-	if opts.filePath != "" {
-		raw, err := os.ReadFile(opts.filePath)
-		if err != nil {
-			return nil, err
+	rawLimit := rawInputCapBytes(opts.maxBytes)
+	var (
+		pngData []byte
+		err     error
+	)
+	switch {
+	case opts.filePath != "":
+		raw, rerr := readFileBounded(opts.filePath, rawLimit)
+		if rerr != nil {
+			return nil, rerr
 		}
-		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		pngData, err = NormalizeToPNGWithLimit(raw, opts.maxBytes)
+	case opts.useStdin:
+		raw, rerr := readAllBounded(os.Stdin, rawLimit)
+		if rerr != nil {
+			return nil, rerr
+		}
+		pngData, err = NormalizeToPNGWithLimit(raw, opts.maxBytes)
+	default:
+		pngData, err = ReadClipboardImagePNG(opts.maxBytes)
 	}
-	if opts.useStdin {
-		limit := int64(opts.maxBytes) * 4
-		if limit <= 0 {
-			limit = 100 * 1024 * 1024
-		}
-		raw, err := io.ReadAll(io.LimitReader(os.Stdin, limit))
-		if err != nil {
-			return nil, err
-		}
-		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+	if err != nil {
+		return nil, err
 	}
-	return ReadClipboardImagePNG(opts.maxBytes)
+	compressed, _, err := CompressPNGIfNeeded(pngData, opts.compressThreshold, opts.maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return compressed, nil
 }
 
 type triggerRequest struct {
@@ -379,6 +404,17 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			logLine("normalize image error: %v", err)
 			return fmt.Sprintf("ERR %v", err)
 		}
+		origBytes := len(pngData)
+		var didCompress bool
+		pngData, didCompress, err = CompressPNGIfNeeded(pngData, opts.compressThreshold, opts.maxBytes)
+		if err != nil {
+			logLine("compress image error: %v", err)
+			return fmt.Sprintf("ERR %v", err)
+		}
+		if didCompress {
+			logLine("compressed PNG (%s -> %s, threshold %s)", formatBytes(origBytes), formatBytes(len(pngData)), formatBytes(opts.compressThreshold))
+		}
+
 		pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
 		defer cancelPush()
 		res, err := sender.PushPNG(pushCtx, normalized)
@@ -402,6 +438,17 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			}
 			logLine("read clipboard error: %v", err)
 			return fmt.Sprintf("ERR %v", err)
+		}
+
+		origBytes := len(pngData)
+		var didCompress bool
+		pngData, didCompress, err = CompressPNGIfNeeded(pngData, opts.compressThreshold, opts.maxBytes)
+		if err != nil {
+			logLine("compress image error: %v", err)
+			return fmt.Sprintf("ERR %v", err)
+		}
+		if didCompress {
+			logLine("compressed PNG (%s -> %s, threshold %s)", formatBytes(origBytes), formatBytes(len(pngData)), formatBytes(opts.compressThreshold))
 		}
 
 		pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
@@ -600,6 +647,7 @@ Options:
   --no-hotkey                Disable global hotkey grab and run in Unix socket trigger mode only
   --display <display>        Remote X11 display override (default: auto-detect :99)
   --socket <path>            Local Unix socket path for triggering running daemon (macOS/Linux)
+  --compress-threshold <s>   Auto-compress PNGs above threshold (default: 1MB; 0 to disable)
   --max-bytes <n>            Max PNG size in bytes (default: 26214400)
 `, Version)
 }
