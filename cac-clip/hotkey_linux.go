@@ -46,7 +46,7 @@ func ListenHotkey(ctx context.Context, spec HotkeySpec, onReady, onTrigger func(
 		if os.Getenv("WAYLAND_DISPLAY") != "" {
 			return errWaylandNoX11
 		}
-		return errors.New("DISPLAY is not set (X11 is required for global hotkey listening on Linux)")
+		return errHeadlessNoX11
 	}
 
 	targetSym, ok := linuxKeysym(spec.Key)

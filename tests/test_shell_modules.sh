@@ -947,4 +947,261 @@ BAD_INSTALL
   rm -rf "$preserved_path"
 )
 
+# 27. Remote SSH clipboard-only client mode (zero local Docker required) & SHA-256 verified binary download.
+(
+  remote_home="$(mktemp -d /tmp/cac-rcli.XXXXXX)"
+  trap 'rm -rf "$remote_home"' EXIT
+  no_docker_bin="$tmp_dir/no-docker-bin"
+  mkdir -p "$remote_home" "$no_docker_bin"
+  touch "$remote_home/.bashrc"
+
+  python3 - "$no_docker_bin" <<'PY'
+import os, sys
+dst = sys.argv[1]
+for d in os.environ.get("PATH", "").split(":"):
+    if not d or not os.path.isdir(d):
+        continue
+    for name in os.listdir(d):
+        if name in ("docker", "docker-compose", "cac", "cac-clip"):
+            continue
+        src = os.path.join(d, name)
+        target = os.path.join(dst, name)
+        if not os.path.exists(target) and os.access(src, os.X_OK) and not os.path.isdir(src):
+            os.symlink(src, target)
+PY
+
+  ! PATH="$no_docker_bin" command -v docker >/dev/null 2>&1
+
+  # Fresh client install without Docker in PATH.
+  HOME="$remote_home" PATH="$no_docker_bin" SHELL="/bin/bash" bash "$repo_root/install.sh" --yes >/dev/null
+  [[ -x "$remote_home/.cac/bin/cac" ]]
+  [[ ! -e "$remote_home/bin" && ! -e "$remote_home/.cac-dist" ]]
+
+  client_env=(HOME="$remote_home" CAC_DIR="$remote_home/.cac" PATH="$remote_home/.cac/bin:$no_docker_bin")
+
+  # Status works with zero Docker and reports unconfigured remote mode.
+  st_unconf="$(env "${client_env[@]}" cac clip status)"
+  grep -q 'unconfigured' <<<"$st_unconf"
+
+  # Starting without --ssh on a pure client fails cleanly with remote SSH guidance.
+  if env "${client_env[@]}" cac clip start >"$tmp_dir/remote-no-target.out" 2>&1; then
+    echo "expected cac clip start without target to fail on unconfigured client" >&2
+    exit 1
+  fi
+  grep -q 'cac clip start --ssh' "$tmp_dir/remote-no-target.out"
+
+  # Verify _dk_clip_download_release_binary enforces .sha256 (rejects bad checksum, accepts valid checksum).
+  stub_src="$tmp_dir/stub-cac-clip"
+  cat > "$stub_src" <<'CLIP_REMOTE_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+sub="daemon"
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  sub="$1"
+  shift
+fi
+if [[ "$sub" == "version" ]]; then
+  ver_file="$(dirname "$0")/../source/src/utils.sh"
+  if [[ -f "$ver_file" ]]; then
+    sed -n 's/^CAC_VERSION="\([^"]*\)".*/\1/p' "$ver_file" | head -n1
+  else
+    echo "0.2.5"
+  fi
+  exit 0
+fi
+
+log_calls="${CAC_TEST_CLIP_CALL_LOG:-}"
+[[ -n "$log_calls" ]] && printf 'SUB=%s ARGS=%s\n' "$sub" "$*" >> "$log_calls"
+
+need_pw="${CAC_TEST_CLIP_REQUIRE_PW:-}"
+pw_stdin=0
+sock=""
+args=("$@")
+i=0
+while [[ $i -lt ${#args[@]} ]]; do
+  case "${args[$i]}" in
+    --password-stdin) pw_stdin=1 ;;
+    --socket)
+      i=$((i + 1))
+      sock="${args[$i]:-}"
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+if [[ "$sub" == "push" && -n "$sock" && -S "$sock" ]]; then
+  [[ -n "$log_calls" ]] && printf 'VIA_SOCKET=%s\n' "$sock" >> "$log_calls"
+  echo "OK target=socket display=:99 bytes=128"
+  exit 0
+fi
+
+if [[ -n "$need_pw" ]]; then
+  if [[ "$pw_stdin" -ne 1 ]]; then
+    echo "check failed: no SSH password provided (set CAC_CLIP_SSH_PASSWORD or use key auth)" >&2
+    exit 1
+  fi
+  IFS= read -r got_pw || true
+  if [[ "$got_pw" != "$need_pw" ]]; then
+    echo "check failed: ssh: handshake failed: ssh: unable to authenticate" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$sub" == "check" ]]; then
+  echo "READY target=ssh display=:99"
+  exit 0
+fi
+if [[ "$sub" == "push" ]]; then
+  echo "OK target=direct display=:99 bytes=256"
+  exit 0
+fi
+
+# daemon mode
+child=""
+cleanup_daemon() {
+  [[ -n "$child" ]] && kill -TERM "$child" 2>/dev/null || true
+  wait "$child" 2>/dev/null || true
+  rm -f "$sock"
+  exit 0
+}
+trap cleanup_daemon TERM INT
+python3 - "$sock" <<'PY' &
+import os, signal, socket, sys, time
+sock_path = sys.argv[1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv.bind(sock_path)
+srv.listen(2)
+print("[00:00:00] connected target=ssh:cherny@10.10.0.2:2200 display=:99 hotkey=disabled (socket-only mode)", flush=True)
+def handle_stop(_s, _f):
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, handle_stop)
+signal.signal(signal.SIGINT, handle_stop)
+while True:
+    time.sleep(1)
+PY
+child=$!
+wait "$child"
+CLIP_REMOTE_STUB
+  chmod 0755 "$stub_src"
+
+  (
+    HOME="$remote_home"
+    CAC_DIR="$remote_home/.cac"
+    PATH="$no_docker_bin"
+    export HOME CAC_DIR PATH
+    # shellcheck disable=SC1091
+    source "$repo_root/src/utils.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_common.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_clip.sh"
+
+    art="$(_dk_clip_host_artifact_name)"
+    valid_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$stub_src")"
+
+    # Tampered checksum must fail closed.
+    _self_curl_github() {
+      local url="$1" out="$2"
+      case "$url" in
+        */releases/*)
+          cat > "$out" <<JSON
+{"tag_name":"v${CAC_VERSION}","assets":[
+  {"name":"${art}","url":"https://mock.invalid/${art}"},
+  {"name":"${art}.sha256","url":"https://mock.invalid/${art}.sha256"}
+]}
+JSON
+          ;;
+        https://mock.invalid/"${art}".sha256)
+          printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$art" > "$out"
+          ;;
+        https://mock.invalid/"${art}")
+          cp "$stub_src" "$out"
+          ;;
+      esac
+    }
+    rm -f "$remote_home/.cac/bin/cac-clip"
+    if _dk_clip_download_release_binary "$remote_home/.cac/bin/cac-clip" 1; then
+      echo "expected tampered cac-clip sha256 to fail closed" >&2
+      exit 1
+    fi
+    [[ ! -e "$remote_home/.cac/bin/cac-clip" ]]
+
+    # Valid checksum installs binary atomically.
+    _self_curl_github() {
+      local url="$1" out="$2"
+      case "$url" in
+        */releases/*)
+          cat > "$out" <<JSON
+{"tag_name":"v${CAC_VERSION}","assets":[
+  {"name":"${art}","url":"https://mock.invalid/${art}"},
+  {"name":"${art}.sha256","url":"https://mock.invalid/${art}.sha256"}
+]}
+JSON
+          ;;
+        https://mock.invalid/"${art}".sha256)
+          printf '%s  %s\n' "$valid_sha" "$art" > "$out"
+          ;;
+        https://mock.invalid/"${art}")
+          cp "$stub_src" "$out"
+          ;;
+      esac
+    }
+    _dk_clip_download_release_binary "$remote_home/.cac/bin/cac-clip" 1
+    [[ -x "$remote_home/.cac/bin/cac-clip" ]]
+  )
+
+  call_log="$tmp_dir/remote-clip-calls.log"
+  : > "$call_log"
+
+  # Connect saves target and 0600 permissions inside ~/.cac/clip.env.
+  env "${client_env[@]}" CAC_TEST_CLIP_CALL_LOG="$call_log" \
+    cac clip connect cherny@10.10.0.1:2222 --identity /tmp/key-host1 >/dev/null
+  [[ -f "$remote_home/.cac/clip.env" ]]
+  clip_env_perm="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$remote_home/.cac/clip.env")"
+  [[ "$clip_env_perm" == "0o600" ]]
+  grep -q 'SUB=check ARGS=--ssh cherny@10.10.0.1:2222 --identity /tmp/key-host1' "$call_log"
+  st_conf="$(env "${client_env[@]}" cac clip status)"
+  grep -q 'remote-ssh (cherny@10.10.0.1:2222)' <<<"$st_conf"
+
+  # Switch to a new password-authenticated SSH target: must drop stale --identity /tmp/key-host1 and never persist password to disk.
+  : > "$call_log"
+  printf 'top-secret-ssh-pw\n' | env "${client_env[@]}" \
+    CAC_TEST_CLIP_CALL_LOG="$call_log" \
+    CAC_TEST_CLIP_REQUIRE_PW="top-secret-ssh-pw" \
+    cac clip start --ssh cherny@10.10.0.2:2200 --no-hotkey --password-stdin >/dev/null
+
+  ! grep -q '/tmp/key-host1' "$call_log"
+  ! grep -rn 'top-secret-ssh-pw' "$remote_home/.cac" >/dev/null 2>&1
+  st_run="$(env "${client_env[@]}" cac clip status)"
+  grep -q 'running' <<<"$st_run"
+  grep -q 'cherny@10.10.0.2:2200' <<<"$st_run"
+
+  # Subsequent 'cac clip push' without --ssh reuses the active daemon Unix socket.
+  : > "$call_log"
+  env "${client_env[@]}" CAC_TEST_CLIP_CALL_LOG="$call_log" cac clip push >/dev/null
+  grep -q "VIA_SOCKET=$remote_home/.cac/clip.sock" "$call_log"
+
+  # Explicit 'cac clip push --ssh <other-host> --no-save' bypasses the daemon socket and leaves saved clip.env untouched.
+  : > "$call_log"
+  env "${client_env[@]}" CAC_TEST_CLIP_CALL_LOG="$call_log" \
+    cac clip push --ssh cherny@10.10.0.3:2222 --no-save >/dev/null
+  ! grep -q "VIA_SOCKET=" "$call_log"
+  grep -q 'SUB=push ARGS=--ssh cherny@10.10.0.3:2222' "$call_log"
+  grep -q '10.10.0.2:2200' "$remote_home/.cac/clip.env"
+  ! grep -q '10.10.0.3' "$remote_home/.cac/clip.env"
+
+  # Disconnect stops daemon and clears saved SSH target.
+  env "${client_env[@]}" cac clip disconnect >/dev/null
+  [[ ! -e "$remote_home/.cac/clip.pid" && ! -e "$remote_home/.cac/clip.sock" ]]
+  ! grep -q '10.10.0.2' "$remote_home/.cac/clip.env" 2>/dev/null
+)
+
 

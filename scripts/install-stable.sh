@@ -238,6 +238,78 @@ download_latest_stable() {
   printf '%s\n' "$zip_path"
 }
 
+host_clip_artifact_name() {
+  local raw_os raw_arch host_os host_arch
+  raw_os="$(uname -s)"
+  raw_arch="$(uname -m)"
+  case "$raw_os" in
+    Darwin) host_os="darwin" ;;
+    Linux)  host_os="linux" ;;
+    *) return 1 ;;
+  esac
+  case "$raw_arch" in
+    x86_64|amd64)
+      if [[ "$host_os" == "darwin" && "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" == "1" ]]; then
+        host_arch="arm64"
+      else
+        host_arch="amd64"
+      fi
+      ;;
+    arm64|aarch64) host_arch="arm64" ;;
+    *) return 1 ;;
+  esac
+  printf 'cac-clip-%s-%s\n' "$host_os" "$host_arch"
+}
+
+stage_release_clip_binary() {
+  local install_dir="$1" release_json="$TMP_DIR/release.json" clip_info="$TMP_DIR/clip-asset-info"
+  local clip_dir="$TMP_DIR/clip-dl" art="" bin_url="" sha_url="" sig_url=""
+  [[ -f "$release_json" ]] || return 0
+  art="$(host_clip_artifact_name 2>/dev/null || true)"
+  [[ -n "$art" ]] || return 0
+
+  if ! python3 - "$release_json" "$art" > "$clip_info" <<'PY' 2>/dev/null
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+want = sys.argv[2]
+assets = data.get("assets") or []
+b = next((a for a in assets if a.get("name") == want), None)
+if not b:
+    raise SystemExit(1)
+s = next((a for a in assets if a.get("name") == want + ".sha256"), None)
+g = next((a for a in assets if a.get("name") == want + ".sig"), None)
+print(b.get("url") or "")
+print(s.get("url") if s else "")
+print(g.get("url") if g else "")
+PY
+  then
+    return 0
+  fi
+
+  bin_url="$(sed -n '1p' "$clip_info")"
+  sha_url="$(sed -n '2p' "$clip_info")"
+  sig_url="$(sed -n '3p' "$clip_info")"
+  [[ -n "$bin_url" ]] || return 0
+  [[ -n "$sha_url" ]] || die "stable release is missing required ${art}.sha256 checksum asset"
+  if [[ -n "$VERIFY_PUBKEY" && -z "$sig_url" ]]; then
+    die "stable release is missing required ${art}.sig signature asset"
+  fi
+
+  mkdir -p "$clip_dir"
+  log "Downloading ${art}"
+  curl_github "$bin_url" "${clip_dir}/${art}" "application/octet-stream"
+  curl_github "$sha_url" "${clip_dir}/${art}.sha256" "application/octet-stream"
+  verify_sha256_file "$clip_dir" "${art}.sha256" || die "checksum verification failed for ${art}"
+  if [[ -n "$VERIFY_PUBKEY" ]]; then
+    curl_github "$sig_url" "${clip_dir}/${art}.sig" "application/octet-stream"
+    verify_ssh_signature "${clip_dir}/${art}" "${clip_dir}/${art}.sig" "$VERIFY_PUBKEY" || die "signature verification failed for ${art}"
+  fi
+
+  mkdir -p "${install_dir}/dist/clip"
+  cp "${clip_dir}/${art}" "${install_dir}/dist/clip/${art}"
+  chmod 0755 "${install_dir}/dist/clip/${art}"
+}
+
 install_release_zip() {
   local zip_path="$1" unpack_dir="$TMP_DIR/unpack" install_file install_dir
   mkdir -p "$unpack_dir"
@@ -248,6 +320,8 @@ install_release_zip() {
   install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print -quit 2>/dev/null || true)"
   [[ -n "$install_file" ]] || die "could not find install.sh in source release"
   install_dir="$(cd "$(dirname "$install_file")" && pwd -P)"
+
+  stage_release_clip_binary "$install_dir"
 
   log "Installing from ${install_dir}"
   (cd "$install_dir" && bash install.sh --yes)

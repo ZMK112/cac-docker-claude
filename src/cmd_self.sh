@@ -308,6 +308,68 @@ print((sig_asset.get("url") or sig_asset.get("browser_download_url") or "") if s
 PY
 }
 
+_self_host_clip_artifact_name() {
+  local host_os host_arch
+  host_os="$(_cac_host_os 2>/dev/null || true)"
+  host_arch="$(_cac_host_arch 2>/dev/null || true)"
+  [[ -n "$host_os" && -n "$host_arch" ]] || return 1
+  case "$host_os" in
+    macos) printf 'cac-clip-darwin-%s\n' "$host_arch" ;;
+    linux) printf 'cac-clip-linux-%s\n' "$host_arch" ;;
+    *) return 1 ;;
+  esac
+}
+
+_self_stage_release_clip_binary() {
+  local release_json="$1" tmp_dir="$2" verify_pubkey="${3:-}"
+  local art="" clip_info="${tmp_dir}/clip-asset-info" clip_dl="${tmp_dir}/clip-dl"
+  local bin_url="" sha_url="" sig_url=""
+  [[ -f "$release_json" ]] || return 0
+  art="$(_self_host_clip_artifact_name 2>/dev/null || true)"
+  [[ -n "$art" ]] || return 0
+
+  if ! python3 - "$release_json" "$art" > "$clip_info" <<'PY' 2>/dev/null
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+want = sys.argv[2]
+assets = data.get("assets") or []
+b = next((a for a in assets if a.get("name") == want), None)
+if not b:
+    raise SystemExit(1)
+s = next((a for a in assets if a.get("name") == want + ".sha256"), None)
+g = next((a for a in assets if a.get("name") == want + ".sig"), None)
+print(b.get("url") or b.get("browser_download_url") or "")
+print((s.get("url") or s.get("browser_download_url") or "") if s else "")
+print((g.get("url") or g.get("browser_download_url") or "") if g else "")
+PY
+  then
+    return 0
+  fi
+
+  bin_url="$(sed -n '1p' "$clip_info")"
+  sha_url="$(sed -n '2p' "$clip_info")"
+  sig_url="$(sed -n '3p' "$clip_info")"
+  [[ -n "$bin_url" ]] || return 0
+  [[ -n "$sha_url" ]] || _die "stable release is missing required ${art}.sha256 checksum asset"
+  if [[ -n "$verify_pubkey" && -z "$sig_url" ]]; then
+    _die "stable release is missing required ${art}.sig signature asset"
+  fi
+
+  mkdir -p "$clip_dl" || _die "failed to create clip staging directory"
+  echo "  Downloading: $art" >&2
+  _self_curl_github "$bin_url" "${clip_dl}/${art}" "application/octet-stream" || _die "failed to download ${art}"
+  _self_curl_github "$sha_url" "${clip_dl}/${art}.sha256" "application/octet-stream" || _die "failed to download ${art}.sha256"
+  _verify_sha256_file "$clip_dl" "${art}.sha256" || _die "checksum verification failed for ${art}"
+  if [[ -n "$verify_pubkey" ]]; then
+    _self_curl_github "$sig_url" "${clip_dl}/${art}.sig" "application/octet-stream" || _die "failed to download ${art}.sig"
+    _verify_ssh_signature "${clip_dl}/${art}" "${clip_dl}/${art}.sig" "$verify_pubkey" || _die "signature verification failed for ${art}"
+  fi
+
+  mkdir -p "${tmp_dir}/staged-clip" || _die "failed to stage ${art}"
+  cp "${clip_dl}/${art}" "${tmp_dir}/staged-clip/${art}" || _die "failed to stage ${art}"
+  chmod 0755 "${tmp_dir}/staged-clip/${art}" || _die "failed to chmod ${art}"
+}
+
 _self_download_latest_stable_release() {
   local repo="${1:-$_SELF_STABLE_REPO}" tmp_dir="$2" force="${3:-0}" verify_pubkey="${4:-${CAC_VERIFY_PUBKEY:-}}"
   local release_json="$tmp_dir/release.json" info_file="$tmp_dir/stable-asset-info"
@@ -361,6 +423,8 @@ _self_download_latest_stable_release() {
     echo "  Signature: $(_green "OK")" >&2
   fi
 
+  _self_stage_release_clip_binary "$release_json" "$tmp_dir" "$verify_pubkey"
+
   printf '%s\n' "$zip_path"
 }
 
@@ -389,6 +453,17 @@ PY
     _self_safe_rm_path "$tmp_dir" || true
     printf '%b\n' "$(_red "error:") could not find install.sh in release path: $source" >&2
     return 1
+  fi
+
+  if [[ -f "$source" && -d "$(dirname "$source")/staged-clip" ]]; then
+    mkdir -p "${install_dir}/dist/clip" || {
+      _self_safe_rm_path "$tmp_dir" || true
+      return 1
+    }
+    cp -R "$(dirname "$source")/staged-clip/." "${install_dir}/dist/clip/" || {
+      _self_safe_rm_path "$tmp_dir" || true
+      return 1
+    }
   fi
 
   if ! _self_validate_staged_source "$install_dir"; then

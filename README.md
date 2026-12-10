@@ -81,10 +81,10 @@ git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scri
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.4
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.5
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.4 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.5 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -143,7 +143,7 @@ cac docker rebuild
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、单路径 `claude` 与 SSH。 |
 | `cac docker status` | Show platform, images, gateway/main state, clipboard sync, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、剪贴板同步、挂载、SSH 与端口。 |
-| `cac clip` / `cac docker clip` | Manage host hotkey image clipboard sync (`status`/`start`/`stop`/`push`/`build`). | 管理宿主机快捷键图片剪贴板同步（`status`/`start`/`stop`/`push`/`build`）。 |
+| `cac clip` / `cac docker clip` | Manage host or remote-SSH image clipboard sync without requiring local Docker (`connect`/`start`/`stop`/`push`/`check`/`status`/`build`). | 管理宿主机或远程 SSH 客户端图片剪贴板同步（无需本机安装 Docker，支持 `connect`/`start`/`stop`/`push`/`check`/`status`/`build`）。 |
 | `cac docker logs [main\|net]` | Follow workstation (default) or gateway (`net`) logs. | 跟随主容器或网关容器（`net`）日志。 |
 | `cac docker mount` | Manage extra host-directory mounts (`add` / `ls` / `rm`). | 管理额外挂载目录。 |
 | `cac docker direct` | Manage domain keywords using direct DNS and direct route (`add` / `ls` / `rm`). | 管理直连 DNS 与直连路由的域名关键词。 |
@@ -210,11 +210,21 @@ The workstation container runs an internal virtual X11 desktop (`Xvfb` on `DISPL
 Because terminal SSH paste transfers text only (while agents inside the container read screenshots/images from the container's X11 clipboard via `Ctrl+V`), the standalone [`cac-clip/`](cac-clip/README.md) subproject provides zero-polling, hotkey-triggered **image-only** clipboard sync (`0%` idle CPU, zero extra exposed ports, zero background daemons added inside the container):
 
 - **Host machine (automatic)**: On desktop macOS/Linux hosts, `cac docker start` automatically launches `~/.cac/bin/cac-clip` (default hotkey: **`Ctrl+Option+V`** on macOS, **`Ctrl+Alt+V`** on Linux) using `docker exec`, and `cac docker stop` stops it automatically. Customize via `CAC_CLIP_HOTKEY` or disable via `CAC_CLIP_AUTOSTART=0`. Manage manually with `cac clip <status|start|stop|push|build|logs>`.
-- **Remote machines (Windows / Linux / macOS — SSH reachable is enough)**: Run the single-file `cac-clip` binary (`cac-clip/scripts/build.sh` or Release assets):
+- **Remote macOS / Linux clients (`cac` CLI — no local Docker required)**: Install `cac` with the standard one-line installer (skipping `cac docker ...`), then manage remote image clipboard sync purely via `cac clip` (`cac` automatically manages/verifies `~/.cac/bin/cac-clip` and remembers the SSH target in `~/.cac/clip.env`):
   ```bash
-  cac-clip --ssh cherny@HOST_IP:2222
+  # Remember remote SSH target & start background hotkey sync (prompts once for SSH password if needed)
+  cac clip start --ssh cherny@HOST_IP:2222
+
+  # Later commands need no --ssh flag:
+  cac clip push      # push current clipboard image once via command
+  cac clip status    # inspect daemon, target, and hotkey
+  cac clip stop      # stop background hotkey sync
   ```
-  Copy/screenshot an image locally, press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows/Linux; customizable via `--hotkey`), then press **`Ctrl+V`** in your SSH agent session (`claude`, `codex`, `agy`) to paste. Non-image clipboards (text/files) are ignored cleanly.
+- **Remote Windows clients (standalone single-file `.exe`)**: Download `cac-clip-windows-amd64.exe` (or `arm64`) from Releases and run:
+  ```powershell
+  .\cac-clip-windows-amd64.exe --ssh cherny@HOST_IP:2222
+  ```
+  Copy/screenshot an image locally, press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows/Linux; customizable via `--hotkey`, or run `cac clip push`), then press **`Ctrl+V`** in your SSH agent session (`claude`, `codex`, `agy`) to paste. Non-image clipboards (text/files) are ignored cleanly.
 
 ## zsh and tmux
 
@@ -225,7 +235,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.4 bash scripts/package-source.sh
+PKG_VERSION=v0.2.5 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.4.zip`, `dist/cac-docker-claude-source-v0.2.4.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.5.zip`, `dist/cac-docker-claude-source-v0.2.5.sha256`, and `scripts/install-stable.sh` to the GitHub release.

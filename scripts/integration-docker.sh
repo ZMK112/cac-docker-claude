@@ -172,10 +172,11 @@ clipboard_sync_probe() {
     printf '[SKIP] clipboard-sync-probe (go toolchain not installed)\n'
     return 0
   fi
-  local port clip_bin sha1 sha2 sha3 got_sha kh_file bad_kh ssh_cfg inc_dir rc=0
+  local port clip_bin clip_ver sha1 sha2 sha3 got_sha kh_file bad_kh ssh_cfg inc_dir rc=0
   port="$(docker inspect "$net_container" --format '{{(index (index .NetworkSettings.Ports "22/tcp") 0).HostPort}}')"
   clip_bin="$key_dir/cac-clip"
-  [[ -x "$clip_bin" ]] || (cd "$repo_root/cac-clip" && go build -o "$clip_bin" .)
+  clip_ver="$(sed -n 's/^CAC_VERSION="\([^"]*\)".*/\1/p' "$repo_root/src/utils.sh" | head -n1)"
+  [[ -x "$clip_bin" ]] || (cd "$repo_root/cac-clip" && go build -ldflags "-s -w -X main.Version=${clip_ver:-dev}" -o "$clip_bin" .)
 
   mkdir -p "$key_dir/empty-home/.ssh"
   kh_file="$key_dir/known_hosts_tofu"
@@ -298,6 +299,58 @@ EOF
       CAC_CLIP_LIVE_DROP_CMD="docker exec $main_container sh -c 'for p in \$(pgrep -x sshd); do [ \"\$p\" != \"\$(cat /run/sshd.pid)\" ] && kill -KILL \"\$p\" || true; done'" \
       go test -v -run TestLiveContainerSSHPersistentMultiPushAndReconnect . >/dev/null
     )
+
+    # 7. Zero-Docker remote macOS/Linux client workflow via installed 'cac clip' CLI (password auth -> background socket daemon -> push without --ssh)
+    local remote_client_home="" no_docker_bin="$key_dir/no-docker-bin" clip_art=""
+    remote_client_home="$(mktemp -d /tmp/cac-e2e-rcli.XXXXXX)"
+    rm -rf "$no_docker_bin"
+    mkdir -p "$remote_client_home" "$no_docker_bin"
+    touch "$remote_client_home/.bashrc"
+    python3 - "$no_docker_bin" <<'PY'
+import os, sys
+dst = sys.argv[1]
+for d in os.environ.get("PATH", "").split(":"):
+    if not d or not os.path.isdir(d):
+        continue
+    for name in os.listdir(d):
+        if name in ("docker", "docker-compose", "go", "cac", "cac-clip"):
+            continue
+        src = os.path.join(d, name)
+        target = os.path.join(dst, name)
+        if not os.path.exists(target) and os.access(src, os.X_OK) and not os.path.isdir(src):
+            os.symlink(src, target)
+PY
+    case "$(uname -s)/$(uname -m)" in
+      Darwin/arm64) clip_art="cac-clip-darwin-arm64" ;;
+      Darwin/*)     clip_art="cac-clip-darwin-amd64" ;;
+      Linux/aarch64|Linux/arm64) clip_art="cac-clip-linux-arm64" ;;
+      Linux/*)      clip_art="cac-clip-linux-amd64" ;;
+    esac
+    mkdir -p "$repo_root/dist/clip"
+    cp "$clip_bin" "$repo_root/dist/clip/${clip_art}"
+    env HOME="$remote_client_home" PATH="$no_docker_bin" SHELL="/bin/bash" \
+      bash "$repo_root/install.sh" --yes >/dev/null
+    rm -rf "$repo_root/dist"
+
+    printf 'integration-secret\n' | env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
+      PATH="$remote_client_home/.cac/bin:$no_docker_bin" SSH_AUTH_SOCK="" \
+      "$remote_client_home/.cac/bin/cac" clip start \
+      --ssh "cherny@127.0.0.1:${port}" --ssh-config /dev/null \
+      --known-hosts "$kh_file" --host-key-mode strict --no-hotkey --password-stdin >/dev/null
+    ! grep -rn 'integration-secret' "$remote_client_home/.cac" >/dev/null 2>&1
+
+    # Subsequent 'cac clip push' needs neither --ssh nor password, streaming PNG via local 0600 Unix socket over persistent SSH.
+    env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
+      PATH="$remote_client_home/.cac/bin:$no_docker_bin" SSH_AUTH_SOCK="" \
+      "$remote_client_home/.cac/bin/cac" clip push --file "$key_dir/img1.png" | grep -q 'OK '
+    got_sha="$(container_clip_sha256)"
+    test "$got_sha" = "$sha1"
+
+    env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
+      PATH="$remote_client_home/.cac/bin:$no_docker_bin" \
+      "$remote_client_home/.cac/bin/cac" clip disconnect >/dev/null
+    chmod -R u+w "$remote_client_home" 2>/dev/null || true
+    rm -rf "$remote_client_home"
   fi
 
   docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xsel -b -c'

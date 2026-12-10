@@ -15,20 +15,37 @@ When using terminal AI agents (`claude`, `codex`, `agy`) over SSH, terminal past
 
 ## Quick Start
 
-### Remote Client (Windows / Linux / macOS — SSH reachable is all you need)
+### 1. Remote macOS / Linux Client (via `cac` CLI — no local Docker required)
+
+On macOS and Linux clients, you can install `cac` directly (without installing Docker or running `cac docker`) and manage remote clipboard sync via `cac clip`:
 
 ```bash
+# Save remote target & start background hotkey daemon (prompts once for SSH password if needed)
+cac clip start --ssh cherny@192.168.31.100:2222
+
+# Or run background persistent SSH session without grabbing a global hotkey
+cac clip start --ssh cherny@192.168.31.100:2222 --no-hotkey
+
+# Subsequent commands automatically reuse the saved target (and active daemon socket):
+cac clip push
+cac clip status
+cac clip stop
+```
+
+### 2. Remote Windows Client (or standalone binary on any OS)
+
+```powershell
 # Connect via SSH (reads ~/.ssh/config aliases, ssh-agent, keys, or prompts once for password)
-cac-clip --ssh cherny@192.168.31.100:2222
+cac-clip-windows-amd64.exe --ssh cherny@192.168.31.100:2222
 
 # Custom hotkey
-cac-clip --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v
+cac-clip-windows-amd64.exe --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v
 
 # Check connectivity and remote xclip/X11 display
-cac-clip check --ssh cherny@192.168.31.100:2222
+cac-clip-windows-amd64.exe check --ssh cherny@192.168.31.100:2222
 
-# One-shot image push (useful on Linux Wayland desktop custom shortcuts)
-cac-clip push --ssh cherny@192.168.31.100:2222
+# One-shot image push
+cac-clip-windows-amd64.exe push --ssh cherny@192.168.31.100:2222
 ```
 
 Workflow:

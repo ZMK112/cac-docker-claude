@@ -1,4 +1,4 @@
-# ── cac docker clip — host & remote image clipboard sync helpers ───────
+# ── cac clip — local Docker & remote SSH image clipboard sync ──────────
 # shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before sourcing
 
 _dk_clip_base_dir() {
@@ -7,6 +7,10 @@ _dk_clip_base_dir() {
 
 _dk_clip_bin_path() {
   printf '%s/bin/cac-clip\n' "$(_dk_clip_base_dir)"
+}
+
+_dk_clip_conf_file() {
+  printf '%s/clip.env\n' "$(_dk_clip_base_dir)"
 }
 
 _dk_clip_pid_file() {
@@ -25,6 +29,59 @@ _dk_clip_hotkey_file() {
   printf '%s/clip.hotkey\n' "$(_dk_clip_base_dir)"
 }
 
+_dk_clip_target_file() {
+  printf '%s/clip.target\n' "$(_dk_clip_base_dir)"
+}
+
+_dk_clip_dotenv_tool() {
+  local base candidate script_dir
+  base="$(_dk_clip_base_dir)"
+  script_dir="$(_dk_script_dir 2>/dev/null || true)"
+  for candidate in \
+    "${CAC_ROOT:-}/docker/lib/dotenv.py" \
+    "${script_dir:+${script_dir}/docker/lib/dotenv.py}" \
+    "${script_dir:+${script_dir}/../docker/lib/dotenv.py}" \
+    "${base}/source/docker/lib/dotenv.py" \
+    "${base}/docker/lib/dotenv.py"
+  do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_dk_clip_conf_get() {
+  local key="$1" conf="" tool=""
+  conf="$(_dk_clip_conf_file)"
+  [[ -f "$conf" ]] || return 0
+  tool="$(_dk_clip_dotenv_tool)" || return 0
+  python3 "$tool" "$conf" get "$key" 2>/dev/null || true
+}
+
+_dk_clip_conf_set() {
+  local key="$1" val="$2" base="" conf="" tool=""
+  base="$(_dk_clip_base_dir)"
+  conf="$(_dk_clip_conf_file)"
+  tool="$(_dk_clip_dotenv_tool)" || {
+    _err "Cannot find dotenv helper to save ${conf}"
+    return 1
+  }
+  mkdir -p "$base"
+  python3 "$tool" "$conf" set "$key" "$val" || return 1
+  chmod 600 "$conf" 2>/dev/null || true
+}
+
+_dk_clip_conf_delete() {
+  local conf="" tool=""
+  conf="$(_dk_clip_conf_file)"
+  [[ -f "$conf" ]] || return 0
+  tool="$(_dk_clip_dotenv_tool)" || return 1
+  python3 "$tool" "$conf" delete "$@" || return 1
+  chmod 600 "$conf" 2>/dev/null || true
+}
+
 _dk_clip_running_hotkey() {
   local hk_file=""
   hk_file="$(_dk_clip_hotkey_file)"
@@ -35,11 +92,27 @@ _dk_clip_running_hotkey() {
   fi
 }
 
+_dk_clip_running_target() {
+  local tf=""
+  tf="$(_dk_clip_target_file)"
+  [[ -s "$tf" ]] || return 0
+  head -n1 "$tf" 2>/dev/null | tr -d '\r\n'
+}
+
+_dk_clip_running_target_display() {
+  local raw=""
+  raw="$(_dk_clip_running_target)"
+  [[ -n "$raw" ]] || return 0
+  printf '%s\n' "${raw%%|*}"
+}
+
 _dk_clip_source_dir() {
-  local candidate="" docker_dir=""
+  local base candidate="" docker_dir=""
+  base="$(_dk_clip_base_dir)"
   for candidate in \
     "${CAC_CLIP_SOURCE_DIR:-}" \
     "${CAC_ROOT:-}/cac-clip" \
+    "${base}/source/cac-clip" \
     "$HOME/.cac/source/cac-clip"
   do
     if [[ -n "$candidate" && -f "${candidate}/go.mod" ]]; then
@@ -76,16 +149,39 @@ _dk_clip_default_hotkey() {
   fi
 }
 
+_dk_clip_read_docker_env_optional() {
+  local key="$1"
+  if [[ -n "${_dk_env_file:-}" && -f "${_dk_env_file}" ]]; then
+    _dk_read_env "$key" 2>/dev/null || true
+    return 0
+  fi
+  local ddir="" tool=""
+  ddir="$(_docker_dir 2>/dev/null || true)"
+  if [[ -n "$ddir" && -f "${ddir}/.env" ]]; then
+    tool="$(_dk_clip_dotenv_tool 2>/dev/null || true)"
+    if [[ -n "$tool" ]]; then
+      python3 "$tool" "${ddir}/.env" get "$key" 2>/dev/null || true
+    fi
+  fi
+  return 0
+}
+
 _dk_clip_effective_hotkey() {
-  local hk=""
-  hk="${CAC_CLIP_HOTKEY:-$(_dk_read_env CAC_CLIP_HOTKEY 2>/dev/null || true)}"
+  local hk="" no_hk=""
+  no_hk="${CAC_CLIP_NO_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)}"
+  if [[ "$no_hk" == "1" || "$no_hk" == "true" ]]; then
+    printf 'disabled\n'
+    return 0
+  fi
+  hk="${CAC_CLIP_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_HOTKEY)}"
+  [[ -n "$hk" ]] || hk="$(_dk_clip_read_docker_env_optional CAC_CLIP_HOTKEY)"
   [[ -n "$hk" ]] && { printf '%s\n' "$hk"; return 0; }
   _dk_clip_default_hotkey
 }
 
 _dk_clip_autostart_mode() {
   local mode=""
-  mode="${CAC_CLIP_AUTOSTART:-$(_dk_read_env CAC_CLIP_AUTOSTART 2>/dev/null || true)}"
+  mode="${CAC_CLIP_AUTOSTART:-$(_dk_clip_read_docker_env_optional CAC_CLIP_AUTOSTART)}"
   printf '%s\n' "${mode:-auto}"
 }
 
@@ -122,17 +218,19 @@ _dk_clip_read_pid() {
     printf '%s\n' "$pid"
     return 0
   fi
-  rm -f "$pid_file"
+  rm -f "$pid_file" "$(_dk_clip_target_file)" "$(_dk_clip_hotkey_file)"
   return 1
 }
 
 _dk_clip_prebuilt_path() {
-  local art="" clip_src="" candidate=""
+  local base art="" clip_src="" candidate=""
+  base="$(_dk_clip_base_dir)"
   art="$(_dk_clip_host_artifact_name 2>/dev/null || true)"
   [[ -n "$art" ]] || return 1
   clip_src="$(_dk_clip_source_dir 2>/dev/null || true)"
   for candidate in \
     "${CAC_ROOT:-}/dist/clip/${art}" \
+    "${base}/source/dist/clip/${art}" \
     "${clip_src:+${clip_src}/dist/${art}}"
   do
     if [[ -n "$candidate" && -s "$candidate" ]]; then
@@ -143,40 +241,176 @@ _dk_clip_prebuilt_path() {
   return 1
 }
 
-_dk_clip_download_release_binary() {
-  local bin_path="$1" art="" tmp_bin="" repo="" release_json="" url=""
-  art="$(_dk_clip_host_artifact_name 2>/dev/null || true)"
-  [[ -n "$art" ]] || return 1
-  declare -F _self_curl_github >/dev/null 2>&1 || return 1
-  repo="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-ZMK112/cac-docker-claude}}"
+_dk_clip_parse_release_asset_urls() {
+  local release_json="$1" art="$2" prefer_browser="${3:-0}"
+  python3 - "$release_json" "$art" "$prefer_browser" <<'PY' 2>/dev/null
+import json, sys
 
-  release_json="$(mktemp "${TMPDIR:-/tmp}/cac-clip-rel.XXXXXX")"
-  tmp_bin="${bin_path}.dl.$$"
-  if ! _self_curl_github "https://api.github.com/repos/${repo}/releases/latest" "$release_json" "application/vnd.github+json" >/dev/null 2>&1; then
-    rm -f "$release_json"
-    return 1
+path, want, prefer_browser = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+assets = data.get("assets") or []
+
+def pick_url(asset):
+    if not asset:
+        return ""
+    if prefer_browser:
+        return str(asset.get("browser_download_url") or asset.get("url") or "")
+    return str(asset.get("url") or asset.get("browser_download_url") or "")
+
+bin_asset = next((a for a in assets if a.get("name") == want), None)
+if not bin_asset:
+    raise SystemExit(1)
+sha_asset = next((a for a in assets if a.get("name") == want + ".sha256"), None)
+sig_asset = next((a for a in assets if a.get("name") == want + ".sig"), None)
+
+print(pick_url(bin_asset))
+print(pick_url(sha_asset))
+print(pick_url(sig_asset))
+PY
+}
+
+_dk_clip_verify_and_install_downloaded() {
+  local dl_dir="$1" art="$2" bin_path="$3" has_sig="$4" verify_pubkey="$5"
+  local bin_dl="${dl_dir}/${art}" sha_dl="${dl_dir}/${art}.sha256" sig_dl="${dl_dir}/${art}.sig" tmp_bin=""
+
+  [[ -s "$bin_dl" && -s "$sha_dl" ]] || return 1
+  _verify_sha256_file "$dl_dir" "${art}.sha256" || return 1
+
+  if [[ -n "$verify_pubkey" ]]; then
+    [[ "$has_sig" == "1" && -s "$sig_dl" ]] || return 1
+    _verify_ssh_signature "$bin_dl" "$sig_dl" "$verify_pubkey" || return 1
   fi
 
-  url="$(python3 - "$release_json" "$art" <<'PY' 2>/dev/null || true
-import json, sys
-path, want = sys.argv[1:3]
-data = json.load(open(path, "r", encoding="utf-8"))
-for a in data.get("assets") or []:
-    if a.get("name") == want:
-        print(a.get("url") or a.get("browser_download_url") or "")
-        raise SystemExit(0)
-PY
-)"
-  rm -f "$release_json"
-  [[ -n "$url" ]] || return 1
+  chmod 0755 "$bin_dl" || return 1
+  "$bin_dl" version --short >/dev/null 2>&1 || return 1
 
-  mkdir -p "$(dirname "$bin_path")"
-  if _self_curl_github "$url" "$tmp_bin" "application/octet-stream" >/dev/null 2>&1 && [[ -s "$tmp_bin" ]]; then
-    chmod 0755 "$tmp_bin"
-    mv -f "$tmp_bin" "$bin_path"
+  mkdir -p "$(dirname "$bin_path")" || return 1
+  tmp_bin="${bin_path}.tmp.$$"
+  if cp "$bin_dl" "$tmp_bin" && chmod 0755 "$tmp_bin" && mv -f "$tmp_bin" "$bin_path"; then
     return 0
   fi
   rm -f "$tmp_bin"
+  return 1
+}
+
+_dk_clip_download_from_lan_https() {
+  local bin_path="$1" art="$2" verify_pubkey="$3"
+  local base_url="${CAC_LAN_HTTPS_URL:-}" ca_bundle="${CAC_HTTPS_CA_BUNDLE:-}" auth_header=""
+  [[ -n "$base_url" && "$base_url" == https://* ]] || return 1
+  declare -F _secure_https_download >/dev/null 2>&1 || return 1
+  [[ -n "${GITEA_TOKEN:-}" ]] && auth_header="Authorization: token ${GITEA_TOKEN}"
+
+  local dl_dir="" rel_json="" info_file="" api_url="" tag="v${CAC_VERSION#v}"
+  dl_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-clip-lan.XXXXXX")" || return 1
+  rel_json="${dl_dir}/release.json"
+  info_file="${dl_dir}/urls.txt"
+
+  api_url="$(python3 - "$base_url" "$tag" <<'PY' 2>/dev/null || true
+import sys
+from urllib.parse import quote, urlsplit
+p = urlsplit(sys.argv[1].rstrip("/"))
+if p.scheme.lower() != "https" or not p.netloc:
+    raise SystemExit(1)
+path = p.path.strip("/")
+if path.endswith(".git"):
+    path = path[:-4]
+print(f"https://{p.netloc}/api/v1/repos/{path}/releases/tags/{quote(sys.argv[2], safe='')}")
+PY
+)"
+  if [[ -z "$api_url" ]] || ! _secure_https_download "$api_url" "$rel_json" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+    rm -rf "$dl_dir"
+    return 1
+  fi
+
+  if ! _dk_clip_parse_release_asset_urls "$rel_json" "$art" "1" > "$info_file"; then
+    rm -rf "$dl_dir"
+    return 1
+  fi
+
+  local bin_url sha_url sig_url has_sig=0
+  bin_url="$(sed -n '1p' "$info_file")"
+  sha_url="$(sed -n '2p' "$info_file")"
+  sig_url="$(sed -n '3p' "$info_file")"
+  if [[ -z "$bin_url" || -z "$sha_url" ]]; then
+    rm -rf "$dl_dir"
+    return 1
+  fi
+
+  if ! _secure_https_download "$bin_url" "${dl_dir}/${art}" "$auth_header" "$ca_bundle" "1" 2>/dev/null \
+    || ! _secure_https_download "$sha_url" "${dl_dir}/${art}.sha256" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+    rm -rf "$dl_dir"
+    return 1
+  fi
+  if [[ -n "$verify_pubkey" ]]; then
+    if [[ -z "$sig_url" ]] || ! _secure_https_download "$sig_url" "${dl_dir}/${art}.sig" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+      rm -rf "$dl_dir"
+      return 1
+    fi
+    has_sig=1
+  fi
+
+  if _dk_clip_verify_and_install_downloaded "$dl_dir" "$art" "$bin_path" "$has_sig" "$verify_pubkey"; then
+    rm -rf "$dl_dir"
+    return 0
+  fi
+  rm -rf "$dl_dir"
+  return 1
+}
+
+_dk_clip_download_release_binary() {
+  local bin_path="$1" quiet="${2:-0}" art="" repo="" dl_dir="" release_json="" info_file=""
+  local verify_pubkey="${CAC_VERIFY_PUBKEY:-}" tag="v${CAC_VERSION#v}" endpoint=""
+  art="$(_dk_clip_host_artifact_name 2>/dev/null || true)"
+  [[ -n "$art" ]] || return 1
+
+  if [[ "${CAC_UPDATE_SOURCE:-}" == "lan" || -n "${CAC_LAN_HTTPS_URL:-}" ]]; then
+    if _dk_clip_download_from_lan_https "$bin_path" "$art" "$verify_pubkey"; then
+      return 0
+    fi
+  fi
+
+  declare -F _self_curl_github >/dev/null 2>&1 || return 1
+  repo="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-ZMK112/cac-docker-claude}}"
+  dl_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-clip-rel.XXXXXX")" || return 1
+  release_json="${dl_dir}/release.json"
+  info_file="${dl_dir}/urls.txt"
+
+  [[ "$quiet" != "1" ]] && _info "Downloading verified clipboard helper (\033[1m${art}\033[0m)..."
+
+  for endpoint in \
+    "https://api.github.com/repos/${repo}/releases/tags/${tag}" \
+    "https://api.github.com/repos/${repo}/releases/latest"
+  do
+    rm -f "$release_json" "$info_file" "${dl_dir}/${art}" "${dl_dir}/${art}.sha256" "${dl_dir}/${art}.sig"
+    if ! _self_curl_github "$endpoint" "$release_json" "application/vnd.github+json" >/dev/null 2>&1; then
+      continue
+    fi
+    if ! _dk_clip_parse_release_asset_urls "$release_json" "$art" "0" > "$info_file"; then
+      continue
+    fi
+    local bin_url sha_url sig_url has_sig=0
+    bin_url="$(sed -n '1p' "$info_file")"
+    sha_url="$(sed -n '2p' "$info_file")"
+    sig_url="$(sed -n '3p' "$info_file")"
+    [[ -n "$bin_url" && -n "$sha_url" ]] || continue
+
+    _self_curl_github "$bin_url" "${dl_dir}/${art}" "application/octet-stream" >/dev/null 2>&1 || continue
+    _self_curl_github "$sha_url" "${dl_dir}/${art}.sha256" "application/octet-stream" >/dev/null 2>&1 || continue
+    if [[ -n "$verify_pubkey" ]]; then
+      [[ -n "$sig_url" ]] || continue
+      _self_curl_github "$sig_url" "${dl_dir}/${art}.sig" "application/octet-stream" >/dev/null 2>&1 || continue
+      has_sig=1
+    fi
+
+    if _dk_clip_verify_and_install_downloaded "$dl_dir" "$art" "$bin_path" "$has_sig" "$verify_pubkey"; then
+      rm -rf "$dl_dir"
+      return 0
+    fi
+  done
+
+  rm -rf "$dl_dir"
   return 1
 }
 
@@ -190,6 +424,11 @@ _dk_clip_ensure_binary() {
       tmp_bin="${bin_path}.tmp.$$"
       cp "$prebuilt" "$tmp_bin"
       chmod 0755 "$tmp_bin"
+      if ! "$tmp_bin" version --short >/dev/null 2>&1; then
+        rm -f "$tmp_bin"
+        [[ "$quiet" != "1" ]] && _err "Prebuilt cac-clip binary failed validation: ${prebuilt}"
+        return 1
+      fi
       mv -f "$tmp_bin" "$bin_path"
     fi
     return 0
@@ -203,37 +442,40 @@ _dk_clip_ensure_binary() {
   fi
 
   if clip_src="$(_dk_clip_source_dir 2>/dev/null)" && command -v go >/dev/null 2>&1; then
-    [[ "$quiet" != "1" ]] && _info "Building host clipboard helper (\033[1mcac-clip\033[0m)..."
+    [[ "$quiet" != "1" ]] && _info "Building clipboard helper (\033[1mcac-clip\033[0m)..."
     tmp_bin="${bin_path}.tmp.$$"
     if (
       cd "$clip_src"
       go build -trimpath -ldflags "-s -w -X main.Version=${CAC_VERSION:-dev}" -o "$tmp_bin" .
     ) >/dev/null 2>&1; then
       chmod 0755 "$tmp_bin"
-      mv -f "$tmp_bin" "$bin_path"
-      return 0
+      if "$tmp_bin" version --short >/dev/null 2>&1; then
+        mv -f "$tmp_bin" "$bin_path"
+        return 0
+      fi
     fi
     rm -f "$tmp_bin"
   fi
 
-  if [[ "${CAC_CLIP_DOWNLOAD:-1}" == "1" ]] && _dk_clip_download_release_binary "$bin_path"; then
+  if [[ "${CAC_CLIP_DOWNLOAD:-1}" == "1" ]] && _dk_clip_download_release_binary "$bin_path" "$quiet"; then
     return 0
   fi
 
-  if [[ -x "$bin_path" ]]; then
+  if [[ -x "$bin_path" ]] && "$bin_path" version --short >/dev/null 2>&1; then
     return 0
   fi
 
-  [[ "$quiet" != "1" ]] && _err "cac-clip binary is missing; install Go 1.22+ and run 'cac clip build' or download a release binary into ${bin_path}"
+  [[ "$quiet" != "1" ]] && _err "cac-clip binary is unavailable; ensure GitHub/LAN release access (gh auth / GH_TOKEN) or install Go 1.22+ and run 'cac clip build'"
   return 1
 }
 
 _dk_clip_stop() {
-  local quiet=0 pid="" pid_file="" sock_file="" hk_file=""
+  local quiet=0 pid="" pid_file="" sock_file="" hk_file="" target_file=""
   [[ "${1:-}" == "--quiet" ]] && quiet=1
   pid_file="$(_dk_clip_pid_file)"
   sock_file="$(_dk_clip_sock_file)"
   hk_file="$(_dk_clip_hotkey_file)"
+  target_file="$(_dk_clip_target_file)"
 
   if pid="$(_dk_clip_read_pid 2>/dev/null)"; then
     kill -TERM "$pid" 2>/dev/null || true
@@ -244,75 +486,637 @@ _dk_clip_stop() {
     if _dk_clip_pid_is_cac_clip "$pid"; then
       kill -KILL "$pid" 2>/dev/null || true
     fi
-    rm -f "$pid_file" "$sock_file" "$hk_file"
+    rm -f "$pid_file" "$sock_file" "$hk_file" "$target_file"
     [[ "$quiet" != "1" ]] && _ok "Stopped clipboard sync (pid ${pid})"
     return 0
   fi
 
-  rm -f "$pid_file" "$sock_file" "$hk_file"
+  rm -f "$pid_file" "$sock_file" "$hk_file" "$target_file"
   [[ "$quiet" != "1" ]] && _info "Clipboard sync is not running."
   return 0
 }
 
-_dk_clip_start() {
-  local quiet=0 hotkey="" bin_path="" pid_file="" log_file="" sock_file=""
-  local container_name="" runtime_user="" state="" pid=""
+# Reset per-invocation parsed option variables.
+_dk_clip_reset_parsed_opts() {
+  _clip_opt_mode=""
+  _clip_opt_ssh=""
+  _clip_opt_user=""
+  _clip_opt_port=""
+  _clip_opt_identity=""
+  _clip_opt_ssh_config=""
+  _clip_opt_known_hosts=""
+  _clip_opt_host_key_mode=""
+  _clip_opt_ssh_cmd=""
+  _clip_opt_password_stdin=0
+  _clip_opt_docker=""
+  _clip_opt_docker_user=""
+  _clip_opt_display=""
+  _clip_opt_hotkey=""
+  _clip_opt_no_hotkey=""
+  _clip_opt_allow_paste=""
+  _clip_opt_no_save=0
+  _clip_opt_no_check=0
+  _clip_opt_quiet=0
+  _clip_opt_file=""
+  _clip_opt_stdin=0
+  _clip_opt_quiet_no_image=0
+}
+
+# Parse shared clip flags for connect / start / restart / push / check.
+# $1: subcommand name ("connect", "start", "push", "check")
+_dk_clip_parse_opts() {
+  local subcmd="$1" allow_positional=0
+  shift
+  _dk_clip_reset_parsed_opts
+  case "$subcmd" in
+    connect|start|check) allow_positional=1 ;;
+  esac
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --quiet) quiet=1; shift ;;
+      --ssh)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--ssh requires <[user@]host[:port]>"; return 1; }
+        _clip_opt_mode="ssh"
+        _clip_opt_ssh="$1"
+        shift
+        ;;
+      --ssh=*)
+        _clip_opt_ssh="${1#--ssh=}"
+        [[ -n "$_clip_opt_ssh" && "$_clip_opt_ssh" != -* ]] || { _err "--ssh requires <[user@]host[:port]>"; return 1; }
+        _clip_opt_mode="ssh"
+        shift
+        ;;
+      --local)
+        _clip_opt_mode="docker"
+        shift
+        ;;
+      --docker)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--docker requires a container name"; return 1; }
+        _clip_opt_mode="docker"
+        _clip_opt_docker="$1"
+        shift
+        ;;
+      --docker=*)
+        _clip_opt_docker="${1#--docker=}"
+        [[ -n "$_clip_opt_docker" && "$_clip_opt_docker" != -* ]] || { _err "--docker requires a container name"; return 1; }
+        _clip_opt_mode="docker"
+        shift
+        ;;
+      --docker-user)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--docker-user requires a username"; return 1; }
+        _clip_opt_docker_user="$1"
+        shift
+        ;;
+      --docker-user=*)
+        _clip_opt_docker_user="${1#--docker-user=}"
+        [[ -n "$_clip_opt_docker_user" && "$_clip_opt_docker_user" != -* ]] || { _err "--docker-user requires a username"; return 1; }
+        shift
+        ;;
+      -l|--user)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--user requires an SSH username"; return 1; }
+        _clip_opt_user="$1"
+        shift
+        ;;
+      --user=*)
+        _clip_opt_user="${1#--user=}"
+        [[ -n "$_clip_opt_user" && "$_clip_opt_user" != -* ]] || { _err "--user requires an SSH username"; return 1; }
+        shift
+        ;;
+      -p|--port)
+        shift
+        [[ "${1:-}" =~ ^[0-9]+$ ]] && (( 10#${1} >= 1 && 10#${1} <= 65535 )) || { _err "--port requires an integer between 1 and 65535"; return 1; }
+        _clip_opt_port="$1"
+        shift
+        ;;
+      --port=*)
+        _clip_opt_port="${1#--port=}"
+        [[ "$_clip_opt_port" =~ ^[0-9]+$ ]] && (( 10#${_clip_opt_port} >= 1 && 10#${_clip_opt_port} <= 65535 )) || { _err "--port requires an integer between 1 and 65535"; return 1; }
+        shift
+        ;;
+      -i|--identity)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--identity requires a key file path"; return 1; }
+        _clip_opt_identity="$1"
+        shift
+        ;;
+      --identity=*)
+        _clip_opt_identity="${1#--identity=}"
+        [[ -n "$_clip_opt_identity" && "$_clip_opt_identity" != -* ]] || { _err "--identity requires a key file path"; return 1; }
+        shift
+        ;;
+      --ssh-config)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--ssh-config requires a file path"; return 1; }
+        _clip_opt_ssh_config="$1"
+        shift
+        ;;
+      --ssh-config=*)
+        _clip_opt_ssh_config="${1#--ssh-config=}"
+        [[ -n "$_clip_opt_ssh_config" && "$_clip_opt_ssh_config" != -* ]] || { _err "--ssh-config requires a file path"; return 1; }
+        shift
+        ;;
+      --known-hosts)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--known-hosts requires a file path"; return 1; }
+        _clip_opt_known_hosts="$1"
+        shift
+        ;;
+      --known-hosts=*)
+        _clip_opt_known_hosts="${1#--known-hosts=}"
+        [[ -n "$_clip_opt_known_hosts" && "$_clip_opt_known_hosts" != -* ]] || { _err "--known-hosts requires a file path"; return 1; }
+        shift
+        ;;
+      --host-key-mode)
+        shift
+        case "${1:-}" in
+          accept-new|strict|ignore) _clip_opt_host_key_mode="$1" ;;
+          *) _err "--host-key-mode must be accept-new, strict, or ignore"; return 1 ;;
+        esac
+        shift
+        ;;
+      --host-key-mode=*)
+        _clip_opt_host_key_mode="${1#--host-key-mode=}"
+        case "$_clip_opt_host_key_mode" in
+          accept-new|strict|ignore) ;;
+          *) _err "--host-key-mode must be accept-new, strict, or ignore"; return 1 ;;
+        esac
+        shift
+        ;;
+      --insecure-ignore-host-key)
+        _clip_opt_host_key_mode="ignore"
+        shift
+        ;;
+      --ssh-cmd)
+        _clip_opt_ssh_cmd="1"
+        shift
+        ;;
+      --no-ssh-cmd)
+        _clip_opt_ssh_cmd="0"
+        shift
+        ;;
+      --password-stdin)
+        _clip_opt_password_stdin=1
+        shift
+        ;;
+      --display)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--display requires an X11 display (e.g. :99)"; return 1; }
+        _clip_opt_display="$1"
+        shift
+        ;;
+      --display=*)
+        _clip_opt_display="${1#--display=}"
+        [[ -n "$_clip_opt_display" && "$_clip_opt_display" != -* ]] || { _err "--display requires an X11 display (e.g. :99)"; return 1; }
+        shift
+        ;;
       --hotkey)
         shift
-        hotkey="${1:-}"
-        [[ -n "$hotkey" ]] || { _err "--hotkey requires a key combination"; return 1; }
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--hotkey requires a key combination (or 'none')"; return 1; }
+        _clip_opt_hotkey="$1"
+        case "$_clip_opt_hotkey" in
+          none|NONE|off|OFF|disabled|DISABLED) _clip_opt_no_hotkey="1" ;;
+          *) _clip_opt_no_hotkey="0" ;;
+        esac
         shift
         ;;
       --hotkey=*)
-        hotkey="${1#--hotkey=}"
-        [[ -n "$hotkey" ]] || { _err "--hotkey requires a key combination"; return 1; }
+        _clip_opt_hotkey="${1#--hotkey=}"
+        [[ -n "$_clip_opt_hotkey" && "$_clip_opt_hotkey" != -* ]] || { _err "--hotkey requires a key combination (or 'none')"; return 1; }
+        case "$_clip_opt_hotkey" in
+          none|NONE|off|OFF|disabled|DISABLED) _clip_opt_no_hotkey="1" ;;
+          *) _clip_opt_no_hotkey="0" ;;
+        esac
         shift
         ;;
-      *)
-        _err "Unknown option for cac clip start: $1"
+      --no-hotkey)
+        _clip_opt_no_hotkey="1"
+        shift
+        ;;
+      --allow-paste-override)
+        _clip_opt_allow_paste="1"
+        shift
+        ;;
+      --no-save)
+        _clip_opt_no_save=1
+        shift
+        ;;
+      --no-check)
+        if [[ "$subcmd" != "connect" ]]; then
+          _err "Unknown option for cac clip ${subcmd}: $1"
+          return 1
+        fi
+        _clip_opt_no_check=1
+        shift
+        ;;
+      --quiet)
+        _clip_opt_quiet=1
+        shift
+        ;;
+      --file)
+        if [[ "$subcmd" != "push" ]]; then
+          _err "Unknown option for cac clip ${subcmd}: $1"
+          return 1
+        fi
+        shift
+        [[ -n "${1:-}" ]] || { _err "--file requires an image file path"; return 1; }
+        _clip_opt_file="$1"
+        shift
+        ;;
+      --file=*)
+        if [[ "$subcmd" != "push" ]]; then
+          _err "Unknown option for cac clip ${subcmd}: $1"
+          return 1
+        fi
+        _clip_opt_file="${1#--file=}"
+        [[ -n "$_clip_opt_file" ]] || { _err "--file requires an image file path"; return 1; }
+        shift
+        ;;
+      --stdin)
+        if [[ "$subcmd" != "push" ]]; then
+          _err "Unknown option for cac clip ${subcmd}: $1"
+          return 1
+        fi
+        _clip_opt_stdin=1
+        shift
+        ;;
+      --quiet-no-image)
+        if [[ "$subcmd" != "push" ]]; then
+          _err "Unknown option for cac clip ${subcmd}: $1"
+          return 1
+        fi
+        _clip_opt_quiet_no_image=1
+        shift
+        ;;
+      -*)
+        _err "Unknown option for cac clip ${subcmd}: $1"
         return 1
+        ;;
+      *)
+        if [[ "$allow_positional" -eq 1 && -z "$_clip_opt_ssh" && "$_clip_opt_mode" != "docker" ]]; then
+          _clip_opt_mode="ssh"
+          _clip_opt_ssh="$1"
+          shift
+        else
+          _err "Unexpected argument for cac clip ${subcmd}: $1"
+          return 1
+        fi
         ;;
     esac
   done
 
-  _dk_init || return 1
-  _dk_load_env
-  state="$(_dk_container_state)"
-  if [[ "$state" != "running" ]]; then
-    [[ "$quiet" != "1" ]] && _err "Main container is not running (state: ${state}); start it first with: cac docker start"
+  if [[ "$_clip_opt_mode" == "docker" && -n "$_clip_opt_ssh" ]]; then
+    _err "Specify either --ssh or --local/--docker, not both"
     return 1
   fi
+  return 0
+}
 
+# Probe whether a local Docker workstation container is configured/running without requiring Docker.
+# Sets _clip_local_docker_has_env, _clip_local_docker_state, _clip_local_container, _clip_local_user.
+_dk_clip_probe_local_docker() {
+  _clip_local_docker_has_env=0
+  _clip_local_docker_state="unavailable"
+  _clip_local_container="boris-main"
+  _clip_local_user="cherny"
+
+  local ddir=""
+  ddir="$(_docker_dir 2>/dev/null || true)"
+  if [[ -n "$ddir" && -f "${ddir}/.env" ]]; then
+    _clip_local_docker_has_env=1
+  fi
+
+  declare -F _dk_init >/dev/null 2>&1 || return 1
+  _dk_init >/dev/null 2>&1 || return 1
+  if [[ -n "${_dk_env_file:-}" && -f "${_dk_env_file}" ]]; then
+    _clip_local_docker_has_env=1
+  fi
+  _dk_load_env >/dev/null 2>&1 || true
+
+  _clip_local_container="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME 2>/dev/null || true)}"
+  _clip_local_container="${_clip_local_container:-boris-main}"
+  _clip_local_user="$(_dk_runtime_user_name 2>/dev/null || printf 'cherny')"
+  _clip_local_docker_state="$(_dk_container_state 2>/dev/null || printf 'not created')"
+  [[ "$_clip_local_docker_state" == "running" ]]
+}
+
+# Resolve effective clipboard mode and connection parameters from CLI opts, env, saved clip.env, or local Docker.
+# Sets:
+#   _clip_eff_mode ("ssh" or "docker")
+#   _clip_eff_ssh, _clip_eff_user, _clip_eff_port, _clip_eff_identity, _clip_eff_ssh_config,
+#   _clip_eff_known_hosts, _clip_eff_host_key_mode, _clip_eff_ssh_cmd, _clip_eff_display,
+#   _clip_eff_hotkey, _clip_eff_no_hotkey, _clip_eff_allow_paste,
+#   _clip_eff_container, _clip_eff_docker_user, _clip_eff_target_key, _clip_eff_should_save_ssh
+_dk_clip_resolve_effective_config() {
+  local quiet="${1:-0}" require_running_local="${2:-1}"
+  local saved_mode="" saved_ssh="" switching_ssh_target=0
+
+  saved_mode="$(_dk_clip_conf_get CAC_CLIP_MODE)"
+  saved_ssh="$(_dk_clip_conf_get CAC_CLIP_SSH)"
+
+  _clip_eff_mode=""
+  _clip_eff_should_save_ssh=0
+
+  if [[ "$_clip_opt_mode" == "docker" ]]; then
+    _clip_eff_mode="docker"
+  elif [[ "$_clip_opt_mode" == "ssh" || -n "$_clip_opt_ssh" ]]; then
+    _clip_eff_mode="ssh"
+    [[ "$_clip_opt_no_save" -eq 0 ]] && _clip_eff_should_save_ssh=1
+  elif [[ -n "${CAC_CLIP_SSH:-}" ]]; then
+    _clip_eff_mode="ssh"
+  elif [[ "$saved_mode" == "ssh" && -n "$saved_ssh" ]]; then
+    _clip_eff_mode="ssh"
+  elif [[ "$saved_mode" == "docker" ]]; then
+    _clip_eff_mode="docker"
+  elif [[ -n "$saved_ssh" ]]; then
+    _clip_eff_mode="ssh"
+  fi
+
+  if [[ "$_clip_eff_mode" == "ssh" ]]; then
+    _clip_eff_ssh="${_clip_opt_ssh:-${CAC_CLIP_SSH:-$saved_ssh}}"
+    if [[ -z "$_clip_eff_ssh" ]]; then
+      [[ "$quiet" != "1" ]] && _err "Missing SSH target. Pass --ssh <[user@]host[:port]> (e.g. cac clip start --ssh cherny@<host-ip>:2222)"
+      return 1
+    fi
+    if [[ -n "$_clip_opt_ssh" && -n "$saved_ssh" && "$_clip_opt_ssh" != "$saved_ssh" ]]; then
+      switching_ssh_target=1
+    fi
+
+    if [[ "$switching_ssh_target" -eq 1 ]]; then
+      _clip_eff_user="${_clip_opt_user:-${CAC_CLIP_SSH_USER:-}}"
+      _clip_eff_port="${_clip_opt_port:-${CAC_CLIP_SSH_PORT:-}}"
+      _clip_eff_identity="${_clip_opt_identity:-${CAC_CLIP_SSH_IDENTITY:-}}"
+      _clip_eff_ssh_config="${_clip_opt_ssh_config:-${CAC_CLIP_SSH_CONFIG:-}}"
+      _clip_eff_known_hosts="${_clip_opt_known_hosts:-${CAC_CLIP_KNOWN_HOSTS:-}}"
+      _clip_eff_host_key_mode="${_clip_opt_host_key_mode:-${CAC_CLIP_HOST_KEY_MODE:-}}"
+      _clip_eff_ssh_cmd="${_clip_opt_ssh_cmd:-${CAC_CLIP_SSH_CMD:-0}}"
+      _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-}}"
+    else
+      _clip_eff_user="${_clip_opt_user:-${CAC_CLIP_SSH_USER:-$(_dk_clip_conf_get CAC_CLIP_SSH_USER)}}"
+      _clip_eff_port="${_clip_opt_port:-${CAC_CLIP_SSH_PORT:-$(_dk_clip_conf_get CAC_CLIP_SSH_PORT)}}"
+      _clip_eff_identity="${_clip_opt_identity:-${CAC_CLIP_SSH_IDENTITY:-$(_dk_clip_conf_get CAC_CLIP_SSH_IDENTITY)}}"
+      _clip_eff_ssh_config="${_clip_opt_ssh_config:-${CAC_CLIP_SSH_CONFIG:-$(_dk_clip_conf_get CAC_CLIP_SSH_CONFIG)}}"
+      _clip_eff_known_hosts="${_clip_opt_known_hosts:-${CAC_CLIP_KNOWN_HOSTS:-$(_dk_clip_conf_get CAC_CLIP_KNOWN_HOSTS)}}"
+      _clip_eff_host_key_mode="${_clip_opt_host_key_mode:-${CAC_CLIP_HOST_KEY_MODE:-$(_dk_clip_conf_get CAC_CLIP_HOST_KEY_MODE)}}"
+      _clip_eff_ssh_cmd="${_clip_opt_ssh_cmd:-${CAC_CLIP_SSH_CMD:-$(_dk_clip_conf_get CAC_CLIP_SSH_CMD)}}"
+      _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-$(_dk_clip_conf_get CAC_CLIP_DISPLAY)}}"
+    fi
+    _clip_eff_ssh_cmd="${_clip_eff_ssh_cmd:-0}"
+    _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${CAC_CLIP_NO_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)}}"
+    _clip_eff_no_hotkey="${_clip_eff_no_hotkey:-0}"
+    _clip_eff_hotkey="${_clip_opt_hotkey:-${CAC_CLIP_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_HOTKEY)}}"
+    [[ -n "$_clip_eff_hotkey" ]] || _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
+    _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-$(_dk_clip_conf_get CAC_CLIP_ALLOW_PASTE_OVERRIDE)}}"
+    _clip_eff_allow_paste="${_clip_eff_allow_paste:-0}"
+    _clip_eff_container=""
+    _clip_eff_docker_user=""
+    _clip_eff_target_key="ssh:${_clip_eff_ssh}|u=${_clip_eff_user}|p=${_clip_eff_port}|i=${_clip_eff_identity}|c=${_clip_eff_ssh_config}|k=${_clip_eff_known_hosts}|m=${_clip_eff_host_key_mode}|cmd=${_clip_eff_ssh_cmd}|d=${_clip_eff_display}"
+    return 0
+  fi
+
+  # Otherwise check local Docker container availability.
+  local local_running=0
+  if _dk_clip_probe_local_docker; then
+    local_running=1
+  fi
+
+  if [[ "$_clip_eff_mode" == "docker" || "$local_running" -eq 1 || ( -n "$_clip_opt_docker" && "$require_running_local" -eq 0 ) ]]; then
+    _clip_eff_mode="docker"
+    if [[ "$require_running_local" -eq 1 && -z "$_clip_opt_docker" && "$local_running" -ne 1 ]]; then
+      if [[ "$quiet" != "1" ]]; then
+        if ! command -v docker >/dev/null 2>&1; then
+          _err "Local Docker is not installed on this machine."
+          _info "For remote SSH clipboard sync (no local Docker required), run:"
+          printf '  cac clip start --ssh cherny@<host-ip>:2222\n' >&2
+        else
+          _err "Main container is not running (state: ${_clip_local_docker_state}); start it first with: cac docker start"
+        fi
+      fi
+      return 1
+    fi
+    _clip_eff_container="${_clip_opt_docker:-${_clip_local_container:-boris-main}}"
+    _clip_eff_docker_user="${_clip_opt_docker_user:-${_clip_local_user:-cherny}}"
+    _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-}}"
+    _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${CAC_CLIP_NO_HOTKEY:-0}}"
+    _clip_eff_hotkey="${_clip_opt_hotkey:-$(_dk_clip_effective_hotkey)}"
+    [[ "$_clip_eff_hotkey" == "disabled" ]] && _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
+    _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-0}}"
+    _clip_eff_target_key="docker:${_clip_eff_container}|u=${_clip_eff_docker_user}|d=${_clip_eff_display}"
+    return 0
+  fi
+
+  if [[ "$quiet" != "1" ]]; then
+    if [[ "$_clip_local_docker_has_env" -eq 1 && "$_clip_local_docker_state" != "unavailable" ]]; then
+      _err "Main container is not running (state: ${_clip_local_docker_state}), and no remote SSH target is configured."
+      _info "Start local container: \033[1mcac docker start\033[0m"
+      _info "Or sync to a remote host: \033[1mcac clip start --ssh cherny@<host-ip>:2222\033[0m"
+    else
+      _err "No remote SSH target configured yet (and no local cac container is running)."
+      _info "Configure & start background hotkey sync:"
+      printf '  cac clip start --ssh cherny@<host-ip>:2222\n' >&2
+      _info "Or push clipboard image once via command:"
+      printf '  cac clip push --ssh cherny@<host-ip>:2222\n' >&2
+    fi
+  fi
+  return 1
+}
+
+_dk_clip_build_target_args() {
+  _clip_target_args=()
+  if [[ "$_clip_eff_mode" == "ssh" ]]; then
+    _clip_target_args+=(--ssh "$_clip_eff_ssh")
+    [[ -n "$_clip_eff_user" ]] && _clip_target_args+=(--user "$_clip_eff_user")
+    [[ -n "$_clip_eff_port" ]] && _clip_target_args+=(--port "$_clip_eff_port")
+    [[ -n "$_clip_eff_identity" ]] && _clip_target_args+=(--identity "$_clip_eff_identity")
+    [[ -n "$_clip_eff_ssh_config" ]] && _clip_target_args+=(--ssh-config "$_clip_eff_ssh_config")
+    [[ -n "$_clip_eff_known_hosts" ]] && _clip_target_args+=(--known-hosts "$_clip_eff_known_hosts")
+    [[ -n "$_clip_eff_host_key_mode" ]] && _clip_target_args+=(--host-key-mode "$_clip_eff_host_key_mode")
+    [[ "$_clip_eff_ssh_cmd" == "1" ]] && _clip_target_args+=(--ssh-cmd)
+    [[ -n "$_clip_eff_display" ]] && _clip_target_args+=(--display "$_clip_eff_display")
+  else
+    _clip_target_args+=(--docker "$_clip_eff_container" --docker-user "$_clip_eff_docker_user" --clean-docker-env)
+    [[ -n "$_clip_eff_display" ]] && _clip_target_args+=(--display "$_clip_eff_display")
+  fi
+  return 0
+}
+
+_dk_clip_persist_ssh_config() {
+  _dk_clip_conf_set CAC_CLIP_MODE "ssh" || return 1
+  _dk_clip_conf_set CAC_CLIP_SSH "$_clip_eff_ssh" || return 1
+
+  local pair key val
+  for pair in \
+    "CAC_CLIP_SSH_USER:${_clip_eff_user}" \
+    "CAC_CLIP_SSH_PORT:${_clip_eff_port}" \
+    "CAC_CLIP_SSH_IDENTITY:${_clip_eff_identity}" \
+    "CAC_CLIP_SSH_CONFIG:${_clip_eff_ssh_config}" \
+    "CAC_CLIP_KNOWN_HOSTS:${_clip_eff_known_hosts}" \
+    "CAC_CLIP_HOST_KEY_MODE:${_clip_eff_host_key_mode}" \
+    "CAC_CLIP_DISPLAY:${_clip_eff_display}"
+  do
+    key="${pair%%:*}"
+    val="${pair#*:}"
+    if [[ -n "$val" ]]; then
+      _dk_clip_conf_set "$key" "$val" || return 1
+    else
+      _dk_clip_conf_delete "$key" || return 1
+    fi
+  done
+
+  if [[ "$_clip_eff_ssh_cmd" == "1" ]]; then
+    _dk_clip_conf_set CAC_CLIP_SSH_CMD "1" || return 1
+  else
+    _dk_clip_conf_delete CAC_CLIP_SSH_CMD || return 1
+  fi
+
+  if [[ -n "$_clip_opt_hotkey" ]]; then
+    _dk_clip_conf_set CAC_CLIP_HOTKEY "$_clip_opt_hotkey" || return 1
+  fi
+  if [[ -n "$_clip_opt_no_hotkey" ]]; then
+    if [[ "$_clip_opt_no_hotkey" == "1" ]]; then
+      _dk_clip_conf_set CAC_CLIP_NO_HOTKEY "1" || return 1
+    else
+      _dk_clip_conf_delete CAC_CLIP_NO_HOTKEY || return 1
+    fi
+  fi
+  if [[ "$_clip_opt_allow_paste" == "1" ]]; then
+    _dk_clip_conf_set CAC_CLIP_ALLOW_PASTE_OVERRIDE "1" || return 1
+  fi
+  return 0
+}
+
+_dk_clip_is_auth_prompt_error() {
+  local msg="$1"
+  case "$msg" in
+    *"no SSH password provided"*|*"unable to authenticate"*|*"interactive SSH prompt unsupported"*|*"Permission denied"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_dk_clip_start() {
+  _dk_clip_parse_opts "start" "$@" || return 1
+  local quiet="$_clip_opt_quiet"
+  local bin_path="" pid_file="" log_file="" sock_file="" hk_file="" target_file="" pid=""
+
+  _cac_host_os >/dev/null || return 1
+  _cac_host_arch >/dev/null || return 1
+  _dk_clip_resolve_effective_config "$quiet" 1 || return 1
   _dk_clip_ensure_binary "$quiet" || return 1
+
   bin_path="$(_dk_clip_bin_path)"
   pid_file="$(_dk_clip_pid_file)"
   log_file="$(_dk_clip_log_file)"
   sock_file="$(_dk_clip_sock_file)"
+  hk_file="$(_dk_clip_hotkey_file)"
+  target_file="$(_dk_clip_target_file)"
+  _dk_clip_build_target_args
 
-  [[ -n "$hotkey" ]] || hotkey="$(_dk_clip_effective_hotkey)"
-  container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
-  container_name="${container_name:-boris-main}"
-  runtime_user="$(_dk_runtime_user_name)"
+  local has_pw=0 ssh_pw="" probe_err_file="" probe_err="" check_ok=0
+  if [[ "$_clip_eff_mode" == "ssh" ]]; then
+    if [[ "$_clip_opt_password_stdin" -eq 1 ]]; then
+      IFS= read -r ssh_pw || true
+      ssh_pw="${ssh_pw%$'\r'}"
+      has_pw=1
+    elif [[ -n "${CAC_CLIP_SSH_PASSWORD:-}" ]]; then
+      ssh_pw="$CAC_CLIP_SSH_PASSWORD"
+      has_pw=1
+    fi
+
+    probe_err_file="$(mktemp "${TMPDIR:-/tmp}/cac-clip-probe.XXXXXX")" || return 1
+    if [[ "$has_pw" -eq 1 ]]; then
+      if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
+        check_ok=1
+      fi
+    else
+      if env -u CAC_CLIP_SSH_PASSWORD "$bin_path" check "${_clip_target_args[@]}" </dev/null >/dev/null 2>"$probe_err_file"; then
+        check_ok=1
+      else
+        probe_err="$(cat "$probe_err_file" 2>/dev/null || true)"
+        if _dk_clip_is_auth_prompt_error "$probe_err"; then
+          if [[ "$_clip_eff_ssh_cmd" == "1" ]]; then
+            rm -f "$probe_err_file"
+            [[ "$quiet" != "1" ]] && {
+              _err "Background --ssh-cmd mode requires non-interactive SSH key, ssh-agent, or ControlMaster auth."
+              _info "Omit --ssh-cmd (or pass --no-ssh-cmd) to use built-in persistent SSH password auth."
+            }
+            return 1
+          fi
+          if [[ "$quiet" != "1" && -t 0 ]]; then
+            printf '%s SSH password: ' "$_clip_eff_ssh" >&2
+            IFS= read -r -s ssh_pw || true
+            printf '\n' >&2
+            if [[ -z "$ssh_pw" ]]; then
+              rm -f "$probe_err_file"
+              _err "Empty SSH password; aborted."
+              return 1
+            fi
+            has_pw=1
+            if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
+              check_ok=1
+            fi
+          fi
+        fi
+      fi
+    fi
+
+    if [[ "$check_ok" -ne 1 ]]; then
+      probe_err="$(cat "$probe_err_file" 2>/dev/null || true)"
+      rm -f "$probe_err_file"
+      ssh_pw=""
+      unset ssh_pw
+      if [[ "$quiet" != "1" ]]; then
+        _err "Failed to connect to remote SSH clipboard target (${_clip_eff_ssh})."
+        [[ -n "$probe_err" ]] && printf '%s\n' "$probe_err" >&2
+      fi
+      return 1
+    fi
+    rm -f "$probe_err_file"
+
+    if [[ "$_clip_eff_should_save_ssh" -eq 1 || ( "$_clip_opt_no_save" -eq 0 && ( -n "$_clip_opt_hotkey" || -n "$_clip_opt_no_hotkey" ) ) ]]; then
+      _dk_clip_persist_ssh_config || {
+        ssh_pw=""
+        unset ssh_pw
+        return 1
+      }
+    fi
+  elif [[ "$_clip_opt_mode" == "docker" && "$_clip_opt_no_save" -eq 0 ]]; then
+    if [[ -n "$(_dk_clip_conf_get CAC_CLIP_MODE)" ]]; then
+      _dk_clip_conf_set CAC_CLIP_MODE "docker" || true
+    fi
+  fi
+
+  local -a daemon_args=("${_clip_target_args[@]}" --socket "$sock_file")
+  local hk_label="$_clip_eff_hotkey"
+  if [[ "$_clip_eff_no_hotkey" == "1" ]]; then
+    daemon_args+=(--no-hotkey)
+    hk_label="disabled"
+  else
+    daemon_args+=(--hotkey "$_clip_eff_hotkey")
+  fi
+  [[ "$_clip_eff_allow_paste" == "1" ]] && daemon_args+=(--allow-paste-override)
 
   _dk_clip_stop --quiet || true
   mkdir -p "$(dirname "$pid_file")"
   : > "$log_file"
+  chmod 600 "$log_file" 2>/dev/null || true
 
-  nohup "$bin_path" daemon \
-    --docker "$container_name" \
-    --docker-user "$runtime_user" \
-    --clean-docker-env \
-    --hotkey "$hotkey" \
-    --socket "$sock_file" \
-    >>"$log_file" 2>&1 </dev/null &
-  pid=$!
+  if [[ "$has_pw" -eq 1 ]]; then
+    printf '%s\n' "$ssh_pw" | nohup env -u CAC_CLIP_SSH_PASSWORD "$bin_path" daemon "${daemon_args[@]}" --password-stdin >>"$log_file" 2>&1 &
+    pid=$!
+    ssh_pw=""
+    unset ssh_pw
+  else
+    nohup env -u CAC_CLIP_SSH_PASSWORD "$bin_path" daemon "${daemon_args[@]}" >>"$log_file" 2>&1 </dev/null &
+    pid=$!
+  fi
 
   local ready=0
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 50); do
     if ! _dk_clip_pid_is_cac_clip "$pid"; then
       ready=0
       break
@@ -326,9 +1130,17 @@ _dk_clip_start() {
 
   if _dk_clip_pid_is_cac_clip "$pid" && [[ "$ready" -eq 1 || -S "$sock_file" ]]; then
     printf '%s\n' "$pid" > "$pid_file"
-    printf '%s\n' "$hotkey" > "$(_dk_clip_hotkey_file)"
+    if grep -q 'hotkey=disabled' "$log_file" 2>/dev/null; then
+      hk_label="disabled"
+    fi
+    printf '%s\n' "$hk_label" > "$hk_file"
+    printf '%s\n' "$_clip_eff_target_key" > "$target_file"
     if [[ "$quiet" != "1" ]]; then
-      _ok "Clipboard sync running (pid ${pid}, hotkey: \033[1m${hotkey}\033[0m, image-only)"
+      if [[ "$hk_label" == "disabled" ]]; then
+        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, command mode: \033[1mcac clip push\033[0m)"
+      else
+        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, hotkey: \033[1m${hk_label}\033[0m, image-only)"
+      fi
     fi
     return 0
   fi
@@ -336,7 +1148,7 @@ _dk_clip_start() {
   if _dk_clip_pid_is_cac_clip "$pid"; then
     kill -TERM "$pid" 2>/dev/null || true
   fi
-  rm -f "$pid_file" "$sock_file" "$(_dk_clip_hotkey_file)"
+  rm -f "$pid_file" "$sock_file" "$hk_file" "$target_file"
   if [[ "$quiet" != "1" ]]; then
     _err "Clipboard sync failed to stay running."
     [[ -s "$log_file" ]] && tail -n 10 "$log_file" >&2 || true
@@ -345,10 +1157,16 @@ _dk_clip_start() {
 }
 
 _dk_clip_autostart_if_supported() {
-  local desktop_enabled="" mode="" pid="" hotkey="" log_file=""
+  local desktop_enabled="" mode="" pid="" hotkey="" log_file="" saved_mode=""
   desktop_enabled="${CAC_ENABLE_DESKTOP:-$(_dk_read_env CAC_ENABLE_DESKTOP)}"
   desktop_enabled="${desktop_enabled:-1}"
   [[ "$desktop_enabled" == "1" ]] || return 0
+
+  # Do not clobber an explicit remote-SSH client configuration on the same user account.
+  saved_mode="$(_dk_clip_conf_get CAC_CLIP_MODE)"
+  if [[ "$saved_mode" == "ssh" ]]; then
+    return 0
+  fi
 
   mode="$(_dk_clip_autostart_mode)"
   case "$mode" in
@@ -373,7 +1191,7 @@ _dk_clip_autostart_if_supported() {
   fi
 
   log_file="$(_dk_clip_log_file)"
-  if _dk_clip_start --quiet; then
+  if _dk_clip_start --local --no-save --quiet; then
     pid="$(_dk_clip_read_pid 2>/dev/null || true)"
     _ok "Clipboard sync: running (pid ${pid:-?}, hotkey: ${hotkey}, image-only)"
   else
@@ -384,79 +1202,190 @@ _dk_clip_autostart_if_supported() {
 
 _dk_clip_remote_command_hint() {
   local ssh_port runtime_user connect_host
-  ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
+  ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_clip_read_docker_env_optional CAC_HOST_SSH_PORT)}"
   ssh_port="${ssh_port:-2222}"
-  runtime_user="$(_dk_runtime_user_name)"
-  connect_host="$(_dk_ssh_connect_host)"
-  printf 'cac-clip --ssh %s@%s:%s\n' "$runtime_user" "$connect_host" "$ssh_port"
+  runtime_user="${CAC_FAKE_USER:-$(_dk_clip_read_docker_env_optional CAC_FAKE_USER)}"
+  runtime_user="${runtime_user:-cherny}"
+  if declare -F _dk_ssh_connect_host >/dev/null 2>&1 && [[ -n "${_dk_env_file:-}" && -f "${_dk_env_file}" ]]; then
+    connect_host="$(_dk_ssh_connect_host)"
+  else
+    connect_host="<host-ip>"
+  fi
+  printf 'cac clip start --ssh %s@%s:%s  (Windows: cac-clip.exe --ssh %s@%s:%s)\n' \
+    "$runtime_user" "$connect_host" "$ssh_port" "$runtime_user" "$connect_host" "$ssh_port"
+}
+
+_dk_clip_cmd_connect() {
+  _dk_clip_parse_opts "connect" "$@" || return 1
+  if [[ -z "$_clip_opt_ssh" && -z "${CAC_CLIP_SSH:-}" ]]; then
+    _err "Usage: cac clip connect <[user@]host[:port]> [--port <p>] [--identity <key>] [--hotkey <combo>]"
+    return 1
+  fi
+  _clip_opt_mode="ssh"
+  _cac_host_os >/dev/null || return 1
+  _cac_host_arch >/dev/null || return 1
+  _dk_clip_resolve_effective_config 0 0 || return 1
+
+  if [[ "$_clip_opt_no_check" -eq 0 ]]; then
+    _dk_clip_ensure_binary 0 || return 1
+    local bin_path
+    bin_path="$(_dk_clip_bin_path)"
+    _dk_clip_build_target_args
+    local -a check_args=("${_clip_target_args[@]}")
+    [[ "$_clip_opt_password_stdin" -eq 1 ]] && check_args+=(--password-stdin)
+    _info "Checking remote SSH clipboard target (\033[1m${_clip_eff_ssh}\033[0m)..."
+    "$bin_path" check "${check_args[@]}" || return 1
+  fi
+
+  _dk_clip_persist_ssh_config || return 1
+  _ok "Saved remote clipboard target: \033[1m${_clip_eff_ssh}\033[0m ($(_dk_clip_conf_file))"
+  _info "Start background hotkey sync: \033[1mcac clip start\033[0m"
+  _info "Or push image once via CLI:   \033[1mcac clip push\033[0m"
+}
+
+_dk_clip_cmd_disconnect() {
+  _dk_clip_stop --quiet || true
+  _dk_clip_conf_delete \
+    CAC_CLIP_MODE \
+    CAC_CLIP_SSH \
+    CAC_CLIP_SSH_USER \
+    CAC_CLIP_SSH_PORT \
+    CAC_CLIP_SSH_IDENTITY \
+    CAC_CLIP_SSH_CONFIG \
+    CAC_CLIP_KNOWN_HOSTS \
+    CAC_CLIP_HOST_KEY_MODE \
+    CAC_CLIP_SSH_CMD \
+    CAC_CLIP_DISPLAY || return 1
+  _ok "Cleared remote SSH clipboard target (defaulted back to local Docker mode when available)"
+}
+
+_dk_clip_cmd_check() {
+  _dk_clip_parse_opts "check" "$@" || return 1
+  _cac_host_os >/dev/null || return 1
+  _cac_host_arch >/dev/null || return 1
+  _dk_clip_resolve_effective_config 0 1 || return 1
+  _dk_clip_ensure_binary 0 || return 1
+
+  local bin_path
+  bin_path="$(_dk_clip_bin_path)"
+  _dk_clip_build_target_args
+  local -a check_args=("${_clip_target_args[@]}")
+  [[ "$_clip_opt_password_stdin" -eq 1 ]] && check_args+=(--password-stdin)
+  "$bin_path" check "${check_args[@]}"
 }
 
 _dk_clip_cmd_status() {
-  _dk_init || return 1
-  _dk_load_env
-  local bin_path pid="" mode hotkey sock_file log_file ssh_enabled desktop_status
+  _cac_host_os >/dev/null || return 1
+  _cac_host_arch >/dev/null || return 1
+
+  local bin_path pid="" mode hotkey sock_file log_file conf_file desktop_status
+  local saved_mode="" saved_ssh="" active_target="" mode_summary=""
   bin_path="$(_dk_clip_bin_path)"
+  conf_file="$(_dk_clip_conf_file)"
   mode="$(_dk_clip_autostart_mode)"
   hotkey="$(_dk_clip_effective_hotkey)"
   sock_file="$(_dk_clip_sock_file)"
   log_file="$(_dk_clip_log_file)"
+  saved_mode="$(_dk_clip_conf_get CAC_CLIP_MODE)"
+  saved_ssh="${CAC_CLIP_SSH:-$(_dk_clip_conf_get CAC_CLIP_SSH)}"
+
   if pid="$(_dk_clip_read_pid 2>/dev/null)"; then
     hotkey="$(_dk_clip_running_hotkey)"
+    active_target="$(_dk_clip_running_target_display)"
   fi
-  ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
-  ssh_enabled="${ssh_enabled:-1}"
+
+  local local_running=0
+  if _dk_clip_probe_local_docker; then
+    local_running=1
+  fi
+
+  if [[ "$saved_mode" == "ssh" || ( "$saved_mode" != "docker" && -n "$saved_ssh" ) ]]; then
+    mode_summary="remote-ssh (${saved_ssh:-unconfigured})"
+  elif [[ "$local_running" -eq 1 ]]; then
+    mode_summary="local-docker (container: ${_clip_local_container})"
+  elif [[ "$_clip_local_docker_has_env" -eq 1 ]]; then
+    mode_summary="local-docker (container ${_clip_local_docker_state})"
+  else
+    mode_summary="unconfigured (pass --ssh <user@host:port> for remote mode)"
+  fi
 
   if _dk_clip_host_has_desktop; then
     desktop_status="detected"
   else
-    desktop_status="headless (host hotkey skipped)"
+    desktop_status="headless (hotkey disabled; use 'cac clip push')"
   fi
 
   echo ""
-  printf "\033[1mcac docker clip\033[0m\n"
+  printf "\033[1mcac clip status\033[0m\n"
   echo ""
-  printf "  Autostart:  %s (host GUI: %s)\n" "$mode" "$desktop_status"
-  printf "  Hotkey:     %s (image-only -> container Xvfb)\n" "$hotkey"
+  printf "  Mode:       %s\n" "$mode_summary"
+  [[ -f "$conf_file" ]] && printf "  Config:     %s\n" "$conf_file"
+  [[ "$saved_mode" != "ssh" && "$_clip_local_docker_has_env" -eq 1 ]] && printf "  Autostart:  %s (host GUI: %s)\n" "$mode" "$desktop_status"
+  printf "  Hotkey:     %s (image-only -> remote Xvfb)\n" "$hotkey"
   if [[ -x "$bin_path" ]]; then
     printf "  Binary:     %s (%s)\n" "$bin_path" "$("$bin_path" version --short 2>/dev/null || echo installed)"
   else
     printf "  Binary:     \033[33mnot built/installed yet\033[0m (%s)\n" "$bin_path"
   fi
   if [[ -n "$pid" ]]; then
-    printf "  Daemon:     \033[32mrunning\033[0m (pid %s, socket: %s)\n" "$pid" "$sock_file"
+    printf "  Daemon:     \033[32mrunning\033[0m (pid %s%s, socket: %s)\n" "$pid" "${active_target:+, target: $active_target}" "$sock_file"
   else
     printf "  Daemon:     \033[33mstopped\033[0m\n"
   fi
   printf "  Log:        %s\n" "$log_file"
-  if [[ "$ssh_enabled" != "0" ]]; then
-    printf "  Remote SSH: %s\n" "$(_dk_clip_remote_command_hint)"
+  if [[ "$saved_mode" != "ssh" && "$_clip_local_docker_has_env" -eq 1 ]]; then
+    local ssh_enabled
+    ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_clip_read_docker_env_optional CAC_ENABLE_SSH)}"
+    ssh_enabled="${ssh_enabled:-1}"
+    if [[ "$ssh_enabled" != "0" ]]; then
+      printf "  Remote use: %s\n" "$(_dk_clip_remote_command_hint)"
+    fi
   fi
   echo ""
 }
 
 _dk_clip_cmd_push() {
-  _dk_init || return 1
-  _dk_load_env
+  _dk_clip_parse_opts "push" "$@" || return 1
+  _cac_host_os >/dev/null || return 1
+  _cac_host_arch >/dev/null || return 1
+  _dk_clip_resolve_effective_config 0 1 || return 1
   _dk_clip_ensure_binary 0 || return 1
-  local bin_path sock_file container_name runtime_user has_file_or_stdin=0 arg
+
+  local bin_path sock_file active_target="" rc=0
   bin_path="$(_dk_clip_bin_path)"
   sock_file="$(_dk_clip_sock_file)"
-  container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
-  container_name="${container_name:-boris-main}"
-  runtime_user="$(_dk_runtime_user_name)"
 
-  for arg in "$@"; do
-    case "$arg" in
-      --file|--file=*|--stdin) has_file_or_stdin=1 ;;
-    esac
-  done
+  local -a push_extra=()
+  [[ -n "$_clip_opt_file" ]] && push_extra+=(--file "$_clip_opt_file")
+  [[ "$_clip_opt_stdin" -eq 1 ]] && push_extra+=(--stdin)
+  [[ "$_clip_opt_quiet_no_image" -eq 1 ]] && push_extra+=(--quiet-no-image)
 
-  if [[ "$has_file_or_stdin" -eq 0 && -S "$sock_file" ]] && _dk_clip_read_pid >/dev/null 2>&1; then
-    "$bin_path" push --socket "$sock_file" "$@"
-    return $?
+  if [[ "$_clip_opt_password_stdin" -eq 0 && -S "$sock_file" ]] && _dk_clip_read_pid >/dev/null 2>&1; then
+    active_target="$(_dk_clip_running_target)"
+    if [[ -n "$active_target" && "$active_target" == "$_clip_eff_target_key" ]]; then
+      if "$bin_path" push --socket "$sock_file" ${push_extra[@]+"${push_extra[@]}"}; then
+        if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
+          _dk_clip_persist_ssh_config || true
+        fi
+        return 0
+      else
+        rc=$?
+        return "$rc"
+      fi
+    fi
   fi
 
-  "$bin_path" push --docker "$container_name" --docker-user "$runtime_user" --clean-docker-env "$@"
+  _dk_clip_build_target_args
+  [[ "$_clip_opt_password_stdin" -eq 1 ]] && _clip_target_args+=(--password-stdin)
+  if "$bin_path" push "${_clip_target_args[@]}" ${push_extra[@]+"${push_extra[@]}"}; then
+    if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
+      _dk_clip_persist_ssh_config || true
+    fi
+    return 0
+  else
+    rc=$?
+    return "$rc"
+  fi
 }
 
 _dk_clip_cmd_build() {
@@ -479,13 +1408,15 @@ _dk_clip_cmd_build() {
     bash "${clip_src}/scripts/build.sh"
   else
     bash "${clip_src}/scripts/build.sh" --host-only
-    local art="" bin_path=""
+    local art="" bin_path="" tmp_bin=""
     art="$(_dk_clip_host_artifact_name 2>/dev/null || true)"
     bin_path="$(_dk_clip_bin_path)"
     if [[ -n "$art" && -f "${clip_src}/dist/${art}" ]]; then
       mkdir -p "$(dirname "$bin_path")"
-      cp "${clip_src}/dist/${art}" "$bin_path"
-      chmod 0755 "$bin_path"
+      tmp_bin="${bin_path}.tmp.$$"
+      cp "${clip_src}/dist/${art}" "$tmp_bin"
+      chmod 0755 "$tmp_bin"
+      mv -f "$tmp_bin" "$bin_path"
       _ok "Installed host binary: ${bin_path}"
     fi
   fi
@@ -499,6 +1430,15 @@ _dk_cmd_clip() {
     status)
       _dk_clip_cmd_status
       ;;
+    connect|set-remote)
+      _dk_clip_cmd_connect "$@"
+      ;;
+    disconnect|unset-remote|reset)
+      _dk_clip_cmd_disconnect
+      ;;
+    check)
+      _dk_clip_cmd_check "$@"
+      ;;
     start)
       _dk_clip_start "$@"
       ;;
@@ -509,7 +1449,7 @@ _dk_cmd_clip() {
       _dk_clip_stop --quiet || true
       _dk_clip_start "$@"
       ;;
-    push)
+    push|sync)
       _dk_clip_cmd_push "$@"
       ;;
     build)
@@ -526,19 +1466,43 @@ _dk_cmd_clip() {
       ;;
     help|-h|--help)
       cat <<'EOF'
-Usage: cac clip <subcommand>
-       cac docker clip <subcommand>
+Usage: cac clip <subcommand> [options]
 
-  status              Show host clipboard daemon, hotkey, and remote SSH client hint
-  start [--hotkey k]  Start host hotkey clipboard sync (auto-started on `cac docker start`)
-  stop                Stop host hotkey clipboard sync
-  restart [--hotkey]  Restart host hotkey clipboard sync
-  push [--file p]     Sync current clipboard image (or image file) once to container
-  build [--all]       Build host binary (or all Win/Linux/macOS binaries with --all)
-  logs                Show ~/.cac/clip.log
+Works in TWO modes (no local Docker required on remote macOS/Linux clients):
+  1. Remote SSH Client Mode (macOS / Linux client -> remote cac docker):
+       cac clip start --ssh cherny@<host-ip>:2222   # remembers target & starts background hotkey sync
+       cac clip push                                # or push current clipboard image once via command
+  2. Local Docker Host Mode (auto-started on `cac docker start` when host has GUI):
+       cac clip status / start / stop / push
 
-Remote machines (Windows / Linux / macOS):
-  cac-clip --ssh <user>@<host-ip>:<port>
+Subcommands:
+  status                         Show mode (remote-ssh / local-docker), hotkey, binary, and daemon state
+  connect <user@host[:port]>     Verify and save remote SSH target in ~/.cac/clip.env
+  disconnect                     Stop daemon and clear saved remote SSH target
+  check [--ssh <target>]         Verify SSH/Docker connectivity and remote container X11 clipboard
+  start [--ssh <target>]         Start background hotkey sync (prompts once for SSH password if needed)
+  stop                           Stop background clipboard sync daemon
+  restart [options]              Restart background clipboard sync daemon
+  push [--ssh <t>] [--file <p>]  Push current clipboard image (or image file) once to container
+  build [--all]                  Build cac-clip from local Go source (or all platforms with --all)
+  logs                           Show ~/.cac/clip.log
+
+Common SSH & Hotkey Options:
+  --ssh <[user@]host[:port]>     Remote SSH target or ~/.ssh/config alias (saved unless --no-save)
+  -p, --port <port>              SSH port override
+  -l, --user <user>              SSH user override (default: cherny or ~/.ssh/config)
+  -i, --identity <key>           SSH private key path
+  --ssh-config <path>            Custom SSH config file
+  --known-hosts <path>           Custom SSH known_hosts file
+  --host-key-mode <mode>         accept-new (default), strict, or ignore
+  --ssh-cmd                      Use native system 'ssh -T' (key/agent/ControlMaster)
+  --hotkey <combo>               Custom hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Linux)
+  --no-hotkey                    Run persistent background SSH session without grabbing a global hotkey
+  --local                        Target local Docker container instead of saved remote SSH target
+  --no-save                      Do not persist --ssh options to ~/.cac/clip.env
+
+Windows Remote Client (standalone executable):
+  cac-clip-windows-amd64.exe --ssh cherny@<host-ip>:2222
 EOF
       ;;
     *)

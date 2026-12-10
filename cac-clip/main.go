@@ -40,6 +40,7 @@ type cliOptions struct {
 	cleanDockerEnv      bool
 	display             string
 	hotkey              string
+	noHotkey            bool
 	allowPasteHotkey    bool
 	maxBytes            int
 	socketPath          string
@@ -103,29 +104,44 @@ func run(args []string) int {
 		return 0
 	}
 
-	// Fast path: allow `cac-clip push --socket <path>` without configuring a sender.
-	if subcmd == "push" && opts.socketPath != "" && opts.filePath == "" && !opts.useStdin && opts.sshTarget == "" && opts.dockerContainer == "" {
-		reply, used, err := tryTriggerViaSocket(opts.socketPath)
-		if !used {
-			fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
-			return 1
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		fmt.Println(reply)
-		return 0
-	}
-
-	if subcmd == "push" && opts.socketPath != "" && opts.filePath == "" && !opts.useStdin {
-		if reply, used, err := tryTriggerViaSocket(opts.socketPath); used {
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	var preloadedPNG []byte
+	if subcmd == "push" && opts.socketPath != "" {
+		if opts.filePath != "" || opts.useStdin {
+			pngData, readErr := readImageForPush(opts)
+			if readErr != nil {
+				return reportPushReadError(readErr, opts.allowNoImage)
+			}
+			reply, used, sockErr := tryPushPNGViaSocket(opts.socketPath, pngData)
+			if used {
+				if sockErr != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
+					return 1
+				}
+				fmt.Println(reply)
+				return 0
+			}
+			if opts.sshTarget == "" && opts.dockerContainer == "" {
+				fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
 				return 1
 			}
-			fmt.Println(reply)
-			return 0
+			preloadedPNG = pngData
+		} else {
+			reply, used, sockErr := tryTriggerViaSocket(opts.socketPath)
+			if used {
+				if sockErr != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
+					return 1
+				}
+				if strings.HasPrefix(reply, "SKIP ") {
+					return reportPushReadError(ErrNoImage, opts.allowNoImage)
+				}
+				fmt.Println(reply)
+				return 0
+			}
+			if opts.sshTarget == "" && opts.dockerContainer == "" {
+				fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
+				return 1
+			}
 		}
 	}
 
@@ -143,7 +159,7 @@ func run(args []string) int {
 	case "check":
 		return runCheck(ctx, sender)
 	case "push":
-		return runPushOnce(ctx, sender, opts)
+		return runPushOnce(ctx, sender, opts, preloadedPNG)
 	case "daemon":
 		return runDaemon(ctx, sender, opts)
 	default:
@@ -181,7 +197,8 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	fs.BoolVar(&opts.cleanDockerEnv, "clean-docker-env", false, "Clear DOCKER_HOST/DOCKER_CONTEXT when invoking docker exec")
 
 	fs.StringVar(&opts.display, "display", "", "Remote X11 DISPLAY override (default: auto-detect :99)")
-	fs.StringVar(&opts.hotkey, "hotkey", defaultHotkey, "Global hotkey trigger (e.g. ctrl+opt+v, ctrl+alt+v, cmd+shift+y)")
+	fs.StringVar(&opts.hotkey, "hotkey", defaultHotkey, "Global hotkey trigger (e.g. ctrl+opt+v, ctrl+alt+v, cmd+shift+y, or 'none')")
+	fs.BoolVar(&opts.noHotkey, "no-hotkey", false, "Disable global hotkey grab and run in Unix socket trigger mode only")
 	fs.BoolVar(&opts.allowPasteHotkey, "allow-paste-override", false, "Allow hotkeys like ctrl+v / cmd+v / ctrl+shift+v")
 	fs.IntVar(&opts.maxBytes, "max-bytes", MaxImageBytes, "Maximum PNG payload size in bytes")
 	fs.StringVar(&opts.socketPath, "socket", "", "Optional Unix domain socket path for local triggers (macOS/Linux)")
@@ -206,6 +223,10 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	if opts.insecureHostKey {
 		opts.hostKeyMode = string(HostKeyIgnore)
 		opts.hostKeyModeExplicit = true
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.hotkey)) {
+	case "none", "off", "disabled", "false", "0":
+		opts.noHotkey = true
 	}
 	return opts, nil
 }
@@ -254,18 +275,26 @@ func runCheck(ctx context.Context, sender Sender) int {
 	return 0
 }
 
-func runPushOnce(ctx context.Context, sender Sender, opts cliOptions) int {
-	pngData, err := readImageForPush(opts)
-	if err != nil {
-		if errors.Is(err, ErrNoImage) {
-			fmt.Fprintf(os.Stderr, "skipped: %v\n", err)
-			if opts.allowNoImage {
-				return 0
-			}
-			return 3
+func reportPushReadError(err error, allowNoImage bool) int {
+	if errors.Is(err, ErrNoImage) {
+		fmt.Fprintf(os.Stderr, "skipped: %v\n", err)
+		if allowNoImage {
+			return 0
 		}
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return 3
+	}
+	fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	return 1
+}
+
+func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloadedPNG []byte) int {
+	pngData := preloadedPNG
+	if len(pngData) == 0 {
+		var err error
+		pngData, err = readImageForPush(opts)
+		if err != nil {
+			return reportPushReadError(err, opts.allowNoImage)
+		}
 	}
 
 	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -301,11 +330,25 @@ func readImageForPush(opts cliOptions) ([]byte, error) {
 	return ReadClipboardImagePNG(opts.maxBytes)
 }
 
+type triggerRequest struct {
+	pngData []byte
+	replyCh chan string
+}
+
 func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
-	spec, err := ParseHotkeyWithOptions(opts.hotkey, opts.allowPasteHotkey)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 2
+	var spec HotkeySpec
+	if opts.noHotkey {
+		if strings.TrimSpace(opts.socketPath) == "" || runtime.GOOS == "windows" {
+			fmt.Fprintln(os.Stderr, "error: --no-hotkey requires --socket <path> on macOS/Linux")
+			return 2
+		}
+	} else {
+		var err error
+		spec, err = ParseHotkeyWithOptions(opts.hotkey, opts.allowPasteHotkey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -322,14 +365,33 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 	var (
 		pushMu       sync.Mutex
 		lastTrigger  time.Time
-		triggerCh    = make(chan chan string, 1)
+		triggerCh    = make(chan triggerRequest, 1)
 		workerDoneCh = make(chan struct{})
 		readyMu      sync.Mutex
 		stopSock     func()
 		sockErr      error
 	)
 
-	syncNow := func() string {
+	pushDataNow := func(pngData []byte) string {
+		start := time.Now()
+		normalized, err := NormalizeToPNGWithLimit(pngData, opts.maxBytes)
+		if err != nil {
+			logLine("normalize image error: %v", err)
+			return fmt.Sprintf("ERR %v", err)
+		}
+		pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
+		defer cancelPush()
+		res, err := sender.PushPNG(pushCtx, normalized)
+		if err != nil {
+			logLine("push failed: %v", err)
+			return fmt.Sprintf("ERR %v", err)
+		}
+		dur := time.Since(start).Round(time.Millisecond)
+		logLine("synced PNG (%s -> %s in %s)", formatBytes(res.Bytes), res.Display, dur)
+		return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), res.Display, res.Bytes)
+	}
+
+	syncClipboardNow := func() string {
 		start := time.Now()
 		pngData, err := ReadClipboardImagePNG(opts.maxBytes)
 		if err != nil {
@@ -351,7 +413,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 		dur := time.Since(start).Round(time.Millisecond)
 		logLine("synced PNG (%s -> %s in %s)", formatBytes(res.Bytes), res.Display, dur)
-		return fmt.Sprintf("OK display=%s bytes=%d", res.Display, res.Bytes)
+		return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), res.Display, res.Bytes)
 	}
 
 	go func() {
@@ -360,10 +422,15 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			select {
 			case <-daemonCtx.Done():
 				return
-			case replyCh := <-triggerCh:
-				res := syncNow()
-				if replyCh != nil {
-					replyCh <- res
+			case req := <-triggerCh:
+				var res string
+				if len(req.pngData) > 0 {
+					res = pushDataNow(req.pngData)
+				} else {
+					res = syncClipboardNow()
+				}
+				if req.replyCh != nil {
+					req.replyCh <- res
 				}
 			}
 		}
@@ -380,15 +447,15 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		pushMu.Unlock()
 
 		select {
-		case triggerCh <- nil:
+		case triggerCh <- triggerRequest{}:
 		default:
 		}
 	}
 
-	onSocketTrigger := func() string {
+	enqueueSocketReq := func(pngData []byte) string {
 		replyCh := make(chan string, 1)
 		select {
-		case triggerCh <- replyCh:
+		case triggerCh <- triggerRequest{pngData: pngData, replyCh: replyCh}:
 		default:
 			return "ERR sync already in progress"
 		}
@@ -400,8 +467,15 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 	}
 
+	onSocketTrigger := func() string {
+		return enqueueSocketReq(nil)
+	}
+	onSocketPushPNG := func(pngData []byte) string {
+		return enqueueSocketReq(pngData)
+	}
+
 	initSocketAndLog := func(modeDesc string) {
-		stop, serr := startTriggerSocket(daemonCtx, opts.socketPath, onSocketTrigger)
+		stop, serr := startTriggerSocket(daemonCtx, opts.socketPath, opts.maxBytes, onSocketTrigger, onSocketPushPNG)
 		if serr != nil {
 			readyMu.Lock()
 			sockErr = serr
@@ -423,18 +497,33 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 	}()
 
-	hkErr := ListenHotkey(daemonCtx, spec, func() {
-		initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=%s (image-only mode)", sender.Name(), disp, spec.FormatForOS(runtime.GOOS)))
-	}, onHotkey)
-	if errors.Is(hkErr, errWaylandNoX11) {
-		initSocketAndLog(fmt.Sprintf("connected target=%s display=%s (Wayland socket mode)", sender.Name(), disp))
-		if opts.socketPath != "" {
-			logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac-clip push --socket %s`", opts.socketPath)
-		} else {
-			logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac-clip push --ssh %s`", opts.sshTarget)
-		}
+	var hkErr error
+	if opts.noHotkey {
+		initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (socket-only mode)", sender.Name(), disp))
 		<-daemonCtx.Done()
-		hkErr = nil
+	} else {
+		hkErr = ListenHotkey(daemonCtx, spec, func() {
+			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=%s (image-only mode)", sender.Name(), disp, spec.FormatForOS(runtime.GOOS)))
+		}, onHotkey)
+		if errors.Is(hkErr, errWaylandNoX11) {
+			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s (Wayland socket mode)", sender.Name(), disp))
+			if opts.socketPath != "" {
+				logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac clip push` (socket %s)", opts.socketPath)
+			} else {
+				logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac-clip push --ssh %s`", opts.sshTarget)
+			}
+			<-daemonCtx.Done()
+			hkErr = nil
+		} else if errors.Is(hkErr, errHeadlessNoX11) {
+			if opts.socketPath != "" {
+				initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (headless socket mode)", sender.Name(), disp))
+				logLine("No local X11 DISPLAY detected: global hotkey disabled; trigger sync via `cac clip push`")
+				<-daemonCtx.Done()
+				hkErr = nil
+			} else {
+				hkErr = errors.New("DISPLAY is not set (X11 is required for global hotkey listening on Linux; pass --socket <path> --no-hotkey for command-triggered mode)")
+			}
+		}
 	}
 	cancelDaemon()
 	<-workerDoneCh
@@ -453,7 +542,10 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 	return 0
 }
 
-var errWaylandNoX11 = errors.New("Wayland session without X11 DISPLAY")
+var (
+	errWaylandNoX11  = errors.New("Wayland session without X11 DISPLAY")
+	errHeadlessNoX11 = errors.New("Linux session without X11 DISPLAY")
+)
 
 func logLine(format string, args ...any) {
 	ts := time.Now().Format("15:04:05")
@@ -504,7 +596,8 @@ Options:
   --ssh-cmd                  Use local system ssh binary (-T, preserving raw Host alias & config)
   --docker <container>       Local Docker container target (uses docker exec -i)
   --docker-user <user>       Container user for docker exec (default: cherny)
-  --hotkey <combo>           Global hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Win/Linux)
+  --hotkey <combo>           Global hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Win/Linux, or 'none')
+  --no-hotkey                Disable global hotkey grab and run in Unix socket trigger mode only
   --display <display>        Remote X11 display override (default: auto-detect :99)
   --socket <path>            Local Unix socket path for triggering running daemon (macOS/Linux)
   --max-bytes <n>            Max PNG size in bytes (default: 26214400)

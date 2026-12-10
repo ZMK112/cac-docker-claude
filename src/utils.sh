@@ -1,13 +1,13 @@
 # ── utils: shared constants, colors, checksum, progress, timers ─────────
 
 # shellcheck disable=SC2034  # referenced across sourced src/*.sh modules
-CAC_VERSION="0.2.4"
+CAC_VERSION="0.2.5"
 # shellcheck disable=SC2034
 CAC_DOCKER_IMAGE_REPO="${CAC_DOCKER_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude}"
 # shellcheck disable=SC2034
 CAC_NET_IMAGE_REPO="${CAC_NET_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-net}"
 # shellcheck disable=SC2034
-CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.4}"
+CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.5}"
 
 _die()        { printf '%b\n' "$(_red "error:") $*" >&2; exit 1; }
 _bold()       { printf '\033[1m%s\033[0m' "$*"; }

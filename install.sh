@@ -470,10 +470,14 @@ main() {
     echo "  source $rc_file"
     echo
   fi
-  echo "Next:"
+  echo "Next (Docker workstation host):"
   echo "  cac docker setup"
   echo "  cac docker create"
   echo "  cac docker start"
+  echo
+  echo "Next (Remote SSH clipboard-only client — no local Docker needed):"
+  echo "  cac clip start --ssh cherny@<host-ip>:2222"
+  echo "  cac clip push"
 }
 
 main "$@"
