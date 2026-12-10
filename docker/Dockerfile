@@ -212,6 +212,7 @@ COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/cac-check /usr/local/bin/cac-check
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check \
+    && chmod -R go-w /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f \
       ! -path '/usr/bin/sudo' \
       ! -path '/usr/bin/bwrap' \

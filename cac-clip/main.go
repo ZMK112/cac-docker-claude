@@ -159,7 +159,7 @@ func run(args []string) int {
 
 	switch subcmd {
 	case "check":
-		return runCheck(ctx, sender)
+		return runCheck(ctx, sender, opts)
 	case "push":
 		return runPushOnce(ctx, sender, opts, preloadedPNG)
 	case "daemon":
@@ -278,8 +278,19 @@ func buildSender(opts cliOptions) (Sender, error) {
 	return nil, errors.New("target required: pass --ssh <[user@]host[:port]> or --docker <container>")
 }
 
-func runCheck(ctx context.Context, sender Sender) int {
-	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+func interactiveConnectContext(parent context.Context, opts cliOptions, fallbackTimeout time.Duration) (context.Context, context.CancelFunc) {
+	// When using the built-in Go SSH client on an interactive terminal without a pre-supplied
+	// password, avoid cutting off interactive password typing with a short total timeout.
+	// PersistentSSHSender enforces per-attempt handshake (15s) and exec (25s) deadlines internally.
+	if opts.sshTarget != "" && !opts.useSystemSSH && !opts.passwordStdin &&
+		os.Getenv("CAC_CLIP_SSH_PASSWORD") == "" && isTerminalInteractive() {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, fallbackTimeout)
+}
+
+func runCheck(ctx context.Context, sender Sender, opts cliOptions) int {
+	checkCtx, cancel := interactiveConnectContext(ctx, opts, 15*time.Second)
 	defer cancel()
 	disp, err := sender.Check(checkCtx)
 	if err != nil {
@@ -312,7 +323,7 @@ func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloadedP
 		}
 	}
 
-	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	pushCtx, cancel := interactiveConnectContext(ctx, opts, 30*time.Second)
 	defer cancel()
 	res, err := sender.PushPNG(pushCtx, pngData)
 	if err != nil {
@@ -376,7 +387,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 	}
 
-	checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	checkCtx, cancel := interactiveConnectContext(ctx, opts, 20*time.Second)
 	disp, err := sender.Check(checkCtx)
 	cancel()
 	if err != nil {

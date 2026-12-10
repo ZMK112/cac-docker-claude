@@ -77,7 +77,10 @@ type PersistentSSHSender struct {
 
 	// Hooks used by unit tests to inject deterministic behaviors without real TTYs.
 	dialTCPHook       func(ctx context.Context, addr string) (net.Conn, error)
+	isInteractiveHook func() bool
+	promptSecretHook  func(ctx context.Context, prompt string) (string, error)
 	defaultHandshakeD time.Duration
+	defaultExecD      time.Duration
 }
 
 func NewSSHSender(cfg SSHConfig) (Sender, error) {
@@ -129,6 +132,7 @@ func NewSSHSender(cfg SSHConfig) (Sender, error) {
 		closeCancel:       closeCancel,
 		cachedPassword:    pw,
 		defaultHandshakeD: 15 * time.Second,
+		defaultExecD:      25 * time.Second,
 	}, nil
 }
 
@@ -250,7 +254,13 @@ func (s *PersistentSSHSender) runRemoteScript(ctx context.Context, script string
 			return "", sshStageChannelOpen, err
 		}
 
-		out, stage, err := execSSHSession(opCtx, client, "sh -c "+shellSingleQuote(script), stdinData)
+		execTimeout := s.defaultExecD
+		if execTimeout <= 0 {
+			execTimeout = 25 * time.Second
+		}
+		execCtx, cancelExec := context.WithTimeout(opCtx, execTimeout)
+		out, stage, err := execSSHSession(execCtx, client, "sh -c "+shellSingleQuote(script), stdinData)
+		cancelExec()
 		if err == nil {
 			return out, stage, nil
 		}
@@ -389,17 +399,31 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 		return nil, false, err
 	}
 
-	client, err := s.dialOnce(ctx, hkCallback)
+	dialAttempt := func() (*ssh.Client, error) {
+		handshakeDur := s.defaultHandshakeD
+		if handshakeDur <= 0 {
+			handshakeDur = 15 * time.Second
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, handshakeDur)
+		defer cancelAttempt()
+		return s.dialOnce(attemptCtx, hkCallback)
+	}
+
+	client, err := dialAttempt()
 	if err != nil {
 		s.mu.Lock()
 		canPrompt := s.cachedPassword == "" && !s.passwordTried && !s.closed
-		if canPrompt {
-			s.passwordTried = true
-		}
 		s.mu.Unlock()
 
-		if canPrompt && ctx.Err() == nil && isTerminalInteractive() && !isHostKeyError(err) {
-			pw, perr := promptSecretContext(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
+		// Only prompt interactively when TCP + host key verification succeeded and
+		// SSH authentication itself failed. Never prompt on TCP dial timeouts/network errors
+		// or host-key mismatches, and perform interactive prompt OUTSIDE dialOnce so slow
+		// password entry never expires the socket handshake deadline.
+		if canPrompt && ctx.Err() == nil && s.isInteractive() && isSSHAuthError(err) {
+			s.mu.Lock()
+			s.passwordTried = true
+			s.mu.Unlock()
+			pw, perr := s.promptSecret(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
 			if perr != nil {
 				return nil, false, perr
 			}
@@ -407,7 +431,7 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 				s.mu.Lock()
 				s.cachedPassword = pw
 				s.mu.Unlock()
-				client, err = s.dialOnce(ctx, hkCallback)
+				client, err = dialAttempt()
 			}
 		}
 		if err != nil {
@@ -430,6 +454,20 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 	return client, false, nil
 }
 
+func (s *PersistentSSHSender) isInteractive() bool {
+	if s.isInteractiveHook != nil {
+		return s.isInteractiveHook()
+	}
+	return isTerminalInteractive()
+}
+
+func (s *PersistentSSHSender) promptSecret(ctx context.Context, prompt string) (string, error) {
+	if s.promptSecretHook != nil {
+		return s.promptSecretHook(ctx, prompt)
+	}
+	return promptSecretContext(ctx, prompt)
+}
+
 func isHostKeyError(err error) bool {
 	if err == nil {
 		return false
@@ -439,6 +477,17 @@ func isHostKeyError(err error) bool {
 		return true
 	}
 	return strings.Contains(err.Error(), "known_hosts") || strings.Contains(err.Error(), "HOST IDENTIFICATION")
+}
+
+func isSSHAuthError(err error) bool {
+	if err == nil || isHostKeyError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unable to authenticate") ||
+		strings.Contains(msg, "no supported methods remain") ||
+		strings.Contains(msg, "no ssh password provided") ||
+		strings.Contains(msg, "interactive ssh prompt unsupported")
 }
 
 func (s *PersistentSSHSender) dialOnce(ctx context.Context, hkCallback ssh.HostKeyCallback) (*ssh.Client, error) {
@@ -476,6 +525,10 @@ func (s *PersistentSSHSender) dialOnce(ctx context.Context, hkCallback ssh.HostK
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, fmt.Errorf("SSH dial %s: %w (hint: check host/port reachability, bypass local proxy/TUN for LAN IPs, or use --ssh-cmd for ProxyJump/ProxyCommand)", addr, err)
 		}
 		return nil, fmt.Errorf("SSH dial %s: %w", addr, err)
 	}
@@ -590,18 +643,7 @@ func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh
 			if cached != "" {
 				return cached, nil
 			}
-			if !isTerminalInteractive() {
-				return "", errors.New("no SSH password provided (set CAC_CLIP_SSH_PASSWORD or use key auth)")
-			}
-			pw, err := promptSecretContext(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
-			if err != nil {
-				return "", err
-			}
-			s.mu.Lock()
-			s.cachedPassword = pw
-			s.passwordTried = true
-			s.mu.Unlock()
-			return pw, nil
+			return "", errors.New("no SSH password provided (set CAC_CLIP_SSH_PASSWORD or use key auth)")
 		}),
 		ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
 			if err := ctx.Err(); err != nil {
@@ -619,7 +661,10 @@ func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh
 					answers[i] = cached
 					continue
 				}
-				if !isTerminalInteractive() {
+				if strings.Contains(strings.ToLower(q), "password") {
+					return nil, errors.New("no SSH password provided (set CAC_CLIP_SSH_PASSWORD or use key auth)")
+				}
+				if !s.isInteractive() {
 					return nil, errors.New("interactive SSH prompt unsupported without TTY")
 				}
 				if echos[i] {
@@ -629,15 +674,9 @@ func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh
 					}
 					answers[i] = ans
 				} else {
-					ans, err := promptSecretContext(ctx, q)
+					ans, err := s.promptSecret(ctx, q)
 					if err != nil {
 						return nil, err
-					}
-					if strings.Contains(strings.ToLower(q), "password") {
-						s.mu.Lock()
-						s.cachedPassword = ans
-						s.passwordTried = true
-						s.mu.Unlock()
 					}
 					answers[i] = ans
 				}
@@ -680,8 +719,8 @@ func (s *PersistentSSHSender) loadKeySignersLocked(ctx context.Context) []ssh.Si
 			continue
 		}
 		var passErr *ssh.PassphraseMissingError
-		if errors.As(err, &passErr) && isTerminalInteractive() && ctx.Err() == nil {
-			pass, perr := promptSecretContext(ctx, fmt.Sprintf("Enter passphrase for key %s: ", path))
+		if errors.As(err, &passErr) && s.isInteractive() && ctx.Err() == nil {
+			pass, perr := s.promptSecret(ctx, fmt.Sprintf("Enter passphrase for key %s: ", path))
 			if perr == nil && pass != "" {
 				if signer, err2 := ssh.ParsePrivateKeyWithPassphrase(pemBytes, []byte(pass)); err2 == nil {
 					signers = append(signers, signer)

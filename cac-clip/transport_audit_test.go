@@ -723,6 +723,82 @@ exit 1
 	assertOldImagePreserved("oversized-dimensions")
 }
 
+type fakeTimeoutNetErr struct{}
+
+func (fakeTimeoutNetErr) Error() string   { return "dial tcp 192.168.31.163:2222: i/o timeout" }
+func (fakeTimeoutNetErr) Timeout() bool   { return true }
+func (fakeTimeoutNetErr) Temporary() bool { return true }
+
+func TestSSHInteractivePrompt_SkipsOnTCPDialFailureAndSurvivesSlowPasswordEntry(t *testing.T) {
+	isolateSSHTestEnv(t)
+	tmp := t.TempDir()
+	khPath := filepath.Join(tmp, "known_hosts")
+
+	// 1. TCP dial timeout MUST NOT trigger an interactive password prompt.
+	senderAny, err := NewSSHSender(SSHConfig{
+		Target:         "cherny@192.168.31.163:2222",
+		SSHConfigPath:  "/dev/null",
+		KnownHostsPath: khPath,
+		HostKeyMode:    HostKeyAcceptNew,
+	})
+	if err != nil {
+		t.Fatalf("NewSSHSender(dial-fail): %v", err)
+	}
+	dialFailSender := senderAny.(*PersistentSSHSender)
+	defer dialFailSender.Close()
+
+	var dialPrompts atomic.Int32
+	dialFailSender.isInteractiveHook = func() bool { return true }
+	dialFailSender.promptSecretHook = func(ctx context.Context, prompt string) (string, error) {
+		dialPrompts.Add(1)
+		return "should-not-be-asked", nil
+	}
+	dialFailSender.dialTCPHook = func(ctx context.Context, addr string) (net.Conn, error) {
+		return nil, fakeTimeoutNetErr{}
+	}
+
+	_, dialErr := dialFailSender.Check(context.Background())
+	if dialErr == nil || !strings.Contains(dialErr.Error(), "SSH dial") || !strings.Contains(dialErr.Error(), "--ssh-cmd") {
+		t.Fatalf("expected SSH dial timeout error with actionable hint, got: %v", dialErr)
+	}
+	if dialPrompts.Load() != 0 {
+		t.Fatalf("expected zero password prompts when TCP dial failed, got %d", dialPrompts.Load())
+	}
+
+	// 2. Slow interactive password entry (> defaultHandshakeD) must still succeed
+	// because prompting runs outside dialOnce and retry gets a fresh handshake deadline.
+	srv := newMockSSHServer(t)
+	slowAny, err := NewSSHSender(SSHConfig{
+		Target:         "cherny@127.0.0.1:2222",
+		SSHConfigPath:  "/dev/null",
+		KnownHostsPath: khPath,
+		HostKeyMode:    HostKeyAcceptNew,
+	})
+	if err != nil {
+		t.Fatalf("NewSSHSender(slow-pw): %v", err)
+	}
+	slowSender := slowAny.(*PersistentSSHSender)
+	defer slowSender.Close()
+	slowSender.dialTCPHook = srv.dialHook(2222)
+	slowSender.defaultHandshakeD = 200 * time.Millisecond
+	slowSender.isInteractiveHook = func() bool { return true }
+
+	var slowPrompts atomic.Int32
+	slowSender.promptSecretHook = func(ctx context.Context, prompt string) (string, error) {
+		slowPrompts.Add(1)
+		time.Sleep(350 * time.Millisecond) // deliberately exceeds defaultHandshakeD (200ms)
+		return "secret", nil
+	}
+
+	disp, err := slowSender.Check(context.Background())
+	if err != nil || disp != ":99" {
+		t.Fatalf("expected slow interactive password login to succeed, got disp=%q err=%v", disp, err)
+	}
+	if slowPrompts.Load() != 1 {
+		t.Fatalf("expected exactly 1 password prompt, got %d", slowPrompts.Load())
+	}
+}
+
 // Optional live-container E2E helper triggered by scripts/integration-docker.sh via CAC_CLIP_LIVE_SSH_TARGET.
 func TestLiveContainerSSHPersistentMultiPushAndReconnect(t *testing.T) {
 	target := os.Getenv("CAC_CLIP_LIVE_SSH_TARGET")
