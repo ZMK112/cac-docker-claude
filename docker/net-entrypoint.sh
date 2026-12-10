@@ -29,10 +29,12 @@ unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy \
 read_net_secret_key() {
   local key="$1"
   [[ -r "$CAC_NET_SECRET_FILE" && -f "$CAC_NET_SECRET_FILE" ]] || return 0
-  python3 - "$CAC_NET_SECRET_FILE" "$key" <<'PY' 2>/dev/null || true
+  python3 - "$CAC_NET_SECRET_FILE" "$key" <<'PY'
+from pathlib import Path
 import sys
-from ccimage.dotenv import read_dotenv
-data = read_dotenv(sys.argv[1])
+from ccimage.dotenv import parse
+
+data = dict(parse(Path(sys.argv[1])))
 if sys.argv[2] in data:
     sys.stdout.write(data[sys.argv[2]])
 PY

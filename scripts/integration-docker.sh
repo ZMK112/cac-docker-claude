@@ -21,7 +21,7 @@ cleanup() {
     docker logs --tail 60 "$main_container" >&2 2>/dev/null || true
     docker logs --tail 40 "$net_container" >&2 2>/dev/null || true
   fi
-  docker rm -f "$main_container" "$net_container" >/dev/null 2>&1 || true
+  docker rm -f "$main_container" "$net_container" "${net_container}-sb1" >/dev/null 2>&1 || true
   docker network rm "$lan_net" "$wan_net" >/dev/null 2>&1 || true
   docker image rm "$main_image" "$net_image" >/dev/null 2>&1 || true
   rm -rf "$key_dir"
@@ -462,12 +462,57 @@ docker build --progress=plain ${build_args[@]+"${build_args[@]}"} -f docker/Dock
 
 mkdir -p "$key_dir/secrets"
 chmod 0700 "$key_dir/secrets"
-printf 'PROXY_URI="socks5://127.0.0.1:9"\n' > "$key_dir/secrets/net.env"
+printf 'PROXY_URI="hysteria2://verify-secret@198.51.100.10:33335?alpn=h3&insecure=1"\n' > "$key_dir/secrets/net.env"
 printf 'CAC_SSH_PASSWORD="integration-secret"\nCAC_ROOT_PASSWORD="integration-root-secret"\n' > "$key_dir/secrets/cac.env"
 chmod 0600 "$key_dir/secrets/net.env" "$key_dir/secrets/cac.env"
 
 docker network create --driver bridge "$wan_net" >/dev/null
 docker network create --driver bridge --internal --subnet "$lan_subnet" "$lan_net" >/dev/null
+
+# Verify unprivileged gateway with SINGBOX_ENABLE=1 reads PROXY_URI from /run/cac-secrets/net.env and brings up tun0 + kill-switch.
+docker run -d \
+  --name "${net_container}-sb1" \
+  --memory 512m \
+  --pids-limit 512 \
+  --cap-drop MKNOD \
+  --cap-drop SETFCAP \
+  --cap-drop SYS_CHROOT \
+  --cap-add NET_ADMIN \
+  --cap-add NET_RAW \
+  --device /dev/net/tun:/dev/net/tun \
+  --sysctl net.ipv4.ip_forward=1 \
+  --sysctl net.ipv4.conf.all.rp_filter=0 \
+  --sysctl net.ipv4.conf.default.rp_filter=0 \
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.default.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
+  --network "$wan_net" \
+  -v "$key_dir/secrets/net.env:/run/cac-secrets/net.env:ro" \
+  -e SINGBOX_ENABLE=1 \
+  -e CAC_ENABLE_SSH=1 \
+  -e CAC_GATEWAY_IP="$gw_ip" \
+  -e CAC_MAIN_IP="$main_ip" \
+  -e CAC_LAN_SUBNET="$lan_subnet" \
+  "$net_image" >/dev/null
+docker network connect --ip "$gw_ip" "$lan_net" "${net_container}-sb1"
+for _ in $(seq 1 40); do
+  if docker exec "${net_container}-sb1" test -f /run/cac-net/ready 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+docker exec "${net_container}-sb1" /bin/bash --noprofile --norc -c '
+  set -euo pipefail
+  test -f /run/cac-net/ready
+  ip link show tun0 >/dev/null
+  pgrep -x sing-box >/dev/null
+  pgrep -x socat >/dev/null
+  nft list chain inet cac_killswitch forward >/dev/null
+'
+docker rm -f "${net_container}-sb1" >/dev/null
+
+printf 'PROXY_URI="socks5://127.0.0.1:9"\n' > "$key_dir/secrets/net.env"
+chmod 0600 "$key_dir/secrets/net.env"
 
 docker run -d \
   --name "$net_container" \

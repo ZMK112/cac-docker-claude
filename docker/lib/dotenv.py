@@ -63,6 +63,10 @@ def parse(path: Path) -> list[tuple[str, str]]:
     return records
 
 
+def read_dotenv(path: str | os.PathLike[str]) -> dict[str, str]:
+    return dict(parse(Path(path)))
+
+
 def _encode(value: str) -> str:
     if (
         "'" not in value

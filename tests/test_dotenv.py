@@ -97,6 +97,7 @@ class DotenvTests(unittest.TestCase):
 
             parsed = dict(dotenv.parse(env_path))
             self.assertEqual(parsed, cases)
+            self.assertEqual(dotenv.read_dotenv(str(env_path)), cases)
 
             raw_env = env_path.read_text(encoding="utf-8")
             self.assertIn(r"\$FOO", raw_env)
