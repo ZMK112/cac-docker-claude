@@ -1246,7 +1246,7 @@ JSON
   [[ "$(python3 "$sec_test_dir/lib/dotenv.py" "$sec_test_dir/.secrets/cac.env" get CAC_SSH_PASSWORD)" == 'ssh$secret"pw' ]]
   [[ "$(python3 "$sec_test_dir/lib/dotenv.py" "$sec_test_dir/.secrets/cac.env" get CAC_ROOT_PASSWORD)" == 'root$secret' ]]
 
-  # CAC_DATA validation allows ./data under docker_dir, but blocks /, $HOME, ~/.ssh, docker_dir itself, and .secrets.
+  # CAC_DATA validation allows ./data under docker_dir, but blocks /, $HOME, ~/.ssh, docker_dir itself, .secrets, and lib.
   _dk_assert_safe_data_dir_path "$sec_test_dir/data"
   ! _dk_assert_safe_data_dir_path "/" >/dev/null 2>&1
   ! _dk_assert_safe_data_dir_path "$HOME" >/dev/null 2>&1
@@ -1254,6 +1254,36 @@ JSON
   ! _dk_assert_safe_data_dir_path "$HOME/.cac" >/dev/null 2>&1
   ! _dk_assert_safe_data_dir_path "$sec_test_dir" >/dev/null 2>&1
   ! _dk_assert_safe_data_dir_path "$sec_test_dir/.secrets" >/dev/null 2>&1
+  ! _dk_assert_safe_data_dir_path "$sec_test_dir/lib" >/dev/null 2>&1
+
+  # Installed symlink layout (~/.cac/docker -> ~/.cac/source/docker):
+  # - install.sh prints 'Base data dir:' pointing to ~/.cac/docker/data
+  # - default CAC_DATA=./data (resolving via realpath to ~/.cac/source/docker/data) MUST pass validation
+  # - ~/.cac/source, ~/.cac/source/src, ~/.cac/bin, ~/.cac/docker, ~/.cac/docker/lib, ~/.cac/docker/.secrets MUST still fail
+  sym_home="$tmp_dir/sym-install-home"
+  mkdir -p "$sym_home"
+  sym_home="$(cd "$sym_home" && pwd)"
+  touch "$sym_home/.zshrc"
+  install_out="$(HOME="$sym_home" SHELL="/bin/zsh" bash "$repo_root/install.sh" --yes)"
+  grep -Fq "Base data dir:    ${sym_home}/.cac/docker/data" <<<"$install_out"
+  [[ -L "$sym_home/.cac/docker" ]]
+  (
+    HOME="$sym_home"
+    export HOME
+    _docker_dir() { printf '%s\n' "$sym_home/.cac/docker"; }
+    resolved_default="$(_dk_data_dir_abs "./data")"
+    display_default="$(_dk_data_dir_display "./data")"
+    [[ "$display_default" == "$sym_home/.cac/docker/data" ]]
+    _dk_assert_safe_data_dir_path "$resolved_default"
+    _dk_assert_safe_data_dir_path "$sym_home/.cac/data"
+    ! _dk_assert_safe_data_dir_path "$sym_home/.cac/docker" >/dev/null 2>&1
+    ! _dk_assert_safe_data_dir_path "$sym_home/.cac/docker/.secrets" >/dev/null 2>&1
+    ! _dk_assert_safe_data_dir_path "$sym_home/.cac/docker/lib" >/dev/null 2>&1
+    ! _dk_assert_safe_data_dir_path "$sym_home/.cac/source" >/dev/null 2>&1
+    ! _dk_assert_safe_data_dir_path "$sym_home/.cac/source/src" >/dev/null 2>&1
+    ! _dk_assert_safe_data_dir_path "$sym_home/.cac/bin" >/dev/null 2>&1
+    ! _dk_assert_safe_data_dir_path "$sym_home/.cac" >/dev/null 2>&1
+  )
 
   # Tampered mounts.json with sensitive host path or reserved container target must fail _dk_mounts_refresh_compose.
   printf '[{"host_path": "/etc", "container_path": "/mnt/etc", "mode": "rw"}]\n' > "$sec_test_dir/mounts.json"

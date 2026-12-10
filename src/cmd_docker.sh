@@ -547,6 +547,8 @@ _dk_cmd_setup() {
     fi
   fi
 
+  local data_dir_display
+  data_dir_display="$(_dk_data_dir_display "$data_dir")"
   data_state_summary="$(_dk_claude_state_summary "$data_dir_abs")"
   container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
   container_name="${container_name:-boris-main}"
@@ -750,7 +752,7 @@ _dk_cmd_setup() {
   else
     _info "Proxy: \033[1m$(_dk_mask_proxy_display "$proxy")\033[0m"
   fi
-  _info "Data dir: \033[1m${data_dir}\033[0m (${data_dir_abs})"
+  _info "Base data dir: \033[1m${data_dir_display}\033[0m (persists container /home & /root login, config, and session data)"
   _info "Claude state: \033[1m${data_state_summary}\033[0m"
   _info "Platform: \033[1m${host_os}/${host_arch}\033[0m (Docker image: \033[1m${docker_platform}\033[0m)"
   _info "Image: \033[1m${image_ref}\033[0m"
@@ -772,7 +774,7 @@ _dk_cmd_setup() {
   else
     _info "Root/sudo: \033[1mlocked\033[0m (in-container sudo disabled; use \033[1mcac docker root\033[0m from host)"
   fi
-  _info "Workspace mount: \033[1m$(_dk_workspace_host_abs)\033[0m → /workspace (current directory at start time)"
+  _info "Workspace mount: mounted dynamically from whichever directory you run \033[1mcac docker start\033[0m in (→ /workspace)"
   _dk_warn_ssh_exposure
   echo ""
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
@@ -873,6 +875,7 @@ _dk_cmd_start() {
     ssh_enabled="${ssh_enabled:-1}"
     _ok "Container already running"
     _dk_clip_autostart_if_supported
+    _info "Base data:    \033[1m$(_dk_data_dir_display)\033[0m (container /home & /root login/config)"
     [[ -n "$running_workspace" ]] && _info "Workspace:    \033[1m/workspace\033[0m (host: ${running_workspace})"
     if [[ -n "$requested_workspace" && -n "$running_workspace" && "$requested_workspace" != "$running_workspace" ]]; then
       _info "Current directory would mount as /workspace after restart: \033[1m${requested_workspace}\033[0m"
@@ -923,6 +926,7 @@ _dk_cmd_start() {
     fi
     _dk_warn_ssh_exposure
     _info "Forward port: \033[1mcac docker port <port>\033[0m"
+    _info "Base data:    \033[1m$(_dk_data_dir_display)\033[0m (container /home & /root login/config)"
     _info "Workspace:    \033[1m/workspace\033[0m (host: $(_dk_workspace_host_current 2>/dev/null || echo unset))"
   else
     state="$(_dk_container_state)"
@@ -1392,6 +1396,8 @@ _dk_cmd_status() {
   ssh_port="${ssh_port:-2222}"
   data_dir_raw="$(_dk_data_dir_raw)"
   data_dir_abs="$(_dk_data_dir_abs "$data_dir_raw")"
+  local data_dir_display
+  data_dir_display="$(_dk_data_dir_display "$data_dir")"
   data_state_summary="$(_dk_claude_state_summary "$data_dir_abs")"
 
   printf "  Data dir:   %s\n" "$data_dir_raw"

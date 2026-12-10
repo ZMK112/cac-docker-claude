@@ -419,6 +419,19 @@ read_kv_file() {
   return 1
 }
 
+resolved_base_data_dir() {
+  local env_file="${CAC_HOME}/docker/.env" raw=""
+  if [[ -f "$env_file" ]]; then
+    raw="$(read_kv_file "$env_file" CAC_DATA || true)"
+  fi
+  raw="${raw:-./data}"
+  python3 - "${CAC_HOME}/docker" "$raw" <<'PY'
+import os, sys
+base, raw = sys.argv[1:3]
+print(os.path.normpath(raw if os.path.isabs(raw) else os.path.join(base, raw)))
+PY
+}
+
 print_docker_data_preserve_notice() {
   local env_file="${CAC_HOME}/docker/.env"
   [[ -f "$env_file" ]] || return 0
@@ -459,14 +472,16 @@ main() {
   "${BIN_DIR}/cac" docker help >/dev/null
   cyan "Existing containers are left untouched."
 
-  local rc_file
+  local rc_file base_data_dir
   rc_file="$(detect_rc_file)"
+  base_data_dir="$(resolved_base_data_dir)"
   echo
   green "✓ install complete"
   echo
   printf 'Entry:            %s\n' "${BIN_DIR}/cac"
   printf 'Source tree:      %s\n' "$SOURCE_DIR"
   printf 'Docker resources: %s\n' "${CAC_HOME}/docker"
+  printf 'Base data dir:    %s (persists container /home & /root login/config; project dir mounts on '\''cac docker start'\'')\n' "$base_data_dir"
   echo
   if [[ -n "$rc_file" ]]; then
     echo "Run this to refresh PATH now, or open a new terminal:"

@@ -249,10 +249,14 @@ for base, desc in (
     blocked[base] = desc
     blocked[os.path.realpath(base)] = desc
 
+secrets_dir = ""
+lib_dir = ""
 if docker_dir:
     blocked[docker_dir] = f"Docker config root ({docker_dir})"
     secrets_dir = os.path.realpath(os.path.join(docker_dir, ".secrets"))
+    lib_dir = os.path.realpath(os.path.join(docker_dir, "lib"))
     blocked[secrets_dir] = "Docker secrets directory (.secrets)"
+    blocked[lib_dir] = "Docker runtime library directory (docker/lib)"
 
 sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker")
 if home:
@@ -276,11 +280,16 @@ for sys_dir in ("/etc", "/proc", "/sys", "/dev"):
             print(f"path under {sys_dir}")
             raise SystemExit(1)
 
+is_docker_data_subdir = False
 if docker_dir:
-    secrets_dir = os.path.realpath(os.path.join(docker_dir, ".secrets"))
-    if target.startswith(secrets_dir.rstrip("/") + "/"):
+    if secrets_dir and target.startswith(secrets_dir.rstrip("/") + "/"):
         print("path inside Docker .secrets directory")
         raise SystemExit(1)
+    if lib_dir and target.startswith(lib_dir.rstrip("/") + "/"):
+        print("path inside Docker runtime library directory (docker/lib)")
+        raise SystemExit(1)
+    if target.startswith(docker_dir.rstrip("/") + "/"):
+        is_docker_data_subdir = True
 
 if home:
     for sub in sensitive_home_subs:
@@ -289,11 +298,14 @@ if home:
             print(f"path inside sensitive directory (~/{sub})")
             raise SystemExit(1)
     cac_root = os.path.realpath(os.path.join(home, ".cac"))
-    for cac_sub in ("bin", "source"):
-        sub_abs = os.path.realpath(os.path.join(cac_root, cac_sub))
-        if target.startswith(sub_abs.rstrip("/") + "/"):
-            print(f"path inside ~/.cac/{cac_sub}")
-            raise SystemExit(1)
+    bin_abs = os.path.realpath(os.path.join(cac_root, "bin"))
+    if target.startswith(bin_abs.rstrip("/") + "/"):
+        print("path inside ~/.cac/bin")
+        raise SystemExit(1)
+    src_abs = os.path.realpath(os.path.join(cac_root, "source"))
+    if not is_docker_data_subdir and target.startswith(src_abs.rstrip("/") + "/"):
+        print("path inside ~/.cac/source")
+        raise SystemExit(1)
 PY
 }
 
@@ -601,6 +613,17 @@ _dk_data_dir_abs() {
 import os, sys
 base, raw = sys.argv[1:3]
 print(os.path.realpath(raw if os.path.isabs(raw) else os.path.join(base, raw)))
+PY
+}
+
+# shellcheck disable=SC2120  # logical display path preserving ~/.cac/docker symlink prefix
+_dk_data_dir_display() {
+  local raw="${1:-$(_dk_data_dir_raw)}" docker_dir
+  docker_dir="$(_docker_dir)"
+  python3 - "$docker_dir" "$raw" <<'PY'
+import os, sys
+base, raw = sys.argv[1:3]
+print(os.path.normpath(raw if os.path.isabs(raw) else os.path.join(base, raw)))
 PY
 }
 
