@@ -90,7 +90,7 @@ If the LAN Gitea repository is **private** via SSH:
 git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
 ```
 
-Pin a specific tag/branch on LAN by appending `| bash -s -- --ref v0.2.1`.
+Pin a specific tag/branch on LAN by appending `| bash -s -- --ref v0.2.2`.
 
 Or install from a local checkout:
 
@@ -125,12 +125,12 @@ cac docker enter
 cac docker check
 ```
 
-Update to the latest stable release:
+Update to the latest stable release (GitHub Release) or from internal Gitea (`--lan`):
 
 ```bash
-cac docker update
-CAC_DOCKER_REBUILD=1 cac docker create
-cac docker restart
+cac update             # GitHub Releases (latest stable)
+cac update --lan       # Internal Gitea (HTTP 3300 with SSH 2222 fallback)
+cac docker rebuild
 ```
 
 ## Common Commands
@@ -153,7 +153,7 @@ cac docker restart
 | `cac docker mount` | Manage extra host-directory mounts (`add` / `ls` / `rm`). | 管理额外挂载目录。 |
 | `cac docker direct` | Manage domain keywords using direct DNS and direct route (`add` / `ls` / `rm`). | 管理直连 DNS 与直连路由的域名关键词。 |
 | `cac docker port` | Forward a localhost port to the workstation container (`<port>` / `list` / `stop`). | 把本机端口转发到主容器。 |
-| `cac docker update` | Update to latest stable release with rollback on failure. | 更新到最新 stable 版本，失败自动回滚。 |
+| `cac update [--lan]` / `cac docker update` | Update from GitHub Release or internal Gitea (`--lan`) with rollback on failure. | 从 GitHub Release 或内网 Gitea（`--lan`）原子更新，失败自动回滚。 |
 | `cac docker destroy` | Remove containers, networks, and local images. | 删除容器、网络和本地镜像。 |
 
 ## Proxy Modes
@@ -218,7 +218,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.1 bash scripts/package-source.sh
+PKG_VERSION=v0.2.2 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.1.zip`, `dist/cac-docker-claude-source-v0.2.1.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.2.zip`, `dist/cac-docker-claude-source-v0.2.2.sha256`, and `scripts/install-stable.sh` to the GitHub release.

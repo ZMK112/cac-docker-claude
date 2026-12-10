@@ -13,7 +13,8 @@ cmd_help() {
     echo "    $(_green "cac docker enter")      Open a shell in the container"
     echo "    $(_green "cac docker root")       Run root shell/command from host (for apt/admin)"
     echo "    $(_green "cac docker check")      Validate network and identity"
-    echo "    $(_green "cac docker update")     Update to latest stable release"
+    echo "    $(_green "cac update [--lan]")    Update from GitHub Release or internal Gitea (--lan)"
+    echo "    $(_green "cac docker update")     Alias for 'cac update'"
     echo "    $(_green "cac docker help")       Show all Docker commands"
     echo
 

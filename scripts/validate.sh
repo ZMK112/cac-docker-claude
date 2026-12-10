@@ -66,7 +66,8 @@ pass "dockerfile-desktop"
 ./cac docker help | grep -q "restart    Restart and remount the current directory as /workspace"
 ./cac docker help | grep -q "net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only"
 ./cac docker help | grep -q "direct     Manage domain keywords that use direct DNS and direct route"
-./cac docker help | grep -q "update     Update to the latest stable release with rollback; skips when current"
+./cac docker help | grep -q "update     Update from GitHub Release or internal Gitea (--lan) with rollback"
+./cac update --help >/dev/null
 ./cac docker direct help >/dev/null
 ./cac docker net help >/dev/null
 ./cac docker network help >/dev/null

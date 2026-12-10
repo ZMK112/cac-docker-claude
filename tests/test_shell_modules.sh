@@ -595,3 +595,22 @@ grep -q 'SETFCAP' "$repo_root/docker/docker-compose.yml"
   [[ "$stopped" -eq 0 ]]
 )
 
+# 23. Top-level `cac update --lan` upgrades installed ~/.cac atomically, preserves docker state, and skips matching version tags.
+update_home="$tmp_dir/update-lan-home"
+mkdir -p "$update_home"
+touch "$update_home/.bashrc"
+HOME="$update_home" SHELL="/bin/bash" bash "$repo_root/install.sh" --yes >/dev/null
+mkdir -p "$update_home/.cac/docker/data/home/cherny/.claude"
+printf '{"keep":true}\n' > "$update_home/.cac/docker/data/home/cherny/.claude.json"
+printf 'PROXY_URI=socks5h://host.docker.internal:7890\n' > "$update_home/.cac/docker/.env"
+HOME="$update_home" "$update_home/.cac/bin/cac" update --help >/dev/null
+# Matching version ref skips without network access when --force is not set.
+skip_out="$(HOME="$update_home" "$update_home/.cac/bin/cac" update --lan --ref "v${CAC_VERSION}" 2>&1)"
+grep -q "Already up to date" <<<"$skip_out"
+# Updating from local git repo via --lan replaces source cleanly and preserves .env & data.
+update_out="$(HOME="$update_home" SHELL="/bin/bash" "$update_home/.cac/bin/cac" update --lan --repo "$lan_repo" --ref HEAD 2>&1)"
+grep -q "Upgraded" <<<"$update_out"
+[[ -f "$update_home/.cac/docker/.env" ]]
+[[ -f "$update_home/.cac/docker/data/home/cherny/.claude.json" ]]
+[[ ! -e "$update_home/bin" && ! -e "$update_home/.cac-dist" ]]
+

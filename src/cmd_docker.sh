@@ -1422,30 +1422,73 @@ _dk_cmd_destroy() {
 }
 
 _dk_cmd_update() {
-  local repo="" force=0
+  local repo="" ref="" force=0 use_lan=0
+  [[ "${CAC_UPDATE_SOURCE:-}" == "lan" ]] && use_lan=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --lan|--gitea)
+        use_lan=1
+        shift
+        ;;
+      --ref|--branch|--tag)
+        ref="${2:-}"
+        [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
+        use_lan=1
+        shift 2
+        ;;
+      --ref=*|--branch=*|--tag=*)
+        ref="${1#*=}"
+        [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
+        use_lan=1
+        shift
+        ;;
       --repo)
         repo="${2:-}"
-        [[ -n "$repo" ]] || { _err "Usage: cac docker update [--force] [--repo owner/repo]"; return 1; }
+        [[ -n "$repo" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
         shift 2
         ;;
       --repo=*)
         repo="${1#--repo=}"
-        [[ -n "$repo" ]] || { _err "Usage: cac docker update [--force] [--repo owner/repo]"; return 1; }
+        [[ -n "$repo" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"; return 1; }
         shift
         ;;
       --force)
         force=1
         shift
         ;;
+      -h|--help|help)
+        cat <<'EOF'
+Usage: cac update [options]
+       cac docker update [options]
+
+Update the local ~/.cac install with atomic backup and automatic rollback.
+
+Options:
+  --lan, --gitea        Update from internal Gitea (HTTP 3300 with SSH 2222 fallback)
+  --ref <branch|tag>    Branch, tag, or commit to install via LAN/Git (default: main)
+  --repo <target>       GitHub owner/repo (default: ZMK112/cac-docker-claude) or Git/Gitea URL
+  --force               Reinstall even if version matches
+
+Environment overrides:
+  CAC_UPDATE_SOURCE=lan Default 'cac update' to internal Gitea
+  GITEA_TOKEN           Optional token for private Gitea HTTP access
+EOF
+        return 0
+        ;;
       *)
-        _err "Usage: cac docker update [--force] [--repo owner/repo]"
+        _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--force]"
         return 1
         ;;
     esac
   done
-  _self_cmd_update_stable "$repo" "$force"
+  case "$repo" in
+    http://*|https://*|ssh://*|git@*|/*) use_lan=1 ;;
+  esac
+  if [[ "$use_lan" -eq 1 ]]; then
+    _self_cmd_update_lan "$repo" "${ref:-${CAC_LAN_REF:-main}}" "$force"
+  else
+    _self_cmd_update_stable "$repo" "$force"
+  fi
 }
 
 # ── Docker command dispatcher ────────────────────────────────────────
@@ -1491,7 +1534,7 @@ Usage: cac docker <subcommand>
   port       Forward a localhost port to the container
   status     Show current status
   logs       Follow container logs
-  update     Update to the latest stable release with rollback; skips when current
+  update     Update from GitHub Release or internal Gitea (--lan) with rollback
   destroy    Remove container/network/images
 EOF
       ;;

@@ -1,6 +1,8 @@
 # ── self-update / upgrade with atomic backup & rollback ────────────────
 
 _SELF_STABLE_REPO="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-ZMK112/cac-docker-claude}}"
+_SELF_LAN_HTTP_URL="${CAC_LAN_HTTP_URL:-http://192.168.31.173:3300/zmk/cac-sandbox}"
+_SELF_LAN_SSH_REPO="${CAC_LAN_SSH_REPO:-ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git}"
 
 _self_safe_rm_path() {
   local path="$1"
@@ -330,6 +332,170 @@ _self_cmd_update_stable() {
     return 0
   fi
   _self_cmd_upgrade --cleanup-package "$zip_path" || rc=$?
+  _self_safe_rm_path "$tmp_dir" || true
+  return "$rc"
+}
+
+_self_lan_run_git() {
+  local repo_url="$1"
+  shift
+  if [[ -n "${GITEA_TOKEN:-}" && ( "$repo_url" == http://* || "$repo_url" == https://* ) ]]; then
+    git -c "http.extraHeader=Authorization: token ${GITEA_TOKEN}" "$@"
+  else
+    git "$@"
+  fi
+}
+
+_self_lan_archive_urls() {
+  local base_url="$1" ref="$2"
+  python3 - "$base_url" "$ref" "${GITEA_TOKEN:-}" <<'PY'
+import sys
+from urllib.parse import quote, urlsplit
+
+raw_url, ref, token = sys.argv[1:4]
+parts = urlsplit(raw_url.rstrip("/"))
+path = parts.path.strip("/")
+if path.endswith(".git"):
+    path = path[:-4]
+origin = f"{parts.scheme}://{parts.netloc}"
+encoded_ref = quote(ref, safe="/")
+web_url = f"{origin}/{path}/archive/{encoded_ref}.tar.gz"
+api_url = f"{origin}/api/v1/repos/{path}/archive/{encoded_ref}.tar.gz"
+
+if token:
+    print(api_url)
+    print(web_url)
+else:
+    print(web_url)
+    print(api_url)
+PY
+}
+
+_self_lan_fetch_http_archive() {
+  local base_url="$1" ref="$2" unpack_dir="$3" archive_path="$4"
+  local url install_file
+  command -v curl >/dev/null 2>&1 || return 1
+
+  while IFS= read -r url; do
+    [[ -n "$url" ]] || continue
+    rm -rf "$unpack_dir" "$archive_path"
+    mkdir -p "$unpack_dir"
+    if [[ -n "${GITEA_TOKEN:-}" ]]; then
+      curl -fsSL --connect-timeout 3 --max-time 60 \
+        -H "Authorization: token ${GITEA_TOKEN}" \
+        -o "$archive_path" "$url" 2>/dev/null || continue
+    else
+      curl -fsSL --connect-timeout 3 --max-time 60 \
+        -o "$archive_path" "$url" 2>/dev/null || continue
+    fi
+    if tar -xzf "$archive_path" -C "$unpack_dir" 2>/dev/null; then
+      install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print -quit 2>/dev/null || true)"
+      if [[ -n "$install_file" ]]; then
+        (cd "$(dirname "$install_file")" && pwd -P)
+        return 0
+      fi
+    fi
+  done < <(_self_lan_archive_urls "$base_url" "$ref")
+
+  rm -rf "$unpack_dir" "$archive_path"
+  return 1
+}
+
+_self_lan_fetch_git_archive() {
+  local repo_url="$1" ref="$2" src_dir="$3"
+  command -v git >/dev/null 2>&1 || return 1
+  rm -rf "$src_dir"
+  mkdir -p "$src_dir"
+  if git archive --remote="$repo_url" "$ref" | tar -x -C "$src_dir" && [[ -f "${src_dir}/install.sh" ]]; then
+    printf '%s\n' "$src_dir"
+    return 0
+  fi
+  rm -rf "$src_dir"
+  return 1
+}
+
+_self_lan_fetch_git_clone() {
+  local repo_url="$1" ref="$2" src_dir="$3"
+  command -v git >/dev/null 2>&1 || { echo "$(_red "error:") git is required to fetch $repo_url" >&2; return 1; }
+  rm -rf "$src_dir"
+  mkdir -p "$(dirname "$src_dir")"
+  if _self_lan_run_git "$repo_url" clone --depth 1 --branch "$ref" "$repo_url" "$src_dir" 2>/dev/null; then
+    printf '%s\n' "$src_dir"
+    return 0
+  fi
+  rm -rf "$src_dir"
+  mkdir -p "$src_dir"
+  git -C "$src_dir" init -q || return 1
+  git -C "$src_dir" remote add origin "$repo_url" || return 1
+  if _self_lan_run_git "$repo_url" -C "$src_dir" fetch --depth 1 origin "$ref" 2>/dev/null; then
+    git -C "$src_dir" checkout -q FETCH_HEAD || return 1
+    printf '%s\n' "$src_dir"
+    return 0
+  fi
+  rm -rf "$src_dir"
+  _self_lan_run_git "$repo_url" clone "$repo_url" "$src_dir" || return 1
+  git -C "$src_dir" checkout -q "$ref" || return 1
+  printf '%s\n' "$src_dir"
+}
+
+_self_fetch_lan_source() {
+  local repo="${1:-}" ref="${2:-main}" tmp_dir="$3"
+  local src_dir="$tmp_dir/src" archive_path="$tmp_dir/source.tar.gz" resolved=""
+
+  if [[ -z "$repo" ]]; then
+    echo "  LAN HTTP source: $(_cyan "${_SELF_LAN_HTTP_URL}") ($(_cyan "$ref"))" >&2
+    if resolved="$(_self_lan_fetch_http_archive "$_SELF_LAN_HTTP_URL" "$ref" "$src_dir" "$archive_path")"; then
+      printf '%s\n' "$resolved"
+      return 0
+    fi
+    echo "  HTTP archive unavailable; falling back to SSH: $(_cyan "${_SELF_LAN_SSH_REPO}")" >&2
+    if resolved="$(_self_lan_fetch_git_archive "$_SELF_LAN_SSH_REPO" "$ref" "$src_dir")"; then
+      printf '%s\n' "$resolved"
+      return 0
+    fi
+    resolved="$(_self_lan_fetch_git_clone "$_SELF_LAN_SSH_REPO" "$ref" "$src_dir")" || return 1
+    printf '%s\n' "$resolved"
+    return 0
+  fi
+
+  echo "  LAN source: $(_cyan "$repo") ($(_cyan "$ref"))" >&2
+  case "$repo" in
+    http://*|https://*)
+      if resolved="$(_self_lan_fetch_http_archive "$repo" "$ref" "$src_dir" "$archive_path")"; then
+        printf '%s\n' "$resolved"
+        return 0
+      fi
+      resolved="$(_self_lan_fetch_git_clone "$repo" "$ref" "$src_dir")" || return 1
+      ;;
+    *)
+      if ! resolved="$(_self_lan_fetch_git_archive "$repo" "$ref" "$src_dir")"; then
+        resolved="$(_self_lan_fetch_git_clone "$repo" "$ref" "$src_dir")" || return 1
+      fi
+      ;;
+  esac
+  printf '%s\n' "$resolved"
+}
+
+_self_cmd_update_lan() {
+  local repo="${1:-${CAC_LAN_REPO:-}}" ref="${2:-${CAC_LAN_REF:-main}}" force="${3:-0}"
+  local tmp_dir="" src_dir="" rc=0
+  if [[ "$force" != "1" && "$ref" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+    if [[ "$(_normalize_release_version "$ref")" == "$(_normalize_release_version "$CAC_VERSION")" ]]; then
+      echo "  Target ref: $(_green "$ref")" >&2
+      echo "  Current version: $(_green "v${CAC_VERSION}")" >&2
+      echo "$(_green_bold "Already up to date") $(_dim "use --force to reinstall")" >&2
+      return 0
+    fi
+  fi
+
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-lan-update.XXXXXX")"
+  echo "Updating cac Docker install from internal Gitea ..."
+  if ! src_dir="$(_self_fetch_lan_source "$repo" "$ref" "$tmp_dir")"; then
+    _self_safe_rm_path "$tmp_dir" || true
+    printf '%b\n' "$(_red "error:") failed to fetch LAN update (${ref})" >&2
+    return 1
+  fi
+  _self_cmd_upgrade "$src_dir" || rc=$?
   _self_safe_rm_path "$tmp_dir" || true
   return "$rc"
 }
