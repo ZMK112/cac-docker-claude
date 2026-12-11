@@ -11,9 +11,11 @@ Index of documentation for `cac-docker-claude`.
 ## Design Docs (`docs/design/`)
 
 - [Isolated Docker-in-Docker Sidecar (`DIND_ISOLATION.md`)](design/DIND_ISOLATION.md) — Architecture, threat model, dual-mode (`privileged` / `rootless`) security boundaries, networking, CLI, and rollout plan for safe Docker usage by in-container agents.
+- [SOCKS5 Gateway Forwarding Optimization (`SOCKS5_GATEWAY_PERFORMANCE.md`)](design/SOCKS5_GATEWAY_PERFORMANCE.md) — Dual-track (zero-privilege `sing-box`/QoS tuning + Go `copy`/`splice(2)`/`cilium/ebpf sockmap` prototype) development plan, security gates, and rollout criteria (v2).
 
 ## Audit Reports (`docs/audits/`)
 
+- [SOCKS5 Gateway Design Audit (`SOCKS5_GATEWAY_DESIGN_REVIEW.md`)](audits/SOCKS5_GATEWAY_DESIGN_REVIEW.md) — Architectural, kernel (`sockmap`), and security review of the v1 SOCKS5 gateway optimization plan (findings incorporated into v2).
 - [DinD Design Security Audit (`DIND_DESIGN_REVIEW.md`)](audits/DIND_DESIGN_REVIEW.md) — Codex architectural and security review of the isolated DinD sidecar design (findings incorporated into v2).
 - [Security Code Audit — v0.2.5 (`SECURITY_REVIEW.md`)](audits/SECURITY_REVIEW.md) — Security audit covering agent boundaries, gateway/credentials, identity diagnostics, and memory/resource isolation.
 - [Code & Clipboard Audit — v0.2.3 (`CODEX_REVIEW.md`)](audits/CODEX_REVIEW.md) — Code audit covering installation/update flows, runtime config, and SSH image clipboard sync.
