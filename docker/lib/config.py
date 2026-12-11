@@ -12,7 +12,7 @@ import socket
 import sys
 
 from .protocols import parse
-from .singbox import render_json
+from .singbox import DEFAULT_ALLOW_PRIVATE_CIDRS, render_json
 
 
 DEFAULT_DIRECT_DOMAIN_KEYWORDS = "akamai-access.com,timeresearch,rockbund"
@@ -88,7 +88,11 @@ def main() -> None:
     tun_mtu = int(os.environ.get("TUN_MTU", "9000"))
     gateway_listen_ip = os.environ.get("CAC_GATEWAY_IP", "").strip()
     lan_subnet = os.environ.get("CAC_LAN_SUBNET", "").strip()
-    allow_private_cidrs = split_csv(os.environ.get("CAC_ALLOW_LAN_CIDRS", ""))
+    if "CAC_ALLOW_LAN_CIDRS" in os.environ:
+        raw_allow_lan_cidrs = os.environ["CAC_ALLOW_LAN_CIDRS"]
+    else:
+        raw_allow_lan_cidrs = ",".join(DEFAULT_ALLOW_PRIVATE_CIDRS)
+    allow_private_cidrs = split_csv(raw_allow_lan_cidrs)
     print(render_json(
         proxy,
         dns_server=dns,

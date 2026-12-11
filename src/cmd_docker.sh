@@ -128,7 +128,7 @@ _dk_effective_direct_keywords() {
 
 _dk_render_mihomo_chain_b64() {
   local proxy_chain_yaml="$1" direct_keywords="$2"
-  local converter chain_policy chain_internal_cidrs chain_internal_domains chain_direct_dns dns_server tun_address tun_mtu gateway_ip lan_subnet main_cfg main_b64
+  local converter chain_policy chain_internal_cidrs allow_lan_cidrs allow_lan_cidrs_explicit=0 chain_internal_domains chain_direct_dns dns_server tun_address tun_mtu gateway_ip lan_subnet main_cfg main_b64
   local -a chain_extra_args=()
 
   if [[ -z "$proxy_chain_yaml" || ! -f "$proxy_chain_yaml" ]]; then
@@ -146,6 +146,14 @@ _dk_render_mihomo_chain_b64() {
   chain_policy="${CAC_PROXY_CHAIN_POLICY:-$(_dk_read_env CAC_PROXY_CHAIN_POLICY)}"
   chain_policy="${chain_policy:-Claude-专用链路}"
   chain_internal_cidrs="${CAC_PROXY_CHAIN_INTERNAL_CIDRS:-$(_dk_read_env CAC_PROXY_CHAIN_INTERNAL_CIDRS)}"
+  allow_lan_cidrs=""
+  if [[ -n "${CAC_ALLOW_LAN_CIDRS+x}" ]]; then
+    allow_lan_cidrs="$CAC_ALLOW_LAN_CIDRS"
+    allow_lan_cidrs_explicit=1
+  elif _dk_has_env CAC_ALLOW_LAN_CIDRS; then
+    allow_lan_cidrs="$(_dk_read_env CAC_ALLOW_LAN_CIDRS)"
+    allow_lan_cidrs_explicit=1
+  fi
   chain_internal_domains="${CAC_PROXY_CHAIN_INTERNAL_DOMAINS:-$(_dk_read_env CAC_PROXY_CHAIN_INTERNAL_DOMAINS)}"
   chain_direct_dns="${CAC_DIRECT_DNS_SERVER:-$(_dk_read_env CAC_DIRECT_DNS_SERVER)}"
   chain_direct_dns="${chain_direct_dns:-127.0.0.11}"
@@ -160,6 +168,10 @@ _dk_render_mihomo_chain_b64() {
   lan_subnet="${CAC_LAN_SUBNET:-$(_dk_read_env CAC_LAN_SUBNET)}"
   lan_subnet="${lan_subnet:-192.168.188.0/24}"
 
+  if [[ "$allow_lan_cidrs_explicit" -eq 1 ]]; then
+    chain_extra_args+=(--no-default-lan)
+    [[ -n "$allow_lan_cidrs" ]] && chain_extra_args+=(--internal-cidr "$allow_lan_cidrs")
+  fi
   [[ -n "$chain_internal_cidrs" ]] && chain_extra_args+=(--internal-cidr "$chain_internal_cidrs")
   [[ -n "$chain_internal_domains" ]] && chain_extra_args+=(--internal-domain "$chain_internal_domains")
   [[ -n "$direct_keywords" ]] && chain_extra_args+=(--direct-domain-keyword "$direct_keywords")

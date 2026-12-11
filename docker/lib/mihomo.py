@@ -34,8 +34,16 @@ except ImportError:  # pragma: no cover - optional dependency
 
 
 DEFAULT_POLICY = "Claude-专用链路"
+TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+DEFAULT_LAN_CIDRS = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+]
 DEFAULT_INTERNAL_CIDRS = [
     "127.0.0.0/8",
+    *DEFAULT_LAN_CIDRS,
 ]
 DEFAULT_INTERNAL_DOMAINS = [
     "localhost",
@@ -642,7 +650,8 @@ def validate_internal_cidrs(cidrs: list[str]) -> None:
             network = ipaddress.ip_network(cidr, strict=False)
         except ValueError as exc:
             raise SystemExit(f"invalid internal CIDR: {cidr}") from exc
-        if not (network.is_private or network.is_loopback or network.is_link_local):
+        is_cgnat = isinstance(network, ipaddress.IPv4Network) and network.subnet_of(TAILSCALE_CGNAT_NET)
+        if not (network.is_private or network.is_loopback or network.is_link_local or is_cgnat):
             raise SystemExit(f"refusing non-internal direct CIDR: {cidr}")
 
 
@@ -692,9 +701,14 @@ def main() -> None:
         help="Exact domain allowed to use internal-direct.",
     )
     parser.add_argument(
+        "--no-default-lan",
+        action="store_true",
+        help="do not include default RFC1918 + Tailscale LAN CIDRs (keep loopback/localhost defaults)",
+    )
+    parser.add_argument(
         "--no-default-internal",
         action="store_true",
-        help="do not include the conservative default internal allowlist",
+        help="do not include the default internal allowlist",
     )
     parser.add_argument("--summary", action="store_true", help="print a redacted summary to stderr")
     parser.add_argument("--verify-no-bypass", action="store_true")
@@ -706,9 +720,18 @@ def main() -> None:
     direct_domain_keywords = split_csv(args.direct_domain_keyword)
     direct_dns_server = args.direct_dns_server.strip() or "127.0.0.11"
     if not args.no_default_internal:
-        internal_cidrs = DEFAULT_INTERNAL_CIDRS + internal_cidrs
+        base_cidrs = ["127.0.0.0/8"] if args.no_default_lan else list(DEFAULT_INTERNAL_CIDRS)
+        internal_cidrs = base_cidrs + internal_cidrs
         internal_domains = DEFAULT_INTERNAL_DOMAINS + internal_domains
     validate_internal_cidrs(internal_cidrs)
+    deduped_cidrs: list[str] = []
+    seen_cidrs: set[str] = set()
+    for cidr in internal_cidrs:
+        norm = str(ipaddress.ip_network(cidr, strict=False))
+        if norm not in seen_cidrs:
+            seen_cidrs.add(norm)
+            deduped_cidrs.append(norm)
+    internal_cidrs = deduped_cidrs
     validate_internal_domains(internal_domains)
     config, summary = build_config(
         data,

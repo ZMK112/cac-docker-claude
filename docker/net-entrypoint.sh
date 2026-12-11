@@ -304,11 +304,19 @@ pin_named_route() {
 
 patch_gateway_singbox_config() {
   # Ensure base64 Mihomo configs also expose LAN DNS (CAC_GATEWAY_IP:53), exclude CAC_LAN_SUBNET
-  # from tun0, and reject unapproved private/link-local destinations (N3).
-  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ALLOW_LAN_CIDRS:-}" <<'PY'
-import ipaddress, json, sys
+  # from tun0, allow configured/default private LAN + Tailscale CIDRs, and reject unapproved
+  # private/link-local destinations (such as 169.254.0.0/16 metadata).
+  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" <<'PY'
+import ipaddress, json, os, sys
 
-path, gw_ip, lan_subnet, raw_allow = sys.argv[1:5]
+DEFAULT_ALLOW_LAN_CIDRS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+)
+
+path, gw_ip, lan_subnet = sys.argv[1:4]
 with open(path, "r", encoding="utf-8") as fh:
     cfg = json.load(fh)
 
@@ -334,27 +342,44 @@ if not any(r.get("inbound") == "dns-in" for r in rules):
     rules.insert(0, {"inbound": "dns-in", "action": "hijack-dns"})
 
 direct_tag = next((o.get("tag") for o in cfg.get("outbounds", []) if o.get("type") == "direct"), "direct")
+if "CAC_ALLOW_LAN_CIDRS" in os.environ:
+    raw_allow = os.environ["CAC_ALLOW_LAN_CIDRS"]
+else:
+    raw_allow = ",".join(DEFAULT_ALLOW_LAN_CIDRS)
+
 allow_cidrs = []
+seen_allow = set()
 for part in raw_allow.split(","):
     part = part.strip()
     if part:
-        allow_cidrs.append(str(ipaddress.ip_network(part, strict=False)))
-if allow_cidrs:
-    rules.insert(min(3, len(rules)), {"ip_cidr": allow_cidrs, "outbound": direct_tag})
+        norm = str(ipaddress.ip_network(part, strict=False))
+        if norm not in seen_allow:
+            seen_allow.add(norm)
+            allow_cidrs.append(norm)
 
-# Strip legacy broad private/metadata direct rules and enforce reject on unapproved private/link-local IPs.
+# Strip legacy broad metadata/lan_subnet direct rules and enforce reject on unapproved private/link-local IPs.
 filtered_rules = []
+existing_direct_cidrs = set()
 for r in rules:
     cidrs = r.get("ip_cidr")
-    if isinstance(cidrs, list) and r.get("outbound") in {"direct", "internal-direct"} and r.get("ip_cidr") != allow_cidrs:
+    if isinstance(cidrs, list) and r.get("outbound") in {"direct", "internal-direct"}:
         kept = [c for c in cidrs if c not in {"169.254.0.0/16", lan_subnet}]
         if not kept:
             continue
         r = dict(r)
         r["ip_cidr"] = kept
+        existing_direct_cidrs.update(kept)
     if r.get("ip_is_private") is True and r.get("outbound"):
         continue
     filtered_rules.append(r)
+
+missing_allow = [c for c in allow_cidrs if c not in existing_direct_cidrs]
+if missing_allow:
+    reject_idx = next(
+        (i for i, r in enumerate(filtered_rules) if r.get("ip_is_private") is True and r.get("action") == "reject"),
+        len(filtered_rules),
+    )
+    filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
 
 if not any(r.get("ip_is_private") is True and r.get("action") == "reject" for r in filtered_rules):
     filtered_rules.append({"ip_is_private": True, "action": "reject"})

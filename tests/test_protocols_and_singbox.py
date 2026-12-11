@@ -239,8 +239,9 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertEqual(cc_config.resolve_local_proxy_host("10.0.0.1"), "10.0.0.1")
         self.assertEqual(cc_config.resolve_local_proxy_host("proxy.example.com"), "proxy.example.com")
 
-    def test_private_lan_rejected_by_default_unless_explicitly_allowlisted(self) -> None:
+    def test_private_lan_and_tailscale_allowed_by_default_and_overridable(self) -> None:
         proxy = parse("socks5://198.51.100.20:1080")
+        expected_defaults = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
         default_cfg = render(
             proxy,
             dns_server="https://1.1.1.1/dns-query",
@@ -250,8 +251,24 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             tun_mtu=9000,
         )
         default_rules = default_cfg["route"]["rules"]
-        self.assertIn({"ip_is_private": True, "action": "reject"}, default_rules)
+        default_allow_idx = default_rules.index({"ip_cidr": expected_defaults, "outbound": "direct"})
+        default_reject_idx = default_rules.index({"ip_is_private": True, "action": "reject"})
+        self.assertLess(default_allow_idx, default_reject_idx)
+        self.assertNotIn("169.254.0.0/16", expected_defaults)
         self.assertFalse(any(r.get("ip_is_private") is True and r.get("outbound") == "direct" for r in default_rules))
+
+        locked_cfg = render(
+            proxy,
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="127.0.0.11",
+            direct_domain_keywords=[],
+            tun_address="172.19.0.1/30",
+            tun_mtu=9000,
+            allow_private_cidrs=[],
+        )
+        locked_rules = locked_cfg["route"]["rules"]
+        self.assertIn({"ip_is_private": True, "action": "reject"}, locked_rules)
+        self.assertFalse(any("ip_cidr" in r and r.get("outbound") == "direct" for r in locked_rules))
 
         allow_cfg = render(
             proxy,
@@ -266,6 +283,17 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         allow_idx = allow_rules.index({"ip_cidr": ["192.168.31.173/32"], "outbound": "direct"})
         reject_idx = allow_rules.index({"ip_is_private": True, "action": "reject"})
         self.assertLess(allow_idx, reject_idx)
+
+        # CLI honors unset CAC_ALLOW_LAN_CIDRS (defaults) and explicit empty CAC_ALLOW_LAN_CIDRS="" (block all).
+        env_default = os.environ.copy()
+        env_default.pop("CAC_ALLOW_LAN_CIDRS", None)
+        env_default.update({"PYTHONPATH": str(ROOT / "docker"), "PROXY_URI": "socks5://198.51.100.20:1080"})
+        cli_default = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env_default, text=True))
+        self.assertIn({"ip_cidr": expected_defaults, "outbound": "direct"}, cli_default["route"]["rules"])
+
+        env_empty = dict(env_default, CAC_ALLOW_LAN_CIDRS="")
+        cli_empty = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env_empty, text=True))
+        self.assertFalse(any("ip_cidr" in r and r.get("outbound") == "direct" for r in cli_empty["route"]["rules"]))
 
 
 if __name__ == "__main__":

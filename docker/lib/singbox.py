@@ -9,6 +9,13 @@ from urllib.parse import urlparse
 
 from .protocols import ProxyConfig
 
+DEFAULT_ALLOW_PRIVATE_CIDRS: tuple[str, ...] = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+)
+
 
 def render(
     proxy: ProxyConfig,
@@ -160,10 +167,13 @@ def _route_section(
         # Reject QUIC/HTTP3 (forces clean TCP HTTPS over proxy) and STUN/WebRTC probing ports.
         {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
     ])
-    allowed_cidrs = _normalize_cidrs(allow_private_cidrs)
+    if allow_private_cidrs is None:
+        allowed_cidrs = _normalize_cidrs(list(DEFAULT_ALLOW_PRIVATE_CIDRS))
+    else:
+        allowed_cidrs = _normalize_cidrs(allow_private_cidrs)
     if allowed_cidrs:
         rules.append({"ip_cidr": allowed_cidrs, "outbound": "direct"})
-    # Reject unapproved RFC1918, loopback, and link-local (169.254.0.0/16 metadata) targets by default (N3).
+    # Reject unapproved private/link-local (e.g. 169.254.0.0/16 metadata) targets by default.
     rules.append({"ip_is_private": True, "action": "reject"})
     if direct_domain_keywords:
         rules.append({"domain_keyword": direct_domain_keywords, "outbound": "direct"})

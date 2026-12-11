@@ -182,6 +182,8 @@ cac docker direct rm timeresearch
 
 Proxy and direct-domain config changes only recreate the `net` gateway container (`cac docker restart net`). During the brief gateway restart, the workstation stays on the `internal: true` LAN (fail-closed, zero direct leak) while keeping `claude` and `tmux` sessions alive, then reconnects automatically via gratuitous ARP once the new gateway is up.
 
+By default, standard private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and Tailscale (`100.64.0.0/10`) CIDRs route directly via `CAC_ALLOW_LAN_CIDRS` across both URI and Mihomo YAML modes, while cloud metadata / link-local (`169.254.0.0/16`) remains rejected. Override `CAC_ALLOW_LAN_CIDRS` in `~/.cac/docker/.env` (or set it to `""` to block all private LANs).
+
 IPv6 is disabled on `all`/`default`/`lo` in both containers, on both Compose networks, and blocked via `nftables` on the gateway; QUIC (UDP/443) and STUN/WebRTC probing ports are rejected, and a gateway forward-chain kill-switch prevents any direct `LAN -> WAN` bypass.
 
 ## Security Hardening

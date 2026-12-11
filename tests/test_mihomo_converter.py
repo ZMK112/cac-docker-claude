@@ -131,6 +131,8 @@ class MihomoConverterTests(unittest.TestCase):
 
         route_rules = cfg["route"]["rules"]
         self.assertFalse(any("geoip" in r or "geosite" in r for r in route_rules))
+        for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"):
+            self.assertIn(cidr, mcs.DEFAULT_INTERNAL_CIDRS)
         self.assertNotIn("169.254.0.0/16", mcs.DEFAULT_INTERNAL_CIDRS)
         self.assertNotIn("host.docker.internal", mcs.DEFAULT_INTERNAL_DOMAINS)
         self.assertIn({"ip_is_private": True, "action": "reject"}, route_rules)
@@ -166,6 +168,128 @@ class MihomoConverterTests(unittest.TestCase):
         self.assertEqual(tun["route_exclude_address"], ["192.168.188.0/24"])
         dns_in = next(ib for ib in cfg["inbounds"] if ib["tag"] == "dns-in")
         self.assertEqual((dns_in["listen"], dns_in["listen_port"]), ("192.168.188.2", 53))
+        direct_cidr_rules = [r for r in cfg["route"]["rules"] if r.get("outbound") == "internal-direct" and "ip_cidr" in r]
+        self.assertEqual(len(direct_cidr_rules), 1)
+        for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"):
+            self.assertIn(cidr, direct_cidr_rules[0]["ip_cidr"])
+
+    def test_no_default_lan_and_tailscale_cgnat_validation(self) -> None:
+        mcs.validate_internal_cidrs(["100.64.0.0/10", "100.100.100.100/32", "192.168.31.173/32"])
+        with self.assertRaises(SystemExit):
+            mcs.validate_internal_cidrs(["8.8.8.8/32"])
+
+        with tempfile.TemporaryDirectory() as td:
+            in_yaml = Path(td) / "chain.yaml"
+            out_json = Path(td) / "sing-box.json"
+            in_yaml.write_text(SAMPLE_YAML, encoding="utf-8")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "docker/lib/mihomo.py"),
+                    str(in_yaml),
+                    "--no-default-lan",
+                    "--internal-cidr",
+                    "192.168.31.173/32",
+                    "--verify-no-bypass",
+                    "-o",
+                    str(out_json),
+                ],
+                check=True,
+            )
+            cfg = json.loads(out_json.read_text(encoding="utf-8"))
+        direct_cidr_rule = next(r for r in cfg["route"]["rules"] if r.get("outbound") == "internal-direct" and "ip_cidr" in r)
+        self.assertEqual(direct_cidr_rule["ip_cidr"], ["127.0.0.0/8", "192.168.31.173/32"])
+
+    def test_cmd_docker_mihomo_render_honors_allow_lan_cidrs(self) -> None:
+        import base64
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            yaml_path = td_path / "chain.yaml"
+            yaml_path.write_text(SAMPLE_YAML, encoding="utf-8")
+            docker_dir = td_path / "docker"
+            (docker_dir / "lib").mkdir(parents=True)
+            for name in ("dotenv.py", "mihomo.py", "protocols.py", "singbox.py", "__init__.py"):
+                (docker_dir / "lib" / name).write_text((ROOT / "docker/lib" / name).read_text(encoding="utf-8"), encoding="utf-8")
+            env_file = docker_dir / ".env"
+
+            def render_via_shell(env_lines: str) -> dict:
+                env_file.write_text(env_lines, encoding="utf-8")
+                script = f"""
+set -euo pipefail
+unset CAC_ALLOW_LAN_CIDRS CAC_PROXY_CHAIN_INTERNAL_CIDRS
+source '{ROOT}/src/utils.sh'
+source '{ROOT}/src/cmd_docker_common.sh'
+source '{ROOT}/src/cmd_docker_env.sh'
+source '{ROOT}/src/cmd_docker.sh'
+_dk_env_file='{env_file}'
+_docker_dir() {{ printf '%s\\n' '{docker_dir}'; }}
+_dk_render_mihomo_chain_b64 '{yaml_path}' ''
+"""
+                out = subprocess.check_output(["bash", "-c", script], text=True).strip()
+                b64 = out.split("\t", 1)[0]
+                return json.loads(base64.b64decode(b64).decode("utf-8"))
+
+            cfg_default = render_via_shell("CAC_PROXY_CONFIG_KIND=mihomo-chain\n")
+            rule_default = next(r for r in cfg_default["route"]["rules"] if r.get("outbound") == "internal-direct" and "ip_cidr" in r)
+            for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"):
+                self.assertIn(cidr, rule_default["ip_cidr"])
+
+            cfg_custom = render_via_shell("CAC_PROXY_CONFIG_KIND=mihomo-chain\nCAC_ALLOW_LAN_CIDRS=192.168.31.173/32\n")
+            rule_custom = next(r for r in cfg_custom["route"]["rules"] if r.get("outbound") == "internal-direct" and "ip_cidr" in r)
+            self.assertIn("192.168.31.173/32", rule_custom["ip_cidr"])
+            self.assertNotIn("10.0.0.0/8", rule_custom["ip_cidr"])
+
+            cfg_empty = render_via_shell('CAC_PROXY_CONFIG_KIND=mihomo-chain\nCAC_ALLOW_LAN_CIDRS=""\n')
+            rule_empty = next(r for r in cfg_empty["route"]["rules"] if r.get("outbound") == "internal-direct" and "ip_cidr" in r)
+            self.assertNotIn("192.168.0.0/16", rule_empty["ip_cidr"])
+            self.assertNotIn("100.64.0.0/10", rule_empty["ip_cidr"])
+
+    def test_net_entrypoint_patch_defaults_and_deduplicates_lan_cidrs(self) -> None:
+        import os
+        import re
+
+        net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")
+        m = re.search(r"^patch_gateway_singbox_config\(\) \{.*?^\}", net_ep, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(m)
+        fn_src = m.group(0)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            base_cfg = {
+                "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                "outbounds": [{"type": "direct", "tag": "internal-direct"}],
+                "route": {
+                    "rules": [
+                        {"action": "sniff"},
+                        {"protocol": "dns", "action": "hijack-dns"},
+                        {"ip_cidr": ["127.0.0.0/8", "169.254.0.0/16"], "outbound": "internal-direct"},
+                        {"ip_is_private": True, "action": "reject"},
+                    ]
+                },
+            }
+            cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
+            env = os.environ.copy()
+            env.pop("CAC_ALLOW_LAN_CIDRS", None)
+            script = f"""
+set -euo pipefail
+CAC_GATEWAY_IP=192.168.188.2
+CAC_LAN_SUBNET=192.168.188.0/24
+{fn_src}
+patch_gateway_singbox_config '{cfg_path}'
+"""
+            subprocess.run(["bash", "-c", script], env=env, check=True)
+            patched = json.loads(cfg_path.read_text(encoding="utf-8"))
+            rules = patched["route"]["rules"]
+            allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "internal-direct"})
+            reject_idx = rules.index({"ip_is_private": True, "action": "reject"})
+            self.assertLess(allow_idx, reject_idx)
+            # Metadata 169.254.0.0/16 must remain stripped & rejected.
+            self.assertFalse(any("169.254.0.0/16" in (r.get("ip_cidr") or []) for r in rules))
+            # Running patch a second time must not duplicate allow rules.
+            subprocess.run(["bash", "-c", script], env=env, check=True)
+            patched2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(patched2["route"]["rules"].count({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "internal-direct"}), 1)
 
 
 if __name__ == "__main__":
