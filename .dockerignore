@@ -1,5 +1,6 @@
 .git
 cac-clip
+docs
 node_modules
 dist
 docker/.env

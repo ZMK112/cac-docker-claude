@@ -231,6 +231,12 @@ Because terminal SSH paste transfers text only (while agents inside the containe
 
 Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 clipboard (`set-clipboard on`), mouse support, `C-a` prefix, `%`/`"` and `|`/`-` splits, `h`/`u` pane hide/restore, vim-style resize, vi copy mode, top pane borders (`pane_id | pane_current_command`), and a compact status bar. Selecting `zsh` in `cac docker setup` also enables Oh My Zsh (`agnoster`), `zsh-autosuggestions`, `zsh-syntax-highlighting`, tmux/Claude shortcuts (`tl`, `tll`, `tn`, `tk`, `ta`, `tt`, `tkw`, `cc`), `CLAUDE_CODE_SHELL=/usr/bin/bash`, `AGY_CLI_AUTO_COMPACT_OVERRIDE=500K`, CMake/ccache defaults, and preserves user edits across restarts.
 
+## Documentation
+
+- [Documentation Index](docs/README.md)
+- [`cac-clip` Image Clipboard Sync](cac-clip/README.md)
+- Audit Reports: [v0.2.5 Security Audit](docs/audits/SECURITY_REVIEW.md) · [v0.2.3 Code Audit](docs/audits/CODEX_REVIEW.md)
+
 ## Release
 
 Build a source release asset:
