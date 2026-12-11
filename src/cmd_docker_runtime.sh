@@ -611,6 +611,36 @@ _dk_normalize_proxy_uri() {
   printf '%s\n' "$raw"
 }
 
+_dk_net_tuning_enabled() {
+  local val=""
+  if [[ -n "${CAC_NET_TUNING+x}" ]]; then
+    val="$CAC_NET_TUNING"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    val="$(_dk_read_env CAC_NET_TUNING 2>/dev/null || true)"
+  fi
+  case "$val" in
+    1|true|True|TRUE|on|ON) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_dk_net_tuning_bbr_enabled() {
+  local val="" avail_file="${CAC_HOST_TCP_CC_FILE:-/proc/sys/net/ipv4/tcp_available_congestion_control}"
+  if [[ -n "${CAC_NET_TUNING_BBR+x}" ]]; then
+    val="$CAC_NET_TUNING_BBR"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    val="$(_dk_read_env CAC_NET_TUNING_BBR 2>/dev/null || true)"
+  fi
+  case "${val:-auto}" in
+    0|false|False|FALSE|off|OFF) return 1 ;;
+    1|true|True|TRUE|on|ON) return 0 ;;
+    auto|"")
+      [[ -r "$avail_file" ]] && grep -qw bbr "$avail_file" 2>/dev/null
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 _dk_compose_files() {
   local docker_dir mounts_file dind_on=0 dind_mode=""
   _dk_compose_files_result=()
@@ -618,6 +648,12 @@ _dk_compose_files() {
   _dk_compose_files_result+=("${_dk_compose_base[@]}")
   if _dk_should_build_local; then
     _dk_compose_files_result+=("-f" "${docker_dir}/${_dk_build_file}")
+  fi
+  if _dk_net_tuning_enabled && [[ -f "${docker_dir}/docker-compose.net-tuning.yml" ]]; then
+    _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.net-tuning.yml")
+    if _dk_net_tuning_bbr_enabled && [[ -f "${docker_dir}/docker-compose.net-tuning-bbr.yml" ]]; then
+      _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.net-tuning-bbr.yml")
+    fi
   fi
   if [[ "${_dk_suppress_dind_compose:-0}" != "1" ]]; then
     if [[ "${_dk_force_dind_compose:-0}" == "1" ]]; then

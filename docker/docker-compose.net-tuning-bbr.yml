@@ -1,0 +1,5 @@
+# Optional gateway TCP BBR override (loaded when CAC_NET_TUNING=1 and BBR is enabled/available).
+services:
+  net:
+    sysctls:
+      net.ipv4.tcp_congestion_control: "bbr"

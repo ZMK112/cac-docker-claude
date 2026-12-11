@@ -1,0 +1,11 @@
+# Optional gateway TCP sysctl tuning override (loaded ONLY when CAC_NET_TUNING=1).
+# Non-privileged `net` mounts /proc/sys read-only, so these namespaced TCP sysctls
+# must be applied at container creation time rather than via runtime `sysctl -w`.
+services:
+  net:
+    sysctls:
+      net.ipv4.tcp_fastopen: "${CAC_TCP_FASTOPEN:-3}"
+      net.ipv4.tcp_mtu_probing: "${CAC_TCP_MTU_PROBING:-1}"
+      net.ipv4.tcp_keepalive_time: "${CAC_TCP_KEEPALIVE_TIME:-600}"
+      net.ipv4.tcp_keepalive_intvl: "${CAC_TCP_KEEPALIVE_INTVL:-30}"
+      net.ipv4.tcp_keepalive_probes: "${CAC_TCP_KEEPALIVE_PROBES:-5}"

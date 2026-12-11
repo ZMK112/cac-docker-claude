@@ -116,28 +116,163 @@ for _rp in /proc/sys/net/ipv4/conf/*/rp_filter; do
   [[ -w "$_rp" ]] && printf '0\n' > "$_rp" 2>/dev/null || true
 done
 
+apply_or_verify_sysctl() {
+  local key="$1" desired="$2"
+  local proc_root="${CAC_PROC_SYS_ROOT:-/proc/sys}"
+  local path="${proc_root}/${key//./\/}"
+  local current=""
+  if [[ -r "$path" ]]; then
+    current="$(tr -d '\r\n' < "$path" 2>/dev/null || true)"
+  fi
+  if [[ "$current" == "$desired" ]]; then
+    _TUNING_ACTIVE+=("${key}=${desired}")
+    return 0
+  fi
+  if [[ -w "$path" ]]; then
+    if [[ "$proc_root" == "/proc/sys" ]] && command -v sysctl >/dev/null 2>&1; then
+      sysctl -w "${key}=${desired}" >/dev/null 2>&1 || true
+    else
+      printf '%s\n' "$desired" > "$path" 2>/dev/null || true
+    fi
+    current="$(tr -d '\r\n' < "$path" 2>/dev/null || true)"
+    if [[ "$current" == "$desired" ]]; then
+      _TUNING_ACTIVE+=("${key}=${desired}")
+      return 0
+    fi
+    _TUNING_FAILED+=("${key}=${desired}(actual=${current:-unknown})")
+    return 1
+  fi
+  _TUNING_SKIPPED_RO+=("${key}=${desired}(actual=${current:-unknown})")
+  return 1
+}
+
 apply_net_tuning() {
   [[ "${CAC_NET_TUNING:-0}" == "1" ]] || return 0
-  echo "Applying optional TCP network tuning on gateway..."
-  sysctl -w net.ipv4.tcp_fastopen="${CAC_TCP_FASTOPEN:-3}" 2>/dev/null || true
-  sysctl -w net.ipv4.tcp_mtu_probing="${CAC_TCP_MTU_PROBING:-1}" 2>/dev/null || true
-  sysctl -w net.ipv4.tcp_keepalive_time="${CAC_TCP_KEEPALIVE_TIME:-600}" 2>/dev/null || true
-  sysctl -w net.ipv4.tcp_keepalive_intvl="${CAC_TCP_KEEPALIVE_INTVL:-30}" 2>/dev/null || true
-  sysctl -w net.ipv4.tcp_keepalive_probes="${CAC_TCP_KEEPALIVE_PROBES:-5}" 2>/dev/null || true
+  local proc_root="${CAC_PROC_SYS_ROOT:-/proc/sys}"
+  _TUNING_ACTIVE=()
+  _TUNING_SKIPPED_RO=()
+  _TUNING_FAILED=()
+
+  apply_or_verify_sysctl net.ipv4.tcp_fastopen "${CAC_TCP_FASTOPEN:-3}" || true
+  apply_or_verify_sysctl net.ipv4.tcp_mtu_probing "${CAC_TCP_MTU_PROBING:-1}" || true
+  apply_or_verify_sysctl net.ipv4.tcp_keepalive_time "${CAC_TCP_KEEPALIVE_TIME:-600}" || true
+  apply_or_verify_sysctl net.ipv4.tcp_keepalive_intvl "${CAC_TCP_KEEPALIVE_INTVL:-30}" || true
+  apply_or_verify_sysctl net.ipv4.tcp_keepalive_probes "${CAC_TCP_KEEPALIVE_PROBES:-5}" || true
 
   local bbr_mode="${CAC_NET_TUNING_BBR:-auto}" available=""
-  available="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+  available="$(tr -d '\r\n' < "${proc_root}/net/ipv4/tcp_available_congestion_control" 2>/dev/null || true)"
   case "$bbr_mode" in
     0|false|False|FALSE|off|OFF) ;;
     1|true|True|TRUE|on|ON|auto|"")
       if grep -qw bbr <<<"$available"; then
-        sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null || true
+        apply_or_verify_sysctl net.ipv4.tcp_congestion_control bbr || true
+      else
+        echo "Gateway TCP BBR skipped (mode=${bbr_mode}): kernel exposes '${available:-none}'"
       fi
       ;;
   esac
+
+  if (( ${#_TUNING_ACTIVE[@]} > 0 )); then
+    echo "Gateway TCP tuning active: ${_TUNING_ACTIVE[*]}"
+  fi
+  if (( ${#_TUNING_SKIPPED_RO[@]} > 0 )); then
+    echo "Warning: gateway TCP tuning skipped on read-only /proc/sys: ${_TUNING_SKIPPED_RO[*]} (apply via docker/docker-compose.net-tuning.yml or Compose sysctls)" >&2
+  fi
+  if (( ${#_TUNING_FAILED[@]} > 0 )); then
+    echo "Warning: gateway TCP tuning failed to apply: ${_TUNING_FAILED[*]}" >&2
+  fi
 }
 
 apply_net_tuning
+
+apply_net_qos() {
+  local qos_mode="${CAC_NET_QOS:-auto}"
+  case "$qos_mode" in
+    0|false|False|FALSE|off|OFF) return 0 ;;
+    1|true|True|TRUE|on|ON|auto|"") ;;
+    *)
+      echo "Warning: ignoring unrecognized CAC_NET_QOS='${qos_mode}' (expected auto|1|0)" >&2
+      return 0
+      ;;
+  esac
+
+  if ! command -v tc >/dev/null 2>&1; then
+    [[ "$qos_mode" == "auto" || -z "$qos_mode" ]] || echo "Warning: tc binary missing; skipping gateway QoS" >&2
+    return 0
+  fi
+
+  local -a applied=() skipped=()
+  local seen_devs=" " spec dev dind_dev="" rate="" burst="" latency="" wan_qdisc="fq_codel" tcp_cc=""
+  local proc_root="${CAC_PROC_SYS_ROOT:-/proc/sys}"
+  tcp_cc="$(tr -d '\r\n' < "${proc_root}/net/ipv4/tcp_congestion_control" 2>/dev/null || true)"
+  if [[ "$tcp_cc" == "bbr" ]]; then
+    wan_qdisc="fq"
+  fi
+
+  for spec in "${_WAN_ROUTE_SPECS[@]}"; do
+    IFS='|' read -r dev _ _ <<<"$spec"
+    [[ -n "$dev" && "$dev" != "lo" && "$dev" != "tun0" ]] || continue
+    [[ "$seen_devs" == *" ${dev} "* ]] && continue
+    seen_devs+="${dev} "
+    if tc qdisc replace dev "$dev" root "$wan_qdisc" 2>/dev/null; then
+      applied+=("${dev}:${wan_qdisc}")
+    elif [[ "$wan_qdisc" != "fq_codel" ]] && tc qdisc replace dev "$dev" root fq_codel 2>/dev/null; then
+      applied+=("${dev}:fq_codel")
+    else
+      skipped+=("${dev}")
+    fi
+  done
+
+  if [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_GATEWAY_IP" ]]; then
+    dind_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$CAC_DIND_GATEWAY_IP" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
+    if [[ -n "$dind_dev" && "$dind_dev" != "lo" && "$dind_dev" != "tun0" && "$seen_devs" != *" ${dind_dev} "* ]]; then
+      seen_devs+="${dind_dev} "
+      rate="$(printf '%s' "${CAC_DIND_EGRESS_RATE:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+      if [[ -n "$rate" ]]; then
+        burst="$(printf '%s' "${CAC_DIND_EGRESS_BURST:-256kbit}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        latency="$(printf '%s' "${CAC_DIND_EGRESS_LATENCY:-50ms}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        if [[ ! "$rate" =~ ^[0-9]+(\.[0-9]+)?(kbit|mbit|gbit|kbps|mbps|gbps)$ ]]; then
+          echo "Warning: ignoring invalid CAC_DIND_EGRESS_RATE='${CAC_DIND_EGRESS_RATE}' (expected e.g. 50mbit); applying fq_codel only on ${dind_dev}" >&2
+          rate=""
+        else
+          [[ "$burst" =~ ^[0-9]+(b|kb|mb|kbit|mbit|k|m)?$ ]] || burst="256kbit"
+          [[ "$latency" =~ ^[0-9]+(us|ms|s)$ ]] || latency="50ms"
+        fi
+      fi
+      if [[ -n "$rate" ]]; then
+        if tc qdisc replace dev "$dind_dev" root handle 1: tbf rate "$rate" burst "$burst" latency "$latency" 2>/dev/null; then
+          if tc qdisc replace dev "$dind_dev" parent 1:1 handle 10: fq_codel 2>/dev/null; then
+            applied+=("${dind_dev}:tbf(${rate})+fq_codel")
+          else
+            applied+=("${dind_dev}:tbf(${rate})")
+          fi
+        elif tc qdisc replace dev "$dind_dev" root fq_codel 2>/dev/null; then
+          echo "Warning: tbf qdisc unavailable for CAC_DIND_EGRESS_RATE=${rate} on ${dind_dev}; fell back to fq_codel" >&2
+          applied+=("${dind_dev}:fq_codel")
+        else
+          skipped+=("${dind_dev}")
+        fi
+      else
+        if tc qdisc replace dev "$dind_dev" root fq_codel 2>/dev/null; then
+          applied+=("${dind_dev}:fq_codel")
+        else
+          skipped+=("${dind_dev}")
+        fi
+      fi
+    fi
+  fi
+
+  if (( ${#applied[@]} > 0 )); then
+    echo "Gateway QoS active: ${applied[*]}"
+  fi
+  if (( ${#skipped[@]} > 0 )); then
+    if [[ "$qos_mode" == "auto" || -z "$qos_mode" ]]; then
+      echo "Gateway QoS skipped on ${skipped[*]} (kernel qdisc module unavailable)"
+    else
+      echo "Warning: gateway QoS could not be applied on ${skipped[*]} (kernel qdisc module unavailable)" >&2
+    fi
+  fi
+}
 
 capture_wan_routes() {
   local tid=100 line dev cidr ip_addr net_gw default_gw route_line
@@ -420,6 +555,7 @@ PY
 }
 
 capture_wan_routes
+apply_net_qos
 while IFS= read -r _proxy_target; do
   [[ -n "$_proxy_target" ]] || continue
   _spec="$(capture_named_route "$_proxy_target")"
