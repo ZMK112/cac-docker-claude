@@ -1,4 +1,4 @@
-ARG NODE_TAG=22-bookworm
+ARG NODE_TAG=22.24.0-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
 FROM node:${NODE_TAG}
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -14,6 +14,7 @@ LABEL com.cac-docker-claude.project="true" \
       org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
 
 # Clean Linux workstation packages + uv (no sing-box, no nftables, no proxy binaries)
+ARG UV_VERSION=0.13.13
 RUN set -eu; \
     CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
@@ -26,7 +27,7 @@ RUN set -eu; \
     && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_CN\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
     && locale-gen \
     && corepack enable \
-    && $CURL -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local sh \
+    && $CURL -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | UV_INSTALL_DIR=/usr/local sh \
     && ln -sf /usr/local/uv /usr/local/bin/uv \
     && ln -sf /usr/local/uvx /usr/local/bin/uvx \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
@@ -67,17 +68,20 @@ RUN set -eux; \
     && rm -rf /var/lib/apt/lists/* \
     && fc-cache -f
 
+ARG OHMYZSH_COMMIT=8e3f188f0163b652e8c899bc47aae5ba66cfce45
+ARG ZSH_AUTOSUGGESTIONS_VERSION=v0.7.1
+ARG ZSH_SYNTAX_HIGHLIGHTING_VERSION=0.8.0
 RUN set -eu; \
     CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     mkdir -p /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins/plugins; \
-    $CURL -fsSL https://github.com/ohmyzsh/ohmyzsh/archive/refs/heads/master.tar.gz \
+    $CURL -fsSL "https://github.com/ohmyzsh/ohmyzsh/archive/${OHMYZSH_COMMIT}.tar.gz" \
       | tar xz --strip-components=1 -C /usr/local/share/oh-my-zsh; \
     mkdir -p /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions; \
-    $CURL -fsSL https://github.com/zsh-users/zsh-autosuggestions/archive/refs/heads/master.tar.gz \
+    $CURL -fsSL "https://github.com/zsh-users/zsh-autosuggestions/archive/refs/tags/${ZSH_AUTOSUGGESTIONS_VERSION}.tar.gz" \
       | tar xz --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions; \
     mkdir -p /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting; \
-    $CURL -fsSL https://github.com/zsh-users/zsh-syntax-highlighting/archive/refs/heads/master.tar.gz \
+    $CURL -fsSL "https://github.com/zsh-users/zsh-syntax-highlighting/archive/refs/tags/${ZSH_SYNTAX_HIGHLIGHTING_VERSION}.tar.gz" \
       | tar xz --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting
 
 RUN set -eux; \
@@ -118,7 +122,7 @@ RUN set -eux; \
       'PrintMotd no' \
       > /etc/ssh/sshd_config.d/cac.conf
 
-# Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude
+# Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude (always latest agent)
 RUN set -eu; \
     export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
     TMP_CLAUDE_HOME="$(mktemp -d /tmp/claude-install.XXXXXX)"; \
@@ -140,6 +144,7 @@ RUN set -eu; \
     rm -rf "$TMP_CLAUDE_HOME" /root/.local/bin/claude /root/.local/share/claude /usr/local/bin/claude
 
 # Playwright CLI + Chromium browser in shared path outside /home so host volume mounts never shadow it
+ARG PLAYWRIGHT_VERSION=1.65.2
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     NODE_PATH=/usr/local/lib/node_modules \
     CHROME_DEVEL_SANDBOX=/usr/local/libexec/chrome-sandbox
@@ -150,7 +155,7 @@ RUN set -eu; \
              http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
     fi; \
     mkdir -p /ms-playwright /usr/local/libexec; \
-    npm install -g playwright; \
+    npm install -g playwright@"${PLAYWRIGHT_VERSION}"; \
     playwright install chromium; \
     playwright install-deps chromium; \
     rm -rf /var/lib/apt/lists/* /root/.npm; \
@@ -164,7 +169,7 @@ RUN set -eu; \
       chmod 4755 /usr/local/libexec/chrome-sandbox; \
     fi
 
-# OpenAI Codex CLI
+# OpenAI Codex CLI (always latest agent)
 RUN set -eu; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
@@ -175,7 +180,7 @@ RUN set -eu; \
     rm -rf /root/.npm; \
     codex --version
 
-# Antigravity CLI (agy) — stage seed outside PATH so runtime keeps a single writable ~/.local/bin/agy
+# Antigravity CLI (agy) — stage seed outside PATH so runtime keeps a single writable ~/.local/bin/agy (always latest agent)
 RUN set -eu; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \

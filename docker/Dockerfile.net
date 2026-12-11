@@ -1,6 +1,9 @@
-FROM python:3.12-slim-bookworm
+ARG PYTHON_TAG=3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+FROM python:${PYTHON_TAG}
 
 ARG SINGBOX_VERSION=1.12.14
+ARG SINGBOX_SHA256_AMD64=da47b82d032048f313f6448843a50162e14ed28f7d0f3bd69266ec0e5a2f458b
+ARG SINGBOX_SHA256_ARM64=429fb80e211dc5ed09ceeff3608e41f90263961bc96bf4072ce716c1690fac6f
 ARG TARGETARCH
 ARG BUILD_PROXY
 
@@ -17,9 +20,16 @@ RUN set -eu; \
     && CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}" \
     && export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}" \
     && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && case "$ARCH" in amd64) SB_ARCH=amd64;; arm64) SB_ARCH=arm64;; *) echo "unsupported: $ARCH" >&2; exit 1;; esac \
-    && $CURL -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
-       | tar xzO "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /usr/local/bin/sing-box \
+    && case "$ARCH" in \
+         amd64) SB_ARCH=amd64; SB_SHA256="$SINGBOX_SHA256_AMD64" ;; \
+         arm64) SB_ARCH=arm64; SB_SHA256="$SINGBOX_SHA256_ARM64" ;; \
+         *) echo "unsupported: $ARCH" >&2; exit 1 ;; \
+       esac \
+    && tmp_tgz="$(mktemp /tmp/sing-box.XXXXXX.tar.gz)" \
+    && $CURL -fsSL -o "$tmp_tgz" "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
+    && printf '%s  %s\n' "$SB_SHA256" "$tmp_tgz" | sha256sum -c - \
+    && tar xzO -f "$tmp_tgz" "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /usr/local/bin/sing-box \
+    && rm -f "$tmp_tgz" \
     && chmod +x /usr/local/bin/sing-box \
     && /usr/local/bin/sing-box version >/dev/null
 

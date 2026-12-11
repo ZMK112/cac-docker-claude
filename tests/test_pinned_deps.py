@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PinnedDependencyTests(unittest.TestCase):
+    def test_base_images_are_pinned_with_exact_version_and_digest(self) -> None:
+        checks = {
+            "docker/Dockerfile": r"^ARG NODE_TAG=\d+\.\d+\.\d+-bookworm@sha256:[0-9a-f]{64}$",
+            "docker/Dockerfile.net": r"^ARG PYTHON_TAG=\d+\.\d+\.\d+-slim-bookworm@sha256:[0-9a-f]{64}$",
+            "docker/Dockerfile.dind": r"^ARG DOCKER_DIND_TAG=\d+\.\d+\.\d+-dind@sha256:[0-9a-f]{64}$",
+            "docker/Dockerfile.cac-dind": r"^ARG DOCKER_CLI_TAG=\d+\.\d+\.\d+-cli@sha256:[0-9a-f]{64}$",
+        }
+        for rel, pattern in checks.items():
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertRegex(text, re.compile(pattern, re.MULTILINE), f"unpinned base image in {rel}")
+
+        dind_df = (ROOT / "docker/Dockerfile.dind").read_text(encoding="utf-8")
+        self.assertRegex(
+            dind_df,
+            re.compile(r"^ARG DOCKER_DIND_ROOTLESS_TAG=\d+\.\d+\.\d+-dind-rootless@sha256:[0-9a-f]{64}$", re.MULTILINE),
+        )
+
+    def test_workstation_dockerfile_pins_base_env_and_keeps_agents_latest(self) -> None:
+        df = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
+        self.assertNotIn("refs/heads/master", df)
+        self.assertNotIn("https://astral.sh/uv/install.sh", df)
+        self.assertNotRegex(df, r"npm install -g playwright\s*;")
+
+        for arg in (
+            r"^ARG UV_VERSION=\d+\.\d+\.\d+$",
+            r"^ARG GH_CLI_VERSION=\d+\.\d+\.\d+$",
+            r"^ARG OHMYZSH_COMMIT=[0-9a-f]{40}$",
+            r"^ARG ZSH_AUTOSUGGESTIONS_VERSION=v?\d+\.\d+\.\d+$",
+            r"^ARG ZSH_SYNTAX_HIGHLIGHTING_VERSION=v?\d+\.\d+\.\d+$",
+            r"^ARG PLAYWRIGHT_VERSION=\d+\.\d+\.\d+$",
+        ):
+            self.assertRegex(df, re.compile(arg, re.MULTILINE), f"missing pinned arg: {arg}")
+
+        self.assertIn('https://astral.sh/uv/${UV_VERSION}/install.sh', df)
+        self.assertIn('npm install -g playwright@"${PLAYWRIGHT_VERSION}"', df)
+
+        # Coding agents (Claude Code, Codex, agy) intentionally install latest.
+        self.assertNotIn("ARG CLAUDE_CODE_VERSION=", df)
+        self.assertNotIn("ARG CODEX_VERSION=", df)
+        self.assertIn("npm install -g @openai/codex;", df)
+        self.assertIn("https://claude.ai/install.sh | HOME=\"$TMP_CLAUDE_HOME\" bash;", df)
+
+    def test_gateway_dockerfile_pins_and_verifies_singbox_checksums(self) -> None:
+        df = (ROOT / "docker/Dockerfile.net").read_text(encoding="utf-8")
+        self.assertRegex(df, re.compile(r"^ARG SINGBOX_VERSION=\d+\.\d+\.\d+$", re.MULTILINE))
+        self.assertRegex(df, re.compile(r"^ARG SINGBOX_SHA256_AMD64=[0-9a-f]{64}$", re.MULTILINE))
+        self.assertRegex(df, re.compile(r"^ARG SINGBOX_SHA256_ARM64=[0-9a-f]{64}$", re.MULTILINE))
+        self.assertIn("sha256sum -c -", df)
+
+
+if __name__ == "__main__":
+    unittest.main()
