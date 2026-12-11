@@ -81,10 +81,10 @@ git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scri
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.10
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.11
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.10 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.11 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -139,12 +139,13 @@ cac docker rebuild
 | `cac docker stop` | Stop containers without deleting data. | 停止容器，不删除数据。 |
 | `cac docker restart [net]` | Restart stack & remount `/workspace`, or pass `net` to restart ONLY the gateway without stopping the workstation. | 重启栈并重挂 `/workspace`；加 `net` 只重启网关容器，主容器不断会话自动重连。 |
 | `cac docker net <restart\|proxy\|status\|logs>` | Hot-restart ONLY the network gateway (auto-reloading Mihomo YAML), switch proxy URI/YAML on the fly, or inspect gateway TUN/kill-switch/logs without stopping the main container. | 独立管理/热重启网络网关容器（支持直接 `net restart`、`net proxy <代理\|YAML>` 热切换代理、`net status` 与 `net logs`），主容器不断会话。 |
+| `cac docker dind <on\|off\|status\|logs\|prune>` | Enable/disable optional isolated Docker-in-Docker sidecar (`privileged` / `rootless`, dedicated `cac_dind_lan` + Unix socket volume, `/workspace`-only mount, zero host `docker.sock`). | 开关/管理可选的隔离 Docker-in-Docker 侧车容器（支持 `privileged`/`rootless`、独立 `cac_dind_lan` 内网与专用 Unix socket 卷、仅挂 `/workspace`，不暴露宿主机 `docker.sock`）。 |
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, `[YTP]` YouTube Premium region availability, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、`[YTP]` YouTube Premium 地区可用性、单路径 `claude` 与 SSH。 |
 | `cac docker status` | Show platform, images, gateway/main state, clipboard sync, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、剪贴板同步、挂载、SSH 与端口。 |
 | `cac clip` / `cac docker clip` | Manage host or remote-SSH image clipboard sync without requiring local Docker (`connect`/`start`/`stop`/`push`/`check`/`status`/`build`). | 管理宿主机或远程 SSH 客户端图片剪贴板同步（无需本机安装 Docker，支持 `connect`/`start`/`stop`/`push`/`check`/`status`/`build`）。 |
-| `cac docker logs [main\|net]` | Follow workstation (default) or gateway (`net`) logs. | 跟随主容器或网关容器（`net`）日志。 |
+| `cac docker logs [main\|net\|dind]` | Follow workstation (default), gateway (`net`), or DinD (`dind`) logs. | 跟随主容器、网关容器（`net`）或 DinD（`dind`）日志。 |
 | `cac docker mount` | Manage extra host-directory mounts (`add` / `ls` / `rm`). | 管理额外挂载目录。 |
 | `cac docker direct` | Manage domain keywords using direct DNS and direct route (`add` / `ls` / `rm`). | 管理直连 DNS 与直连路由的域名关键词。 |
 | `cac docker port` | Forward a localhost port to the workstation container (`<port>` / `list` / `stop`). | 把本机端口转发到主容器。 |
@@ -236,15 +237,16 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 ## Documentation
 
 - [Documentation Index](docs/README.md)
+- [Isolated DinD Sidecar Design](docs/design/DIND_ISOLATION.md)
 - [`cac-clip` Image Clipboard Sync](cac-clip/README.md)
-- Audit Reports: [v0.2.5 Security Audit](docs/audits/SECURITY_REVIEW.md) · [v0.2.3 Code Audit](docs/audits/CODEX_REVIEW.md)
+- Audit Reports: [DinD Design Audit](docs/audits/DIND_DESIGN_REVIEW.md) · [v0.2.5 Security Audit](docs/audits/SECURITY_REVIEW.md) · [v0.2.3 Code Audit](docs/audits/CODEX_REVIEW.md)
 
 ## Release
 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.10 bash scripts/package-source.sh
+PKG_VERSION=v0.2.11 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.10.zip`, `dist/cac-docker-claude-source-v0.2.10.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.11.zip`, `dist/cac-docker-claude-source-v0.2.11.sha256`, and `scripts/install-stable.sh` to the GitHub release.

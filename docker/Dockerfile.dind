@@ -1,0 +1,47 @@
+ARG DOCKER_DIND_TAG=27-dind
+ARG DOCKER_DIND_ROOTLESS_TAG=27-dind-rootless
+
+FROM docker:${DOCKER_DIND_TAG} AS privileged
+ARG BUILD_PROXY
+LABEL com.cac-docker-claude.project="true" \
+      org.opencontainers.image.title="cac-docker-claude-dind" \
+      org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
+
+RUN set -eu; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    apk add --no-cache iproute2
+
+COPY docker/dind-entrypoint.sh /usr/local/bin/cac-dind-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/cac-dind-entrypoint.sh
+
+ENV CAC_DIND_MODE="privileged" \
+    DOCKER_TLS_CERTDIR=""
+
+ENTRYPOINT ["/usr/local/bin/cac-dind-entrypoint.sh"]
+
+FROM docker:${DOCKER_DIND_ROOTLESS_TAG} AS rootless
+ARG BUILD_PROXY
+LABEL com.cac-docker-claude.project="true" \
+      org.opencontainers.image.title="cac-docker-claude-dind-rootless" \
+      org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
+
+USER root
+RUN set -eu; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    apk add --no-cache su-exec iproute2
+
+COPY docker/dind-entrypoint.sh /usr/local/bin/cac-dind-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/cac-dind-entrypoint.sh
+
+ENV CAC_DIND_MODE="rootless" \
+    DOCKER_TLS_CERTDIR=""
+
+ENTRYPOINT ["/usr/local/bin/cac-dind-entrypoint.sh"]

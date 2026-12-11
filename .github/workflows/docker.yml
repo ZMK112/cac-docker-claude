@@ -8,6 +8,9 @@ on:
 env:
   MAIN_IMAGE: ghcr.io/zmk112/cac-docker-claude
   NET_IMAGE: ghcr.io/zmk112/cac-docker-claude-net
+  DIND_IMAGE: ghcr.io/zmk112/cac-docker-claude-dind
+  DIND_ROOTLESS_IMAGE: ghcr.io/zmk112/cac-docker-claude-dind-rootless
+  DIND_CLIENT_IMAGE: ghcr.io/zmk112/cac-docker-claude-dind-client
 
 jobs:
   build:
@@ -35,10 +38,18 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
             echo "main_tags=${MAIN_IMAGE}:${VERSION},${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "main_base_ref=${MAIN_IMAGE}:${VERSION}" >> "$GITHUB_OUTPUT"
             echo "net_tags=${NET_IMAGE}:${VERSION},${NET_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "dind_tags=${DIND_IMAGE}:${VERSION},${DIND_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "dind_rootless_tags=${DIND_ROOTLESS_IMAGE}:${VERSION},${DIND_ROOTLESS_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "dind_client_tags=${DIND_CLIENT_IMAGE}:${VERSION},${DIND_CLIENT_IMAGE}:latest" >> "$GITHUB_OUTPUT"
           else
             echo "main_tags=${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "main_base_ref=${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
             echo "net_tags=${NET_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "dind_tags=${DIND_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "dind_rootless_tags=${DIND_ROOTLESS_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            echo "dind_client_tags=${DIND_CLIENT_IMAGE}:latest" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build and push workstation image
@@ -60,5 +71,42 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.net_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push DinD sidecar image (privileged)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.dind
+          target: privileged
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.dind_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push DinD sidecar image (rootless)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.dind
+          target: rootless
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.dind_rootless_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push DinD workstation client image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.cac-dind
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            CAC_BASE_IMAGE=${{ steps.meta.outputs.main_base_ref }}
+          tags: ${{ steps.meta.outputs.dind_client_tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

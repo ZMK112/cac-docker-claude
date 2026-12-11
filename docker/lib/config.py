@@ -88,6 +88,10 @@ def main() -> None:
     tun_mtu = int(os.environ.get("TUN_MTU", "9000"))
     gateway_listen_ip = os.environ.get("CAC_GATEWAY_IP", "").strip()
     lan_subnet = os.environ.get("CAC_LAN_SUBNET", "").strip()
+    dind_enabled = os.environ.get("CAC_ENABLE_DIND", "0").strip() == "1"
+    dind_gateway_ip = os.environ.get("CAC_DIND_GATEWAY_IP", "").strip() if dind_enabled else ""
+    dind_lan_subnet = os.environ.get("CAC_DIND_LAN_SUBNET", "").strip() if dind_enabled else ""
+    dind_ip = os.environ.get("CAC_DIND_IP", "").strip() if dind_enabled else ""
     if "CAC_ALLOW_LAN_CIDRS" in os.environ:
         raw_allow_lan_cidrs = os.environ["CAC_ALLOW_LAN_CIDRS"]
     else:
@@ -103,6 +107,9 @@ def main() -> None:
         gateway_listen_ip=gateway_listen_ip,
         lan_subnet=lan_subnet,
         allow_private_cidrs=allow_private_cidrs,
+        dind_gateway_listen_ip=dind_gateway_ip,
+        dind_lan_subnet=dind_lan_subnet,
+        dind_ip=dind_ip,
     ))
 
 

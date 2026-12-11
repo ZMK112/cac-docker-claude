@@ -175,6 +175,16 @@ PY
     fi
   fi
   printf 'nameserver %s\noptions ndots:0\n' "$gw" > /etc/resolv.conf
+  if [[ "${CAC_ENABLE_DIND:-0}" == "1" && -n "${CAC_DIND_IP:-}" ]]; then
+    local dind_alias="${CAC_DIND_CONTAINER_NAME:-boris-dind}" hosts_tmp=""
+    hosts_tmp="$(mktemp /tmp/cac-hosts.XXXXXX 2>/dev/null || true)"
+    if [[ -n "$hosts_tmp" ]]; then
+      grep -v '# cac-dind-host$' /etc/hosts > "$hosts_tmp" 2>/dev/null || true
+      printf '%s dind %s # cac-dind-host\n' "$CAC_DIND_IP" "$dind_alias" >> "$hosts_tmp"
+      cat "$hosts_tmp" > /etc/hosts 2>/dev/null || true
+      rm -f "$hosts_tmp"
+    fi
+  fi
 }
 
 detect_exit_geo() {
@@ -1529,6 +1539,22 @@ else
   append_runtime_unset DBUS_SESSION_BUS_ADDRESS
   append_runtime_unset XDG_SESSION_TYPE
   append_runtime_unset XDG_CURRENT_DESKTOP
+fi
+
+if [[ "${CAC_ENABLE_DIND:-0}" == "1" ]]; then
+  append_runtime_export CAC_ENABLE_DIND "1"
+  append_runtime_export CAC_DIND_MODE "${CAC_DIND_MODE:-privileged}"
+  append_runtime_export CAC_DIND_IP "${CAC_DIND_IP:-192.168.189.20}"
+  append_runtime_export DOCKER_HOST "${DOCKER_HOST:-unix:///run/cac-dind/docker.sock}"
+  append_runtime_export TESTCONTAINERS_HOST_OVERRIDE "${TESTCONTAINERS_HOST_OVERRIDE:-dind}"
+else
+  append_runtime_unset CAC_ENABLE_DIND
+  append_runtime_unset CAC_DIND_MODE
+  append_runtime_unset CAC_DIND_IP
+  append_runtime_unset DOCKER_HOST
+  append_runtime_unset DOCKER_TLS_VERIFY
+  append_runtime_unset DOCKER_CERT_PATH
+  append_runtime_unset TESTCONTAINERS_HOST_OVERRIDE
 fi
 
 cat >> "$CAC_RUNTIME_ENV_TMP" <<EOF

@@ -268,42 +268,79 @@ _dk_build_proxy_hint() {
 }
 
 _dk_build_runtime_image_locally() {
-  local proxy_uri platform main_actual="" net_actual=""
+  local proxy_uri platform main_actual="" net_actual="" dind_on=0 dind_img="" dind_client_img="" dind_actual="" dind_client_actual=""
   platform="$(_dk_docker_platform)" || return 1
   proxy_uri="${PROXY_URI:-$(_dk_read_env PROXY_URI)}"
   main_actual="$(_dk_image_platform "$_dk_image")"
   net_actual="$(_dk_image_platform "$_dk_net_image")"
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+    dind_on=1
+    dind_img="$(_dk_dind_image_ref)" || return 1
+    dind_client_img="$(_dk_dind_client_image_ref)" || return 1
+    dind_actual="$(_dk_image_platform "$dind_img")"
+    dind_client_actual="$(_dk_image_platform "$dind_client_img")"
+  fi
 
   if _dk_force_local_rebuild; then
     _info "Rebuilding local images (main + gateway) for \033[1m${platform}\033[0m..."
-    if ! _dk_compose build; then
+# shellcheck disable=SC2034
+    if ! _dk_suppress_dind_compose=1 _dk_compose build; then
       _dk_build_proxy_hint "$proxy_uri"
       return 1
     fi
-  elif [[ "$main_actual" == "$platform" && "$net_actual" == "$platform" ]]; then
-    _info "Local images already present: \033[1m$_dk_image\033[0m + \033[1m$_dk_net_image\033[0m (${platform})"
+    if [[ "$dind_on" -eq 1 ]]; then
+      _info "Rebuilding DinD images (${dind_img} + ${dind_client_img}) for \033[1m${platform}\033[0m..."
+      if ! _dk_compose build dind "$_dk_service"; then
+        _dk_build_proxy_hint "$proxy_uri"
+        return 1
+      fi
+    fi
   else
-    if [[ -n "$main_actual" && "$main_actual" != "$platform" ]]; then
-      _warn "Local main image \033[1m$_dk_image\033[0m is ${main_actual}, expected ${platform}; rebuilding..."
-    elif [[ -n "$net_actual" && "$net_actual" != "$platform" ]]; then
-      _warn "Local gateway image \033[1m$_dk_net_image\033[0m is ${net_actual}, expected ${platform}; rebuilding..."
+    if [[ "$main_actual" == "$platform" && "$net_actual" == "$platform" ]]; then
+      _info "Local images already present: \033[1m$_dk_image\033[0m + \033[1m$_dk_net_image\033[0m (${platform})"
     else
-      _info "Building local images (main + gateway) for \033[1m${platform}\033[0m..."
+      if [[ -n "$main_actual" && "$main_actual" != "$platform" ]]; then
+        _warn "Local main image \033[1m$_dk_image\033[0m is ${main_actual}, expected ${platform}; rebuilding..."
+      elif [[ -n "$net_actual" && "$net_actual" != "$platform" ]]; then
+        _warn "Local gateway image \033[1m$_dk_net_image\033[0m is ${net_actual}, expected ${platform}; rebuilding..."
+      else
+        _info "Building local images (main + gateway) for \033[1m${platform}\033[0m..."
+      fi
+  # shellcheck disable=SC2034
+    if ! _dk_suppress_dind_compose=1 _dk_compose build; then
+        _dk_build_proxy_hint "$proxy_uri"
+        return 1
+      fi
     fi
-    if ! _dk_compose build; then
-      _dk_build_proxy_hint "$proxy_uri"
-      return 1
+    if [[ "$dind_on" -eq 1 ]]; then
+      if [[ "$dind_actual" == "$platform" && "$dind_client_actual" == "$platform" ]]; then
+        _info "Local DinD images already present: \033[1m${dind_img}\033[0m + \033[1m${dind_client_img}\033[0m (${platform})"
+      else
+        _info "Building local DinD images (${dind_img} + ${dind_client_img}) for \033[1m${platform}\033[0m..."
+        if ! _dk_compose build dind "$_dk_service"; then
+          _dk_build_proxy_hint "$proxy_uri"
+          return 1
+        fi
+      fi
     fi
   fi
 }
 
 _dk_prepare_pinned_runtime_image() {
-  local platform img actual_platform=""
+  local platform img actual_platform="" dind_img="" dind_client_img=""
+  local -a targets=("$_dk_image" "$_dk_net_image")
   _dk_assert_pinned_image_ref "$_dk_image" || return 1
   _dk_assert_pinned_image_ref "$_dk_net_image" || return 1
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+    dind_img="$(_dk_dind_image_ref)" || return 1
+    dind_client_img="$(_dk_dind_client_image_ref)" || return 1
+    _dk_assert_pinned_image_ref "$dind_img" || return 1
+    _dk_assert_pinned_image_ref "$dind_client_img" || return 1
+    targets+=("$dind_img" "$dind_client_img")
+  fi
   platform="$(_dk_docker_platform)" || return 1
 
-  for img in "$_dk_image" "$_dk_net_image"; do
+  for img in "${targets[@]}"; do
     if _dk_local_image_matches_platform "$img" "$platform"; then
       _info "Pinned image already present: \033[1m${img}\033[0m (${platform})"
       continue
@@ -575,12 +612,33 @@ _dk_normalize_proxy_uri() {
 }
 
 _dk_compose_files() {
-  local docker_dir mounts_file
+  local docker_dir mounts_file dind_on=0 dind_mode=""
   _dk_compose_files_result=()
   docker_dir=$(_docker_dir)
   _dk_compose_files_result+=("${_dk_compose_base[@]}")
   if _dk_should_build_local; then
     _dk_compose_files_result+=("-f" "${docker_dir}/${_dk_build_file}")
+  fi
+  if [[ "${_dk_suppress_dind_compose:-0}" != "1" ]]; then
+    if [[ "${_dk_force_dind_compose:-0}" == "1" ]]; then
+      dind_on=1
+    elif declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+      dind_on=1
+    fi
+  fi
+  if [[ "$dind_on" -eq 1 && -f "${docker_dir}/docker-compose.dind.yml" ]]; then
+    dind_mode="${_dk_force_dind_mode:-}"
+    if [[ -z "$dind_mode" ]] && declare -F _dk_dind_mode >/dev/null 2>&1; then
+      dind_mode="$(_dk_dind_mode)" || return 1
+    fi
+    dind_mode="${dind_mode:-privileged}"
+    _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind.yml")
+    if [[ -f "${docker_dir}/docker-compose.dind-${dind_mode}.yml" ]]; then
+      _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind-${dind_mode}.yml")
+    fi
+    if _dk_should_build_local && [[ -f "${docker_dir}/docker-compose.dind.build.yml" ]]; then
+      _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind.build.yml")
+    fi
   fi
   mounts_file="$(_dk_mounts_compose_file)"
   if [[ -f "$mounts_file" ]]; then
@@ -589,19 +647,29 @@ _dk_compose_files() {
 }
 
 _dk_compose() {
-  local workspace_host platform data_dir_abs subcmd="${1:-}"
+  local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
   local -a files=()
   _dk_mounts_refresh_compose || return 1
   _dk_sync_secret_files || return 1
-  _dk_compose_files
+  _dk_compose_files || return 1
   files=("${_dk_compose_files_result[@]}")
   workspace_host=$(_dk_workspace_host_abs) || return 1
   platform="$(_dk_docker_platform)" || return 1
+  if declare -F _dk_dind_mode >/dev/null 2>&1; then
+    dind_mode="${_dk_force_dind_mode:-$(_dk_dind_mode 2>/dev/null || echo privileged)}"
+  fi
+  if declare -F _dk_dind_workspace_mode >/dev/null 2>&1; then
+    dind_ws_mode="$(_dk_dind_workspace_mode)"
+  fi
   case "$subcmd" in
     up|create|run)
       data_dir_abs="$(_dk_data_dir_abs)" || return 1
       _dk_assert_safe_data_dir_path "$data_dir_abs" || return 1
       _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+      if [[ "${_dk_suppress_dind_compose:-0}" != "1" ]] && declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+        _dk_dind_assert_mode_allowed "$dind_mode" || return 1
+        _dk_dind_warn_sensitive_workspace "$workspace_host"
+      fi
       mkdir -p "${data_dir_abs}/root" "${data_dir_abs}/home" 2>/dev/null || true
       ;;
   esac
@@ -613,21 +681,32 @@ _dk_compose() {
     CAC_DOCKER_PLATFORM="$platform" \
     DOCKER_DEFAULT_PLATFORM="$platform" \
     CAC_WORKSPACE_HOST="$workspace_host" \
+    CAC_DIND_MODE="$dind_mode" \
+    CAC_DIND_WORKSPACE_MODE="$dind_ws_mode" \
     docker compose "${files[@]}" "$@"
 }
 
 _dk_wait_runtime_ready() {
-  local net_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail=""
+  local net_state="" dind_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail="" dind_on=0
   runtime_user="$(_dk_runtime_user_name)"
   runtime_home="${CAC_FAKE_HOME:-$(_dk_read_env CAC_FAKE_HOME)}"
   runtime_home="${runtime_home:-/home/${runtime_user}}"
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+    dind_on=1
+  fi
 
   for _ in $(seq 1 90); do
     net_state=$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null || echo "")
     state=$(_dk_compose ps --format '{{.State}}' "$_dk_service" 2>/dev/null || echo "")
+    if [[ "$dind_on" -eq 1 ]]; then
+      dind_state=$(_dk_compose ps --format '{{.State}}' dind 2>/dev/null || echo "")
+    fi
     if [[ "$net_state" != "running" ]]; then
       phase="gateway"
       detail="${net_state:-starting}"
+    elif [[ "$dind_on" -eq 1 && "$dind_state" != "running" ]]; then
+      phase="dind"
+      detail="${dind_state:-starting}"
     elif [[ "$state" != "running" ]]; then
       phase="state"
       detail="${state:-starting}"
@@ -647,6 +726,7 @@ _dk_wait_runtime_ready() {
     if [[ "$detail" != "$last_detail" ]]; then
       case "$phase" in
         gateway) _info "Waiting for network gateway state: \033[1m${detail}\033[0m" ;;
+        dind)    _info "Waiting for isolated DinD sidecar state: \033[1m${detail}\033[0m" ;;
         state)   _info "Waiting for main container state: \033[1m${detail}\033[0m" ;;
         runtime) _info "Container running; waiting for workstation runtime environment..." ;;
       esac

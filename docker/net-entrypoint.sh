@@ -11,6 +11,10 @@ CAC_SSH_MAX_CONN="${CAC_SSH_MAX_CONN:-64}"
 CAC_GATEWAY_IP="${CAC_GATEWAY_IP:-192.168.188.2}"
 CAC_MAIN_IP="${CAC_MAIN_IP:-192.168.188.10}"
 CAC_LAN_SUBNET="${CAC_LAN_SUBNET:-192.168.188.0/24}"
+CAC_ENABLE_DIND="${CAC_ENABLE_DIND:-0}"
+CAC_DIND_GATEWAY_IP="${CAC_DIND_GATEWAY_IP:-}"
+CAC_DIND_LAN_SUBNET="${CAC_DIND_LAN_SUBNET:-}"
+CAC_DIND_IP="${CAC_DIND_IP:-}"
 CAC_NET_SECRET_FILE="${CAC_NET_SECRET_FILE:-/run/cac-secrets/net.env}"
 CAC_NET_READY_FILE="/run/cac-net/ready"
 CAC_NET_INSTANCE_ID="$(awk '{print $22}' /proc/1/stat)"
@@ -144,8 +148,9 @@ capture_wan_routes() {
     cidr="$(awk '{print $4}' <<<"$line")"
     [[ -n "$dev" && -n "$cidr" && "$dev" != "lo" && "$dev" != "tun0" ]] || continue
     ip_addr="${cidr%/*}"
-    # Skip the internal LAN interface; external SSH arrives on WAN interface(s).
+    # Skip the internal LAN interface(s); external SSH arrives on WAN interface(s).
     [[ "$ip_addr" == "$CAC_GATEWAY_IP" ]] && continue
+    [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_GATEWAY_IP" && "$ip_addr" == "$CAC_DIND_GATEWAY_IP" ]] && continue
     ip -4 route flush table "$tid" 2>/dev/null || true
 
     while IFS= read -r route_line; do
@@ -191,10 +196,14 @@ install_ssh_bypass_routes() {
         *output*)
           nft insert rule inet sing-box "$chain_name" tcp sport "$port" accept 2>/dev/null || true
           nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept 2>/dev/null || true
+          [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
+            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept 2>/dev/null || true
           ;;
         *prerouting*|*input*)
           nft insert rule inet sing-box "$chain_name" tcp dport "$port" accept 2>/dev/null || true
           nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept 2>/dev/null || true
+          [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
+            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept 2>/dev/null || true
           ;;
       esac
     done < <(nft list table inet sing-box 2>/dev/null | awk '/^[[:space:]]*chain[[:space:]]+/ {print $2}')
@@ -303,10 +312,10 @@ pin_named_route() {
 }
 
 patch_gateway_singbox_config() {
-  # Ensure base64 Mihomo configs also expose LAN DNS (CAC_GATEWAY_IP:53), exclude CAC_LAN_SUBNET
-  # from tun0, allow configured/default private LAN + Tailscale CIDRs, and reject unapproved
-  # private/link-local destinations (such as 169.254.0.0/16 metadata).
-  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" <<'PY'
+  # Ensure base64 Mihomo configs also expose LAN DNS (CAC_GATEWAY_IP:53 + optional DinD LAN DNS),
+  # exclude internal LAN subnet(s) from tun0, allow configured/default private LAN + Tailscale CIDRs,
+  # and reject unapproved private/link-local destinations (such as 169.254.0.0/16 metadata).
+  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" <<'PY'
 import ipaddress, json, os, sys
 
 DEFAULT_ALLOW_LAN_CIDRS = (
@@ -316,7 +325,8 @@ DEFAULT_ALLOW_LAN_CIDRS = (
     "100.64.0.0/10",
 )
 
-path, gw_ip, lan_subnet = sys.argv[1:4]
+path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip = sys.argv[1:8]
+dind_enabled = dind_enabled_raw == "1"
 with open(path, "r", encoding="utf-8") as fh:
     cfg = json.load(fh)
 
@@ -326,6 +336,8 @@ for ib in inbounds:
         excludes = list(ib.get("route_exclude_address") or [])
         if lan_subnet and lan_subnet not in excludes:
             excludes.append(lan_subnet)
+        if dind_enabled and dind_lan_subnet and dind_lan_subnet not in excludes:
+            excludes.append(dind_lan_subnet)
         ib["route_exclude_address"] = excludes
 
 if not any(ib.get("tag") == "dns-in" for ib in inbounds):
@@ -336,10 +348,21 @@ if not any(ib.get("tag") == "dns-in" for ib in inbounds):
         "listen_port": 53,
     })
 
+if dind_enabled and dind_gw_ip and dind_gw_ip != gw_ip and not any(ib.get("tag") == "dns-in-dind" for ib in inbounds):
+    inbounds.append({
+        "type": "direct",
+        "tag": "dns-in-dind",
+        "listen": dind_gw_ip,
+        "listen_port": 53,
+    })
+
 route = cfg.setdefault("route", {})
 rules = list(route.get("rules") or [])
-if not any(r.get("inbound") == "dns-in" for r in rules):
+if not any(r.get("inbound") == "dns-in" or (isinstance(r.get("inbound"), list) and "dns-in" in r.get("inbound")) for r in rules):
     rules.insert(0, {"inbound": "dns-in", "action": "hijack-dns"})
+if dind_enabled and dind_gw_ip and dind_gw_ip != gw_ip:
+    if not any(r.get("inbound") == "dns-in-dind" or (isinstance(r.get("inbound"), list) and "dns-in-dind" in r.get("inbound")) for r in rules):
+        rules.insert(1, {"inbound": "dns-in-dind", "action": "hijack-dns"})
 
 direct_tag = next((o.get("tag") for o in cfg.get("outbounds", []) if o.get("type") == "direct"), "direct")
 if "CAC_ALLOW_LAN_CIDRS" in os.environ:
@@ -356,6 +379,11 @@ for part in raw_allow.split(","):
         if norm not in seen_allow:
             seen_allow.add(norm)
             allow_cidrs.append(norm)
+if dind_enabled and dind_ip:
+    dind_cidr = str(ipaddress.ip_network(f"{dind_ip}/32", strict=False))
+    if dind_cidr not in seen_allow:
+        seen_allow.add(dind_cidr)
+        allow_cidrs.append(dind_cidr)
 
 # Strip legacy broad metadata/lan_subnet direct rules and enforce reject on unapproved private/link-local IPs.
 filtered_rules = []
@@ -415,7 +443,7 @@ PY
       _orig_ns="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
       [[ -n "$_orig_ns" ]] && export CAC_DIRECT_DNS_SERVER="$_orig_ns"
     fi
-    export CAC_GATEWAY_IP CAC_LAN_SUBNET
+    export CAC_GATEWAY_IP CAC_LAN_SUBNET CAC_ENABLE_DIND CAC_DIND_GATEWAY_IP CAC_DIND_LAN_SUBNET CAC_DIND_IP
     PROXY_URI="$_NET_PROXY_URI" python3 -m ccimage > /etc/sing-box/config.json \
       || { echo "Failed to generate sing-box config" >&2; exit 1; }
   fi
@@ -466,16 +494,15 @@ if [[ "$CAC_ENABLE_SSH" == "1" ]]; then
   echo "Gateway SSH forwarder active (:${CAC_SSH_CONTAINER_PORT} -> ${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT}, max-children=${_max_conn})"
 fi
 
-announce_gateway_arp() {
-  # Refresh the LAN bridge FDB and running workstation's ARP cache immediately after gateway recreate
-  # so the main container reconnects in milliseconds without restarting.
-  local lan_dev=""
-  lan_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$CAC_GATEWAY_IP" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
+announce_gateway_arp_on() {
+  local target_gw="$1" peer_ip="${2:-}" peer_port="${3:-0}" lan_dev=""
+  [[ -n "$target_gw" ]] || return 0
+  lan_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$target_gw" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
   [[ -n "$lan_dev" ]] || return 0
-  python3 - "$lan_dev" "$CAC_GATEWAY_IP" "$CAC_MAIN_IP" "$CAC_SSH_CONTAINER_PORT" <<'PY' 2>/dev/null || true
-import fcntl, socket, struct, sys, time
+  python3 - "$lan_dev" "$target_gw" "$peer_ip" "$peer_port" <<'PY' 2>/dev/null || true
+import socket, struct, sys, time
 
-iface, gw_ip, main_ip, ssh_port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+iface, gw_ip, peer_ip, peer_port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4] or 0)
 try:
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
     s.bind((iface, 0))
@@ -496,13 +523,23 @@ try:
 except Exception:
     pass
 
-# Also poke the workstation briefly over LAN to trigger bidirectional ARP update if already running.
-try:
-    c = socket.create_connection((main_ip, ssh_port), timeout=0.5)
-    c.close()
-except Exception:
-    pass
+# Also poke the peer briefly over LAN to trigger bidirectional ARP update if already running.
+if peer_ip and peer_port > 0:
+    try:
+        c = socket.create_connection((peer_ip, peer_port), timeout=0.5)
+        c.close()
+    except Exception:
+        pass
 PY
+}
+
+announce_gateway_arp() {
+  # Refresh the LAN bridge FDB and running workstation/DinD ARP caches immediately after gateway recreate
+  # so connected containers reconnect in milliseconds without restarting.
+  announce_gateway_arp_on "$CAC_GATEWAY_IP" "$CAC_MAIN_IP" "$CAC_SSH_CONTAINER_PORT"
+  if [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_GATEWAY_IP" ]]; then
+    announce_gateway_arp_on "$CAC_DIND_GATEWAY_IP" "" 0
+  fi
 }
 
 announce_gateway_arp

@@ -1,0 +1,76 @@
+# Optional isolated Docker-in-Docker sidecar override (loaded ONLY when CAC_ENABLE_DIND=1).
+# Paired with either docker-compose.dind-privileged.yml or docker-compose.dind-rootless.yml.
+services:
+  net:
+    environment:
+      CAC_ENABLE_DIND: "1"
+      CAC_DIND_GATEWAY_IP: ${CAC_DIND_GATEWAY_IP:-192.168.189.2}
+      CAC_DIND_LAN_SUBNET: ${CAC_DIND_LAN_SUBNET:-192.168.189.0/24}
+      CAC_DIND_IP: ${CAC_DIND_IP:-192.168.189.20}
+    networks:
+      cac_dind_lan:
+        ipv4_address: ${CAC_DIND_GATEWAY_IP:-192.168.189.2}
+
+  dind:
+    platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
+    container_name: ${CAC_DIND_CONTAINER_NAME:-boris-dind}
+    hostname: ${CAC_DIND_CONTAINER_NAME:-boris-dind}
+    depends_on:
+      net:
+        condition: service_healthy
+    mem_limit: ${CAC_DIND_MEM_LIMIT:-4g}
+    pids_limit: ${CAC_DIND_PIDS_LIMIT:-1024}
+    environment:
+      CAC_DIND_MODE: ${CAC_DIND_MODE:-privileged}
+      CAC_DIND_GATEWAY_IP: ${CAC_DIND_GATEWAY_IP:-192.168.189.2}
+      CAC_DIND_BIP: ${CAC_DIND_BIP:-172.26.0.1/16}
+      CAC_DIND_POOL_BASE: ${CAC_DIND_POOL_BASE:-172.27.0.0/16}
+      CAC_DIND_POOL_SIZE: ${CAC_DIND_POOL_SIZE:-24}
+      CAC_DIND_SOCK_DIR: /run/cac-dind
+      CAC_DIND_SOCK_GID: ${CAC_FAKE_GID:-1001}
+      DISABLE_IPV6: ${DISABLE_IPV6:-1}
+      DOCKER_TLS_CERTDIR: ""
+    volumes:
+      - ${CAC_WORKSPACE_HOST:?Set CAC_WORKSPACE_HOST in .env}:/workspace:${CAC_DIND_WORKSPACE_MODE:-rw}
+      - cac_dind_sock:/run/cac-dind
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "${DISABLE_IPV6:-1}"
+      net.ipv6.conf.default.disable_ipv6: "${DISABLE_IPV6:-1}"
+      net.ipv6.conf.lo.disable_ipv6: "${DISABLE_IPV6:-1}"
+    networks:
+      cac_dind_lan:
+        ipv4_address: ${CAC_DIND_IP:-192.168.189.20}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  cac:
+    image: ${CAC_DIND_CLIENT_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind-client:v0.2.11}
+    depends_on:
+      dind:
+        condition: service_healthy
+    environment:
+      CAC_ENABLE_DIND: "1"
+      CAC_DIND_MODE: ${CAC_DIND_MODE:-privileged}
+      CAC_DIND_IP: ${CAC_DIND_IP:-192.168.189.20}
+      CAC_DIND_CONTAINER_NAME: ${CAC_DIND_CONTAINER_NAME:-boris-dind}
+      DOCKER_HOST: unix:///run/cac-dind/docker.sock
+      TESTCONTAINERS_HOST_OVERRIDE: dind
+    volumes:
+      - cac_dind_sock:/run/cac-dind
+
+networks:
+  cac_dind_lan:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: ${CAC_DIND_LAN_SUBNET:-192.168.189.0/24}
+
+volumes:
+  cac_dind_sock:

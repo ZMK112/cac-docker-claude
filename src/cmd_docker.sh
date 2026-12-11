@@ -1270,6 +1270,10 @@ _dk_cmd_check() {
   fi
   echo ""
 
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+    _dk_dind_run_host_inspect_check || rc=1
+  fi
+
   _dk_run_cac_check || rc=1
   if [[ -n "$actual_platform" && "$actual_platform" != "$target_platform" ]]; then
     _err "Main image platform mismatch: local image is ${actual_platform}, expected ${target_platform}"
@@ -1365,6 +1369,12 @@ _dk_cmd_logs() {
   local svc="${1:-$_dk_service}"
   [[ "$svc" == "main" ]] && svc="$_dk_service"
   [[ "$svc" == "gateway" ]] && svc="$_dk_net_service"
+  if [[ "$svc" == "dind" ]]; then
+    if ! (declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled); then
+      _err "DinD sidecar is disabled. Enable it with: cac docker dind on"
+      return 1
+    fi
+  fi
   _dk_compose logs --tail=50 -f "$svc"
 }
 
@@ -1435,6 +1445,17 @@ _dk_cmd_status() {
   health=$(_dk_compose ps --format '{{.Health}}' "$_dk_service" 2>/dev/null || echo "")
   [[ -n "$health" ]] && printf "  Health:     %s\n" "$health"
 
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+    local dind_mode dind_state dind_health dind_ws_mode
+    dind_mode="$(_dk_dind_mode 2>/dev/null || echo privileged)"
+    dind_state="$(_dk_dind_state)"
+    dind_health="$(_dk_dind_health)"
+    dind_ws_mode="$(_dk_dind_workspace_mode)"
+    printf "  DinD:       enabled (mode=%s, state=%s%s, /workspace=%s)\n" "$dind_mode" "$dind_state" "${dind_health:+, $dind_health}" "$dind_ws_mode"
+  else
+    printf "  DinD:       disabled (enable: cac docker dind on)\n"
+  fi
+
   local clip_mode clip_hotkey clip_pid=""
   clip_mode="$(_dk_clip_autostart_mode)"
   clip_hotkey="$(_dk_clip_effective_hotkey)"
@@ -1458,12 +1479,23 @@ _dk_cmd_status() {
 
 _dk_cmd_destroy() {
   _dk_init || return 1
-  local confirm
+  local confirm down_rc=0 dind_mode="privileged"
   read -rp "Remove container and image? [y/N]: " confirm
   if [[ "$confirm" == [yY] ]]; then
     _dk_port_stop_all
     _dk_clip_stop --quiet || true
-    _dk_compose down --rmi local --volumes 2>/dev/null || true
+    if declare -F _dk_dind_mode >/dev/null 2>&1; then
+      dind_mode="$(_dk_dind_mode 2>/dev/null || echo privileged)"
+    fi
+    if [[ -f "$(_docker_dir)/docker-compose.dind.yml" ]] && declare -F _dk_dind_compose_with_files >/dev/null 2>&1; then
+      _dk_dind_compose_with_files "$dind_mode" down --rmi local --volumes --remove-orphans || down_rc=$?
+    else
+      _dk_compose down --rmi local --volumes --remove-orphans || down_rc=$?
+    fi
+    if [[ "$down_rc" -ne 0 ]]; then
+      _err "Failed to remove one or more containers/volumes (exit ${down_rc})"
+      return "$down_rc"
+    fi
     _ok "Removed"
   fi
 }
@@ -1600,6 +1632,7 @@ cmd_docker() {
     stop)     _dk_cmd_stop ;;
     restart)  _dk_cmd_restart "$@" ;;
     net|network) _dk_cmd_net "$@" ;;
+    dind)     _dk_cmd_dind "$@" ;;
     enter)    _dk_cmd_enter ;;
     root)     _dk_cmd_root "$@" ;;
     ssh-password) _dk_cmd_ssh_password ;;
@@ -1623,6 +1656,7 @@ Usage: cac docker <subcommand>
   stop       Stop the container
   restart    Restart and remount the current directory as /workspace (or 'restart net' for gateway only)
   net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only
+  dind       Manage optional isolated Docker-in-Docker sidecar (on/off/status/logs/prune)
   enter      Shell into the container
   root       Run an admin shell or command as root inside the container (from host)
   ssh-password Print the configured SSH password from host .env

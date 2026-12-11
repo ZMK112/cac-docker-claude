@@ -509,6 +509,36 @@ check_desktop() {
   echo "${disp} (${res}, Openbox, D-Bus, xclip/xsel ok, ${pw_info}, ${ja_fonts} ja fonts)"
 }
 
+check_dind() {
+  local expected_sock="${CAC_DIND_SOCK_PATH:-/run/cac-dind/docker.sock}"
+  local host_sock="${CAC_CHECK_HOST_DOCKER_SOCK:-/var/run/docker.sock}"
+  local expected_host="unix://${expected_sock}"
+  local docker_bin="" srv_ver="" compose_ver="" ps_names="" forbidden=""
+  if [[ -e "$host_sock" || -S "$host_sock" ]]; then
+    echo "host docker socket exposed at ${host_sock} (security risk)"
+    return 1
+  fi
+  if [[ "${DOCKER_HOST:-}" != "$expected_host" ]]; then
+    echo "unexpected DOCKER_HOST='${DOCKER_HOST:-unset}' (expected ${expected_host})"
+    return 1
+  fi
+  [[ -S "$expected_sock" ]] || { echo "DinD socket missing at ${expected_sock}"; return 1; }
+  docker_bin="$(command -v docker 2>/dev/null || true)"
+  [[ -n "$docker_bin" && -x "$docker_bin" ]] || { echo "docker CLI missing in DinD workstation image"; return 1; }
+  srv_ver="$(timeout 8 docker version --format '{{.Server.Version}}' 2>/dev/null | head -n1 || true)"
+  [[ -n "$srv_ver" ]] || { echo "cannot reach isolated DinD daemon at ${expected_host}"; return 1; }
+  compose_ver="$(timeout 8 docker compose version --short 2>/dev/null | head -n1 || true)"
+  ps_names="$(timeout 8 docker ps -a --format '{{.Names}}' 2>/dev/null || true)"
+  for forbidden in boris-net boris-main "${CAC_NET_CONTAINER_NAME:-}" "${CAC_CONTAINER_NAME:-}"; do
+    [[ -n "$forbidden" ]] || continue
+    if grep -Fxq "$forbidden" <<<"$ps_names"; then
+      echo "host stack container '${forbidden}' visible in docker ps (isolation broken)"
+      return 1
+    fi
+  done
+  echo "isolated ${expected_host} (mode=${CAC_DIND_MODE:-privileged}, server=${srv_ver}, compose=${compose_ver:-missing}, host socket absent)"
+}
+
 check_container_traces() {
   local cgroup_text mountinfo_text raw_cgroup raw_mountinfo shim_note=""
   [ ! -e /.dockerenv ] || return 1
@@ -557,6 +587,9 @@ if [ "${CAC_ENABLE_SSH:-1}" = "1" ]; then
 fi
 if [ "${CAC_ENABLE_DESKTOP:-1}" = "1" ]; then
   run_check "DESK"  "Virtual desktop (Xvfb/Openbox/D-Bus/clipboard) check failed" check_desktop
+fi
+if [ "${CAC_ENABLE_DIND:-0}" = "1" ]; then
+  run_check "DIND"  "Isolated DinD check failed" check_dind
 fi
 run_check "UNAME" "Kernel version not spoofed" check_kernel_mask
 run_check "DIST"  "Linux distro info not spoofed" check_distro_mask

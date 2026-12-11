@@ -5,13 +5,22 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 run_id="${PPID}-$$"
 main_image="cac-docker-claude:integration-${run_id}"
 net_image="cac-docker-claude-net:integration-${run_id}"
+dind_image="cac-docker-claude-dind:integration-${run_id}"
+dind_client_image="cac-docker-claude-dind-client:integration-${run_id}"
 net_container="cac-int-net-${run_id}"
 main_container="cac-int-main-${run_id}"
+dind_container="cac-int-dind-${run_id}"
+dind_main_container="cac-int-dind-main-${run_id}"
 lan_net="cac-int-lan-${run_id}"
+dind_lan_net="cac-int-dind-lan-${run_id}"
 wan_net="cac-int-wan-${run_id}"
+dind_sock_vol="cac-int-dind-sock-${run_id}"
 lan_subnet="192.168.199.0/24"
+dind_lan_subnet="192.168.200.0/24"
 gw_ip="192.168.199.2"
+dind_gw_ip="192.168.200.2"
 main_ip="192.168.199.10"
+dind_ip="192.168.200.20"
 key_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-integration-key.XXXXXX")"
 
 cleanup() {
@@ -20,10 +29,12 @@ cleanup() {
     printf '=== integration-docker.sh failed (rc=%s) ===\n' "$rc" >&2
     docker logs --tail 60 "$main_container" >&2 2>/dev/null || true
     docker logs --tail 40 "$net_container" >&2 2>/dev/null || true
+    docker logs --tail 40 "$dind_container" >&2 2>/dev/null || true
   fi
-  docker rm -f "$main_container" "$net_container" "${net_container}-sb1" >/dev/null 2>&1 || true
-  docker network rm "$lan_net" "$wan_net" >/dev/null 2>&1 || true
-  docker image rm "$main_image" "$net_image" >/dev/null 2>&1 || true
+  docker rm -f "$main_container" "$dind_main_container" "$dind_container" "$net_container" "${net_container}-sb1" >/dev/null 2>&1 || true
+  docker network rm "$lan_net" "$dind_lan_net" "$wan_net" >/dev/null 2>&1 || true
+  docker volume rm "$dind_sock_vol" >/dev/null 2>&1 || true
+  docker image rm "$dind_client_image" "$dind_image" "$main_image" "$net_image" >/dev/null 2>&1 || true
   rm -rf "$key_dir"
 }
 trap cleanup EXIT
@@ -674,5 +685,120 @@ done
 [[ "${restart_count:-0}" -gt 0 ]]
 wait_ready "$second_instance" >/dev/null
 ssh_probe
+
+# Fail-closed probe: verify zero external egress from workstation when net has SINGBOX_ENABLE=0 AND when net is stopped.
+fail_closed_assert_blocked() {
+  local target_container="$1" target_user="${2:-cherny}"
+  if docker exec -u "$target_user" "$target_container" timeout 3 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' >/dev/null 2>&1; then
+    printf 'FAIL: %s reached external 1.1.1.1:443 while gateway was unavailable (fail-closed broken)\n' "$target_container" >&2
+    return 1
+  fi
+  if docker exec -u "$target_user" "$target_container" timeout 3 bash -c 'exec 3<>/dev/tcp/8.8.8.8/53' >/dev/null 2>&1; then
+    printf 'FAIL: %s reached external 8.8.8.8:53 while gateway was unavailable (fail-closed broken)\n' "$target_container" >&2
+    return 1
+  fi
+}
+
+fail_closed_assert_blocked "$main_container" cherny
+docker stop "$net_container" >/dev/null
+fail_closed_assert_blocked "$main_container" cherny
+docker start "$net_container" >/dev/null
+for _ in $(seq 1 40); do
+  if docker exec "$net_container" test -f /run/cac-net/ready >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+ssh_probe
+
+# Isolated DinD sidecar probe: verify separate cac_dind_lan, Unix socket control plane, zero host visibility,
+# bridge .1 unreachable, and strict fail-closed egress when `net` is down (both DinD itself and child containers).
+docker build -f "$repo_root/docker/Dockerfile.dind" --target privileged -t "$dind_image" "$repo_root" >/dev/null
+docker build -f "$repo_root/docker/Dockerfile.cac-dind" --build-arg "CAC_BASE_IMAGE=${main_image}" -t "$dind_client_image" "$repo_root" >/dev/null
+docker network create --internal --subnet "$dind_lan_subnet" "$dind_lan_net" >/dev/null
+docker volume create "$dind_sock_vol" >/dev/null
+docker network connect --ip "$dind_gw_ip" "$dind_lan_net" "$net_container"
+
+mkdir -p "$key_dir/ws"
+printf 'dind-ws-sentinel\n' > "$key_dir/ws/hello.txt"
+
+docker run -d \
+  --name "$dind_container" \
+  --privileged \
+  --memory 2g \
+  --pids-limit 1024 \
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.default.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
+  --network "$dind_lan_net" \
+  --ip "$dind_ip" \
+  -v "${key_dir}/ws:/workspace:rw" \
+  -v "${dind_sock_vol}:/run/cac-dind" \
+  -e CAC_DIND_MODE=privileged \
+  -e CAC_DIND_GATEWAY_IP="$dind_gw_ip" \
+  -e CAC_DIND_SOCK_DIR=/run/cac-dind \
+  -e CAC_DIND_SOCK_GID=1001 \
+  "$dind_image" >/dev/null
+
+for _ in $(seq 1 60); do
+  if docker exec "$dind_container" sh -c 'test -S /run/cac-dind/docker.sock && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1' >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+docker exec "$dind_container" sh -c 'test -S /run/cac-dind/docker.sock && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1'
+
+# Verify DinD blocks its own internal bridge .1 IP and disables IPv6.
+! docker exec "$dind_container" ip -4 route get 192.168.200.1 >/dev/null 2>&1
+[[ "$(docker exec "$dind_container" cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == "1" ]]
+
+# Verify DinD client workstation sees isolated daemon only, cannot see host containers, and has no /var/run/docker.sock.
+docker run -d \
+  --name "$dind_main_container" \
+  --cap-drop MKNOD \
+  --cap-drop NET_RAW \
+  --cap-drop SETFCAP \
+  --cap-add NET_ADMIN \
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.default.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
+  --network "$lan_net" \
+  --ip "192.168.199.11" \
+  -v "$key_dir/secrets/cac.env:/root/.cac-auth.secret:ro" \
+  -v "${key_dir}/ws:/workspace:rw" \
+  -v "${dind_sock_vol}:/run/cac-dind" \
+  -e CAC_GATEWAY_IP="$gw_ip" \
+  -e CAC_AUTO_GEO=0 \
+  -e CAC_ENABLE_SSH=0 \
+  -e CAC_ENABLE_DESKTOP=0 \
+  -e CAC_ENABLE_DIND=1 \
+  -e CAC_DIND_MODE=privileged \
+  -e CAC_DIND_IP="$dind_ip" \
+  -e CAC_DIND_CONTAINER_NAME="$dind_container" \
+  -e DOCKER_HOST=unix:///run/cac-dind/docker.sock \
+  -e TESTCONTAINERS_HOST_OVERRIDE=dind \
+  "$dind_client_image" >/dev/null
+
+for _ in $(seq 1 60); do
+  if docker exec "$dind_main_container" test -f /run/cac/runtime-ready >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+docker exec -u cherny "$dind_main_container" test ! -e /var/run/docker.sock
+docker exec -u cherny "$dind_main_container" sh -lc 'test "$(docker version --format "{{.Server.Version}}")" != ""'
+docker exec -u cherny "$dind_main_container" sh -lc 'docker compose version --short >/dev/null'
+! docker exec -u cherny "$dind_main_container" sh -lc 'docker ps -a --format "{{.Names}}"' | grep -qE "^(${net_container}|${main_container}|${dind_container})$"
+docker exec -u cherny "$dind_main_container" grep -q "^${dind_ip} dind ${dind_container} # cac-dind-host$" /etc/hosts
+
+# Fail-closed check for DinD when `net` is stopped: neither DinD nor workstation can reach external IPs.
+docker stop "$net_container" >/dev/null
+if docker exec "$dind_container" sh -c 'nc -z -w 3 1.1.1.1 443' >/dev/null 2>&1; then
+  printf 'FAIL: DinD reached external 1.1.1.1:443 while net gateway was stopped (fail-closed broken)\n' >&2
+  exit 1
+fi
+fail_closed_assert_blocked "$dind_main_container" cherny
+docker start "$net_container" >/dev/null
 
 printf '[PASS] docker-runtime-integration\n'

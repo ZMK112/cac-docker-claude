@@ -1,0 +1,471 @@
+# ── cac docker dind — isolated Docker-in-Docker sidecar management ──
+# shellcheck disable=SC2154  # globals are initialized in cmd_docker_common/runtime
+
+_dk_dind_enabled() {
+  local flag=""
+  if [[ -n "${CAC_ENABLE_DIND+x}" ]]; then
+    flag="$CAC_ENABLE_DIND"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_ENABLE_DIND; then
+    flag="$(_dk_read_env CAC_ENABLE_DIND)"
+  fi
+  [[ "$flag" == "1" || "$flag" == "true" ]]
+}
+
+_dk_dind_mode() {
+  local mode=""
+  if [[ -n "${CAC_DIND_MODE+x}" && -n "${CAC_DIND_MODE}" ]]; then
+    mode="$CAC_DIND_MODE"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_DIND_MODE; then
+    mode="$(_dk_read_env CAC_DIND_MODE)"
+  fi
+  mode="${mode:-privileged}"
+  case "$mode" in
+    privileged|rootless) printf '%s\n' "$mode" ;;
+    *)
+      _err "Invalid CAC_DIND_MODE '${mode}' (supported: privileged, rootless)"
+      return 1
+      ;;
+  esac
+}
+
+_dk_dind_workspace_mode() {
+  local ro=""
+  if [[ -n "${CAC_DIND_WORKSPACE_RO+x}" ]]; then
+    ro="$CAC_DIND_WORKSPACE_RO"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_DIND_WORKSPACE_RO; then
+    ro="$(_dk_read_env CAC_DIND_WORKSPACE_RO)"
+  fi
+  if [[ "$ro" == "1" || "$ro" == "true" ]]; then
+    printf 'ro\n'
+  else
+    printf 'rw\n'
+  fi
+}
+
+_dk_dind_container_name() {
+  local name=""
+  if [[ -n "${CAC_DIND_CONTAINER_NAME+x}" && -n "${CAC_DIND_CONTAINER_NAME}" ]]; then
+    name="$CAC_DIND_CONTAINER_NAME"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_DIND_CONTAINER_NAME; then
+    name="$(_dk_read_env CAC_DIND_CONTAINER_NAME)"
+  fi
+  printf '%s\n' "${name:-boris-dind}"
+}
+
+_dk_default_dind_image_ref() {
+  local mode="${1:-}"
+  [[ -n "$mode" ]] || mode="$(_dk_dind_mode)" || return 1
+  if [[ "$mode" == "rootless" ]]; then
+    printf '%s\n' "${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  else
+    printf '%s\n' "${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  fi
+}
+
+_dk_default_dind_client_image_ref() {
+  printf '%s\n' "${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+}
+
+_dk_dind_image_ref() {
+  local mode="" env_key="" raw=""
+  mode="$(_dk_dind_mode)" || return 1
+  if [[ "$mode" == "rootless" ]]; then
+    env_key="CAC_DIND_ROOTLESS_IMAGE"
+    raw="${CAC_DIND_ROOTLESS_IMAGE:-}"
+  else
+    env_key="CAC_DIND_IMAGE"
+    raw="${CAC_DIND_IMAGE:-}"
+  fi
+  if [[ -z "$raw" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    raw="$(_dk_read_env "$env_key" 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${raw:-$(_dk_default_dind_image_ref "$mode")}"
+}
+
+_dk_dind_client_image_ref() {
+  local raw="${CAC_DIND_CLIENT_IMAGE:-}"
+  if [[ -z "$raw" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    raw="$(_dk_read_env CAC_DIND_CLIENT_IMAGE 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${raw:-$(_dk_default_dind_client_image_ref)}"
+}
+
+_dk_dind_allow_linux_privileged() {
+  local allow=""
+  if [[ -n "${CAC_DIND_ALLOW_LINUX_PRIVILEGED+x}" ]]; then
+    allow="$CAC_DIND_ALLOW_LINUX_PRIVILEGED"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_DIND_ALLOW_LINUX_PRIVILEGED; then
+    allow="$(_dk_read_env CAC_DIND_ALLOW_LINUX_PRIVILEGED)"
+  fi
+  [[ "$allow" == "1" || "$allow" == "true" ]]
+}
+
+_dk_dind_assert_mode_allowed() {
+  local mode="${1:-}" host_os=""
+  [[ -n "$mode" ]] || mode="$(_dk_dind_mode)" || return 1
+  host_os="$(_cac_host_os)" || return 1
+  if [[ "$mode" == "privileged" && "$host_os" == "linux" ]]; then
+    if ! _dk_dind_allow_linux_privileged; then
+      _err "Refusing privileged DinD by default on native Linux hosts (shares host Linux kernel)."
+      _info "Recommended (non-privileged): \033[1mcac docker dind on --mode rootless\033[0m"
+      _info "Explicit opt-in (trusted single-user Linux host): \033[1mcac docker dind on --allow-linux-privileged\033[0m"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_dk_dind_warn_sensitive_workspace() {
+  local workspace_host="${1:-}" rel="" found=()
+  [[ -n "$workspace_host" && -d "$workspace_host" ]] || return 0
+  for rel in ".secrets" "docker/.secrets" ".ssh" ".aws" ".gnupg"; do
+    if [[ -e "${workspace_host}/${rel}" ]]; then
+      found+=("$rel")
+    fi
+  done
+  if [[ "${#found[@]}" -gt 0 ]]; then
+    _warn "Workspace mounted into DinD contains sensitive subpath(s): ${found[*]}"
+    _info "Consider moving secrets outside /workspace or enabling read-only DinD mount: \033[1mcac docker dind on --ro\033[0m"
+  fi
+}
+
+_dk_dind_compose_with_files() {
+  local force_mode="${1:-}"
+  shift
+  # shellcheck disable=SC2034
+  _dk_force_dind_compose=1 _dk_force_dind_mode="$force_mode" _dk_compose "$@"
+}
+
+_dk_dind_state() {
+  local dind_name state
+  dind_name="$(_dk_dind_container_name)"
+  state="$(_dk_host_docker inspect -f '{{.State.Status}}' "$dind_name" 2>/dev/null || true)"
+  printf '%s\n' "${state:-not created}"
+}
+
+_dk_dind_health() {
+  local dind_name health
+  dind_name="$(_dk_dind_container_name)"
+  health="$(_dk_host_docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$dind_name" 2>/dev/null || true)"
+  printf '%s\n' "$health"
+}
+
+_dk_dind_host_inspect_check() {
+  local dind_name main_name="" mode ws_mode dind_json main_json
+  dind_name="$(_dk_dind_container_name)"
+  main_name="${CAC_CONTAINER_NAME:-}"
+  if [[ -z "$main_name" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    main_name="$(_dk_read_env CAC_CONTAINER_NAME 2>/dev/null || true)"
+  fi
+  main_name="${main_name:-boris-main}"
+  mode="$(_dk_dind_mode)" || return 1
+  ws_mode="$(_dk_dind_workspace_mode)"
+
+  printf "\033[1mIsolated DinD Sidecar (Host Audit)\033[0m\n"
+  dind_json="$(_dk_host_docker inspect "$dind_name" 2>/dev/null || true)"
+  if [[ -z "$dind_json" ]]; then
+    _err "DinD container '${dind_name}' is not created (run: cac docker start)"
+    return 1
+  fi
+  main_json="$(_dk_host_docker inspect "$main_name" 2>/dev/null || true)"
+
+  local py_rc=0
+  python3 - "$dind_json" "$main_json" "$mode" "$ws_mode" <<'PY' || py_rc=$?
+import json, sys
+
+dind_raw, main_raw, expected_mode, expected_ws_mode = sys.argv[1:5]
+dind = json.loads(dind_raw)[0]
+main = json.loads(main_raw)[0] if main_raw.strip() else None
+
+errors = []
+state = (dind.get("State") or {}).get("Status") or "unknown"
+health = ((dind.get("State") or {}).get("Health") or {}).get("Status") or ""
+if state != "running":
+    errors.append(f"dind state is '{state}' (expected running)")
+
+priv = bool((dind.get("HostConfig") or {}).get("Privileged"))
+if expected_mode == "rootless" and priv:
+    errors.append("dind mode is rootless, but container is running privileged=true")
+
+nets = sorted((dind.get("NetworkSettings") or {}).get("Networks", {}).keys())
+if not nets or not all("cac_dind_lan" in n for n in nets):
+    errors.append(f"dind attached to unexpected networks: {nets} (expected only cac_dind_lan)")
+
+for m in dind.get("Mounts") or []:
+    dst = m.get("Destination") or ""
+    src = m.get("Source") or ""
+    mtype = m.get("Type") or ""
+    if "docker.sock" in src or "docker.sock" in dst:
+        errors.append(f"unexpected docker.sock mount in dind: {src} -> {dst}")
+    if mtype == "bind":
+        if dst != "/workspace":
+            errors.append(f"unexpected host bind mount in dind: {src} -> {dst}")
+        else:
+            is_rw = bool(m.get("RW", True))
+            actual_mode = "rw" if is_rw else "ro"
+            if actual_mode != expected_ws_mode:
+                errors.append(f"dind /workspace mount is {actual_mode} (expected {expected_ws_mode})")
+
+if main is not None:
+    for m in main.get("Mounts") or []:
+        dst = m.get("Destination") or ""
+        src = m.get("Source") or ""
+        if dst == "/var/run/docker.sock" or src.endswith("/docker.sock"):
+            errors.append(f"host docker.sock mounted into workstation: {src} -> {dst}")
+
+if errors:
+    for err in errors:
+        print(f"FAIL:{err}")
+    raise SystemExit(1)
+
+summary = f"dind running ({health or state}, mode={expected_mode}, nets={','.join(nets)}, /workspace={expected_ws_mode}, no host docker.sock)"
+print(f"OK:{summary}")
+PY
+  return "$py_rc"
+}
+
+_dk_dind_run_host_inspect_check() {
+  local out="" line="" rc=0
+  out="$(_dk_dind_host_inspect_check 2>&1)" || rc=$?
+  while IFS= read -r line; do
+    case "$line" in
+      OK:*)   _ok "${line#OK:}" ;;
+      FAIL:*) _err "${line#FAIL:}" ;;
+      *)      printf '%s\n' "$line" ;;
+    esac
+  done <<<"$out"
+  echo ""
+  return "$rc"
+}
+
+_dk_cmd_dind_usage() {
+  cat <<'EOF'
+Usage: cac docker dind <subcommand> [options]
+
+  on [--mode privileged|rootless] [--ro|--rw] [--allow-linux-privileged]
+                                Enable isolated DinD sidecar (default mode: privileged on macOS;
+                                native Linux requires --mode rootless or --allow-linux-privileged)
+  off [--purge-data]            Disable DinD sidecar and return workstation to base zero-Docker image
+  status                        Show DinD status, mode, socket/cache volumes, and container health
+  logs                          Follow isolated DinD daemon logs
+  prune [--all]                 Prune unused containers/images/cache inside isolated DinD only
+EOF
+}
+
+_dk_cmd_dind() {
+  local subcmd="${1:-status}"
+  shift 2>/dev/null || true
+
+  case "$subcmd" in
+    help|-h|--help)
+      _dk_cmd_dind_usage
+      return 0
+      ;;
+  esac
+
+  _dk_init || return 1
+  _dk_load_env
+
+  case "$subcmd" in
+    on|enable)
+      local mode="" ws_ro="" allow_linux_priv=0 main_state="" net_state="" ws_host=""
+      mode="$(_dk_dind_mode)" || return 1
+      if [[ "$(_dk_dind_workspace_mode)" == "ro" ]]; then
+        ws_ro="1"
+      else
+        ws_ro="0"
+      fi
+      _dk_dind_allow_linux_privileged && allow_linux_priv=1
+
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --mode)
+            mode="${2:-}"
+            [[ -n "$mode" ]] || { _err "--mode requires privileged or rootless"; return 1; }
+            shift 2
+            ;;
+          --mode=*)
+            mode="${1#--mode=}"
+            shift
+            ;;
+          --ro|--read-only)
+            ws_ro="1"
+            shift
+            ;;
+          --rw)
+            ws_ro="0"
+            shift
+            ;;
+          --allow-linux-privileged)
+            allow_linux_priv=1
+            shift
+            ;;
+          -h|--help)
+            _dk_cmd_dind_usage
+            return 0
+            ;;
+          *)
+            _err "Unknown option for 'cac docker dind on': $1"
+            _dk_cmd_dind_usage
+            return 1
+            ;;
+        esac
+      done
+
+      case "$mode" in
+        privileged|rootless) ;;
+        *)
+          _err "Invalid DinD mode '${mode}' (supported: privileged, rootless)"
+          return 1
+          ;;
+      esac
+
+      CAC_DIND_ALLOW_LINUX_PRIVILEGED="$allow_linux_priv" _dk_dind_assert_mode_allowed "$mode" || return 1
+
+      if [[ "$(_cac_host_os)" == "macos" && "$mode" == "privileged" ]]; then
+        _info "Using DinD mode \033[1mprivileged\033[0m (isolated inside Docker's Linux VM on macOS; shares VM kernel, zero host docker.sock)."
+      fi
+
+      local prev_mode=""
+      prev_mode="$(_dk_dind_mode 2>/dev/null || echo "privileged")"
+      if _dk_dind_enabled && [[ "$prev_mode" != "$mode" ]]; then
+        _info "Switching DinD mode from ${prev_mode} to ${mode}; removing previous DinD container..."
+        _dk_dind_compose_with_files "$prev_mode" stop dind >/dev/null 2>&1 || true
+        _dk_dind_compose_with_files "$prev_mode" rm -f dind >/dev/null 2>&1 || true
+      fi
+
+      _dk_write_env CAC_ENABLE_DIND "1"
+      _dk_write_env CAC_DIND_MODE "$mode"
+      _dk_write_env CAC_DIND_WORKSPACE_RO "$ws_ro"
+      [[ "$allow_linux_priv" == "1" ]] && _dk_write_env CAC_DIND_ALLOW_LINUX_PRIVILEGED "1"
+
+      ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
+      _dk_dind_warn_sensitive_workspace "$ws_host"
+
+      if _dk_should_build_local; then
+        _dk_build_runtime_image_locally || return 1
+      else
+        _dk_prepare_pinned_runtime_image || return 1
+      fi
+
+      main_state="$(_dk_container_state)"
+      net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+      if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
+        _info "Applying DinD sidecar to running stack (recreating gateway, dind, and workstation)..."
+        CAC_WORKSPACE_HOST="$ws_host" _dk_compose up -d --force-recreate || return 1
+        _dk_wait_runtime_ready || { _err "Workstation with DinD did not become ready in time"; return 1; }
+        _ok "Isolated DinD enabled (mode=${mode}, /workspace=$(_dk_dind_workspace_mode)). Verify with: cac docker check"
+      else
+        _ok "Isolated DinD enabled in ${_dk_env_file} (mode=${mode}, /workspace=$(_dk_dind_workspace_mode))."
+        _info "Start the stack with: \033[1mcac docker start\033[0m"
+      fi
+      ;;
+
+    off|disable)
+      local purge_data=0 prev_mode="" main_state="" net_state="" ws_host="" dind_name="" proj_name=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --purge-data)
+            purge_data=1
+            shift
+            ;;
+          -h|--help)
+            _dk_cmd_dind_usage
+            return 0
+            ;;
+          *)
+            _err "Unknown option for 'cac docker dind off': $1"
+            _dk_cmd_dind_usage
+            return 1
+            ;;
+        esac
+      done
+
+      prev_mode="$(_dk_dind_mode 2>/dev/null || echo "privileged")"
+      dind_name="$(_dk_dind_container_name)"
+      ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
+      main_state="$(_dk_container_state)"
+      net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+
+      # Always tear down `dind` BEFORE writing CAC_ENABLE_DIND=0 so Compose still sees the dind service.
+      _info "Stopping and removing isolated DinD sidecar (${dind_name})..."
+      CAC_WORKSPACE_HOST="$ws_host" _dk_dind_compose_with_files "$prev_mode" stop dind >/dev/null 2>&1 || true
+      CAC_WORKSPACE_HOST="$ws_host" _dk_dind_compose_with_files "$prev_mode" rm -f dind >/dev/null 2>&1 || true
+      _dk_host_docker rm -f "$dind_name" >/dev/null 2>&1 || true
+
+      _dk_write_env CAC_ENABLE_DIND "0"
+
+      if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
+        _info "Recreating gateway and workstation without DinD (base zero-Docker image)..."
+        CAC_WORKSPACE_HOST="$ws_host" _dk_compose up -d --force-recreate --remove-orphans || return 1
+        _dk_wait_runtime_ready || { _err "Workstation did not become ready after disabling DinD"; return 1; }
+      fi
+
+      proj_name="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "${CAC_NET_CONTAINER_NAME:-boris-net}" 2>/dev/null || true)"
+      if [[ -n "$proj_name" ]]; then
+        _dk_host_docker volume rm "${proj_name}_cac_dind_sock" >/dev/null 2>&1 || true
+        _dk_host_docker network rm "${proj_name}_cac_dind_lan" >/dev/null 2>&1 || true
+        if [[ "$purge_data" == "1" ]]; then
+          _dk_host_docker volume rm "${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data" >/dev/null 2>&1 || true
+          _ok "Isolated DinD disabled and image cache volume(s) purged."
+        else
+          _ok "Isolated DinD disabled (workstation returned to zero-Docker image; DinD image cache volume preserved — use 'cac docker dind off --purge-data' to delete it)."
+        fi
+      else
+        _ok "Isolated DinD disabled."
+      fi
+      ;;
+
+    status)
+      local enabled="disabled" mode ws_mode state health dind_img client_img
+      _dk_dind_enabled && enabled="enabled"
+      mode="$(_dk_dind_mode 2>/dev/null || echo "privileged")"
+      ws_mode="$(_dk_dind_workspace_mode)"
+      state="$(_dk_dind_state)"
+      health="$(_dk_dind_health)"
+      dind_img="$(_dk_dind_image_ref 2>/dev/null || echo "")"
+      client_img="$(_dk_dind_client_image_ref 2>/dev/null || echo "")"
+      echo ""
+      printf "\033[1mcac docker dind status\033[0m\n"
+      echo ""
+      printf "  Enabled:      %s\n" "$enabled"
+      printf "  Mode:         %s\n" "$mode"
+      printf "  Container:    %s (%s%s)\n" "$(_dk_dind_container_name)" "$state" "${health:+, $health}"
+      printf "  Workspace:    /workspace (%s)\n" "$ws_mode"
+      printf "  DinD image:   %s\n" "$dind_img"
+      printf "  Client image: %s\n" "$client_img"
+      printf "  Socket:       unix:///run/cac-dind/docker.sock (isolated volume)\n"
+      echo ""
+      ;;
+
+    logs)
+      _dk_dind_enabled || { _err "DinD is disabled. Enable it with: cac docker dind on"; return 1; }
+      _dk_compose logs --tail=50 -f dind
+      ;;
+
+    prune)
+      local prune_all=0 dind_name=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --all|-a) prune_all=1; shift ;;
+          -h|--help) _dk_cmd_dind_usage; return 0 ;;
+          *) _err "Unknown option for 'cac docker dind prune': $1"; return 1 ;;
+        esac
+      done
+      _dk_dind_enabled || { _err "DinD is disabled."; return 1; }
+      dind_name="$(_dk_dind_container_name)"
+      [[ "$(_dk_dind_state)" == "running" ]] || { _err "DinD container '${dind_name}' is not running."; return 1; }
+      if [[ "$prune_all" == "1" ]]; then
+        _dk_host_docker exec -e DOCKER_HOST=unix:///run/cac-dind/docker.sock "$dind_name" docker system prune -af --volumes
+      else
+        _dk_host_docker exec -e DOCKER_HOST=unix:///run/cac-dind/docker.sock "$dind_name" docker system prune -f
+      fi
+      ;;
+
+    *)
+      _err "Unknown dind subcommand: $subcmd"
+      _dk_cmd_dind_usage
+      return 1
+      ;;
+  esac
+}

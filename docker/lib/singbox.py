@@ -28,11 +28,20 @@ def render(
     gateway_listen_ip: str = "",
     lan_subnet: str = "",
     allow_private_cidrs: list[str] | None = None,
+    dind_gateway_listen_ip: str = "",
+    dind_lan_subnet: str = "",
+    dind_ip: str = "",
 ) -> dict[str, Any]:
     """Build a complete sing-box TUN (+ optional LAN DNS gateway) config dict."""
-    inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet)]
+    extra_excludes = [dind_lan_subnet] if dind_lan_subnet else []
+    inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet, extra_exclude_cidrs=extra_excludes)]
+    dns_inbound_tags: list[str] = []
     if gateway_listen_ip:
-        inbounds.append(dns_inbound(gateway_listen_ip))
+        inbounds.append(dns_inbound(gateway_listen_ip, tag="dns-in"))
+        dns_inbound_tags.append("dns-in")
+    if dind_gateway_listen_ip and dind_gateway_listen_ip != gateway_listen_ip:
+        inbounds.append(dns_inbound(dind_gateway_listen_ip, tag="dns-in-dind"))
+        dns_inbound_tags.append("dns-in-dind")
     return {
         "log": {"level": "warn"},
         "dns": dns_section(dns_server, direct_dns_server, direct_domain_keywords),
@@ -40,8 +49,10 @@ def render(
         "outbounds": [build_outbound(proxy), {"type": "direct", "tag": "direct"}],
         "route": _route_section(
             direct_domain_keywords,
-            has_dns_inbound=bool(gateway_listen_ip),
+            has_dns_inbound=bool(dns_inbound_tags),
+            dns_inbound_tags=dns_inbound_tags,
             allow_private_cidrs=allow_private_cidrs,
+            dind_ip=dind_ip,
         ),
     }
 
@@ -111,7 +122,13 @@ def dns_section(
     return dns
 
 
-def tun_inbound(address: str, mtu: int, *, lan_subnet: str = "") -> dict[str, Any]:
+def tun_inbound(
+    address: str,
+    mtu: int,
+    *,
+    lan_subnet: str = "",
+    extra_exclude_cidrs: list[str] | None = None,
+) -> dict[str, Any]:
     inbound: dict[str, Any] = {
         "type": "tun",
         "tag": "tun-in",
@@ -123,15 +140,20 @@ def tun_inbound(address: str, mtu: int, *, lan_subnet: str = "") -> dict[str, An
         "stack": "system",
         "auto_redirect": True,
     }
-    if lan_subnet:
-        inbound["route_exclude_address"] = [lan_subnet]
+    excludes: list[str] = []
+    for raw in ([lan_subnet] if lan_subnet else []) + list(extra_exclude_cidrs or []):
+        val = (raw or "").strip()
+        if val and val not in excludes:
+            excludes.append(val)
+    if excludes:
+        inbound["route_exclude_address"] = excludes
     return inbound
 
 
-def dns_inbound(listen_ip: str, port: int = 53) -> dict[str, Any]:
+def dns_inbound(listen_ip: str, port: int = 53, *, tag: str = "dns-in") -> dict[str, Any]:
     return {
         "type": "direct",
-        "tag": "dns-in",
+        "tag": tag,
         "listen": listen_ip,
         "listen_port": port,
     }
@@ -156,11 +178,16 @@ def _route_section(
     direct_domain_keywords: list[str],
     *,
     has_dns_inbound: bool = False,
+    dns_inbound_tags: list[str] | None = None,
     allow_private_cidrs: list[str] | None = None,
+    dind_ip: str = "",
 ) -> dict[str, Any]:
     rules: list[dict[str, Any]] = []
-    if has_dns_inbound:
-        rules.append({"inbound": "dns-in", "action": "hijack-dns"})
+    tags = list(dns_inbound_tags or (["dns-in"] if has_dns_inbound else []))
+    if len(tags) == 1:
+        rules.append({"inbound": tags[0], "action": "hijack-dns"})
+    elif len(tags) > 1:
+        rules.append({"inbound": tags, "action": "hijack-dns"})
     rules.extend([
         {"action": "sniff"},
         {"protocol": "dns", "action": "hijack-dns"},
@@ -171,6 +198,10 @@ def _route_section(
         allowed_cidrs = _normalize_cidrs(list(DEFAULT_ALLOW_PRIVATE_CIDRS))
     else:
         allowed_cidrs = _normalize_cidrs(allow_private_cidrs)
+    if dind_ip:
+        dind_cidr = str(ipaddress.ip_network(f"{dind_ip.strip()}/32", strict=False))
+        if dind_cidr not in allowed_cidrs:
+            allowed_cidrs.append(dind_cidr)
     if allowed_cidrs:
         rules.append({"ip_cidr": allowed_cidrs, "outbound": "direct"})
     # Reject unapproved private/link-local (e.g. 169.254.0.0/16 metadata) targets by default.

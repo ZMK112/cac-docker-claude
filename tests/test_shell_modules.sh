@@ -10,6 +10,7 @@ source "$repo_root/src/cmd_docker_common.sh"
 source "$repo_root/src/cmd_docker_env.sh"
 source "$repo_root/src/cmd_docker_runtime.sh"
 source "$repo_root/src/cmd_docker_clip.sh"
+source "$repo_root/src/cmd_docker_dind.sh"
 source "$repo_root/src/cmd_docker.sh"
 
 _dk_is_legacy_default_image_ref ghcr.io/zmk112/claude-docker:v0.1.28

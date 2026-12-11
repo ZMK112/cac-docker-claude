@@ -19,6 +19,14 @@ class VersionSyncTests(unittest.TestCase):
         compose = (ROOT / "docker/docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", compose)
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-net:v{version}", compose)
+        dind_compose = (ROOT / "docker/docker-compose.dind.yml").read_text(encoding="utf-8")
+        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind-client:v{version}", dind_compose)
+        dind_priv = (ROOT / "docker/docker-compose.dind-privileged.yml").read_text(encoding="utf-8")
+        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind:v{version}", dind_priv)
+        dind_rootless = (ROOT / "docker/docker-compose.dind-rootless.yml").read_text(encoding="utf-8")
+        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind-rootless:v{version}", dind_rootless)
+        dind_client_df = (ROOT / "docker/Dockerfile.cac-dind").read_text(encoding="utf-8")
+        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", dind_client_df)
         self.assertIn("platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}", compose)
         self.assertIn("internal: true", compose)
         workflow = (ROOT / ".github/workflows/docker.yml").read_text(encoding="utf-8")
@@ -37,8 +45,15 @@ class VersionSyncTests(unittest.TestCase):
         for rel in (
             "docker/Dockerfile",
             "docker/Dockerfile.net",
+            "docker/Dockerfile.dind",
+            "docker/Dockerfile.cac-dind",
             "docker/entrypoint.sh",
             "docker/net-entrypoint.sh",
+            "docker/dind-entrypoint.sh",
+            "docker/docker-compose.dind.yml",
+            "docker/docker-compose.dind-privileged.yml",
+            "docker/docker-compose.dind-rootless.yml",
+            "docker/docker-compose.dind.build.yml",
             "docker/lib/dotenv.py",
             "docker/lib/protocols.py",
             "docker/lib/singbox.py",
@@ -47,6 +62,7 @@ class VersionSyncTests(unittest.TestCase):
             "docker/lib/geo.py",
             "src/fingerprint-hook.js",
             "src/cmd_docker_clip.sh",
+            "src/cmd_docker_dind.sh",
             "cac-clip/go.mod",
         ):
             self.assertTrue((ROOT / rel).is_file(), f"missing {rel}")

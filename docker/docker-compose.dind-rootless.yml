@@ -1,0 +1,17 @@
+# Rootless DinD mode override (non-privileged user-namespace dockerd with separate data volume).
+services:
+  dind:
+    image: ${CAC_DIND_ROOTLESS_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.2.11}
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+    devices:
+      - /dev/fuse:/dev/fuse
+    volumes:
+      - cac_dind_rootless_data:/home/rootless/.local/share/docker
+
+volumes:
+  cac_dind_rootless_data:

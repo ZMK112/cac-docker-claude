@@ -31,6 +31,7 @@ jobs:
             src/cmd_docker_runtime.sh \
             src/cmd_docker_ports.sh \
             src/cmd_docker_clip.sh \
+            src/cmd_docker_dind.sh \
             src/cmd_docker.sh \
             cac-clip/scripts/build.sh \
             src/cmd_version.sh \

@@ -1,0 +1,11 @@
+# Privileged DinD mode override (default on macOS with OrbStack/Docker Desktop VM boundary;
+# requires explicit opt-in on native Linux hosts).
+services:
+  dind:
+    image: ${CAC_DIND_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind:v0.2.11}
+    privileged: true
+    volumes:
+      - cac_dind_data:/var/lib/docker
+
+volumes:
+  cac_dind_data:
