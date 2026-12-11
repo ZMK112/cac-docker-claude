@@ -175,6 +175,77 @@ PY
   echo "CC=${country_code} (${country_name:-unknown}) exit=${exit_ip:-unknown} TZ=$tz LANG=$lang Accept=$accept"
 }
 
+check_youtube_premium() {
+  local url="${CAC_CHECK_YOUTUBE_URL:-https://www.youtube.com/premium}"
+  local tmp="" meta="" code="" final_url="" rc=0
+  tmp="$(mktemp "${TMPDIR:-/tmp}/cac-ytp.XXXXXX")" || return 1
+  meta="$(timeout 12 curl -sSL --max-time 10 \
+    -H 'Accept-Language: en-US,en;q=0.9' \
+    -o "$tmp" \
+    -w '%{http_code}|%{url_effective}' \
+    "$url" 2>/dev/null || true)"
+  IFS='|' read -r code final_url <<<"$meta"
+
+  python3 - "$tmp" "$code" "$final_url" "$url" <<'PY' || rc=$?
+import re, sys
+
+body_path, code_raw, final_url, req_url = sys.argv[1:5]
+try:
+    code = int(code_raw)
+except ValueError:
+    code = 0
+
+if code == 0:
+    print(f"request failed — cannot reach {req_url}")
+    raise SystemExit(1)
+
+if code == 429 or "/sorry" in final_url:
+    print(f"blocked or rate-limited by YouTube/Google (HTTP {code})")
+    raise SystemExit(1)
+
+if code < 200 or code >= 400:
+    print(f"unexpected HTTP {code} from {req_url}")
+    raise SystemExit(1)
+
+with open(body_path, "rb") as fh:
+    body = fh.read(4 * 1024 * 1024).decode("utf-8", errors="ignore")
+
+region = ""
+for pat in (
+    r'"INNERTUBE_CONTEXT_GL":"([A-Z]{2})"',
+    r'"countryCode":"([A-Z]{2})"',
+    r'"contentRegion":"([A-Z]{2})"',
+    r'"gl":"([A-Z]{2})"',
+):
+    m = re.search(pat, body)
+    if m:
+        region = m.group(1)
+        break
+
+suffix = f" (region={region})" if region else ""
+
+if "youtube premium is not available in your country" in body.lower():
+    print(f"YouTube Premium is not available in your country{suffix}")
+    raise SystemExit(1)
+
+if region == "CN":
+    print("YouTube Premium unavailable (Google region=CN)")
+    raise SystemExit(1)
+
+if "consent.youtube.com" in final_url:
+    print(f"YouTube consent page returned{suffix}")
+    raise SystemExit(0)
+
+if "youtube premium" not in body.lower() and "ytcfg" not in body.lower():
+    print(f"unexpected response from {req_url} (HTTP {code})")
+    raise SystemExit(1)
+
+print(f"YouTube Premium available{suffix or f' (HTTP {code})'}")
+PY
+  rm -f "$tmp"
+  return "$rc"
+}
+
 check_proxy_speed() {
   local stats
   stats=$(timeout 20 curl -L -sS -o /dev/null \
@@ -465,6 +536,7 @@ run_check "TCP"   "TCP connect failed — check gateway proxy" check_tcp
 run_check "HTTP"  "HTTP request failed — check TLS and gateway proxy" check_http
 run_check "EXIT"  "Cannot determine exit IP" check_exit_ip
 run_check "GEO"   "Exit geolocation check failed" check_geo
+run_check "YTP"   "YouTube Premium is not available in your country" check_youtube_premium
 run_info_check "SPD" "proxy speed unavailable" check_proxy_speed
 run_check "WS"    "Workspace is not writable by runtime user" check_workspace_write
 

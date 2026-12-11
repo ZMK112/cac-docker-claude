@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import http.server
+import os
+import re
+import subprocess
+import threading
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CAC_CHECK = ROOT / "docker/cac-check"
+
+
+def extract_function(script_text: str, name: str) -> str:
+    match = re.search(rf"^{name}\(\) \{{.*?^\}}", script_text, re.MULTILINE | re.DOTALL)
+    if not match:
+        raise AssertionError(f"function {name} not found in {CAC_CHECK}")
+    return match.group(0)
+
+
+class YouTubePremiumCheckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fn_src = extract_function(CAC_CHECK.read_text(encoding="utf-8"), "check_youtube_premium")
+        cls.routes: dict[str, tuple[int, str]] = {
+            "/ok-jp": (200, '<html><title>YouTube Premium</title><script>ytcfg.set({"INNERTUBE_CONTEXT_GL":"JP"});</script></html>'),
+            "/unavailable": (
+                200,
+                '<html><title>YouTube</title><script>ytcfg.set({"INNERTUBE_CONTEXT_GL":"HK"});</script>'
+                '<body>YouTube Premium is not available in your country</body></html>',
+            ),
+            "/region-cn": (
+                200,
+                '<html><title>YouTube Premium</title><script>ytcfg.set({"INNERTUBE_CONTEXT_GL":"CN"});</script></html>',
+            ),
+            "/rate-limit": (429, "Too Many Requests"),
+            "/unexpected": (200, "<html><body>captive portal login</body></html>"),
+        }
+
+        routes = cls.routes
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                status, body = routes.get(self.path, (404, "not found"))
+                data = body.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        cls.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def run_check(self, url: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["CAC_CHECK_YOUTUBE_URL"] = url
+        script = f"set -uo pipefail\n{self.fn_src}\ncheck_youtube_premium\n"
+        return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+
+    def test_available_with_region(self) -> None:
+        res = self.run_check(f"http://127.0.0.1:{self.port}/ok-jp")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "YouTube Premium available (region=JP)")
+
+    def test_unavailable_message_fails(self) -> None:
+        res = self.run_check(f"http://127.0.0.1:{self.port}/unavailable")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("YouTube Premium is not available in your country", res.stdout)
+        self.assertIn("region=HK", res.stdout)
+
+    def test_cn_region_fails(self) -> None:
+        res = self.run_check(f"http://127.0.0.1:{self.port}/region-cn")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Google region=CN", res.stdout)
+
+    def test_rate_limit_fails(self) -> None:
+        res = self.run_check(f"http://127.0.0.1:{self.port}/rate-limit")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("429", res.stdout)
+
+    def test_unexpected_html_fails(self) -> None:
+        res = self.run_check(f"http://127.0.0.1:{self.port}/unexpected")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unexpected response", res.stdout)
+
+    def test_unreachable_fails(self) -> None:
+        res = self.run_check("http://127.0.0.1:1/premium")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("request failed", res.stdout)
+
+    def test_cac_check_registers_ytp_check(self) -> None:
+        text = CAC_CHECK.read_text(encoding="utf-8")
+        self.assertIn('run_check "YTP"', text)
+        self.assertIn("check_youtube_premium", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
