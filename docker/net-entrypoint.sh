@@ -329,13 +329,23 @@ install_ssh_bypass_routes() {
       [[ -n "$chain_name" ]] || continue
       case "$chain_name" in
         *output*)
-          nft insert rule inet sing-box "$chain_name" tcp sport "$port" accept 2>/dev/null || true
+          for spec in "${_WAN_ROUTE_SPECS[@]}"; do
+            IFS='|' read -r dev ip_addr tid <<<"$spec"
+            [[ -n "$ip_addr" ]] || continue
+            nft insert rule inet sing-box "$chain_name" ip saddr "$ip_addr" tcp sport "$port" accept 2>/dev/null || true
+          done
           nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept 2>/dev/null || true
           [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
             nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept 2>/dev/null || true
           ;;
         *prerouting*|*input*)
-          nft insert rule inet sing-box "$chain_name" tcp dport "$port" accept 2>/dev/null || true
+          # Scope inbound SSH bypass strictly to the gateway's own WAN IP(s) so outbound
+          # SSH (e.g. git@github.com:22) from `cac`/`dind` still routes through sing-box.
+          for spec in "${_WAN_ROUTE_SPECS[@]}"; do
+            IFS='|' read -r dev ip_addr tid <<<"$spec"
+            [[ -n "$ip_addr" ]] || continue
+            nft insert rule inet sing-box "$chain_name" ip daddr "$ip_addr" tcp dport "$port" accept 2>/dev/null || true
+          done
           nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept 2>/dev/null || true
           [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
             nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept 2>/dev/null || true
@@ -355,15 +365,22 @@ install_ssh_bypass_routes() {
   done
 
   if [[ "$used_sport_rule" -eq 0 ]] && command -v nft >/dev/null 2>&1; then
-    nft delete table inet cac_ssh_bypass 2>/dev/null || true
-    nft -f - <<EOF 2>/dev/null || true
+    local bypass_rules=""
+    for spec in "${_WAN_ROUTE_SPECS[@]}"; do
+      IFS='|' read -r dev ip_addr tid <<<"$spec"
+      [[ -n "$ip_addr" ]] || continue
+      bypass_rules+="    ip saddr ${ip_addr} tcp sport ${port} meta mark set 0x1022"$'\n'
+    done
+    if [[ -n "$bypass_rules" ]]; then
+      nft delete table inet cac_ssh_bypass 2>/dev/null || true
+      nft -f - <<EOF 2>/dev/null || true
 table inet cac_ssh_bypass {
   chain output {
     type route hook output priority mangle - 20; policy accept;
-    tcp sport ${port} meta mark set 0x1022
-  }
+${bypass_rules}  }
 }
 EOF
+    fi
     pref=85
     for spec in "${_WAN_ROUTE_SPECS[@]}"; do
       IFS='|' read -r dev ip_addr tid <<<"$spec"

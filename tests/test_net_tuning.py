@@ -13,11 +13,31 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _extract_shell_func(path: Path, name: str) -> str:
-    text = path.read_text(encoding="utf-8")
-    match = re.search(rf"^{re.escape(name)}\(\) \{{.*?^\}}", text, re.MULTILINE | re.DOTALL)
-    if not match:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    start_idx = None
+    header = f"{name}() {{"
+    for i, line in enumerate(lines):
+        if line.rstrip("\r\n") == header:
+            start_idx = i
+            break
+    if start_idx is None:
         raise AssertionError(f"function {name} not found in {path}")
-    return match.group(0)
+    in_heredoc: str | None = None
+    out: list[str] = []
+    for line in lines[start_idx:]:
+        out.append(line)
+        stripped = line.rstrip("\r\n")
+        if in_heredoc is not None:
+            if stripped == in_heredoc:
+                in_heredoc = None
+            continue
+        m = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", stripped)
+        if m:
+            in_heredoc = m.group(1)
+            continue
+        if stripped == "}":
+            return "".join(out)
+    raise AssertionError(f"closing brace for {name} not found in {path}")
 
 
 class NetTuningAndQoSTests(unittest.TestCase):
@@ -262,6 +282,81 @@ apply_net_qos
                 ],
             )
             self.assertIn("Gateway QoS active: eth0:fq eth2:fq_codel", res.stdout)
+
+    def test_install_ssh_bypass_routes_scopes_port_22_to_gateway_wan_ips_only(self) -> None:
+        ep = ROOT / "docker/net-entrypoint.sh"
+        fn_ssh = _extract_shell_func(ep, "install_ssh_bypass_routes")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_bin = tmp_path / "bin"
+            mock_bin.mkdir()
+            nft_log = tmp_path / "nft.log"
+            nft_stdin = tmp_path / "nft.stdin"
+            ip_log = tmp_path / "ip.log"
+
+            nft_bin = mock_bin / "nft"
+            nft_bin.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"if [[ \"$1\" == \"list\" && \"$2\" == \"table\" && \"$3\" == \"inet\" && \"$4\" == \"sing-box\" ]]; then\n"
+                f"  printf 'table inet sing-box {{\\n  chain prerouting {{\\n  }}\\n  chain output {{\\n  }}\\n}}\\n'\n"
+                f"  exit 0\n"
+                f"fi\n"
+                f"if [[ \"$1\" == \"-f\" && \"$2\" == \"-\" ]]; then\n"
+                f"  cat >> '{nft_stdin}'\n"
+                f"  exit 0\n"
+                f"fi\n"
+                f"printf '%s\\n' \"$*\" >> '{nft_log}'\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            nft_bin.chmod(0o755)
+
+            ip_bin = mock_bin / "ip"
+            ip_bin.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> '{ip_log}'\n"
+                f"if [[ \"${{MOCK_IP_FAIL_SPORT:-0}}\" == \"1\" && \"$*\" == *\" sport \"* ]]; then exit 2; fi\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            ip_bin.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+
+            script = f"""
+set -euo pipefail
+CAC_ENABLE_SSH=1
+CAC_SSH_CONTAINER_PORT=22
+CAC_LAN_SUBNET=192.168.188.0/24
+CAC_ENABLE_DIND=1
+CAC_DIND_LAN_SUBNET=192.168.189.0/24
+_WAN_ROUTE_SPECS=('eth1|172.20.0.2|100' 'eth2|10.10.0.2|101')
+{fn_ssh}
+install_ssh_bypass_routes
+"""
+            # 1) Normal path (ip rule sport supported)
+            subprocess.run(["bash", "-c", script], check=True, env=env)
+            nft_calls = nft_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("insert rule inet sing-box prerouting ip daddr 172.20.0.2 tcp dport 22 accept", nft_calls)
+            self.assertIn("insert rule inet sing-box prerouting ip daddr 10.10.0.2 tcp dport 22 accept", nft_calls)
+            self.assertIn("insert rule inet sing-box output ip saddr 172.20.0.2 tcp sport 22 accept", nft_calls)
+            self.assertIn("insert rule inet sing-box output ip saddr 10.10.0.2 tcp sport 22 accept", nft_calls)
+            # Must NEVER insert unscoped tcp dport/sport rules that swallow outbound port 22 from cac/dind.
+            self.assertNotIn("insert rule inet sing-box prerouting tcp dport 22 accept", nft_calls)
+            self.assertNotIn("insert rule inet sing-box output tcp sport 22 accept", nft_calls)
+
+            # 2) Fallback path (ip rule sport unsupported -> inet cac_ssh_bypass nft table)
+            nft_log.unlink(missing_ok=True)
+            nft_stdin.unlink(missing_ok=True)
+            env_fallback = env.copy()
+            env_fallback["MOCK_IP_FAIL_SPORT"] = "1"
+            subprocess.run(["bash", "-c", script], check=True, env=env_fallback)
+            fallback_nft = nft_stdin.read_text(encoding="utf-8")
+            self.assertIn("ip saddr 172.20.0.2 tcp sport 22 meta mark set 0x1022", fallback_nft)
+            self.assertIn("ip saddr 10.10.0.2 tcp sport 22 meta mark set 0x1022", fallback_nft)
+            self.assertNotIn("\n    tcp sport 22 meta mark set 0x1022", fallback_nft)
 
 
 if __name__ == "__main__":
