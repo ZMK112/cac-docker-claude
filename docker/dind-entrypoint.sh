@@ -28,6 +28,7 @@ fi
 
 if [ -n "$CAC_DIND_GATEWAY_IP" ]; then
   lan_dev="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {print $2; exit}' || true)"
+  lan_dev="${lan_dev%%@*}"
   lan_cidr="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {print $4; exit}' || true)"
   lan_ip="${lan_cidr%/*}"
   if [ -n "$lan_dev" ]; then
@@ -85,14 +86,18 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
   write_daemon_json /home/rootless/.config/docker/daemon.json
   chown -R 1000:1000 /home/rootless/.config /home/rootless/.local 2>/dev/null || true
   umask 007
+  # Pass explicit `dockerd` as $1 so upstream dockerd-entrypoint.sh does NOT inject tcp://0.0.0.0:2375.
   exec su-exec rootless dockerd-entrypoint.sh \
+    dockerd \
     --host="unix://${CAC_DIND_SOCK_DIR}/docker.sock" \
     "$@"
 else
   chown 0:"${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
   chmod 2750 "$CAC_DIND_SOCK_DIR"
   write_daemon_json /etc/docker/daemon.json
+  # Pass explicit `dockerd` as $1 so upstream dockerd-entrypoint.sh does NOT inject tcp://0.0.0.0:2375 or /var/run/docker.sock.
   exec dockerd-entrypoint.sh \
+    dockerd \
     --host="unix://${CAC_DIND_SOCK_DIR}/docker.sock" \
     --group="${CAC_DIND_SOCK_GID}" \
     "$@"

@@ -23,13 +23,24 @@ main_ip="192.168.199.10"
 dind_ip="192.168.200.20"
 key_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-integration-key.XXXXXX")"
 
+on_err() {
+  local rc=$?
+  printf '=== integration-docker.sh error at line %s: %s (rc=%s) ===\n' "${BASH_LINENO[0]}" "${BASH_COMMAND}" "$rc" >&2
+}
+trap on_err ERR
+
 cleanup() {
   local rc=$?
+  trap - ERR
   if [[ "$rc" -ne 0 ]]; then
     printf '=== integration-docker.sh failed (rc=%s) ===\n' "$rc" >&2
-    docker logs --tail 60 "$main_container" >&2 2>/dev/null || true
-    docker logs --tail 40 "$net_container" >&2 2>/dev/null || true
-    docker logs --tail 40 "$dind_container" >&2 2>/dev/null || true
+    local _c
+    for _c in "$main_container" "$net_container" "$dind_container" "$dind_main_container"; do
+      if docker inspect "$_c" >/dev/null 2>&1; then
+        printf '--- logs: %s ---\n' "$_c" >&2
+        docker logs --tail 60 "$_c" >&2 || true
+      fi
+    done
   fi
   docker rm -f "$main_container" "$dind_main_container" "$dind_container" "$net_container" "${net_container}-sb1" >/dev/null 2>&1 || true
   docker network rm "$lan_net" "$dind_lan_net" "$wan_net" >/dev/null 2>&1 || true
@@ -596,6 +607,7 @@ docker exec -u cherny "$main_container" grep -q 'set -g default-terminal "tmux-2
 docker exec -u cherny "$main_container" grep -q 'set -s set-clipboard on' /home/cherny/.tmux.conf
 docker exec -u cherny "$main_container" bwrap --ro-bind / / /bin/true
 docker exec -u cherny "$main_container" bwrap --unshare-net --ro-bind / / /bin/true
+docker exec -u cherny "$main_container" gh --version >/dev/null
 
 # A2: Verify Xvfb and dbus-daemon run with NoNewPrivs=1 and empty CapBnd=0.
 docker exec -u root "$main_container" /bin/bash --noprofile --norc -c '
@@ -748,9 +760,11 @@ for _ in $(seq 1 60); do
 done
 docker exec "$dind_container" sh -c 'test -S /run/cac-dind/docker.sock && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1'
 
-# Verify DinD blocks its own internal bridge .1 IP and disables IPv6.
+# Verify DinD blocks its own internal bridge .1 IP, disables IPv6, and exposes NO TCP 2375/2376 or /var/run/docker.sock.
 ! docker exec "$dind_container" ip -4 route get 192.168.200.1 >/dev/null 2>&1
 [[ "$(docker exec "$dind_container" cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" == "1" ]]
+docker exec "$dind_container" test ! -e /var/run/docker.sock
+! docker exec "$dind_container" ss -tln 2>/dev/null | grep -qE ':(2375|2376)([[:space:]]|$)'
 
 # Verify DinD client workstation sees isolated daemon only, cannot see host containers, and has no /var/run/docker.sock.
 docker run -d \
@@ -785,6 +799,7 @@ for _ in $(seq 1 60); do
   fi
   sleep 0.5
 done
+docker exec "$dind_main_container" test -f /run/cac/runtime-ready
 
 docker exec -u cherny "$dind_main_container" test ! -e /var/run/docker.sock
 docker exec -u cherny "$dind_main_container" sh -lc 'test "$(docker version --format "{{.Server.Version}}")" != ""'

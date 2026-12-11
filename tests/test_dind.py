@@ -344,6 +344,7 @@ fi
         self.assertIn('ip -4 route replace default via "$CAC_DIND_GATEWAY_IP"', dind_ep)
         self.assertIn('ip -4 route replace unreachable "${bridge_ip}/32"', dind_ep)
         self.assertIn('"ipv6": false', dind_ep)
+        self.assertIn("dockerd-entrypoint.sh \\\n    dockerd \\", dind_ep)
 
         # 3) Gateway kill-switch forward chain must drop all non-tun0 forwarding (fail-closed for both cac & dind).
         net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")

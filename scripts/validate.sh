@@ -58,6 +58,8 @@ grep -q 'npm install -g playwright' docker/Dockerfile
 grep -q 'playwright install chromium' docker/Dockerfile
 grep -q 'npm install -g @openai/codex' docker/Dockerfile
 grep -q 'https://antigravity.google/cli/install.sh' docker/Dockerfile
+grep -q 'ARG GH_CLI_VERSION=' docker/Dockerfile
+grep -q '/usr/local/bin/gh' docker/Dockerfile
 pass "dockerfile-desktop"
 
 ./cac --help >/dev/null

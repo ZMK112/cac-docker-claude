@@ -32,6 +32,27 @@ RUN set -eu; \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && ln -sf /usr/bin/batcat /usr/local/bin/bat
 
+# GitHub CLI (gh) — official multi-arch binary with SHA-256 verification
+ARG GH_CLI_VERSION=2.107.0
+RUN set -eu; \
+    CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
+    export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      amd64) gh_sha256="3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270" ;; \
+      arm64) gh_sha256="2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f" ;; \
+      *) echo "Unsupported architecture for gh CLI: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    tmp_dir="$(mktemp -d /tmp/gh-install.XXXXXX)"; \
+    tarball="gh_${GH_CLI_VERSION}_linux_${arch}.tar.gz"; \
+    $CURL -fsSL -o "${tmp_dir}/${tarball}" \
+      "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/${tarball}"; \
+    printf '%s  %s\n' "$gh_sha256" "${tmp_dir}/${tarball}" | sha256sum -c -; \
+    tar -xzf "${tmp_dir}/${tarball}" -C "$tmp_dir"; \
+    install -m 0755 "${tmp_dir}/gh_${GH_CLI_VERSION}_linux_${arch}/bin/gh" /usr/local/bin/gh; \
+    rm -rf "$tmp_dir"; \
+    gh --version
+
 # Virtual desktop (Xvfb + Openbox + D-Bus + X11 clipboard) & headed browser runtime deps + Japanese CJK fonts
 RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends \
