@@ -270,7 +270,8 @@ _dk_render_mihomo_chain_b64 '{yaml_path}' ''
             }
             cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
             env = os.environ.copy()
-            env.pop("CAC_ALLOW_LAN_CIDRS", None)
+            for key in ("CAC_ALLOW_LAN_CIDRS", "CAC_ENABLE_DIND", "CAC_DIND_IP", "CAC_DIND_GATEWAY_IP", "CAC_DIND_LAN_SUBNET"):
+                env.pop(key, None)
             script = f"""
 set -euo pipefail
 CAC_GATEWAY_IP=192.168.188.2

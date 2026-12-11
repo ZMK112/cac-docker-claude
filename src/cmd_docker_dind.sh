@@ -7,18 +7,28 @@ _dk_dind_enabled() {
     flag="$CAC_ENABLE_DIND"
   elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_ENABLE_DIND; then
     flag="$(_dk_read_env CAC_ENABLE_DIND)"
+  else
+    flag="1"
   fi
+  [[ -z "$flag" ]] && flag="1"
   [[ "$flag" == "1" || "$flag" == "true" ]]
 }
 
 _dk_dind_mode() {
-  local mode=""
+  local mode="" host_os=""
   if [[ -n "${CAC_DIND_MODE+x}" && -n "${CAC_DIND_MODE}" ]]; then
     mode="$CAC_DIND_MODE"
   elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_DIND_MODE; then
     mode="$(_dk_read_env CAC_DIND_MODE)"
   fi
-  mode="${mode:-privileged}"
+  if [[ -z "$mode" ]]; then
+    host_os="$(_cac_host_os 2>/dev/null || echo macos)"
+    if [[ "$host_os" == "linux" ]]; then
+      mode="rootless"
+    else
+      mode="privileged"
+    fi
+  fi
   case "$mode" in
     privileged|rootless) printf '%s\n' "$mode" ;;
     *)
@@ -243,8 +253,8 @@ _dk_cmd_dind_usage() {
 Usage: cac docker dind <subcommand> [options]
 
   on [--mode privileged|rootless] [--ro|--rw] [--allow-linux-privileged]
-                                Enable isolated DinD sidecar (default mode: privileged on macOS;
-                                native Linux requires --mode rootless or --allow-linux-privileged)
+                                Enable isolated DinD sidecar (enabled by default: privileged on macOS,
+                                rootless on native Linux; privileged on Linux requires --allow-linux-privileged)
   off [--purge-data]            Disable DinD sidecar and return workstation to base zero-Docker image
   status                        Show DinD status, mode, socket/cache volumes, and container health
   logs                          Follow isolated DinD daemon logs

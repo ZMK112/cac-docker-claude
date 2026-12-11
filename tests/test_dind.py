@@ -124,7 +124,16 @@ _dk_compose_base=(-f '{docker_dir}/docker-compose.yml')
 _dk_build_file='docker-compose.build.yml'
 _dk_env_file='{docker_dir}/.env'
 
-# 1) Disabled: zero DinD compose files.
+# 1) Default (unset): enabled by default; macOS -> privileged, native Linux -> rootless.
+unset CAC_ENABLE_DIND CAC_DIND_MODE
+_cac_host_os() {{ printf 'macos\\n'; }}
+_dk_compose_files
+printf 'DEFAULT_MACOS:%s\\n' "${{_dk_compose_files_result[*]}}"
+_cac_host_os() {{ printf 'linux\\n'; }}
+_dk_compose_files
+printf 'DEFAULT_LINUX:%s\\n' "${{_dk_compose_files_result[*]}}"
+
+# 2) Explicitly disabled: zero DinD compose files.
 CAC_ENABLE_DIND=0 _dk_compose_files
 printf 'OFF:%s\\n' "${{_dk_compose_files_result[*]}}"
 
@@ -150,6 +159,12 @@ CAC_DIND_ALLOW_LINUX_PRIVILEGED=0 _dk_dind_assert_mode_allowed privileged
 """
             out = subprocess.check_output(["bash", "-c", script], text=True)
         lines = dict(line.split(":", 1) for line in out.strip().splitlines())
+        self.assertIn("docker-compose.dind.yml", lines["DEFAULT_MACOS"])
+        self.assertIn("docker-compose.dind-privileged.yml", lines["DEFAULT_MACOS"])
+        self.assertNotIn("docker-compose.dind-rootless.yml", lines["DEFAULT_MACOS"])
+        self.assertIn("docker-compose.dind.yml", lines["DEFAULT_LINUX"])
+        self.assertIn("docker-compose.dind-rootless.yml", lines["DEFAULT_LINUX"])
+        self.assertNotIn("docker-compose.dind-privileged.yml", lines["DEFAULT_LINUX"])
         self.assertNotIn("docker-compose.dind", lines["OFF"])
         self.assertIn("docker-compose.dind.yml", lines["PRIV"])
         self.assertIn("docker-compose.dind-privileged.yml", lines["PRIV"])

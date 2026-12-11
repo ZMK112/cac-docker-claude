@@ -286,7 +286,8 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
 
         # CLI honors unset CAC_ALLOW_LAN_CIDRS (defaults) and explicit empty CAC_ALLOW_LAN_CIDRS="" (block all).
         env_default = os.environ.copy()
-        env_default.pop("CAC_ALLOW_LAN_CIDRS", None)
+        for key in ("CAC_ALLOW_LAN_CIDRS", "CAC_ENABLE_DIND", "CAC_DIND_IP", "CAC_DIND_GATEWAY_IP", "CAC_DIND_LAN_SUBNET"):
+            env_default.pop(key, None)
         env_default.update({"PYTHONPATH": str(ROOT / "docker"), "PROXY_URI": "socks5://198.51.100.20:1080"})
         cli_default = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env_default, text=True))
         self.assertIn({"ip_cidr": expected_defaults, "outbound": "direct"}, cli_default["route"]["rules"])
