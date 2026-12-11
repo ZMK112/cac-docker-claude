@@ -175,16 +175,6 @@ PY
     fi
   fi
   printf 'nameserver %s\noptions ndots:0\n' "$gw" > /etc/resolv.conf
-  if [[ "${CAC_ENABLE_DIND:-0}" == "1" && -n "${CAC_DIND_IP:-}" ]]; then
-    local dind_alias="${CAC_DIND_CONTAINER_NAME:-boris-dind}" hosts_tmp=""
-    hosts_tmp="$(mktemp /tmp/cac-hosts.XXXXXX 2>/dev/null || true)"
-    if [[ -n "$hosts_tmp" ]]; then
-      grep -v '# cac-dind-host$' /etc/hosts > "$hosts_tmp" 2>/dev/null || true
-      printf '%s dind %s # cac-dind-host\n' "$CAC_DIND_IP" "$dind_alias" >> "$hosts_tmp"
-      cat "$hosts_tmp" > /etc/hosts 2>/dev/null || true
-      rm -f "$hosts_tmp"
-    fi
-  fi
 }
 
 detect_exit_geo() {
@@ -923,6 +913,10 @@ ensure_hostname_hosts_entry() {
       printf '127.0.0.1 %s\n' "$host_name"
     fi
     [[ -n "$lan_ip" ]] && printf '%s %s\n' "$lan_ip" "$host_name"
+    if [[ "${CAC_ENABLE_DIND:-0}" == "1" && -n "${CAC_DIND_IP:-}" ]]; then
+      local dind_alias="${CAC_DIND_CONTAINER_NAME:-boris-dind}"
+      printf '%s dind %s # cac-dind-host\n' "$CAC_DIND_IP" "$dind_alias"
+    fi
   } > /etc/hosts 2>/dev/null || true
 }
 

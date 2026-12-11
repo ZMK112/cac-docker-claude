@@ -37,7 +37,7 @@ cleanup() {
     local _c
     for _c in "$main_container" "$net_container" "$dind_container" "$dind_main_container"; do
       if docker inspect "$_c" >/dev/null 2>&1; then
-        printf '--- logs: %s ---\n' "$_c" >&2
+        printf -- '--- logs: %s ---\n' "$_c" >&2
         docker logs --tail 60 "$_c" >&2 || true
       fi
     done
