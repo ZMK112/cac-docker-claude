@@ -4,6 +4,14 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      push_latest:
+        description: "Also update :latest tag (only allowed on main branch)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 env:
   MAIN_IMAGE: ghcr.io/zmk112/cac-docker-claude
@@ -15,18 +23,19 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -34,48 +43,64 @@ jobs:
 
       - name: Extract version from tag
         id: meta
+        env:
+          INPUT_PUSH_LATEST: ${{ inputs.push_latest }}
         run: |
+          emit_tags() {
+            local key="$1" img="$2" ver="$3" add_latest="$4"
+            if [[ "$add_latest" == "true" ]]; then
+              echo "${key}=${img}:${ver},${img}:latest" >> "$GITHUB_OUTPUT"
+            else
+              echo "${key}=${img}:${ver}" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
-            echo "main_tags=${MAIN_IMAGE}:${VERSION},${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "main_base_ref=${MAIN_IMAGE}:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "net_tags=${NET_IMAGE}:${VERSION},${NET_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "dind_tags=${DIND_IMAGE}:${VERSION},${DIND_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "dind_rootless_tags=${DIND_ROOTLESS_IMAGE}:${VERSION},${DIND_ROOTLESS_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "dind_client_tags=${DIND_CLIENT_IMAGE}:${VERSION},${DIND_CLIENT_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            ADD_LATEST="false"
+            # Only move :latest for stable semver tags (exclude pre-releases like v0.3.0-rc1).
+            if [[ "$VERSION" != *-* ]]; then
+              ADD_LATEST="true"
+            fi
           else
-            echo "main_tags=${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "main_base_ref=${MAIN_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "net_tags=${NET_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "dind_tags=${DIND_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "dind_rootless_tags=${DIND_ROOTLESS_IMAGE}:latest" >> "$GITHUB_OUTPUT"
-            echo "dind_client_tags=${DIND_CLIENT_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            VERSION="sha-${GITHUB_SHA::7}"
+            ADD_LATEST="false"
+            if [[ "$GITHUB_REF" == "refs/heads/main" && "${INPUT_PUSH_LATEST:-false}" == "true" ]]; then
+              ADD_LATEST="true"
+            fi
           fi
 
+          emit_tags main_tags "$MAIN_IMAGE" "$VERSION" "$ADD_LATEST"
+          echo "main_base_ref=${MAIN_IMAGE}:${VERSION}" >> "$GITHUB_OUTPUT"
+          emit_tags net_tags "$NET_IMAGE" "$VERSION" "$ADD_LATEST"
+          emit_tags dind_tags "$DIND_IMAGE" "$VERSION" "$ADD_LATEST"
+          emit_tags dind_rootless_tags "$DIND_ROOTLESS_IMAGE" "$VERSION" "$ADD_LATEST"
+          emit_tags dind_client_tags "$DIND_CLIENT_IMAGE" "$VERSION" "$ADD_LATEST"
+
       - name: Build and push workstation image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.main_tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=workstation
+          cache-to: type=gha,mode=max,scope=workstation
 
       - name: Build and push network gateway image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile.net
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.net_tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=net
+          cache-to: type=gha,mode=max,scope=net
 
       - name: Build and push DinD sidecar image (privileged)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile.dind
@@ -83,11 +108,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.dind_tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=dind-privileged
+          cache-to: type=gha,mode=max,scope=dind-privileged
 
       - name: Build and push DinD sidecar image (rootless)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile.dind
@@ -95,11 +120,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.dind_rootless_tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=dind-rootless
+          cache-to: type=gha,mode=max,scope=dind-rootless
 
       - name: Build and push DinD workstation client image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile.cac-dind
@@ -108,5 +133,5 @@ jobs:
           build-args: |
             CAC_BASE_IMAGE=${{ steps.meta.outputs.main_base_ref }}
           tags: ${{ steps.meta.outputs.dind_client_tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=dind-client
+          cache-to: type=gha,mode=max,scope=dind-client

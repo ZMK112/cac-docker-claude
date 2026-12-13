@@ -46,6 +46,10 @@ cleanup() {
   docker network rm "$lan_net" "$dind_lan_net" "$wan_net" >/dev/null 2>&1 || true
   docker volume rm "$dind_sock_vol" >/dev/null 2>&1 || true
   docker image rm "$dind_client_image" "$dind_image" "$main_image" "$net_image" >/dev/null 2>&1 || true
+  if [[ -d "$key_dir/rcli/.cac" && -x "$key_dir/rcli/.cac/bin/cac" ]]; then
+    env HOME="$key_dir/rcli" CAC_DIR="$key_dir/rcli/.cac" "$key_dir/rcli/.cac/bin/cac" clip disconnect >/dev/null 2>&1 || true
+  fi
+  chmod -R u+w "$key_dir" 2>/dev/null || true
   rm -rf "$key_dir"
 }
 trap cleanup EXIT
@@ -328,9 +332,8 @@ EOF
     )
 
     # 7. Zero-Docker remote macOS/Linux client workflow via installed 'cac clip' CLI (password auth -> background socket daemon -> push without --ssh)
-    local remote_client_home="" no_docker_bin="$key_dir/no-docker-bin" clip_art=""
-    remote_client_home="$(mktemp -d /tmp/cac-e2e-rcli.XXXXXX)"
-    rm -rf "$no_docker_bin"
+    local remote_client_home="$key_dir/rcli" no_docker_bin="$key_dir/no-docker-bin" clip_art=""
+    rm -rf "$remote_client_home" "$no_docker_bin"
     mkdir -p "$remote_client_home" "$no_docker_bin"
     touch "$remote_client_home/.bashrc"
     python3 - "$no_docker_bin" <<'PY'
@@ -353,11 +356,18 @@ PY
       Linux/aarch64|Linux/arm64) clip_art="cac-clip-linux-arm64" ;;
       Linux/*)      clip_art="cac-clip-linux-amd64" ;;
     esac
-    mkdir -p "$repo_root/dist/clip"
-    cp "$clip_bin" "$repo_root/dist/clip/${clip_art}"
+    local stage_repo="$key_dir/clip-repo"
+    rm -rf "$stage_repo"
+    python3 "$repo_root/docker/lib/sync_tree.py" \
+      --exclude-path '.git' --exclude-path 'dist' --exclude-path 'cac-clip/dist' --exclude-path 'cac-ebpf/dist' \
+      --exclude-path 'docker/.env' --exclude-path 'docker/.secrets' --exclude-path 'docker/data' \
+      --exclude-name '__pycache__' --exclude-name '*.pyc' \
+      "$repo_root" "$stage_repo"
+    mkdir -p "$stage_repo/dist/clip"
+    cp "$clip_bin" "$stage_repo/dist/clip/${clip_art}"
     env HOME="$remote_client_home" PATH="$no_docker_bin" SHELL="/bin/bash" \
-      bash "$repo_root/install.sh" --yes >/dev/null
-    rm -rf "$repo_root/dist"
+      bash "$stage_repo/install.sh" --yes >/dev/null
+    rm -rf "$stage_repo"
 
     printf 'integration-secret\n' | env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
       PATH="$remote_client_home/.cac/bin:$no_docker_bin" SSH_AUTH_SOCK="" \

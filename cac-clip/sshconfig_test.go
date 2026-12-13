@@ -193,3 +193,57 @@ Host my-cac-alias
 		t.Fatalf("ssh -G output expected requesttty false/no with -T:\n%s", out)
 	}
 }
+
+func TestSystemSSHSender_HostKeyIgnoreAndKnownHostsQuoting(t *testing.T) {
+	// 1. HostKeyIgnore must NOT emit UserKnownHostsFile=<path> before UserKnownHostsFile=none.
+	sAny, err := NewSSHSender(SSHConfig{
+		Target:         "alice@192.0.2.10:2222",
+		SSHConfigPath:  "/dev/null",
+		KnownHostsPath: "/tmp/my known_hosts",
+		HostKeyMode:    HostKeyIgnore,
+		UseSystemSSH:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewSSHSender(ignore): %v", err)
+	}
+	args := sAny.(*SystemSSHSender).sshArgs("")
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "my known_hosts") {
+		t.Fatalf("HostKeyIgnore leaked UserKnownHostsFile path before none: %v", args)
+	}
+	if !strings.Contains(joined, "UserKnownHostsFile=none") {
+		t.Fatalf("HostKeyIgnore missing UserKnownHostsFile=none: %v", args)
+	}
+
+	// 2. Non-ignore mode quotes KnownHostsPath with spaces and rejects embedded quotes/newlines.
+	sSpace, err := NewSSHSender(SSHConfig{
+		Target:         "alice@192.0.2.10:2222",
+		SSHConfigPath:  "/dev/null",
+		KnownHostsPath: "/tmp/my dir/known_hosts",
+		HostKeyMode:    HostKeyStrict,
+		UseSystemSSH:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewSSHSender(space): %v", err)
+	}
+	spaceArgs := strings.Join(sSpace.(*SystemSSHSender).sshArgs(""), " ")
+	if !strings.Contains(spaceArgs, `UserKnownHostsFile="/tmp/my dir/known_hosts"`) {
+		t.Fatalf("expected quoted UserKnownHostsFile for path with space, got: %s", spaceArgs)
+	}
+
+	if _, err := NewSSHSender(SSHConfig{
+		Target:         "alice@192.0.2.10:2222",
+		KnownHostsPath: `/tmp/bad"quote`,
+		UseSystemSSH:   true,
+	}); err == nil {
+		t.Fatalf("expected quote in KnownHostsPath to be rejected")
+	}
+
+	// 3. DockerSender rejects leading '-' option injection in container name or user.
+	if _, err := NewDockerSender(DockerConfig{Container: "--privileged"}); err == nil {
+		t.Fatalf("expected leading '-' docker container name to be rejected")
+	}
+	if _, err := NewDockerSender(DockerConfig{Container: "boris-main", User: "-e"}); err == nil {
+		t.Fatalf("expected leading '-' docker user to be rejected")
+	}
+}

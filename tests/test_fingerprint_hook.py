@@ -62,6 +62,55 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertTrue(data["b64Matches"])
         self.assertTrue(data["isBuffer"])
 
+    def test_relative_paths_pid_proc_readdir_open_stat_size_and_mac(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_OS_PRETTY_NAME": 'Debian GNU/Linux 12 "bookworm"',
+                "CAC_LINUX_DISTRO_ID": "debian",
+                "CAC_LINUX_DISTRO_VERSION": "12",
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+                "CAC_MAC": "d8:bb:c1:11:22:33",
+            }
+        )
+        script = r"""
+        const fs = require('fs');
+        const os = require('os');
+        process.chdir('/');
+        const pidCgroup = fs.readFileSync(`/proc/${process.pid}/cgroup`, 'utf8').trim();
+        const pidMountinfo = fs.readFileSync(`/proc/${process.pid}/mountinfo`, 'utf8').trim();
+        const relDockerenvExists = fs.existsSync('.dockerenv');
+        const rootEntries = fs.readdirSync('/');
+        const osRel = fs.readFileSync('/etc/os-release', 'utf8');
+        const osRelStat = fs.statSync('/etc/os-release');
+        const openCode = (() => { try { fs.openSync('/.dockerenv', 'r'); return 'ok'; } catch (e) { return e.code; } })();
+        const ifaces = os.networkInterfaces();
+        const firstNonLo = Object.values(ifaces).flat().find(x => x.mac && x.mac !== '00:00:00:00:00:00');
+        console.log(JSON.stringify({
+          pidCgroup,
+          pidMountinfo,
+          relDockerenvExists,
+          hasDockerenvEntry: rootEntries.includes('.dockerenv'),
+          osRelSizeMatches: osRelStat.size === Buffer.byteLength(osRel, 'utf8'),
+          osRelEscaped: osRel.includes('\\"bookworm\\"'),
+          openCode,
+          firstMac: firstNonLo ? firstNonLo.mac : null,
+        }));
+        """
+        out = subprocess.check_output(["node", "-e", script], env=env, text=True).strip()
+        data = json.loads(out)
+        self.assertEqual(data["pidCgroup"], "0::/")
+        self.assertEqual(data["pidMountinfo"], "24 23 0:1 / / rw,relatime - ext4 /dev/root rw")
+        self.assertFalse(data["relDockerenvExists"])
+        self.assertFalse(data["hasDockerenvEntry"])
+        self.assertTrue(data["osRelSizeMatches"])
+        self.assertTrue(data["osRelEscaped"])
+        self.assertEqual(data["openCode"], "ENOENT")
+        if data["firstMac"] is not None:
+            self.assertEqual(data["firstMac"], "d8:bb:c1:11:22:33")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,31 @@
 
 _dk_validate_port() {
   local port="${1:-}"
-  [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 ))
+  [[ "$port" =~ ^[1-9][0-9]*$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+}
+
+_dk_port_select_wan_net() {
+  local net_name="$1" lan_net="$2" net_cand="" is_internal=""
+  while IFS= read -r net_cand; do
+    [[ -n "$net_cand" && "$net_cand" != "$lan_net" ]] || continue
+    # Skip internal-only networks (such as cac_dind_lan) so host port publishing uses cac_wan.
+    is_internal="$(_dk_host_docker network inspect -f '{{.Internal}}' "$net_cand" 2>/dev/null || echo true)"
+    if [[ "$is_internal" == "false" ]]; then
+      printf '%s\n' "$net_cand"
+      return 0
+    fi
+  done < <(_dk_host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$net_name" 2>/dev/null || true)
+}
+
+_dk_port_kill_legacy_pid() {
+  local pid="${1:-}" cmd=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+  cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$cmd" in
+    *python*|*socat*|*ssh*)
+      kill "$pid" 2>/dev/null || true
+      ;;
+  esac
 }
 
 _dk_port_forward() {
@@ -40,29 +64,35 @@ _dk_port_forward() {
   fi
 
   local target_name net_name helper_name lan_net wan_net helper_image target_ip
-  target_name=$(_dk_read_env CAC_CONTAINER_NAME)
+  target_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
   target_name="${target_name:-boris-main}"
-  net_name=$(_dk_read_env CAC_NET_CONTAINER_NAME)
+  net_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME)}"
   net_name="${net_name:-boris-net}"
-  target_ip=$(_dk_read_env CAC_MAIN_IP)
+  target_ip="${CAC_MAIN_IP:-$(_dk_read_env CAC_MAIN_IP)}"
   target_ip="${target_ip:-192.168.188.10}"
   helper_name="${target_name}-port-${port}"
   lan_net=$(_dk_host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$target_name" 2>/dev/null | head -n1)
   [[ -n "$lan_net" ]] || { _err "Cannot determine container LAN network (is ${target_name} running?)"; return 1; }
-  wan_net=$(_dk_host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$net_name" 2>/dev/null | grep -Fxv "$lan_net" | head -n1 || true)
+  wan_net="$(_dk_port_select_wan_net "$net_name" "$lan_net" || true)"
   helper_image=$(_dk_host_docker inspect -f '{{.Config.Image}}' "$target_name" 2>/dev/null || printf '%s' "$_dk_image")
 
   _dk_host_docker rm -f "$helper_name" >/dev/null 2>&1 || true
   if ! _dk_host_docker create --rm \
     --name "$helper_name" \
     --network "${wan_net:-$lan_net}" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --read-only \
+    --memory 64m \
+    --pids-limit 128 \
     -p "127.0.0.1:${port}:${port}" \
     --entrypoint python3 \
     "$helper_image" \
     -c '
 import socket, sys, threading
 host, port = sys.argv[1], int(sys.argv[2])
-def fwd(src, dst):
+sem = threading.Semaphore(32)
+def fwd(src, dst, done_cb=None):
     try:
         while True:
             data = src.recv(65536)
@@ -72,24 +102,40 @@ def fwd(src, dst):
     except OSError:
         pass
     finally:
-        for sock in (src, dst):
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        if done_cb is not None:
+            done_cb()
+def handle(c):
+    try:
+        try:
+            r = socket.create_connection((host, port), timeout=5)
+        except OSError:
+            c.close()
+            return
+        t1 = threading.Thread(target=fwd, args=(c, r), daemon=True)
+        t2 = threading.Thread(target=fwd, args=(r, c), daemon=True)
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+        for sock in (c, r):
             try:
                 sock.close()
             except OSError:
                 pass
+    finally:
+        sem.release()
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("0.0.0.0", port))
 s.listen(32)
 while True:
     c, _ = s.accept()
-    try:
-        r = socket.create_connection((host, port), timeout=5)
-    except OSError:
+    if not sem.acquire(blocking=False):
         c.close()
         continue
-    threading.Thread(target=fwd, args=(c, r), daemon=True).start()
-    threading.Thread(target=fwd, args=(r, c), daemon=True).start()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
 ' \
     "$target_ip" "$port" >/dev/null; then
     _err "Failed to create helper container for port $port"
@@ -132,7 +178,7 @@ _dk_port_stop() {
     target=$(cat "$pidfile" 2>/dev/null || true)
     case "$target" in
       container:*) _dk_host_docker rm -f "${target#container:}" >/dev/null 2>&1 || true ;;
-      pid:*)       kill "${target#pid:}" 2>/dev/null || true ;;
+      pid:*)       _dk_port_kill_legacy_pid "${target#pid:}" ;;
     esac
     rm -f "$pidfile"
     _ok "Stopped forwarding port $port"
@@ -184,7 +230,7 @@ _dk_port_stop_all() {
     target=$(cat "$pidfile" 2>/dev/null || true)
     case "$target" in
       container:*) _dk_host_docker rm -f "${target#container:}" >/dev/null 2>&1 || true ;;
-      pid:*)       kill "${target#pid:}" 2>/dev/null || true ;;
+      pid:*)       _dk_port_kill_legacy_pid "${target#pid:}" ;;
     esac
     rm -f "$pidfile"
   done

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
+import sys
 from typing import Any
 from urllib.parse import urlparse
 
 from .protocols import ProxyConfig
+
+LINK_LOCAL_V4_NET = ipaddress.ip_network("169.254.0.0/16")
+LINK_LOCAL_V6_NET = ipaddress.ip_network("fe80::/10")
 
 DEFAULT_ALLOW_PRIVATE_CIDRS: tuple[str, ...] = (
     "10.0.0.0/8",
@@ -159,7 +164,16 @@ def dns_inbound(listen_ip: str, port: int = 53, *, tag: str = "dns-in") -> dict[
     }
 
 
-def _normalize_cidrs(cidrs: list[str] | None) -> list[str]:
+def is_forbidden_direct_cidr(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """Return True if *net* overlaps link-local metadata space or matches all traffic (/0)."""
+    if net.prefixlen == 0:
+        return True
+    if isinstance(net, ipaddress.IPv4Network):
+        return net.overlaps(LINK_LOCAL_V4_NET)
+    return net.overlaps(LINK_LOCAL_V6_NET)
+
+
+def _normalize_cidrs(cidrs: list[str] | None, *, strict_forbidden: bool = True) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for raw in cidrs or []:
@@ -167,6 +181,10 @@ def _normalize_cidrs(cidrs: list[str] | None) -> list[str]:
         if not text:
             continue
         net = ipaddress.ip_network(text, strict=False)
+        if is_forbidden_direct_cidr(net):
+            if strict_forbidden:
+                raise ValueError(f"Refusing forbidden direct CIDR (link-local/wildcard): {text}")
+            continue
         norm = str(net)
         if norm not in seen:
             seen.add(norm)
@@ -219,6 +237,18 @@ def _route_section(
 def apply_tls(out: dict[str, Any], p: ProxyConfig) -> None:
     if not p.tls:
         return
+    if p.extra.get("pin_sha256"):
+        if os.environ.get("CAC_ALLOW_UNVERIFIED_HY2_PIN", "").strip() == "1":
+            print(
+                "Warning: Hysteria2 pinSHA256 is ignored because CAC_ALLOW_UNVERIFIED_HY2_PIN=1 is set.",
+                file=sys.stderr,
+            )
+        else:
+            raise ValueError(
+                "Hysteria2 pinSHA256 certificate pinning is not supported by sing-box; "
+                "refusing silent downgrade to unverified TLS "
+                "(remove pinSHA256 or set CAC_ALLOW_UNVERIFIED_HY2_PIN=1 to opt out explicitly)"
+            )
     tls: dict[str, Any] = {"enabled": True}
     if p.sni:
         tls["server_name"] = p.sni
@@ -425,3 +455,171 @@ _OUTBOUND_BUILDERS: dict[str, Any] = {
     "trojan": _outbound_trojan,
     "hysteria2": _outbound_hysteria2,
 }
+
+
+def _is_localhost_domain(domain: str) -> bool:
+    norm = str(domain or "").rstrip(".").lower()
+    return norm == "localhost" or norm.endswith(".localhost")
+
+
+def patch_gateway_config(
+    path: str,
+    *,
+    gateway_ip: str,
+    lan_subnet: str,
+    dind_enabled: bool = False,
+    dind_gateway_ip: str = "",
+    dind_lan_subnet: str = "",
+    dind_ip: str = "",
+    allow_lan_cidrs_raw: str | None = None,
+) -> None:
+    """Normalize a pre-rendered (base64 Mihomo) sing-box JSON config for gateway use.
+
+    Ensures LAN/DinD DNS inbounds, TUN route exclusions, safe direct-CIDR allowlisting
+    (revoking stale baked-in CIDRs when CAC_ALLOW_LAN_CIDRS is explicitly overridden),
+    link-local metadata (169.254.0.0/16) stripping, localhost route-bypass removal,
+    and strict placement of ip_is_private: reject BEFORE any domain_keyword rule.
+    """
+    with open(path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    inbounds = cfg.setdefault("inbounds", [])
+    for ib in inbounds:
+        if ib.get("type") == "tun":
+            excludes = list(ib.get("route_exclude_address") or [])
+            if lan_subnet and lan_subnet not in excludes:
+                excludes.append(lan_subnet)
+            if dind_enabled and dind_lan_subnet and dind_lan_subnet not in excludes:
+                excludes.append(dind_lan_subnet)
+            ib["route_exclude_address"] = excludes
+
+    if gateway_ip and not any(ib.get("tag") == "dns-in" for ib in inbounds):
+        inbounds.append(dns_inbound(gateway_ip, tag="dns-in"))
+
+    if (
+        dind_enabled
+        and dind_gateway_ip
+        and dind_gateway_ip != gateway_ip
+        and not any(ib.get("tag") == "dns-in-dind" for ib in inbounds)
+    ):
+        inbounds.append(dns_inbound(dind_gateway_ip, tag="dns-in-dind"))
+
+    route = cfg.setdefault("route", {})
+    rules = list(route.get("rules") or [])
+    if gateway_ip and not any(
+        r.get("inbound") == "dns-in"
+        or (isinstance(r.get("inbound"), list) and "dns-in" in r.get("inbound"))
+        for r in rules
+    ):
+        rules.insert(0, {"inbound": "dns-in", "action": "hijack-dns"})
+    if dind_enabled and dind_gateway_ip and dind_gateway_ip != gateway_ip:
+        if not any(
+            r.get("inbound") == "dns-in-dind"
+            or (isinstance(r.get("inbound"), list) and "dns-in-dind" in r.get("inbound"))
+            for r in rules
+        ):
+            rules.insert(1, {"inbound": "dns-in-dind", "action": "hijack-dns"})
+
+    direct_tags = {
+        str(o.get("tag"))
+        for o in cfg.get("outbounds", [])
+        if isinstance(o, dict) and o.get("type") == "direct" and o.get("tag")
+    }
+    direct_tag = next(
+        (str(o.get("tag")) for o in cfg.get("outbounds", []) if isinstance(o, dict) and o.get("type") == "direct" and o.get("tag")),
+        "direct",
+    )
+    direct_tags.update({"direct", "internal-direct"})
+
+    explicit_override = allow_lan_cidrs_raw is not None
+    if explicit_override:
+        raw_parts = [p.strip() for p in (allow_lan_cidrs_raw or "").split(",") if p.strip()]
+    else:
+        raw_parts = list(DEFAULT_ALLOW_PRIVATE_CIDRS)
+
+    allow_cidrs = _normalize_cidrs(raw_parts, strict_forbidden=False)
+    if dind_enabled and dind_ip:
+        dind_cidr = str(ipaddress.ip_network(f"{dind_ip.strip()}/32", strict=False))
+        if dind_cidr not in allow_cidrs:
+            allow_cidrs.append(dind_cidr)
+
+    excluded_subnets: set[str] = set()
+    for raw_sub in (lan_subnet, dind_lan_subnet if dind_enabled else ""):
+        if raw_sub and raw_sub.strip():
+            try:
+                excluded_subnets.add(str(ipaddress.ip_network(raw_sub.strip(), strict=False)))
+            except ValueError:
+                pass
+
+    filtered_rules: list[dict[str, Any]] = []
+    existing_direct_cidrs: set[str] = set()
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        outbound = r.get("outbound")
+        is_direct_rule = outbound in direct_tags
+
+        # Never allow unscoped localhost direct route rules to bypass proxy for arbitrary public IPs.
+        if is_direct_rule and "domain" in r and not r.get("ip_is_private"):
+            doms = r["domain"] if isinstance(r["domain"], list) else [r["domain"]]
+            kept_doms = [d for d in doms if not _is_localhost_domain(str(d))]
+            if not kept_doms:
+                continue
+            r = dict(r)
+            r["domain"] = kept_doms
+
+        if is_direct_rule and "ip_cidr" in r:
+            # When CAC_ALLOW_LAN_CIDRS is explicitly set, replace all baked-in direct ip_cidr rules.
+            if explicit_override:
+                continue
+            raw_cidrs = r["ip_cidr"] if isinstance(r["ip_cidr"], list) else [r["ip_cidr"]]
+            kept: list[str] = []
+            for item in raw_cidrs:
+                try:
+                    net = ipaddress.ip_network(str(item).strip(), strict=False)
+                except ValueError:
+                    continue
+                if is_forbidden_direct_cidr(net):
+                    continue
+                norm = str(net)
+                if norm in excluded_subnets:
+                    continue
+                if norm not in kept:
+                    kept.append(norm)
+            if not kept:
+                continue
+            r = dict(r)
+            r["ip_cidr"] = kept
+            existing_direct_cidrs.update(kept)
+
+        if r.get("ip_is_private") is True and is_direct_rule and "domain" not in r:
+            continue
+
+        filtered_rules.append(r)
+
+    # Ensure ip_is_private: reject exists AND precedes any domain_keyword direct rule.
+    reject_idx = next(
+        (i for i, r in enumerate(filtered_rules) if r.get("ip_is_private") is True and r.get("action") == "reject"),
+        None,
+    )
+    first_kw_idx = next(
+        (i for i, r in enumerate(filtered_rules) if "domain_keyword" in r and r.get("outbound") in direct_tags),
+        len(filtered_rules),
+    )
+    if reject_idx is None:
+        filtered_rules.insert(first_kw_idx, {"ip_is_private": True, "action": "reject"})
+        reject_idx = first_kw_idx
+    elif reject_idx > first_kw_idx:
+        reject_rule = filtered_rules.pop(reject_idx)
+        filtered_rules.insert(first_kw_idx, reject_rule)
+        reject_idx = first_kw_idx
+
+    missing_allow = [c for c in allow_cidrs if c not in existing_direct_cidrs]
+    if missing_allow:
+        filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
+
+    route["rules"] = filtered_rules
+
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")

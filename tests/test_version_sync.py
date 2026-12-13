@@ -59,7 +59,6 @@ class VersionSyncTests(unittest.TestCase):
             "docker/lib/singbox.py",
             "docker/lib/config.py",
             "docker/lib/mihomo.py",
-            "docker/lib/geo.py",
             "src/fingerprint-hook.js",
             "src/cmd_docker_clip.sh",
             "src/cmd_docker_dind.sh",

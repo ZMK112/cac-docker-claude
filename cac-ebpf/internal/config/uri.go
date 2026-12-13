@@ -124,7 +124,12 @@ func parseCompact(uri string) (UpstreamSOCKS5, error) {
 func parseSOCKS5URL(uri string) (UpstreamSOCKS5, error) {
 	parsed, err := url.Parse(uri)
 	if err != nil {
-		return UpstreamSOCKS5{}, fmt.Errorf("invalid socks5 URL: %w", err)
+		// Unwrap *url.Error so raw URLs containing plaintext passwords never reach logs.
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			return UpstreamSOCKS5{}, fmt.Errorf("invalid socks5 URL: %v", ue.Err)
+		}
+		return UpstreamSOCKS5{}, errors.New("invalid socks5 URL")
 	}
 	host := parsed.Hostname()
 	port := 1080

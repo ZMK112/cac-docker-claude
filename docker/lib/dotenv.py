@@ -20,20 +20,21 @@ def _parse_value(raw: str) -> str:
         return ""
     if value[0] in {"'", '"'}:
         quote = value[0]
-        escapes = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+        if quote == "'":
+            end = value.find("'", 1)
+            if end == -1:
+                raise ValueError("unterminated quoted value")
+            return value[1:end]
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "$": "$"}
         result: list[str] = []
         index = 1
         while index < len(value):
             char = value[index]
-            if char == quote:
+            if char == '"':
                 return "".join(result)
             if char == "\\" and index + 1 < len(value):
                 next_char = value[index + 1]
-                if quote == "'" and next_char not in {"'", "\\"}:
-                    result.append("\\")
-                    index += 1
-                    continue
-                result.append(next_char if quote == "'" else escapes.get(next_char, next_char))
+                result.append(escapes.get(next_char, next_char))
                 index += 2
                 continue
             result.append(char)
@@ -88,7 +89,7 @@ def _encode(value: str) -> str:
     return f'"{escaped}"'
 
 
-def _replace(path: Path, updates: dict[str, str], deletes: set[str]) -> None:
+def _replace(path: Path, updates: dict[str, str], deletes: set[str], *, force_mode: int | None = None) -> None:
     existing = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     output: list[str] = []
     written: set[str] = set()
@@ -113,7 +114,10 @@ def _replace(path: Path, updates: dict[str, str], deletes: set[str]) -> None:
             output.append(f"{key}={_encode(value)}")
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    if force_mode is not None:
+        mode = force_mode
+    else:
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -128,6 +132,9 @@ def _replace(path: Path, updates: dict[str, str], deletes: set[str]) -> None:
 
 
 def main() -> None:
+    import json
+    import sys
+
     parser = argparse.ArgumentParser()
     parser.add_argument("path", type=Path)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -137,11 +144,20 @@ def main() -> None:
     has_parser.add_argument("key")
     subparsers.add_parser("export0")
     set_parser = subparsers.add_parser("set")
+    set_parser.add_argument("--value-stdin", action="store_true")
+    set_parser.add_argument("--mode", default="")
     set_parser.add_argument("key")
-    set_parser.add_argument("value")
+    set_parser.add_argument("value", nargs="?")
+    batch_parser = subparsers.add_parser("set-batch")
+    batch_parser.add_argument("--mode", default="")
     delete_parser = subparsers.add_parser("delete")
+    delete_parser.add_argument("--mode", default="")
     delete_parser.add_argument("keys", nargs="+")
     args = parser.parse_args()
+
+    force_mode: int | None = None
+    if getattr(args, "mode", ""):
+        force_mode = int(args.mode, 8)
 
     if args.command == "get":
         values = dict(parse(args.path))
@@ -157,12 +173,32 @@ def main() -> None:
     elif args.command == "set":
         if not KEY_RE.fullmatch(args.key):
             raise SystemExit(f"invalid key: {args.key}")
-        _replace(args.path, {args.key: args.value}, set())
+        if args.value_stdin:
+            val = sys.stdin.read()
+        elif args.value is not None:
+            val = args.value
+        else:
+            raise SystemExit("set requires a value or --value-stdin")
+        _replace(args.path, {args.key: val}, set(), force_mode=force_mode)
+    elif args.command == "set-batch":
+        raw = json.load(sys.stdin)
+        if not isinstance(raw, dict):
+            raise SystemExit("set-batch expects a JSON object on stdin")
+        updates: dict[str, str] = {}
+        deletes: set[str] = set()
+        for key, val in raw.items():
+            if not isinstance(key, str) or not KEY_RE.fullmatch(key):
+                raise SystemExit(f"invalid key: {key!r}")
+            if val is None:
+                deletes.add(key)
+            else:
+                updates[key] = str(val)
+        _replace(args.path, updates, deletes, force_mode=force_mode)
     elif args.command == "delete":
         invalid = [key for key in args.keys if not KEY_RE.fullmatch(key)]
         if invalid:
             raise SystemExit(f"invalid key: {invalid[0]}")
-        _replace(args.path, {}, set(args.keys))
+        _replace(args.path, {}, set(args.keys), force_mode=force_mode)
 
 
 if __name__ == "__main__":

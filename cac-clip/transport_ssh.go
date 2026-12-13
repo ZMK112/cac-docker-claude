@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,12 +69,14 @@ type PersistentSSHSender struct {
 	mu             sync.Mutex
 	client         *ssh.Client
 	keepaliveStop  chan struct{}
-	cachedPassword string
-	passwordTried  bool
-	signersLoaded  bool
-	signers        []ssh.Signer
-	agentCleanup   func()
-	closed         bool
+	cachedPassword      string
+	passwordTried       bool
+	encryptedKeysTried  bool
+	signersLoaded       bool
+	signers             []ssh.Signer
+	encryptedKeyPaths   []string
+	agentCleanup        func()
+	closed              bool
 
 	// Hooks used by unit tests to inject deterministic behaviors without real TTYs.
 	dialTCPHook       func(ctx context.Context, addr string) (net.Conn, error)
@@ -96,6 +99,10 @@ func NewSSHSender(cfg SSHConfig) (Sender, error) {
 	case HostKeyAcceptNew, HostKeyStrict, HostKeyIgnore:
 	default:
 		return nil, fmt.Errorf("invalid --host-key-mode %q (expected accept-new, strict, or ignore)", cfg.HostKeyMode)
+	}
+
+	if strings.ContainsAny(cfg.KnownHostsPath, "\"\r\n") {
+		return nil, fmt.Errorf("invalid --known-hosts path %q", cfg.KnownHostsPath)
 	}
 
 	if cfg.UseSystemSSH {
@@ -145,17 +152,9 @@ func (s *PersistentSSHSender) effectiveContext(ctx context.Context) (context.Con
 		ctx = context.Background()
 	}
 	opCtx, cancel := context.WithCancel(ctx)
-	stopDone := make(chan struct{})
-	go func() {
-		select {
-		case <-s.senderCtx.Done():
-			cancel()
-		case <-opCtx.Done():
-		case <-stopDone:
-		}
-	}()
+	stop := context.AfterFunc(s.senderCtx, cancel)
 	return opCtx, func() {
-		close(stopDone)
+		stop()
 		cancel()
 	}
 }
@@ -410,33 +409,52 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 	}
 
 	client, err := dialAttempt()
-	if err != nil {
+	if err != nil && ctx.Err() == nil && s.isInteractive() && isSSHAuthError(err) {
+		// Step 1: If ssh-agent and unencrypted keys did not authenticate, prompt for
+		// passphrases on any encrypted local keys OUTSIDE dialOnce and OUTSIDE s.mu so
+		// handshake deadlines and mutexes are never held while waiting on user input.
 		s.mu.Lock()
-		canPrompt := s.cachedPassword == "" && !s.passwordTried && !s.closed
+		var encPaths []string
+		if !s.encryptedKeysTried && !s.closed && len(s.encryptedKeyPaths) > 0 {
+			s.encryptedKeysTried = true
+			encPaths = append([]string(nil), s.encryptedKeyPaths...)
+		}
 		s.mu.Unlock()
 
-		// Only prompt interactively when TCP + host key verification succeeded and
-		// SSH authentication itself failed. Never prompt on TCP dial timeouts/network errors
-		// or host-key mismatches, and perform interactive prompt OUTSIDE dialOnce so slow
-		// password entry never expires the socket handshake deadline.
-		if canPrompt && ctx.Err() == nil && s.isInteractive() && isSSHAuthError(err) {
-			s.mu.Lock()
-			s.passwordTried = true
-			s.mu.Unlock()
-			pw, perr := s.promptSecret(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
-			if perr != nil {
-				return nil, false, perr
-			}
-			if pw != "" {
+		if len(encPaths) > 0 {
+			decrypted := s.unlockEncryptedKeysInteractive(ctx, encPaths)
+			if len(decrypted) > 0 {
 				s.mu.Lock()
-				s.cachedPassword = pw
+				s.signers = append(s.signers, decrypted...)
 				s.mu.Unlock()
 				client, err = dialAttempt()
 			}
 		}
-		if err != nil {
-			return nil, false, err
+
+		// Step 2: If auth still failed, prompt once for an SSH password (again outside dialOnce).
+		if err != nil && ctx.Err() == nil && isSSHAuthError(err) {
+			s.mu.Lock()
+			canPrompt := s.cachedPassword == "" && !s.passwordTried && !s.closed
+			if canPrompt {
+				s.passwordTried = true
+			}
+			s.mu.Unlock()
+			if canPrompt {
+				pw, perr := s.promptSecret(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
+				if perr != nil {
+					return nil, false, perr
+				}
+				if pw != "" {
+					s.mu.Lock()
+					s.cachedPassword = pw
+					s.mu.Unlock()
+					client, err = dialAttempt()
+				}
+			}
 		}
+	}
+	if err != nil {
+		return nil, false, err
 	}
 
 	s.mu.Lock()
@@ -615,21 +633,22 @@ func (s *PersistentSSHSender) runKeepalive(client *ssh.Client, stopCh <-chan str
 
 func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh.AuthMethod, error) {
 	if !s.signersLoaded {
-		s.signers = s.loadKeySignersLocked(ctx)
+		s.signers, s.encryptedKeyPaths = s.loadKeySignersLocked(ctx)
 		s.signersLoaded = true
 	}
 
 	var methods []ssh.AuthMethod
-	if len(s.signers) > 0 {
-		methods = append(methods, ssh.PublicKeys(s.signers...))
-	}
-
+	// Try ssh-agent before local keys so keys already unlocked in the agent never
+	// force an interactive passphrase prompt.
 	if ag, cleanup, err := dialSSHAgent(); err == nil && ag != nil {
 		if s.agentCleanup != nil {
 			s.agentCleanup()
 		}
 		s.agentCleanup = cleanup
 		methods = append(methods, ssh.PublicKeysCallback(ag.Signers))
+	}
+	if len(s.signers) > 0 {
+		methods = append(methods, ssh.PublicKeys(s.signers...))
 	}
 
 	methods = append(methods,
@@ -688,18 +707,21 @@ func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh
 	return methods, nil
 }
 
-func (s *PersistentSSHSender) loadKeySignersLocked(ctx context.Context) []ssh.Signer {
+func (s *PersistentSSHSender) loadKeySignersLocked(ctx context.Context) ([]ssh.Signer, []string) {
 	candidates := append([]string{}, s.resolved.IdentityFiles...)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
 			p := filepath.Join(home, ".ssh", name)
-			if !containsString(candidates, p) {
+			if !slices.Contains(candidates, p) {
 				candidates = append(candidates, p)
 			}
 		}
 	}
 
-	var signers []ssh.Signer
+	var (
+		signers   []ssh.Signer
+		encrypted []string
+	)
 	seen := make(map[string]struct{})
 	for _, path := range candidates {
 		if path == "" || ctx.Err() != nil {
@@ -719,13 +741,32 @@ func (s *PersistentSSHSender) loadKeySignersLocked(ctx context.Context) []ssh.Si
 			continue
 		}
 		var passErr *ssh.PassphraseMissingError
-		if errors.As(err, &passErr) && s.isInteractive() && ctx.Err() == nil {
-			pass, perr := s.promptSecret(ctx, fmt.Sprintf("Enter passphrase for key %s: ", path))
-			if perr == nil && pass != "" {
-				if signer, err2 := ssh.ParsePrivateKeyWithPassphrase(pemBytes, []byte(pass)); err2 == nil {
-					signers = append(signers, signer)
-				}
-			}
+		if errors.As(err, &passErr) {
+			encrypted = append(encrypted, path)
+		}
+	}
+	return signers, encrypted
+}
+
+func (s *PersistentSSHSender) unlockEncryptedKeysInteractive(ctx context.Context, paths []string) []ssh.Signer {
+	var signers []ssh.Signer
+	for _, path := range paths {
+		if ctx.Err() != nil {
+			break
+		}
+		pemBytes, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		pass, perr := s.promptSecret(ctx, fmt.Sprintf("Enter passphrase for key %s: ", path))
+		if perr != nil {
+			break
+		}
+		if pass == "" {
+			continue
+		}
+		if signer, err2 := ssh.ParsePrivateKeyWithPassphrase(pemBytes, []byte(pass)); err2 == nil {
+			signers = append(signers, signer)
 		}
 	}
 	return signers
@@ -897,15 +938,6 @@ func persistAcceptNewHostKey(khPath, hostname string, remote net.Addr, key ssh.P
 	return nil
 }
 
-func containsString(items []string, target string) bool {
-	for _, it := range items {
-		if it == target {
-			return true
-		}
-	}
-	return false
-}
-
 func isTerminalInteractive() bool {
 	return term.IsTerminal(int(os.Stdin.Fd()))
 }
@@ -1012,16 +1044,24 @@ func (s *SystemSSHSender) sshArgs(remoteCmd string) []string {
 	if s.resolved.ExplicitPort > 0 {
 		args = append(args, "-p", strconv.Itoa(s.resolved.ExplicitPort))
 	}
-	if s.cfg.KnownHostsPath != "" {
-		args = append(args, "-o", "UserKnownHostsFile="+expandHomePath(s.cfg.KnownHostsPath))
-	}
 	if s.cfg.HostKeyMode == HostKeyIgnore {
-		args = append(args, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null")
-	} else if s.cfg.HostKeyModeExplicit {
-		if s.cfg.HostKeyMode == HostKeyStrict {
-			args = append(args, "-o", "StrictHostKeyChecking=yes")
-		} else {
-			args = append(args, "-o", "StrictHostKeyChecking=accept-new")
+		// Emit UserKnownHostsFile=none ONLY (OpenSSH uses first-match-wins for -o options,
+		// and "none" works across Unix and Windows).
+		args = append(args, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=none")
+	} else {
+		if s.cfg.KnownHostsPath != "" {
+			kh := expandHomePath(s.cfg.KnownHostsPath)
+			if strings.ContainsAny(kh, " \t") {
+				kh = `"` + kh + `"`
+			}
+			args = append(args, "-o", "UserKnownHostsFile="+kh)
+		}
+		if s.cfg.HostKeyModeExplicit {
+			if s.cfg.HostKeyMode == HostKeyStrict {
+				args = append(args, "-o", "StrictHostKeyChecking=yes")
+			} else {
+				args = append(args, "-o", "StrictHostKeyChecking=accept-new")
+			}
 		}
 	}
 	args = append(args, "--", s.resolved.OriginalAlias)
@@ -1065,35 +1105,11 @@ func (s *SystemSSHSender) runScript(ctx context.Context, script string, stdinDat
 }
 
 func (s *SystemSSHSender) Check(ctx context.Context) (string, error) {
-	script, err := BuildRemotePingScript(s.cfg.Display)
-	if err != nil {
-		return "", err
-	}
-	out, err := s.runScript(ctx, script, nil)
-	if err != nil {
-		return "", err
-	}
-	return parseRemoteReadyLine(out)
+	return checkWithRunner(ctx, s.cfg.Display, s.runScript)
 }
 
 func (s *SystemSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	if len(pngData) == 0 {
-		return PushResult{}, ErrNoImage
-	}
-	expectedSHA := sha256Hex(pngData)
-	maxBytes := s.cfg.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = MaxImageBytes
-	}
-	script, err := BuildRemotePushScript(s.cfg.Display, len(pngData), expectedSHA, maxBytes)
-	if err != nil {
-		return PushResult{}, err
-	}
-	out, err := s.runScript(ctx, script, pngData)
-	if err != nil {
-		return PushResult{}, err
-	}
-	return parseRemoteOKLine(out, len(pngData), expectedSHA)
+	return pushPNGWithRunner(ctx, s.cfg.Display, s.cfg.MaxBytes, pngData, s.runScript)
 }
 
 func (s *SystemSSHSender) Close() error {

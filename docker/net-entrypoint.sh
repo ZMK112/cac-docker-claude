@@ -30,25 +30,36 @@ _NET_SINGBOX_B64="${CAC_SINGBOX_CONFIG_B64:-}"
 unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy \
       NO_PROXY no_proxy PROXY_URI CAC_SINGBOX_CONFIG_B64 2>/dev/null || true
 
-read_net_secret_key() {
-  local key="$1"
-  [[ -r "$CAC_NET_SECRET_FILE" && -f "$CAC_NET_SECRET_FILE" ]] || return 0
-  python3 - "$CAC_NET_SECRET_FILE" "$key" <<'PY'
-from pathlib import Path
-import sys
-from ccimage.dotenv import parse
-
-data = dict(parse(Path(sys.argv[1])))
-if sys.argv[2] in data:
-    sys.stdout.write(data[sys.argv[2]])
-PY
+_net_valid_ipv4() {
+  local ip="${1:-}"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local o1 o2 o3 o4
+  IFS='.' read -r o1 o2 o3 o4 <<<"$ip"
+  (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
 }
 
-if [[ -z "$_NET_PROXY_URI" ]]; then
-  _NET_PROXY_URI="$(read_net_secret_key PROXY_URI)"
-fi
-if [[ -z "$_NET_SINGBOX_B64" ]]; then
-  _NET_SINGBOX_B64="$(read_net_secret_key CAC_SINGBOX_CONFIG_B64)"
+_net_valid_cidr() {
+  local cidr="${1:-}" ip="${1%/*}" prefix="${1#*/}"
+  [[ "$ip" != "$cidr" ]] || return 1
+  _net_valid_ipv4 "$ip" || return 1
+  [[ "$prefix" =~ ^[0-9]{1,2}$ ]] && (( 10#$prefix >= 0 && 10#$prefix <= 32 ))
+}
+
+[[ "$SINGBOX_ENABLE" == "0" || "$SINGBOX_ENABLE" == "1" ]] || { echo "SINGBOX_ENABLE must be 0 or 1" >&2; exit 1; }
+[[ "$DISABLE_IPV6" == "0" || "$DISABLE_IPV6" == "1" ]] || { echo "DISABLE_IPV6 must be 0 or 1" >&2; exit 1; }
+[[ "$CAC_ENABLE_SSH" == "0" || "$CAC_ENABLE_SSH" == "1" ]] || { echo "CAC_ENABLE_SSH must be 0 or 1" >&2; exit 1; }
+[[ "$CAC_ENABLE_DIND" == "0" || "$CAC_ENABLE_DIND" == "1" ]] || { echo "CAC_ENABLE_DIND must be 0 or 1" >&2; exit 1; }
+[[ "$CAC_SSH_CONTAINER_PORT" =~ ^[1-9][0-9]*$ ]] && (( 10#$CAC_SSH_CONTAINER_PORT <= 65535 )) || {
+  echo "Invalid CAC_SSH_CONTAINER_PORT: ${CAC_SSH_CONTAINER_PORT}" >&2
+  exit 1
+}
+_net_valid_ipv4 "$CAC_GATEWAY_IP" || { echo "Invalid CAC_GATEWAY_IP: ${CAC_GATEWAY_IP}" >&2; exit 1; }
+_net_valid_ipv4 "$CAC_MAIN_IP" || { echo "Invalid CAC_MAIN_IP: ${CAC_MAIN_IP}" >&2; exit 1; }
+_net_valid_cidr "$CAC_LAN_SUBNET" || { echo "Invalid CAC_LAN_SUBNET: ${CAC_LAN_SUBNET}" >&2; exit 1; }
+if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
+  [[ -z "$CAC_DIND_GATEWAY_IP" ]] || _net_valid_ipv4 "$CAC_DIND_GATEWAY_IP" || { echo "Invalid CAC_DIND_GATEWAY_IP: ${CAC_DIND_GATEWAY_IP}" >&2; exit 1; }
+  [[ -z "$CAC_DIND_IP" ]] || _net_valid_ipv4 "$CAC_DIND_IP" || { echo "Invalid CAC_DIND_IP: ${CAC_DIND_IP}" >&2; exit 1; }
+  [[ -z "$CAC_DIND_LAN_SUBNET" ]] || _net_valid_cidr "$CAC_DIND_LAN_SUBNET" || { echo "Invalid CAC_DIND_LAN_SUBNET: ${CAC_DIND_LAN_SUBNET}" >&2; exit 1; }
 fi
 
 mkdir -p /run/cac-net /etc/sing-box
@@ -86,16 +97,19 @@ EOF
   }
 fi
 
-# Install and verify hard kill-switch (fail-closed forward + internal SSH port guard) BEFORE forwarding traffic.
+iface_for_ip() {
+  local target_ip="${1:-}" dev=""
+  [[ -n "$target_ip" ]] || return 0
+  dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$target_ip" 'index($4, ip "/") == 1 {print $2; exit}' || true)"
+  printf '%s' "${dev%%@*}"
+}
+
+# Install and verify hard kill-switch (fail-closed forward + internal SSH port guard) BEFORE any Python/proxy boot.
 install_killswitch() {
   local lan_dev="" dind_dev="" forward_extra="" input_rules="" ssh_port="${CAC_SSH_CONTAINER_PORT:-22}"
-  if [[ -n "${CAC_GATEWAY_IP:-}" ]]; then
-    lan_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$CAC_GATEWAY_IP" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
-    lan_dev="${lan_dev%%@*}"
-  fi
-  if [[ "$CAC_ENABLE_DIND" == "1" && -n "${CAC_DIND_GATEWAY_IP:-}" ]]; then
-    dind_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$CAC_DIND_GATEWAY_IP" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
-    dind_dev="${dind_dev%%@*}"
+  lan_dev="$(iface_for_ip "${CAC_GATEWAY_IP:-}")"
+  if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
+    dind_dev="$(iface_for_ip "${CAC_DIND_GATEWAY_IP:-}")"
   fi
 
   # When isolated DinD is enabled, permit strictly scoped one-way stateful traffic
@@ -117,7 +131,7 @@ install_killswitch() {
   # Prevent internal LAN/DinD containers from reaching the gateway's external SSH forwarder
   # (socat listens on TCP :22 for WAN-published host SSH only; outbound SSH to external hosts
   # is already redirected to sing-box's ephemeral port in dstnat or routed via tun0).
-  if [[ "$CAC_ENABLE_SSH" == "1" && "$ssh_port" =~ ^[0-9]+$ ]]; then
+  if [[ "$CAC_ENABLE_SSH" == "1" && "$ssh_port" =~ ^[1-9][0-9]*$ ]]; then
     if [[ -n "$lan_dev" ]]; then
       input_rules+="    iifname \"${lan_dev}\" tcp dport ${ssh_port} drop"$'\n'
     fi
@@ -154,6 +168,27 @@ EOF
 }
 
 install_killswitch
+
+read_net_secret_key() {
+  local key="$1"
+  [[ -r "$CAC_NET_SECRET_FILE" && -f "$CAC_NET_SECRET_FILE" ]] || return 0
+  python3 - "$CAC_NET_SECRET_FILE" "$key" <<'PY'
+from pathlib import Path
+import sys
+from ccimage.dotenv import parse
+
+data = dict(parse(Path(sys.argv[1])))
+if sys.argv[2] in data:
+    sys.stdout.write(data[sys.argv[2]])
+PY
+}
+
+if [[ -z "$_NET_PROXY_URI" ]]; then
+  _NET_PROXY_URI="$(read_net_secret_key PROXY_URI)"
+fi
+if [[ -z "$_NET_SINGBOX_B64" ]]; then
+  _NET_SINGBOX_B64="$(read_net_secret_key CAC_SINGBOX_CONFIG_B64)"
+fi
 
 # Enable IPv4 forwarding and loose rp_filter (pre-set via compose sysctls when non-privileged).
 if [[ -w /proc/sys/net/ipv4/ip_forward ]]; then
@@ -277,7 +312,7 @@ apply_net_qos() {
   done
 
   if [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_GATEWAY_IP" ]]; then
-    dind_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$CAC_DIND_GATEWAY_IP" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
+    dind_dev="$(iface_for_ip "$CAC_DIND_GATEWAY_IP")"
     if [[ -n "$dind_dev" && "$dind_dev" != "lo" && "$dind_dev" != "tun0" && "$seen_devs" != *" ${dind_dev} "* ]]; then
       seen_devs+="${dind_dev} "
       rate="$(printf '%s' "${CAC_DIND_EGRESS_RATE:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
@@ -447,9 +482,9 @@ EOF
 
 proxy_host_targets() {
   if [[ -n "$_NET_SINGBOX_B64" ]]; then
-    python3 - "$_NET_SINGBOX_B64" <<'PY' 2>/dev/null || true
+    python3 -c '
 import base64, json, sys
-raw = sys.argv[1]
+raw = sys.stdin.read().strip()
 cfg = json.loads(base64.b64decode(raw).decode("utf-8"))
 seen = set()
 for out in cfg.get("outbounds") or []:
@@ -459,22 +494,22 @@ for out in cfg.get("outbounds") or []:
     if server and server not in seen:
         seen.add(server)
         print(server)
-PY
+' <<<"$_NET_SINGBOX_B64" 2>/dev/null || true
     return 0
   fi
 
   local proxy="$_NET_PROXY_URI"
   [[ -z "$proxy" ]] && return 0
-  python3 - "$proxy" <<'PY' 2>/dev/null || true
+  python3 -c '
 import sys
 from ccimage.protocols import parse
 try:
-    cfg = parse(sys.argv[1])
+    cfg = parse(sys.stdin.read().strip())
 except Exception:
     raise SystemExit(0)
 if cfg.server:
     print(cfg.server)
-PY
+' <<<"$proxy" 2>/dev/null || true
 }
 
 capture_named_route() {
@@ -511,118 +546,72 @@ pin_named_route() {
   [[ -n "$src" ]] && cmd+=(src "$src")
   "${cmd[@]}" 2>/dev/null || true
   if [[ -n "$host" ]]; then
-    grep -qE "(^|[[:space:]])${host}([[:space:]]|$)" /etc/hosts 2>/dev/null || \
-      printf '%s %s\n' "${dst%/32}" "$host" >> /etc/hosts
+    awk -v h="$host" '
+      { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if ($i == h) { found = 1; exit 0 } }
+      END { exit(found ? 0 : 1) }
+    ' /etc/hosts 2>/dev/null || printf '%s %s\n' "${dst%/32}" "$host" >> /etc/hosts
   fi
 }
 
 patch_gateway_singbox_config() {
-  # Ensure base64 Mihomo configs also expose LAN DNS (CAC_GATEWAY_IP:53 + optional DinD LAN DNS),
-  # exclude internal LAN subnet(s) from tun0, allow configured/default private LAN + Tailscale CIDRs,
-  # and reject unapproved private/link-local destinations (such as 169.254.0.0/16 metadata).
+  # Delegate to shared singbox.patch_gateway_config so URI mode and base64 Mihomo mode stay aligned.
   python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" <<'PY'
-import ipaddress, json, os, sys
-
-DEFAULT_ALLOW_LAN_CIDRS = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-)
+import os, sys
+try:
+    from ccimage.singbox import patch_gateway_config
+except ImportError:
+    from lib.singbox import patch_gateway_config
 
 path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip = sys.argv[1:8]
-dind_enabled = dind_enabled_raw == "1"
-with open(path, "r", encoding="utf-8") as fh:
-    cfg = json.load(fh)
-
-inbounds = cfg.setdefault("inbounds", [])
-for ib in inbounds:
-    if ib.get("type") == "tun":
-        excludes = list(ib.get("route_exclude_address") or [])
-        if lan_subnet and lan_subnet not in excludes:
-            excludes.append(lan_subnet)
-        if dind_enabled and dind_lan_subnet and dind_lan_subnet not in excludes:
-            excludes.append(dind_lan_subnet)
-        ib["route_exclude_address"] = excludes
-
-if not any(ib.get("tag") == "dns-in" for ib in inbounds):
-    inbounds.append({
-        "type": "direct",
-        "tag": "dns-in",
-        "listen": gw_ip,
-        "listen_port": 53,
-    })
-
-if dind_enabled and dind_gw_ip and dind_gw_ip != gw_ip and not any(ib.get("tag") == "dns-in-dind" for ib in inbounds):
-    inbounds.append({
-        "type": "direct",
-        "tag": "dns-in-dind",
-        "listen": dind_gw_ip,
-        "listen_port": 53,
-    })
-
-route = cfg.setdefault("route", {})
-rules = list(route.get("rules") or [])
-if not any(r.get("inbound") == "dns-in" or (isinstance(r.get("inbound"), list) and "dns-in" in r.get("inbound")) for r in rules):
-    rules.insert(0, {"inbound": "dns-in", "action": "hijack-dns"})
-if dind_enabled and dind_gw_ip and dind_gw_ip != gw_ip:
-    if not any(r.get("inbound") == "dns-in-dind" or (isinstance(r.get("inbound"), list) and "dns-in-dind" in r.get("inbound")) for r in rules):
-        rules.insert(1, {"inbound": "dns-in-dind", "action": "hijack-dns"})
-
-direct_tag = next((o.get("tag") for o in cfg.get("outbounds", []) if o.get("type") == "direct"), "direct")
-if "CAC_ALLOW_LAN_CIDRS" in os.environ:
-    raw_allow = os.environ["CAC_ALLOW_LAN_CIDRS"]
-else:
-    raw_allow = ",".join(DEFAULT_ALLOW_LAN_CIDRS)
-
-allow_cidrs = []
-seen_allow = set()
-for part in raw_allow.split(","):
-    part = part.strip()
-    if part:
-        norm = str(ipaddress.ip_network(part, strict=False))
-        if norm not in seen_allow:
-            seen_allow.add(norm)
-            allow_cidrs.append(norm)
-if dind_enabled and dind_ip:
-    dind_cidr = str(ipaddress.ip_network(f"{dind_ip}/32", strict=False))
-    if dind_cidr not in seen_allow:
-        seen_allow.add(dind_cidr)
-        allow_cidrs.append(dind_cidr)
-
-# Strip legacy broad metadata/lan_subnet direct rules and enforce reject on unapproved private/link-local IPs.
-filtered_rules = []
-existing_direct_cidrs = set()
-for r in rules:
-    cidrs = r.get("ip_cidr")
-    if isinstance(cidrs, list) and r.get("outbound") in {"direct", "internal-direct"}:
-        kept = [c for c in cidrs if c not in {"169.254.0.0/16", lan_subnet}]
-        if not kept:
-            continue
-        r = dict(r)
-        r["ip_cidr"] = kept
-        existing_direct_cidrs.update(kept)
-    if r.get("ip_is_private") is True and r.get("outbound"):
-        continue
-    filtered_rules.append(r)
-
-missing_allow = [c for c in allow_cidrs if c not in existing_direct_cidrs]
-if missing_allow:
-    reject_idx = next(
-        (i for i, r in enumerate(filtered_rules) if r.get("ip_is_private") is True and r.get("action") == "reject"),
-        len(filtered_rules),
-    )
-    filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
-
-if not any(r.get("ip_is_private") is True and r.get("action") == "reject" for r in filtered_rules):
-    filtered_rules.append({"ip_is_private": True, "action": "reject"})
-route["rules"] = filtered_rules
-
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    fh.write("\n")
+allow_raw = os.environ["CAC_ALLOW_LAN_CIDRS"] if "CAC_ALLOW_LAN_CIDRS" in os.environ else None
+patch_gateway_config(
+    path,
+    gateway_ip=gw_ip,
+    lan_subnet=lan_subnet,
+    dind_enabled=(dind_enabled_raw == "1"),
+    dind_gateway_ip=dind_gw_ip,
+    dind_lan_subnet=dind_lan_subnet,
+    dind_ip=dind_ip,
+    allow_lan_cidrs_raw=allow_raw,
+)
 PY
 }
+
+compute_tun_dns() {
+  python3 - "${TUN_ADDRESS:-172.19.0.1/30}" <<'PY'
+import ipaddress, sys
+iface = ipaddress.ip_interface(sys.argv[1])
+net = iface.network
+if net.prefixlen <= 30:
+    candidate = iface.ip + 1
+    if candidate not in net or candidate == net.broadcast_address:
+        candidate = net.network_address + 2
+    print(str(candidate))
+else:
+    print(str(iface.ip))
+PY
+}
+
+restore_pre_tun_resolv_conf() {
+  local tun_dns="$1" saved_ns_file="/run/cac-net/orig-nameserver" cur_ns="" orig_ns=""
+  cur_ns="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
+  if [[ -n "$cur_ns" && "$cur_ns" != "$tun_dns" ]]; then
+    # Record real pre-TUN nameserver (e.g. Docker 127.0.0.11) for future in-place restarts.
+    printf '%s\n' "$cur_ns" > "$saved_ns_file"
+    return 0
+  fi
+  # In-place restart detected (/etc/resolv.conf still points at TUN_DNS from the prior run).
+  if [[ -r "$saved_ns_file" ]]; then
+    orig_ns="$(tr -d '[:space:]' < "$saved_ns_file" 2>/dev/null || true)"
+  fi
+  if [[ -z "$orig_ns" || "$orig_ns" == "$tun_dns" ]] || ! _net_valid_ipv4 "$orig_ns"; then
+    orig_ns="127.0.0.11"
+  fi
+  printf 'nameserver %s\noptions ndots:0\n' "$orig_ns" > /etc/resolv.conf
+}
+
+TUN_DNS="$(compute_tun_dns)"
+restore_pre_tun_resolv_conf "$TUN_DNS"
 
 capture_wan_routes
 apply_net_qos
@@ -635,19 +624,22 @@ done < <(proxy_host_targets)
 if [[ "$SINGBOX_ENABLE" == "1" ]]; then
   umask 077
   if [[ -n "$_NET_SINGBOX_B64" ]]; then
-    python3 - "$_NET_SINGBOX_B64" <<'PY' > /etc/sing-box/config.json
+    python3 -c '
 import base64, sys
 try:
-    sys.stdout.write(base64.b64decode(sys.argv[1]).decode("utf-8"))
+    sys.stdout.write(base64.b64decode(sys.stdin.read().strip()).decode("utf-8"))
 except Exception as exc:
     print(f"Failed to decode CAC_SINGBOX_CONFIG_B64: {exc}", file=sys.stderr)
     raise SystemExit(1)
-PY
+' <<<"$_NET_SINGBOX_B64" > /etc/sing-box/config.json
     patch_gateway_singbox_config /etc/sing-box/config.json
   else
     if [[ -z "${CAC_DIRECT_DNS_SERVER:-}" ]]; then
       _orig_ns="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
-      [[ -n "$_orig_ns" ]] && export CAC_DIRECT_DNS_SERVER="$_orig_ns"
+      if [[ -z "$_orig_ns" || "$_orig_ns" == "$TUN_DNS" ]]; then
+        _orig_ns="127.0.0.11"
+      fi
+      export CAC_DIRECT_DNS_SERVER="$_orig_ns"
     fi
     export CAC_GATEWAY_IP CAC_LAN_SUBNET CAC_ENABLE_DIND CAC_DIND_GATEWAY_IP CAC_DIND_LAN_SUBNET CAC_DIND_IP
     PROXY_URI="$_NET_PROXY_URI" python3 -m ccimage > /etc/sing-box/config.json \
@@ -671,11 +663,13 @@ PY
     exit 1
   fi
 
-  _net="${TUN_ADDRESS:-172.19.0.1/30}"
-  _base="${_net%/*}"
-  _prefix="${_base%.*}"
-  _last="${_base##*.}"
-  TUN_DNS="${_prefix}.$(( _last + 1 ))"
+  # Wait briefly for sing-box auto_redirect to finish creating `table inet sing-box` before inserting SSH bypass rules.
+  for _ in $(seq 1 40); do
+    nft list table inet sing-box >/dev/null 2>&1 && break
+    kill -0 "$_SINGBOX_PID" 2>/dev/null || break
+    sleep 0.05
+  done
+
   printf 'nameserver %s\noptions ndots:0\n' "$TUN_DNS" > /etc/resolv.conf
 
   for _spec in "${_PROXY_ROUTE_SPECS[@]}"; do
@@ -685,9 +679,6 @@ PY
   echo "Gateway sing-box TUN active (LAN gateway: ${CAC_GATEWAY_IP}, DNS: ${CAC_GATEWAY_IP}:53)"
 elif [[ "$SINGBOX_ENABLE" == "0" ]]; then
   echo "Gateway running with SINGBOX_ENABLE=0 (SSH forwarding only; no internet routing)."
-else
-  echo "SINGBOX_ENABLE must be 0 or 1" >&2
-  exit 1
 fi
 
 if [[ "$CAC_ENABLE_SSH" == "1" ]]; then
@@ -703,7 +694,7 @@ fi
 announce_gateway_arp_on() {
   local target_gw="$1" peer_ip="${2:-}" peer_port="${3:-0}" lan_dev=""
   [[ -n "$target_gw" ]] || return 0
-  lan_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$target_gw" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
+  lan_dev="$(iface_for_ip "$target_gw")"
   [[ -n "$lan_dev" ]] || return 0
   python3 - "$lan_dev" "$target_gw" "$peer_ip" "$peer_port" <<'PY' 2>/dev/null || true
 import socket, struct, sys, time
@@ -774,8 +765,8 @@ while true; do
     echo "Gateway IPv6 block nftables table missing; stopping gateway immediately" >&2
     exit 1
   fi
-  if [[ "$SINGBOX_ENABLE" == "1" ]] && ! kill -0 "$_SINGBOX_PID" 2>/dev/null; then
-    echo "sing-box exited; stopping gateway for automatic recovery" >&2
+  if [[ "$SINGBOX_ENABLE" == "1" ]] && { ! kill -0 "$_SINGBOX_PID" 2>/dev/null || ! ip -o link show tun0 >/dev/null 2>&1; }; then
+    echo "sing-box or tun0 unavailable; stopping gateway for automatic recovery" >&2
     exit 1
   fi
   if [[ "$CAC_ENABLE_SSH" == "1" ]] && ! kill -0 "$_SOCAT_PID" 2>/dev/null; then

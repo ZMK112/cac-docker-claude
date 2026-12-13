@@ -116,9 +116,10 @@ sha256_file() {
 tmp_dir="${XDG_RUNTIME_DIR:-/tmp}"
 [ -d "$tmp_dir" ] && [ -w "$tmp_dir" ] || tmp_dir="/tmp"
 umask 077
-tmp="$(mktemp "${tmp_dir%%/}/cac-clip.XXXXXX")" || exit 1
-sel_tmp="${tmp}.read"
-trap 'rm -f "$tmp" "$sel_tmp"' EXIT INT TERM
+tmp_work="$(mktemp -d "${tmp_dir%%/}/cac-clip.XXXXXX")" || exit 1
+tmp="${tmp_work}/in.png"
+sel_tmp="${tmp_work}/read.png"
+trap 'rm -rf "$tmp_work"' EXIT INT TERM
 
 head -c "$read_cap" > "$tmp" || exit 1
 size="$(wc -c < "$tmp" | tr -d ' \t\r\n')"

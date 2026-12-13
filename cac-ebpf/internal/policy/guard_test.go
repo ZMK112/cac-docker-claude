@@ -17,7 +17,6 @@ func TestGuardDenyListAndAntiLoop(t *testing.T) {
 			netip.MustParseAddr("192.168.189.2"),
 			netip.MustParseAddr("192.168.97.2"),
 		},
-		ListenPort: 12345,
 		UpstreamAddrs: []netip.AddrPort{
 			netip.MustParseAddrPort("203.0.113.50:1080"),
 			netip.MustParseAddrPort("192.168.31.10:1080"),

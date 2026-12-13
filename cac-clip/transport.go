@@ -111,3 +111,34 @@ func parseRemoteReadyLine(out string) (string, error) {
 	}
 	return disp, nil
 }
+
+type remoteScriptRunner func(ctx context.Context, script string, stdinData []byte) (string, error)
+
+func checkWithRunner(ctx context.Context, display string, run remoteScriptRunner) (string, error) {
+	script, err := BuildRemotePingScript(display)
+	if err != nil {
+		return "", err
+	}
+	out, err := run(ctx, script, nil)
+	if err != nil {
+		return "", err
+	}
+	return parseRemoteReadyLine(out)
+}
+
+func pushPNGWithRunner(ctx context.Context, display string, maxBytes int, pngData []byte, run remoteScriptRunner) (PushResult, error) {
+	if len(pngData) == 0 {
+		return PushResult{}, ErrNoImage
+	}
+	expectedSHA := sha256Hex(pngData)
+	effMax := effectiveMaxPNGBytes(maxBytes)
+	script, err := BuildRemotePushScript(display, len(pngData), expectedSHA, effMax)
+	if err != nil {
+		return PushResult{}, err
+	}
+	out, err := run(ctx, script, pngData)
+	if err != nil {
+		return PushResult{}, err
+	}
+	return parseRemoteOKLine(out, len(pngData), expectedSHA)
+}

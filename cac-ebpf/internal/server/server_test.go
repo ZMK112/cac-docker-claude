@@ -213,3 +213,73 @@ func TestServerEndToEndModesAndGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestServerPostDialLiveAntiLoopAndAcceptExitNoDeadlock(t *testing.T) {
+	socksAddr := startMockSOCKS5Server(t, "", "")
+	upstream := config.UpstreamSOCKS5{
+		Host: socksAddr.Addr().String(),
+		Port: int(socksAddr.Port()),
+	}
+
+	col := metrics.NewCollector("copy", "copy", "", 8)
+	eng := relay.NewCopyEngine(col)
+	defer eng.Close()
+
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Intentionally leave UpstreamAddrs empty (simulating startup DNS failure or rotation)
+	// while setting DirectTarget == socksAddr; the post-dial check must catch the loop!
+	guard := policy.NewGuard(policy.GuardConfig{
+		AllowLoopbackForTest: true,
+	})
+	statusPath := filepath.Join(t.TempDir(), "status.json")
+	srv, err := New(Options{
+		InterceptMode:    tproxy.InterceptDirect,
+		DirectTarget:     socksAddr,
+		Upstream:         upstream,
+		HandshakeTimeout: socks5.HandshakeTimeouts{Stage: 2 * time.Second, Total: 5 * time.Second},
+		MaxSessions:      8,
+		Guard:            guard,
+		Engine:           eng,
+		Collector:        col,
+		StatusFile:       statusPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep parent ctx uncanceled when closing ln externally to verify Serve() cancels
+	// its derived context and never deadlocks waiting on statusDone.
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(context.Background(), ln) }()
+
+	conn, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.ReadAll(conn)
+	_ = conn.Close()
+
+	// Closing listener externally without canceling parent ctx must let Serve exit cleanly.
+	_ = ln.Close()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("expected clean exit on closed listener, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve deadlocked waiting on statusDone after listener exit")
+	}
+
+	snap := col.Snapshot()
+	if snap.RejectReasons[string(policy.RejectUpstreamLoop)] != 1 {
+		t.Fatalf("expected 1 post-dial upstream_proxy_loop reject, got %+v", snap.RejectReasons)
+	}
+	if snap.TotalCompleted != 0 {
+		t.Fatalf("expected 0 completed sessions on anti-loop reject, got %d", snap.TotalCompleted)
+	}
+}

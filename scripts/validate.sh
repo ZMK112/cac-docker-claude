@@ -79,7 +79,7 @@ pass "dockerfile-desktop"
 ./cac docker net help >/dev/null
 ./cac docker network help >/dev/null
 ./cac docker dind help >/dev/null
-if ./cac env ls >/tmp/cac-docker-claude-local.out 2>&1; then
+if ./cac env ls >/dev/null 2>&1; then
   printf 'local env command unexpectedly succeeded\n' >&2
   exit 1
 fi

@@ -60,6 +60,11 @@ SCRIPT_SELF="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)/$(
 
 # Keep PID 1 (root) completely isolated from the runtime user's home and PATH.
 if [[ "${1:-}" != "--source-only" ]]; then
+  [[ "$CAC_FAKE_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid CAC_FAKE_USER: ${CAC_FAKE_USER}" >&2; exit 1; }
+  [[ "$CAC_SSH_CONTAINER_PORT" =~ ^[1-9][0-9]*$ ]] && (( 10#$CAC_SSH_CONTAINER_PORT <= 65535 )) || {
+    echo "Invalid CAC_SSH_CONTAINER_PORT: ${CAC_SSH_CONTAINER_PORT}" >&2
+    exit 1
+  }
   export HOME="/root"
   export USER="root"
   export LOGNAME="root"
@@ -94,19 +99,25 @@ path, target_key = sys.argv[1], sys.argv[2]
 ESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
 
 def unquote(val: str) -> str:
-    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
-        return val[1:-1]
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        inner = val[1:-1]
-        out, i = [], 0
-        while i < len(inner):
-            ch = inner[i]
-            if ch == "\\" and i + 1 < len(inner):
-                nxt = inner[i + 1]
-                if nxt in ESCAPE_MAP:
-                    out.append(ESCAPE_MAP[nxt])
-                    i += 2
-                    continue
+    val = val.lstrip()
+    if not val:
+        return ""
+    if val[0] == "'":
+        end = val.find("'", 1)
+        if end != -1:
+            return val[1:end]
+        return val
+    if val[0] == '"':
+        out, i = [], 1
+        while i < len(val):
+            ch = val[i]
+            if ch == '"':
+                return "".join(out)
+            if ch == "\\" and i + 1 < len(val):
+                nxt = val[i + 1]
+                out.append(ESCAPE_MAP.get(nxt, nxt))
+                i += 2
+                continue
             out.append(ch)
             i += 1
         return "".join(out)
@@ -227,8 +238,7 @@ for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
 
 if info:
     tz, lang = info
-    print(f"export TZ={shlex.quote(tz)}")
-    print(f"export LANG={shlex.quote(lang)}")
+    print(f"{tz}|{lang}")
 PY
 }
 
@@ -295,12 +305,21 @@ ensure_profile_home() {
     "$PROFILE_ZSHRC" "$PROFILE_ZPROFILE" "$PROFILE_ZSHENV"
 }
 
+version_gt() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+def parse_ver(raw: str):
+    parts = re.findall(r"\d+", raw)
+    return tuple(int(p) for p in parts) if parts else ()
+a, b = parse_ver(sys.argv[1]), parse_ver(sys.argv[2])
+raise SystemExit(0 if (a and b and a > b) else 1)
+PY
+}
+
 ensure_claude_binary() {
   local seed_dir="/usr/local/share/cac-claude-seed"
   local seed_ver="" seed_bin="" target_dir="$PROFILE_HOME/.local/share/claude/versions" target_link="$PROFILE_HOME/.local/bin/claude"
   local need_seed=0 cur_target="" cur_ver=""
-
-  rm -f /usr/local/bin/claude 2>/dev/null || true
 
   [[ -f "${seed_dir}/version" ]] || return 0
   seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version")"
@@ -324,15 +343,7 @@ ensure_claude_binary() {
       need_seed=1
     elif [[ "$cur_target" == "${target_dir}/"* || "$cur_target" == "${target_dir_real}/"* ]]; then
       cur_ver="$(basename "$cur_target")"
-      if python3 - "$seed_ver" "$cur_ver" <<'PY'
-import re, sys
-def parse_ver(raw: str):
-    parts = re.findall(r"\d+", raw)
-    return tuple(int(p) for p in parts) if parts else ()
-seed_t, cur_t = parse_ver(sys.argv[1]), parse_ver(sys.argv[2])
-raise SystemExit(0 if (seed_t and cur_t and seed_t > cur_t) else 1)
-PY
-      then
+      if version_gt "$seed_ver" "$cur_ver"; then
         need_seed=1
       fi
     fi
@@ -355,8 +366,6 @@ ensure_agy_binary() {
   local seed_ver="" seed_bin="${seed_dir}/agy" target_bin="$PROFILE_HOME/.local/bin/agy"
   local need_seed=0 cur_ver=""
 
-  rm -f /usr/local/bin/agy 2>/dev/null || true
-
   [[ -x "$seed_bin" ]] || return 0
   seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version" 2>/dev/null || true)"
   [[ -L "$PROFILE_HOME/.local/bin" ]] && rm -f "$PROFILE_HOME/.local/bin"
@@ -368,22 +377,8 @@ ensure_agy_binary() {
   elif [[ ! -x "$target_bin" ]]; then
     need_seed=1
   elif [[ -n "$seed_ver" ]]; then
-    if declare -F run_as_runtime_user >/dev/null 2>&1; then
-      cur_ver="$(run_as_runtime_user "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
-    elif [[ "$(/usr/bin/id -u)" != "0" ]]; then
-      cur_ver="$(env -i HOME="$PROFILE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
-    else
-      cur_ver="$(setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- env -i HOME="$PROFILE_HOME" PATH="/usr/local/bin:/usr/bin:/bin" "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
-    fi
-    if [[ -n "$cur_ver" ]] && python3 - "$seed_ver" "$cur_ver" <<'PY'
-import re, sys
-def parse_ver(raw: str):
-    parts = re.findall(r"\d+", raw)
-    return tuple(int(p) for p in parts) if parts else ()
-seed_t, cur_t = parse_ver(sys.argv[1]), parse_ver(sys.argv[2])
-raise SystemExit(0 if (seed_t and cur_t and seed_t > cur_t) else 1)
-PY
-    then
+    cur_ver="$(timeout 5 "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+    if [[ -n "$cur_ver" ]] && version_gt "$seed_ver" "$cur_ver"; then
       need_seed=1
     fi
   fi
@@ -920,8 +915,19 @@ ensure_hostname_hosts_entry() {
   } > /etc/hosts 2>/dev/null || true
 }
 
+_assert_single_line_secret() {
+  local label="$1" val="$2"
+  case "$val" in
+    *$'\n'*|*$'\r'*)
+      echo "Refusing ${label}: control/newline characters are not allowed" >&2
+      exit 1
+      ;;
+  esac
+}
+
 configure_ssh_password() {
   [[ "$CAC_ENABLE_SSH" == "1" ]] || return 0
+  _assert_single_line_secret "CAC_SSH_PASSWORD" "$_SECRET_SSH_PW"
   run_as_runtime_user /bin/bash -c '
     set -euo pipefail
     ssh_dir="$1/.ssh"
@@ -937,9 +943,11 @@ configure_ssh_password() {
 configure_root_password() {
   mkdir -p /run/cac
   if [[ -n "${_SECRET_ROOT_HASH:-}" ]]; then
+    _assert_single_line_secret "CAC_ROOT_PASSWORD_HASH" "$_SECRET_ROOT_HASH"
     printf 'root:%s\n' "$_SECRET_ROOT_HASH" | chpasswd -e
     printf 'password-protected\n' > /run/cac/sudo-mode
   elif [[ -n "${_SECRET_ROOT_PW:-}" ]]; then
+    _assert_single_line_secret "CAC_ROOT_PASSWORD" "$_SECRET_ROOT_PW"
     printf 'root:%s\n' "$_SECRET_ROOT_PW" | chpasswd
     printf 'password-protected\n' > /run/cac/sudo-mode
   else
@@ -1005,15 +1013,19 @@ start_sshd() {
   configure_ssh_password
   if pgrep -x sshd >/dev/null 2>&1; then
     _SSHD_PID="$(pgrep -xo sshd)"
+    printf '%s\n' "$_SSHD_PID" > /run/sshd.pid
   else
     rm -f /run/sshd.pid
-    /usr/sbin/sshd \
+    /usr/sbin/sshd -D \
       -p "$CAC_SSH_CONTAINER_PORT" \
       -o "PidFile=/run/sshd.pid" \
       -o "HostKey=${host_key_dir}/ssh_host_rsa_key" \
       -o "HostKey=${host_key_dir}/ssh_host_ecdsa_key" \
-      -o "HostKey=${host_key_dir}/ssh_host_ed25519_key"
-    _SSHD_PID="$(cat /run/sshd.pid 2>/dev/null || true)"
+      -o "HostKey=${host_key_dir}/ssh_host_ed25519_key" &
+    _SSHD_PID=$!
+    sleep 0.2
+    kill -0 "$_SSHD_PID" 2>/dev/null || { echo "SSH service failed to start" >&2; exit 1; }
+    printf '%s\n' "$_SSHD_PID" > /run/sshd.pid
   fi
   [[ -n "$_SSHD_PID" ]] && kill -0 "$_SSHD_PID" 2>/dev/null || { echo "SSH service failed to start" >&2; exit 1; }
 }
@@ -1070,6 +1082,35 @@ ensure_desktop_xauthority() {
   ' _ "$DESKTOP_XAUTHORITY" "$PROFILE_HOME"
 }
 
+start_desktop_proc() {
+  # Open log strictly AFTER dropping to runtime UID/GID with clean env whitelist (A1/A2/N1).
+  local strict_caps="$1" log_file="$2"
+  shift 2
+  local -a sp_args=(--reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups)
+  if [[ "$strict_caps" == "1" ]]; then
+    sp_args+=(--no-new-privs --bounding-set=-all)
+  fi
+  local -a env_args=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    env_args+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  setpriv "${sp_args[@]}" -- \
+    env -i HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
+        XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
+        XAUTHORITY="$DESKTOP_XAUTHORITY" \
+        TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" \
+        "${env_args[@]}" \
+    /bin/bash --noprofile --norc -c '
+      log="$1"; shift
+      [[ -L "$log" ]] && rm -f "$log"
+      umask 077
+      exec >"$log" 2>&1
+      exec "$@"
+    ' _ "$log_file" "$@" &
+}
+
 start_desktop_xvfb() {
   local disp_num="${CAC_DISPLAY#:}"
   disp_num="${disp_num%%.*}"
@@ -1082,33 +1123,23 @@ start_desktop_xvfb() {
   if [[ -d /tmp/.X11-unix && ! -L /tmp/.X11-unix ]]; then
     find /tmp/.X11-unix -maxdepth 1 -name "X${disp_num}" -delete 2>/dev/null || true
   fi
-  # Open xvfb.log strictly AFTER dropping to runtime UID/GID with no_new_privs and empty bounding set (A1/A2).
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups \
-    --no-new-privs --bounding-set=-all -- \
-    env -i HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
-        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
-        XAUTHORITY="$DESKTOP_XAUTHORITY" \
-        TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" \
-    /bin/bash --noprofile --norc -c '
-      log="$1"; shift
-      [[ -L "$log" ]] && rm -f "$log"
-      umask 077
-      exec >"$log" 2>&1
-      exec "$@"
-    ' _ "${DESKTOP_XDG_RUNTIME_DIR}/xvfb.log" \
-      /usr/bin/Xvfb "$CAC_DISPLAY" -screen 0 "$CAC_SCREEN_RESOLUTION" \
-      -auth "$DESKTOP_XAUTHORITY" +extension GLX +render -noreset -nolisten tcp &
+  start_desktop_proc 1 "${DESKTOP_XDG_RUNTIME_DIR}/xvfb.log" \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    -- /usr/bin/Xvfb "$CAC_DISPLAY" -screen 0 "$CAC_SCREEN_RESOLUTION" \
+      -auth "$DESKTOP_XAUTHORITY" +extension GLX +render -noreset -nolisten tcp
   _XVFB_PID=$!
 
   local _i
   for _i in $(seq 1 50); do
-    kill -0 "$_XVFB_PID" 2>/dev/null || { echo "Xvfb exited unexpectedly" >&2; return 1; }
+    kill -0 "$_XVFB_PID" 2>/dev/null || { echo "Xvfb exited unexpectedly" >&2; _XVFB_PID=""; return 1; }
     if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xdpyinfo -display "$CAC_DISPLAY" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.1
   done
+  kill -TERM "$_XVFB_PID" 2>/dev/null || true
+  wait "$_XVFB_PID" 2>/dev/null || true
+  _XVFB_PID=""
   echo "Xvfb failed to become ready on ${CAC_DISPLAY}" >&2
   return 1
 }
@@ -1116,63 +1147,42 @@ start_desktop_xvfb() {
 start_desktop_dbus() {
   command -v dbus-daemon >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but dbus-daemon is not installed" >&2; return 1; }
   run_as_runtime_user rm -f "$DESKTOP_DBUS_SOCKET" 2>/dev/null || true
-  # Open dbus.log strictly AFTER dropping to runtime UID/GID with no_new_privs and empty bounding set (A1/A2).
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups \
-    --no-new-privs --bounding-set=-all -- \
-    env -i HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
-        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
-        XAUTHORITY="$DESKTOP_XAUTHORITY" \
-        DISPLAY="$CAC_DISPLAY" \
-        TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" \
-    /bin/bash --noprofile --norc -c '
-      log="$1"; shift
-      [[ -L "$log" ]] && rm -f "$log"
-      umask 077
-      exec >"$log" 2>&1
-      exec "$@"
-    ' _ "${DESKTOP_XDG_RUNTIME_DIR}/dbus.log" \
-      /usr/bin/dbus-daemon --session --address="$DESKTOP_DBUS_ADDR" --nofork --nopidfile &
+  start_desktop_proc 1 "${DESKTOP_XDG_RUNTIME_DIR}/dbus.log" \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    DISPLAY="$CAC_DISPLAY" \
+    -- /usr/bin/dbus-daemon --session --address="$DESKTOP_DBUS_ADDR" --nofork --nopidfile
   _DBUS_PID=$!
 
   local _i
   for _i in $(seq 1 30); do
-    kill -0 "$_DBUS_PID" 2>/dev/null || { echo "D-Bus session daemon exited unexpectedly" >&2; return 1; }
+    kill -0 "$_DBUS_PID" 2>/dev/null || { echo "D-Bus session daemon exited unexpectedly" >&2; _DBUS_PID=""; return 1; }
     if [[ -S "$DESKTOP_DBUS_SOCKET" ]]; then
       return 0
     fi
     sleep 0.1
   done
+  kill -TERM "$_DBUS_PID" 2>/dev/null || true
+  wait "$_DBUS_PID" 2>/dev/null || true
+  _DBUS_PID=""
   echo "D-Bus session socket failed to appear at ${DESKTOP_DBUS_SOCKET}" >&2
   return 1
 }
 
 start_desktop_openbox() {
   command -v openbox >/dev/null 2>&1 || { echo "CAC_ENABLE_DESKTOP=1 but openbox is not installed" >&2; return 1; }
-  # Open openbox.log strictly AFTER dropping to runtime UID/GID with clean env whitelist (A1/N1).
-  setpriv --reuid="$CURRENT_RUNTIME_UID" --regid="$CURRENT_RUNTIME_GID" --init-groups -- \
-    env -i HOME="$PROFILE_HOME" USER="$CAC_FAKE_USER" LOGNAME="$CAC_FAKE_USER" \
-        PATH="${PROFILE_HOME}/.cac/shim-bin:${PROFILE_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-        XDG_RUNTIME_DIR="$DESKTOP_XDG_RUNTIME_DIR" \
-        XAUTHORITY="$DESKTOP_XAUTHORITY" \
-        DBUS_SESSION_BUS_ADDRESS="$DESKTOP_DBUS_ADDR" \
-        DISPLAY="$CAC_DISPLAY" \
-        XDG_SESSION_TYPE="x11" \
-        XDG_CURRENT_DESKTOP="Openbox" \
-        TZ="${TZ:-Asia/Tokyo}" LANG="${LANG:-ja_JP.UTF-8}" LC_ALL="${LC_ALL:-ja_JP.UTF-8}" LANGUAGE="${LANGUAGE:-ja_JP:ja}" \
-    /bin/bash --noprofile --norc -c '
-      log="$1"; shift
-      [[ -L "$log" ]] && rm -f "$log"
-      umask 077
-      exec >"$log" 2>&1
-      exec "$@"
-    ' _ "${DESKTOP_XDG_RUNTIME_DIR}/openbox.log" \
-      /usr/bin/openbox &
+  start_desktop_proc 0 "${DESKTOP_XDG_RUNTIME_DIR}/openbox.log" \
+    PATH="${PROFILE_HOME}/.cac/shim-bin:${PROFILE_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    DBUS_SESSION_BUS_ADDRESS="$DESKTOP_DBUS_ADDR" \
+    DISPLAY="$CAC_DISPLAY" \
+    XDG_SESSION_TYPE="x11" \
+    XDG_CURRENT_DESKTOP="Openbox" \
+    LANGUAGE="${LANGUAGE:-ja_JP:ja}" \
+    -- /usr/bin/openbox
   _OPENBOX_PID=$!
 
   local _i
   for _i in $(seq 1 30); do
-    kill -0 "$_OPENBOX_PID" 2>/dev/null || { echo "Openbox exited unexpectedly" >&2; return 1; }
+    kill -0 "$_OPENBOX_PID" 2>/dev/null || { echo "Openbox exited unexpectedly" >&2; _OPENBOX_PID=""; return 1; }
     if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xprop -display "$CAC_DISPLAY" -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
       return 0
     fi
@@ -1183,7 +1193,7 @@ start_desktop_openbox() {
 
 start_desktop_session() {
   [[ "$CAC_ENABLE_DESKTOP" == "1" ]] || return 0
-  prepare_desktop_dirs
+  [[ -n "$DESKTOP_XDG_RUNTIME_DIR" ]] || prepare_desktop_dirs
   start_desktop_xvfb
   start_desktop_dbus
   start_desktop_openbox
@@ -1192,14 +1202,8 @@ start_desktop_session() {
 CURRENT_RUNTIME_UID="$CAC_FAKE_UID"
 CURRENT_RUNTIME_GID="$CAC_FAKE_GID"
 
-detect_runtime_identity() {
-  CURRENT_RUNTIME_UID="${CAC_RUNTIME_UID:-$CAC_FAKE_UID}"
-  CURRENT_RUNTIME_GID="${CAC_RUNTIME_GID:-$CAC_FAKE_GID}"
-}
-
 prepare_runtime_user() {
-  detect_runtime_identity
-  local current_uid current_gid current_group_name target_group_name owner_marker desired_owner current_owner
+  local current_uid current_gid current_group_name target_group_name owner_marker desired_owner current_owner sudoers_tmp
   if ! id -u "$CAC_FAKE_USER" >/dev/null 2>&1; then
     target_group_name="$(getent group "$CURRENT_RUNTIME_GID" 2>/dev/null | cut -d: -f1 || true)"
     if [[ -z "$target_group_name" ]]; then
@@ -1225,8 +1229,16 @@ prepare_runtime_user() {
   [[ "$CURRENT_RUNTIME_UID" != "$current_uid" ]] && usermod -o -u "$CURRENT_RUNTIME_UID" "$CAC_FAKE_USER" 2>/dev/null || true
 
   usermod -d "$PROFILE_HOME" -s "$CAC_FAKE_SHELL" "$CAC_FAKE_USER" 2>/dev/null || true
-  printf 'Defaults !fqdn\nDefaults rootpw\nDefaults timestamp_timeout=0\n%s ALL=(ALL:ALL) ALL\n' "$CAC_FAKE_USER" > /etc/sudoers.d/90-cac-runtime-user
-  chmod 0440 /etc/sudoers.d/90-cac-runtime-user
+  sudoers_tmp="$(mktemp /etc/sudoers.d/.90-cac-runtime-user.XXXXXX)"
+  printf 'Defaults !fqdn\nDefaults rootpw\nDefaults timestamp_timeout=0\n%s ALL=(ALL:ALL) ALL\n' "$CAC_FAKE_USER" > "$sudoers_tmp"
+  chmod 0440 "$sudoers_tmp"
+  if visudo -cf "$sudoers_tmp" >/dev/null 2>&1; then
+    mv -f "$sudoers_tmp" /etc/sudoers.d/90-cac-runtime-user
+  else
+    rm -f "$sudoers_tmp"
+    echo "Failed to validate generated sudoers entry for ${CAC_FAKE_USER}" >&2
+    exit 1
+  fi
 
   ensure_profile_home_root
   owner_marker="$PROFILE_HOME/.cac-runtime-owner"
@@ -1289,11 +1301,20 @@ hide_container_traces() {
   rm -f /.dockerenv /run/.containerenv 2>/dev/null || true
 }
 
+harden_workspace_mount() {
+  # Prevent SUID/device privilege escalation via shared /workspace (especially when DinD mounts /workspace rw).
+  if [[ -d /workspace && ! -L /workspace ]] && command -v mount >/dev/null 2>&1; then
+    mount --bind /workspace /workspace 2>/dev/null || true
+    mount -o remount,bind,nosuid,nodev /workspace 2>/dev/null || true
+  fi
+}
+
 if [[ "${1:-}" == "--source-only" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 
 mkdir -p /workspace /run/cac
+harden_workspace_mount
 rm -f "$CAC_RUNTIME_READY_FILE"
 
 if [[ "$DISABLE_IPV6" == "1" ]]; then
@@ -1306,7 +1327,6 @@ if [[ "$DISABLE_IPV6" == "1" ]]; then
 fi
 
 configure_lan_gateway
-detect_runtime_identity
 
 if [[ "$CAC_ENABLE_SSH" == "1" && ( -z "$_SECRET_SSH_PW" || "$_SECRET_SSH_PW" == "cherny" ) ]]; then
   echo "CAC_SSH_PASSWORD is missing or still uses the legacy default; run cac docker setup or start to persist a generated password" >&2
@@ -1319,11 +1339,11 @@ CAC_DIR="${PROFILE_HOME}/.cac"
 ENVS_DIR="${CAC_DIR}/envs"
 export TERM="$CAC_FAKE_TERM"
 
+echo "Preparing runtime user..."
 prepare_runtime_user
 migrate_root_state
 ensure_profile_home
 configure_root_password
-repair_runtime_home_permissions
 rm -f /usr/local/bin/claude /usr/local/bin/agy 2>/dev/null || true
 chmod -R a+rX /usr/local/share/cac-claude-seed /usr/local/share/cac-agy-seed 2>/dev/null || true
 run_as_runtime_user /bin/bash -c '
@@ -1340,15 +1360,11 @@ run_as_runtime_user /bin/bash -c '
 _GEO_TZ="" _GEO_LANG=""
 if [[ -n "$CAC_GATEWAY_IP" && "$CAC_AUTO_GEO" == "1" ]]; then
   echo "Detecting exit geolocation..."
-  _geo_tmp="$(mktemp)"
-  if detect_exit_geo > "$_geo_tmp"; then
-    # shellcheck disable=SC1090
-    source "$_geo_tmp"
-    _GEO_TZ="${TZ:-}"
-    _GEO_LANG="${LANG:-}"
+  _geo_line="$(detect_exit_geo)"
+  if [[ -n "$_geo_line" && "$_geo_line" == *"|"* ]]; then
+    IFS='|' read -r _GEO_TZ _GEO_LANG <<<"$_geo_line"
     [[ -n "$_GEO_TZ" ]] && echo "Geo: ${_GEO_TZ} / ${_GEO_LANG}"
   fi
-  rm -f "$_geo_tmp"
 fi
 
 _env_dir="$ENVS_DIR/$CAC_PROFILE"
@@ -1422,7 +1438,7 @@ run_as_runtime_user /bin/bash -c '
 read_user_profile_field() {
   local f="$1" fallback="${2:-}"
   if [[ -f "$_env_dir/$f" && ! -L "$_env_dir/$f" ]]; then
-    cat "$_env_dir/$f" 2>/dev/null || printf '%s' "$fallback"
+    head -c 256 "$_env_dir/$f" 2>/dev/null | head -n1 | tr -d '\r' || printf '%s' "$fallback"
   else
     printf '%s' "$fallback"
   fi
@@ -1431,6 +1447,7 @@ read_user_profile_field() {
 CAC_HOSTNAME="$(read_user_profile_field hostname "boris-workstation")"
 [[ "$CAC_HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || CAC_HOSTNAME="boris-workstation"
 CAC_MAC="$(read_user_profile_field mac_address "d8:bb:c1:00:00:01")"
+[[ "$CAC_MAC" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || CAC_MAC="d8:bb:c1:00:00:01"
 CAC_MACHINE_ID="$(read_user_profile_field machine_id "")"
 [[ "$CAC_MACHINE_ID" =~ ^[0-9a-f]{32}$ ]] || CAC_MACHINE_ID=""
 export CAC_HOSTNAME CAC_MAC CAC_MACHINE_ID
@@ -1506,7 +1523,7 @@ append_runtime_export HOME "$PROFILE_HOME"
 append_runtime_export USER "$CAC_FAKE_USER"
 append_runtime_export LOGNAME "$CAC_FAKE_USER"
 append_runtime_export SHELL "$CAC_FAKE_SHELL"
-printf 'export TERM="${TERM:-%s}"\n' "${TERM:-xterm-256color}" >> "$CAC_RUNTIME_ENV_TMP"
+printf 'if [ -z "${TERM:-}" ]; then export TERM=%s; fi\n' "$(shell_quote "${TERM:-xterm-256color}")" >> "$CAC_RUNTIME_ENV_TMP"
 append_runtime_export TZ "$TZ"
 append_runtime_export LANG "$LANG"
 append_runtime_export LC_ALL "$LC_ALL"
@@ -1551,11 +1568,15 @@ else
   append_runtime_unset TESTCONTAINERS_HOST_OVERRIDE
 fi
 
-cat >> "$CAC_RUNTIME_ENV_TMP" <<EOF
-_cac_clean_path="\$(printf '%s:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "\${PATH:-}" | tr ':' '\n' | awk '\$0 != "" && \$0 != "/root/.local/bin" && \$0 != "${PROFILE_HOME}/.local/bin" && \$0 != "${CAC_DIR}/shim-bin" && !seen[\$0]++' | paste -sd ':' -)"
-export PATH="${CAC_DIR}/shim-bin:${PROFILE_HOME}/.local/bin\${_cac_clean_path:+:\${_cac_clean_path}}"
-unset _cac_clean_path
+{
+  printf '_cac_local_bin=%s\n' "$(shell_quote "${PROFILE_HOME}/.local/bin")"
+  printf '_cac_shim_bin=%s\n' "$(shell_quote "${CAC_DIR}/shim-bin")"
+  cat <<'EOF'
+_cac_clean_path="$(printf '%s:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "${PATH:-}" | tr ':' '\n' | awk -v lb="$_cac_local_bin" -v sb="$_cac_shim_bin" '$0 != "" && $0 != "/root/.local/bin" && $0 != lb && $0 != sb && !seen[$0]++' | paste -sd ':' -)"
+export PATH="${_cac_shim_bin}:${_cac_local_bin}${_cac_clean_path:+:${_cac_clean_path}}"
+unset _cac_clean_path _cac_local_bin _cac_shim_bin
 EOF
+} >> "$CAC_RUNTIME_ENV_TMP"
 
 for _u in \
   HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
@@ -1568,8 +1589,6 @@ do
   append_runtime_unset "$_u"
 done
 
-echo "Preparing runtime user..."
-prepare_runtime_user
 echo "Writing runtime shims..."
 prepend_fingerprint_options
 run_as_runtime_user /bin/bash -c '
@@ -1608,7 +1627,6 @@ run_as_runtime_user /bin/bash -c '
   chmod 0600 "$dst"
 ' _ "$CAC_SYSTEM_RUNTIME_ENV_FILE" "$CAC_RUNTIME_ENV_FILE"
 
-migrate_root_state
 sync_shell_rc
 repair_runtime_home_permissions
 
@@ -1630,12 +1648,15 @@ _KEEPALIVE_PID=""
 _shutdown() {
   local status=$?
   trap - EXIT INT TERM
-  rm -f "$CAC_RUNTIME_READY_FILE"
+  rm -f "$CAC_RUNTIME_READY_FILE" /run/sshd.pid
   [[ -n "$_KEEPALIVE_PID" ]] && kill -TERM "$_KEEPALIVE_PID" 2>/dev/null || true
   [[ -n "$_OPENBOX_PID" ]] && kill -TERM "$_OPENBOX_PID" 2>/dev/null || true
   [[ -n "$_DBUS_PID" ]] && kill -TERM "$_DBUS_PID" 2>/dev/null || true
   [[ -n "$_XVFB_PID" ]] && kill -TERM "$_XVFB_PID" 2>/dev/null || true
   [[ -n "$_SSHD_PID" ]] && kill -TERM "$_SSHD_PID" 2>/dev/null || true
+  for _p in "$_OPENBOX_PID" "$_DBUS_PID" "$_XVFB_PID" "$_SSHD_PID"; do
+    [[ -n "$_p" ]] && wait "$_p" 2>/dev/null || true
+  done
   exit "$status"
 }
 trap _shutdown EXIT INT TERM

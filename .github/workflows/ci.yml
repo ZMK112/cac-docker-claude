@@ -6,24 +6,36 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   shellcheck:
     name: ShellCheck
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install ShellCheck
-        run: sudo apt-get install -y shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
 
       - name: Lint shell scripts
         run: |
+          shellcheck -s sh -S warning docker/dind-entrypoint.sh
           shellcheck -s bash -S warning \
             cac \
             install.sh \
+            docker/entrypoint.sh \
+            docker/net-entrypoint.sh \
+            docker/cac-check \
             scripts/install-stable.sh \
             scripts/install-lan.sh \
             scripts/package-source.sh \
+            scripts/build-go-common.sh \
+            scripts/validate.sh \
+            scripts/integration-docker.sh \
+            tests/test_shell_modules.sh \
             src/utils.sh \
             src/cmd_self.sh \
             src/cmd_docker_common.sh \
@@ -45,15 +57,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: cac-clip/go.mod
+          cache-dependency-path: cac-clip/go.sum
 
       - name: Verify Docker availability
         run: |
@@ -67,30 +80,35 @@ jobs:
   cac-clip:
     name: Build & test cac-clip
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: cac-clip/go.mod
+          cache-dependency-path: cac-clip/go.sum
 
-      - name: Test and cross-compile cac-clip (Linux & Windows)
+      - name: Test and cross-compile cac-clip (Linux, macOS vet & Windows)
         run: |
           cd cac-clip
           go test -v -race ./...
           go vet ./...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./...
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
           bash scripts/build.sh
 
   cac-ebpf:
     name: Build & test cac-ebpf
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: cac-ebpf/go.mod
+          cache-dependency-path: cac-ebpf/go.sum
 
       - name: Test and cross-compile cac-ebpf (Linux amd64 & arm64)
         run: |

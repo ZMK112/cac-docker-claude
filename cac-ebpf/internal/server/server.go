@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/config"
@@ -20,7 +21,6 @@ import (
 
 // Options configures the transparent SOCKS5 forwarding server.
 type Options struct {
-	ListenAddr       string
 	InterceptMode    tproxy.InterceptMode
 	DirectTarget     netip.AddrPort // Used ONLY when InterceptMode == InterceptDirect (testing)
 	Upstream         config.UpstreamSOCKS5
@@ -101,7 +101,10 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 		}
 	}()
 
-	stopAccept := context.AfterFunc(ctx, func() {
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	stopAccept := context.AfterFunc(serveCtx, func() {
 		_ = ln.Close()
 	})
 	defer stopAccept()
@@ -115,7 +118,7 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 			defer ticker.Stop()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-serveCtx.Done():
 					return
 				case <-ticker.C:
 					_ = s.opts.Collector.WriteStatusFile(s.opts.StatusFile)
@@ -124,16 +127,41 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 		}()
 	}
 
-	var acceptErr error
+	var (
+		acceptErr    error
+		backoff      = 10 * time.Millisecond
+		listenerAddr netip.AddrPort
+	)
+	if ap, err := netip.ParseAddrPort(ln.Addr().String()); err == nil {
+		listenerAddr = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
+
 	for {
 		conn, err := ln.AcceptTCP()
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if serveCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				break
+			}
+			if isTransientAcceptErr(err) {
+				timer := time.NewTimer(backoff)
+				select {
+				case <-serveCtx.Done():
+					timer.Stop()
+					break
+				case <-timer.C:
+				}
+				if serveCtx.Err() != nil {
+					break
+				}
+				if backoff < 200*time.Millisecond {
+					backoff *= 2
+				}
+				continue
 			}
 			acceptErr = err
 			break
 		}
+		backoff = 10 * time.Millisecond
 
 		if s.opts.Collector != nil {
 			s.opts.Collector.TotalAccepted.Add(1)
@@ -154,10 +182,13 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 		go func(c *net.TCPConn) {
 			defer s.wg.Done()
 			defer func() { <-s.sem }()
-			s.handleConn(ctx, c)
+			s.handleConn(serveCtx, c, listenerAddr)
 		}(conn)
 	}
 
+	// Cancel derived context before waiting so active sessions and the status writer
+	// cannot deadlock when AcceptTCP exits with a non-context error.
+	cancelServe()
 	s.wg.Wait()
 	if statusDone != nil {
 		<-statusDone
@@ -165,7 +196,14 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 	return acceptErr
 }
 
-func (s *Server) handleConn(ctx context.Context, client *net.TCPConn) {
+func isTransientAcceptErr(err error) bool {
+	return errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EAGAIN)
+}
+
+func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAddr netip.AddrPort) {
 	defer client.Close()
 	_ = client.SetNoDelay(true)
 
@@ -212,6 +250,22 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn) {
 	}
 	defer upstream.Close()
 	_ = upstream.SetNoDelay(true)
+
+	// Live post-dial anti-loop guard: catches upstream DNS rotation or startup DNS
+	// resolution failure by checking the actual connected upstream peer against dst
+	// and our own listener socket.
+	if upTCP, ok := upstream.RemoteAddr().(*net.TCPAddr); ok {
+		if upIP, ok := netip.AddrFromSlice(upTCP.IP); ok {
+			upAP := netip.AddrPortFrom(upIP.Unmap(), uint16(upTCP.Port))
+			dstNorm := netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+			if upAP == dstNorm || (listenerAddr.IsValid() && upAP == listenerAddr) {
+				if s.opts.Collector != nil {
+					s.opts.Collector.IncRejectReason(string(policy.RejectUpstreamLoop))
+				}
+				return
+			}
+		}
+	}
 
 	hsRes, err := socks5.Handshake(ctx, upstream, s.opts.Upstream, dst, s.opts.HandshakeTimeout)
 	if err != nil {

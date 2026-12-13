@@ -79,7 +79,7 @@ static void cac_event_loop_run(void) {
     }
 }
 
-static void cac_hotkey_stop(EventHotKeyRef hkRef, EventHandlerRef handlerRef) {
+static void cac_hotkey_stop_writer(EventHotKeyRef hkRef, EventHandlerRef handlerRef) {
     if (hkRef != NULL) {
         UnregisterEventHotKey(hkRef);
     }
@@ -90,6 +90,9 @@ static void cac_hotkey_stop(EventHotKeyRef hkRef, EventHandlerRef handlerRef) {
         close(cac_hk_pipe[1]);
         cac_hk_pipe[1] = -1;
     }
+}
+
+static void cac_hotkey_close_reader(void) {
     if (cac_hk_pipe[0] >= 0) {
         close(cac_hk_pipe[0]);
         cac_hk_pipe[0] = -1;
@@ -239,7 +242,10 @@ func ListenHotkey(ctx context.Context, spec HotkeySpec, onReady, onTrigger func(
 	C.cac_event_loop_run()
 
 	close(stopDone)
-	C.cac_hotkey_stop(hkRef, handlerRef)
+	// Close only the write end first so the reader goroutine observes clean EOF on
+	// readFD, wait for it to exit, and only then close readFD (eliminates FD-reuse race).
+	C.cac_hotkey_stop_writer(hkRef, handlerRef)
 	<-readDone
+	C.cac_hotkey_close_reader()
 	return nil
 }

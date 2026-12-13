@@ -69,8 +69,7 @@ _dk_clip_conf_set() {
     return 1
   }
   mkdir -p "$base"
-  python3 "$tool" "$conf" set "$key" "$val" || return 1
-  chmod 600 "$conf" 2>/dev/null || true
+  printf '%s' "$val" | python3 "$tool" "$conf" set --value-stdin --mode 0600 -- "$key" || return 1
 }
 
 _dk_clip_conf_delete() {
@@ -78,8 +77,7 @@ _dk_clip_conf_delete() {
   conf="$(_dk_clip_conf_file)"
   [[ -f "$conf" ]] || return 0
   tool="$(_dk_clip_dotenv_tool)" || return 1
-  python3 "$tool" "$conf" delete "$@" || return 1
-  chmod 600 "$conf" 2>/dev/null || true
+  python3 "$tool" "$conf" delete --mode 0600 -- "$@" || return 1
 }
 
 _dk_clip_running_hotkey() {
@@ -129,14 +127,19 @@ _dk_clip_source_dir() {
 }
 
 _dk_clip_host_artifact_name() {
-  local host_os host_arch
-  host_os="$(_cac_host_os)" || return 1
-  host_arch="$(_cac_host_arch)" || return 1
-  case "$host_os" in
-    macos) printf 'cac-clip-darwin-%s\n' "$host_arch" ;;
-    linux) printf 'cac-clip-linux-%s\n' "$host_arch" ;;
-    *) return 1 ;;
-  esac
+  _cac_host_clip_artifact_name
+}
+
+_dk_clip_install_binary_atomic() {
+  local src_bin="$1" dst_bin="$2" tmp_bin=""
+  [[ -f "$src_bin" ]] || return 1
+  mkdir -p "$(dirname "$dst_bin")" || return 1
+  tmp_bin="${dst_bin}.tmp.$$"
+  if cp "$src_bin" "$tmp_bin" && chmod 0755 "$tmp_bin" && "$tmp_bin" version --short >/dev/null 2>&1 && mv -f "$tmp_bin" "$dst_bin"; then
+    return 0
+  fi
+  rm -f "$tmp_bin"
+  return 1
 }
 
 _dk_clip_default_hotkey() {
@@ -308,26 +311,17 @@ PY
 
 _dk_clip_verify_and_install_downloaded() {
   local dl_dir="$1" art="$2" bin_path="$3" has_sig="$4" verify_pubkey="$5"
-  local bin_dl="${dl_dir}/${art}" sha_dl="${dl_dir}/${art}.sha256" sig_dl="${dl_dir}/${art}.sig" tmp_bin=""
+  local bin_dl="${dl_dir}/${art}" sha_dl="${dl_dir}/${art}.sha256" sig_dl="${dl_dir}/${art}.sig"
 
   [[ -s "$bin_dl" && -s "$sha_dl" ]] || return 1
-  _verify_sha256_file "$dl_dir" "${art}.sha256" || return 1
+  _verify_sha256_file "$dl_dir" "${art}.sha256" "$art" || return 2
 
   if [[ -n "$verify_pubkey" ]]; then
-    [[ "$has_sig" == "1" && -s "$sig_dl" ]] || return 1
-    _verify_ssh_signature "$bin_dl" "$sig_dl" "$verify_pubkey" || return 1
+    [[ "$has_sig" == "1" && -s "$sig_dl" ]] || return 2
+    _verify_ssh_signature "$bin_dl" "$sig_dl" "$verify_pubkey" || return 2
   fi
 
-  chmod 0755 "$bin_dl" || return 1
-  "$bin_dl" version --short >/dev/null 2>&1 || return 1
-
-  mkdir -p "$(dirname "$bin_path")" || return 1
-  tmp_bin="${bin_path}.tmp.$$"
-  if cp "$bin_dl" "$tmp_bin" && chmod 0755 "$tmp_bin" && mv -f "$tmp_bin" "$bin_path"; then
-    return 0
-  fi
-  rm -f "$tmp_bin"
-  return 1
+  _dk_clip_install_binary_atomic "$bin_dl" "$bin_path" || return 2
 }
 
 _dk_clip_download_from_lan_https() {
@@ -404,6 +398,10 @@ _dk_clip_download_release_binary() {
     if _dk_clip_download_from_lan_https "$bin_path" "$art" "$verify_pubkey"; then
       return 0
     fi
+    # Never silently fall back to public GitHub when LAN-only update source is explicitly configured.
+    if [[ "${CAC_UPDATE_SOURCE:-}" == "lan" ]]; then
+      return 1
+    fi
   fi
 
   declare -F _self_curl_github >/dev/null 2>&1 || return 1
@@ -439,9 +437,17 @@ _dk_clip_download_release_binary() {
       has_sig=1
     fi
 
+    local verify_rc=0
     if _dk_clip_verify_and_install_downloaded "$dl_dir" "$art" "$bin_path" "$has_sig" "$verify_pubkey"; then
       rm -rf "$dl_dir"
       return 0
+    else
+      verify_rc=$?
+      # Fail closed on checksum/signature/binary verification failure rather than falling through to releases/latest.
+      if [[ "$verify_rc" -eq 2 ]]; then
+        rm -rf "$dl_dir"
+        return 1
+      fi
     fi
   done
 
@@ -456,15 +462,10 @@ _dk_clip_ensure_binary() {
 
   if prebuilt="$(_dk_clip_prebuilt_path 2>/dev/null)"; then
     if [[ ! -x "$bin_path" ]] || ! cmp -s "$prebuilt" "$bin_path"; then
-      tmp_bin="${bin_path}.tmp.$$"
-      cp "$prebuilt" "$tmp_bin"
-      chmod 0755 "$tmp_bin"
-      if ! "$tmp_bin" version --short >/dev/null 2>&1; then
-        rm -f "$tmp_bin"
+      if ! _dk_clip_install_binary_atomic "$prebuilt" "$bin_path"; then
         [[ "$quiet" != "1" ]] && _err "Prebuilt cac-clip binary failed validation: ${prebuilt}"
         return 1
       fi
-      mv -f "$tmp_bin" "$bin_path"
     fi
     return 0
   fi
@@ -949,9 +950,13 @@ _dk_clip_resolve_effective_config() {
     _clip_eff_container="${_clip_opt_docker:-${_clip_local_container:-boris-main}}"
     _clip_eff_docker_user="${_clip_opt_docker_user:-${_clip_local_user:-cherny}}"
     _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-}}"
-    _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${CAC_CLIP_NO_HOTKEY:-0}}"
+    local saved_no_hk=""
+    saved_no_hk="$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)"
+    _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${CAC_CLIP_NO_HOTKEY:-${saved_no_hk:-0}}}"
     _clip_eff_hotkey="${_clip_opt_hotkey:-$(_dk_clip_effective_hotkey)}"
-    [[ "$_clip_eff_hotkey" == "disabled" ]] && _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
+    if [[ "$_clip_eff_no_hotkey" != "1" && "$_clip_eff_hotkey" == "disabled" ]]; then
+      _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
+    fi
     _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-0}}"
     _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
     _clip_eff_target_key="docker:${_clip_eff_container}|u=${_clip_eff_docker_user}|d=${_clip_eff_display}"
@@ -1173,7 +1178,7 @@ _dk_clip_start() {
 
   local ready=0
   for _ in $(seq 1 50); do
-    if ! _dk_clip_pid_is_cac_clip "$pid"; then
+    if ! kill -0 "$pid" 2>/dev/null; then
       ready=0
       break
     fi
@@ -1249,7 +1254,7 @@ _dk_clip_autostart_if_supported() {
   log_file="$(_dk_clip_log_file)"
   if _dk_clip_start --local --no-save --quiet; then
     pid="$(_dk_clip_read_pid 2>/dev/null || true)"
-    _ok "Clipboard sync: running (pid ${pid:-?}, hotkey: ${hotkey}, image-only)"
+    _ok "Clipboard sync: running (pid ${pid:-?}, hotkey: $(_dk_clip_running_hotkey), image-only)"
   else
     _warn "Host clipboard hotkey sync skipped/unavailable (see ${log_file} or run: cac clip status)"
   fi
@@ -1484,11 +1489,10 @@ _dk_clip_cmd_build() {
     art="$(_dk_clip_host_artifact_name 2>/dev/null || true)"
     bin_path="$(_dk_clip_bin_path)"
     if [[ -n "$art" && -f "${clip_src}/dist/${art}" ]]; then
-      mkdir -p "$(dirname "$bin_path")"
-      tmp_bin="${bin_path}.tmp.$$"
-      cp "${clip_src}/dist/${art}" "$tmp_bin"
-      chmod 0755 "$tmp_bin"
-      mv -f "$tmp_bin" "$bin_path"
+      _dk_clip_install_binary_atomic "${clip_src}/dist/${art}" "$bin_path" || {
+        _err "Built cac-clip binary failed validation: ${clip_src}/dist/${art}"
+        return 1
+      }
       _ok "Installed host binary: ${bin_path}"
     fi
   fi

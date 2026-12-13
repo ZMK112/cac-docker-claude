@@ -20,18 +20,12 @@ import (
 )
 
 const (
-	maxPreDrainBytes = 64 * 1024
-	psockQuiesceMin  = 2 * time.Millisecond
-	psockQuiesceMax  = 15 * time.Millisecond
+	maxPreDrainBytes  = 64 * 1024
+	psockQuiesceMin   = 2 * time.Millisecond
+	psockQuiesceMax   = 15 * time.Millisecond
+	psockDrainStall   = 10 * time.Second
+	epollRedirectPoll = 100 // ms; detects BPF SK_PASS redirect errors without watching EPOLLIN
 )
-
-// sockMeta mirrors struct sock_meta in bpf/sockmap_redirect.c.
-type sockMeta struct {
-	LastRedirectNs  uint64
-	RedirectedBytes uint64
-	RedirectErrors  uint32
-	Pad             uint32
-}
 
 // KernelSupportResult reports live kernel BPF sockmap capability probes.
 type KernelSupportResult struct {
@@ -111,6 +105,25 @@ func (e *SockmapEngine) Close() error {
 }
 
 func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn, trailingFromUpstream []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Ensure Steps 1-2 respect ctx cancellation promptly without leaving deadlines set.
+	stopPreCancel := context.AfterFunc(ctx, func() {
+		past := time.Now().Add(-time.Second)
+		_ = client.SetDeadline(past)
+		_ = upstream.SetDeadline(past)
+	})
+	preStopped := false
+	stopPre := func() {
+		if !preStopped {
+			preStopped = true
+			stopPreCancel()
+		}
+	}
+	defer stopPre()
+
 	// Step 1: Flush any coalesced server bytes read during SOCKS5 handshake BEFORE
 	// touching BPF maps (guarantees zero concurrent userspace/kernel writes).
 	if len(trailingFromUpstream) > 0 {
@@ -130,27 +143,33 @@ func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn
 		return err
 	}
 	if cEOF {
+		stopPre()
 		_ = upstream.CloseWrite()
-		return spliceOneWayOnly(client, upstream, e.collector)
+		return spliceOneWayOnly(ctx, client, upstream, e.collector)
 	}
 	uEOF, err := e.preDrainOneWay(upstream, client)
 	if err != nil {
 		return err
 	}
 	if uEOF {
+		stopPre()
 		_ = client.CloseWrite()
-		return spliceOneWayOnly(upstream, client, e.collector)
+		return spliceOneWayOnly(ctx, upstream, client, e.collector)
+	}
+	stopPre()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Step 3: Verify both sk_receive_queue buffers are empty before attaching.
 	// If continuous bulk traffic is still flooding either queue, fall back cleanly to C1 splice.
 	cQueued, err := tcpFionread(client)
 	if err != nil {
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	uQueued, err := tcpFionread(upstream)
 	if err != nil {
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	if cQueued > 0 || uQueued > 0 {
 		if e.collector != nil {
@@ -162,47 +181,51 @@ func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn
 	// Step 4: Obtain kernel-unique 64-bit SO_COOKIE for both sockets via SyscallConn().Control().
 	cCookie, err := tcpSocketCookie(client)
 	if err != nil || cCookie == 0 {
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	uCookie, err := tcpSocketCookie(upstream)
 	if err != nil || uCookie == 0 {
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 
-	// Snapshot TCP_INFO Bytes_acked baselines BEFORE sock_hash/peer_map attach so
-	// half-close teardown can mathematically verify every BPF-redirected byte
-	// has drained out of sk_psock and been ACKed before CloseWrite() / detach.
+	// Snapshot cumulative sent-byte baselines (TCP_INFO.Bytes_acked + TIOCOUTQ) BEFORE
+	// sock_hash/peer_map attach. Including TIOCOUTQ accounts for any unACKed pre-attach
+	// bytes written in Steps 1-2 so half-close teardown cannot CloseWrite() prematurely.
 	cBaseAcked, _ := tcpBytesAcked(client)
+	cBaseOutq, _ := tcpTiocoutq(client)
 	uBaseAcked, _ := tcpBytesAcked(upstream)
+	uBaseOutq, _ := tcpTiocoutq(upstream)
+	cBaseTarget := cBaseAcked + cBaseOutq
+	uBaseTarget := uBaseAcked + uBaseOutq
 
 	// Step 5: Populate meta_map, insert BOTH sockets into sock_hash, then link peer_map.
 	// Ordering ensures no packet can hit a half-populated redirect target; any packet
 	// arriving between sock_hash insert and peer_map insert cleanly gets SK_PASS into
 	// sk_receive_queue and is caught by Step 6's post-attach FIONREAD verification.
-	zeroMeta := sockMeta{}
+	zeroMeta := bpfSockMeta{}
 	if err := e.objs.MetaMap.Update(&cCookie, &zeroMeta, ebpf.UpdateAny); err != nil {
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	if err := e.objs.MetaMap.Update(&uCookie, &zeroMeta, ebpf.UpdateAny); err != nil {
 		_ = e.objs.MetaMap.Delete(&cCookie)
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 
 	if err := e.insertSockHash(client, cCookie); err != nil {
 		e.detachPair(cCookie, uCookie)
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	if err := e.insertSockHash(upstream, uCookie); err != nil {
 		e.detachPair(cCookie, uCookie)
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	if err := e.objs.PeerMap.Update(&cCookie, &uCookie, ebpf.UpdateAny); err != nil {
 		e.detachPair(cCookie, uCookie)
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	if err := e.objs.PeerMap.Update(&uCookie, &cCookie, ebpf.UpdateAny); err != nil {
 		e.detachPair(cCookie, uCookie)
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 
 	// Step 6: Post-attach TOCTOU check. If bytes slipped into sk_receive_queue before
@@ -222,12 +245,12 @@ func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn
 	}
 
 	// Step 7: Epoll monitor for EOF (EPOLLRDHUP), error/RST (EPOLLERR/EPOLLHUP),
-	// or BPF SK_PASS fallback wakeups (EPOLLIN).
-	return e.waitEpollAndFinish(ctx, client, upstream, cCookie, uCookie, cBaseAcked, uBaseAcked)
+	// and bounded redirect-error fallback detection.
+	return e.waitEpollAndFinish(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget)
 }
 
-func (e *SockmapEngine) fallbackWithReason(ctx context.Context, client, upstream *net.TCPConn, isErr bool) error {
-	if e.collector != nil && isErr {
+func (e *SockmapEngine) fallbackWithErr(ctx context.Context, client, upstream *net.TCPConn) error {
+	if e.collector != nil {
 		e.collector.SockmapFallbackErr.Add(1)
 	}
 	return e.fallback.Relay(ctx, client, upstream, nil)
@@ -283,23 +306,29 @@ func (e *SockmapEngine) insertSockHash(conn *net.TCPConn, cookie uint64) error {
 	return opErr
 }
 
-func (e *SockmapEngine) collectAndDetach(cCookie, uCookie uint64) (redirectErrors uint64) {
+func (e *SockmapEngine) collectAndDetach(cCookie, uCookie uint64) {
 	for _, cookie := range []uint64{cCookie, uCookie} {
-		var meta sockMeta
+		var meta bpfSockMeta
 		if err := e.objs.MetaMap.Lookup(&cookie, &meta); err == nil {
 			if e.collector != nil && meta.RedirectedBytes > 0 {
 				e.collector.BytesSockmap.Add(meta.RedirectedBytes)
 			}
-			if meta.RedirectErrors > 0 {
-				redirectErrors += uint64(meta.RedirectErrors)
-				if e.collector != nil {
-					e.collector.SockmapRedirectErr.Add(uint64(meta.RedirectErrors))
-				}
+			if meta.RedirectErrors > 0 && e.collector != nil {
+				e.collector.SockmapRedirectErr.Add(uint64(meta.RedirectErrors))
 			}
 		}
 	}
 	e.detachPair(cCookie, uCookie)
-	return redirectErrors
+}
+
+func (e *SockmapEngine) hasRedirectError(cCookie, uCookie uint64) bool {
+	for _, cookie := range []uint64{cCookie, uCookie} {
+		var meta bpfSockMeta
+		if err := e.objs.MetaMap.Lookup(&cookie, &meta); err == nil && meta.RedirectErrors > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *SockmapEngine) detachPair(cCookie, uCookie uint64) {
@@ -316,7 +345,7 @@ func (e *SockmapEngine) waitEpollAndFinish(
 	ctx context.Context,
 	client, upstream *net.TCPConn,
 	cCookie, uCookie uint64,
-	cBaseAcked, uBaseAcked uint64,
+	cBaseTarget, uBaseTarget uint64,
 ) error {
 	detached := false
 	defer func() {
@@ -329,7 +358,7 @@ func (e *SockmapEngine) waitEpollAndFinish(
 	if err != nil {
 		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	defer unix.Close(epfd)
 
@@ -337,7 +366,7 @@ func (e *SockmapEngine) waitEpollAndFinish(
 	if err != nil {
 		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	defer unix.Close(evfd)
 
@@ -353,31 +382,40 @@ func (e *SockmapEngine) waitEpollAndFinish(
 	}); err != nil {
 		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 
 	// Do NOT watch EPOLLIN: on Linux 6.x/7.x, tcp_poll can transiently report EPOLLIN
 	// while an incoming skb sits in sk_receive_queue before sk_psock_verdict_data_ready
 	// redirects it. Watching EPOLLRDHUP|EPOLLHUP|EPOLLERR gives zero spurious wakeups
-	// during full-speed kernel sockmap redirection.
+	// during full-speed kernel sockmap redirection, while a bounded EpollWait timeout
+	// catches BPF SK_PASS redirect errors cleanly without deadlock.
 	watchEvents := uint32(unix.EPOLLRDHUP | unix.EPOLLHUP | unix.EPOLLERR)
 	if err := epollAddTCP(epfd, client, int32(tagClient), watchEvents); err != nil {
 		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 	if err := epollAddTCP(epfd, upstream, int32(tagUpstream), watchEvents); err != nil {
 		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithReason(ctx, client, upstream, true)
+		return e.fallbackWithErr(ctx, client, upstream)
 	}
 
+	// Wait for any in-flight AfterFunc callback before defer unix.Close(evfd) runs
+	// (LIFO defer order guarantees this runs before unix.Close(evfd), eliminating FD reuse races).
+	cancelDone := make(chan struct{})
 	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
 		var one [8]byte
 		binary.NativeEndian.PutUint64(one[:], 1)
 		_, _ = unix.Write(evfd, one[:])
 	})
-	defer stopCancel()
+	defer func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+	}()
 
 	var (
 		clientEOF   bool
@@ -386,12 +424,20 @@ func (e *SockmapEngine) waitEpollAndFinish(
 
 	events := make([]unix.EpollEvent, 4)
 	for !clientEOF || !upstreamEOF {
-		n, err := unix.EpollWait(epfd, events, -1)
+		n, err := unix.EpollWait(epfd, events, epollRedirectPoll)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
 			return err
+		}
+		if n == 0 {
+			if e.hasRedirectError(cCookie, uCookie) {
+				e.collectAndDetach(cCookie, uCookie)
+				detached = true
+				return e.fallbackWithErr(ctx, client, upstream)
+			}
+			continue
 		}
 
 		for i := 0; i < n; i++ {
@@ -404,7 +450,7 @@ func (e *SockmapEngine) waitEpollAndFinish(
 				if clientEOF {
 					continue
 				}
-				done, rErr := e.handleSideEvent(ctx, epfd, ev.Events, client, upstream, cCookie, uCookie, uBaseAcked, &clientEOF, &detached)
+				done, rErr := e.handleSideEvent(ctx, epfd, ev.Events, client, upstream, cCookie, uCookie, uBaseTarget, &clientEOF, &detached)
 				if done {
 					return rErr
 				}
@@ -413,7 +459,7 @@ func (e *SockmapEngine) waitEpollAndFinish(
 				if upstreamEOF {
 					continue
 				}
-				done, rErr := e.handleSideEvent(ctx, epfd, ev.Events, upstream, client, uCookie, cCookie, cBaseAcked, &upstreamEOF, &detached)
+				done, rErr := e.handleSideEvent(ctx, epfd, ev.Events, upstream, client, uCookie, cCookie, cBaseTarget, &upstreamEOF, &detached)
 				if done {
 					return rErr
 				}
@@ -437,12 +483,15 @@ func (e *SockmapEngine) handleSideEvent(
 	evMask uint32,
 	src, dst *net.TCPConn,
 	srcCookie, dstCookie uint64,
-	dstBaseAcked uint64,
+	dstBaseTarget uint64,
 	srcEOF *bool,
 	detached *bool,
 ) (sessionDone bool, err error) {
-	// 1. Hard error or full hangup without clean half-close (RST / dead peer).
-	if evMask&(unix.EPOLLERR|unix.EPOLLHUP) != 0 && evMask&unix.EPOLLRDHUP == 0 {
+	// 1. Hard error (TCP RST always sets EPOLLERR even when EPOLLRDHUP is also set)
+	// or abrupt full hangup without FIN. Note that a clean second-direction FIN after
+	// we already called src.CloseWrite() sets EPOLLHUP|EPOLLRDHUP with EPOLLERR==0,
+	// so it falls through to branch 2 to finish draining final bytes cleanly.
+	if evMask&unix.EPOLLERR != 0 || (evMask&unix.EPOLLHUP != 0 && evMask&unix.EPOLLRDHUP == 0) {
 		e.collectAndDetach(srcCookie, dstCookie)
 		*detached = true
 		return true, nil
@@ -451,41 +500,58 @@ func (e *SockmapEngine) handleSideEvent(
 	// 2. Clean half-close (TCP FIN received on src):
 	//    - Stop watching src in epoll so level-triggered EPOLLRDHUP won't re-fire.
 	//    - Wait until src->dst psock egress has completely flushed & been ACKed
-	//      (TCP_INFO.Bytes_acked on dst >= dstBaseAcked + meta[srcCookie].RedirectedBytes).
+	//      (TCP_INFO.Bytes_acked on dst >= dstBaseTarget + meta[srcCookie].RedirectedBytes).
 	//    - Delete ONLY peer_map[srcCookie] (src will never receive more data) while
 	//      keeping BOTH sockets in sock_hash and peer_map[dstCookie] intact so
 	//      dst->src continues at full kernel speed with zero psock zap!
-	//    - Propagate FIN to dst via dst.CloseWrite().
+	//    - If any SK_PASS bytes remained unread on src before FIN, flush them to dst
+	//      before propagating FIN via dst.CloseWrite().
 	if evMask&unix.EPOLLRDHUP != 0 {
 		_ = epollDelTCP(epfd, src)
-		if err := e.waitDirectionDrain(ctx, src, dst, srcCookie, dstBaseAcked); err != nil {
+		if err := e.waitDirectionDrain(ctx, src, dst, srcCookie, dstBaseTarget); err != nil {
 			e.collectAndDetach(srcCookie, dstCookie)
 			*detached = true
 			return true, err
 		}
 		_ = e.objs.PeerMap.Delete(&srcCookie)
-		_ = dst.CloseWrite()
+		if queued, _ := tcpFionread(src); queued > 0 {
+			if err := e.drainPostFinSKPass(ctx, dst, src); err != nil {
+				e.collectAndDetach(srcCookie, dstCookie)
+				*detached = true
+				return true, err
+			}
+		} else {
+			_ = dst.CloseWrite()
+		}
 		*srcEOF = true
 		return false, nil
 	}
 
-	// 3. EPOLLIN without RDHUP/ERR/HUP:
-	//    BPF returned SK_PASS (e.g. redirect error deleted peer_map to preserve stream order).
-	//    Wait for both directions' already-redirected bytes to ACK, detach cleanly,
-	//    and hand off intact sockets to C1 splice(2).
+	// 3. Fallback: detach cleanly and hand off intact sockets to C1 splice(2).
 	e.collectAndDetach(srcCookie, dstCookie)
 	*detached = true
-	if e.collector != nil {
-		e.collector.SockmapFallbackErr.Add(1)
-	}
-	return true, e.fallback.Relay(ctx, src, dst, nil)
+	return true, e.fallbackWithErr(ctx, src, dst)
+}
+
+func (e *SockmapEngine) drainPostFinSKPass(ctx context.Context, dst, src *net.TCPConn) error {
+	stopCancel := context.AfterFunc(ctx, func() {
+		past := time.Now().Add(-time.Second)
+		_ = src.SetReadDeadline(past)
+		_ = dst.SetWriteDeadline(past)
+	})
+	defer stopCancel()
+
+	err := copyOneWayOnly(dst, src, e.collector)
+	_ = src.SetReadDeadline(time.Time{})
+	_ = dst.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func (e *SockmapEngine) waitDirectionDrain(
 	ctx context.Context,
 	src, dst *net.TCPConn,
 	srcCookie uint64,
-	dstBaseAcked uint64,
+	dstBaseTarget uint64,
 ) error {
 	// Phase A: Let any final segments in src's sk_receive_queue pass through BPF.
 	srcDeadline := time.Now().Add(psockQuiesceMax)
@@ -494,7 +560,7 @@ func (e *SockmapEngine) waitDirectionDrain(
 			return err
 		}
 		queued, _ := tcpFionread(src)
-		var meta sockMeta
+		var meta bpfSockMeta
 		lookupErr := e.objs.MetaMap.Lookup(&srcCookie, &meta)
 		if queued == 0 {
 			if lookupErr != nil || meta.LastRedirectNs == 0 {
@@ -511,13 +577,19 @@ func (e *SockmapEngine) waitDirectionDrain(
 		time.Sleep(250 * time.Microsecond)
 	}
 
-	var srcMeta sockMeta
+	var srcMeta bpfSockMeta
 	_ = e.objs.MetaMap.Lookup(&srcCookie, &srcMeta)
-	wantDstAcked := dstBaseAcked + srcMeta.RedirectedBytes
+	wantDstAcked := dstBaseTarget + srcMeta.RedirectedBytes
 
 	// Phase B: Wait until dst's TCP_INFO.Bytes_acked catches up to the exact
-	// BPF-redirected byte count (proving dst's sk_psock backlog is 100% sent & ACKed
-	// before calling dst.CloseWrite()).
+	// pre-attach + BPF-redirected byte count, with progressive backoff and a
+	// stall deadline so a blackholed/wedged peer cannot spin forever.
+	var lastAcked uint64
+	lastProgress := time.Now()
+	sleepDur := 1 * time.Millisecond
+	timer := time.NewTimer(sleepDur)
+	defer timer.Stop()
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -529,7 +601,30 @@ func (e *SockmapEngine) waitDirectionDrain(
 		if soErr, _ := tcpSoErrorPeek(dst); soErr != 0 {
 			return nil
 		}
-		time.Sleep(1 * time.Millisecond)
+		if dstAcked > lastAcked {
+			lastAcked = dstAcked
+			lastProgress = time.Now()
+			sleepDur = 1 * time.Millisecond
+		} else if time.Since(lastProgress) >= psockDrainStall {
+			return nil
+		} else if sleepDur < 10*time.Millisecond {
+			sleepDur *= 2
+			if sleepDur > 10*time.Millisecond {
+				sleepDur = 10 * time.Millisecond
+			}
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(sleepDur)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
@@ -626,6 +721,26 @@ func tcpFionread(conn *net.TCPConn) (int, error) {
 		return 0, err
 	}
 	return n, opErr
+}
+
+func tcpTiocoutq(conn *net.TCPConn) (uint64, error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var (
+		n     int
+		opErr error
+	)
+	if err := raw.Control(func(fd uintptr) {
+		n, opErr = unix.IoctlGetInt(int(fd), unix.TIOCOUTQ)
+	}); err != nil {
+		return 0, err
+	}
+	if opErr != nil || n < 0 {
+		return 0, opErr
+	}
+	return uint64(n), nil
 }
 
 func tcpSocketCookie(conn *net.TCPConn) (uint64, error) {

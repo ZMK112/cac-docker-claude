@@ -30,7 +30,7 @@ _self_copy_if_present() {
   local src="$1" dst="$2"
   [[ -e "$src" || -L "$src" ]] || return 0
   _self_safe_rm_path "$dst" || return 1
-  cp -R "$src" "$dst" || return 1
+  cp -RPp "$src" "$dst" || return 1
   _self_normalize_copy_permissions "$dst" || return 1
 }
 
@@ -38,9 +38,18 @@ _self_copy_if_present_with_progress() {
   local src="$1" dst="$2" label="$3"
   [[ -e "$src" || -L "$src" ]] || return 0
   _self_safe_rm_path "$dst" || return 1
-  cp -R "$src" "$dst" &
+  cp -RPp "$src" "$dst" &
   _wait_with_progress "$label" "$!" || return 1
   _self_normalize_copy_permissions "$dst" || return 1
+}
+
+_self_harden_docker_state_perms() {
+  local dir="$1"
+  [[ -f "${dir}/.env" && ! -L "${dir}/.env" ]] && chmod 0600 "${dir}/.env" 2>/dev/null || true
+  if [[ -d "${dir}/.secrets" && ! -L "${dir}/.secrets" ]]; then
+    chmod 0700 "${dir}/.secrets" 2>/dev/null || true
+    chmod 0600 "${dir}/.secrets"/* 2>/dev/null || true
+  fi
 }
 
 _self_validate_staged_source() {
@@ -48,11 +57,11 @@ _self_validate_staged_source() {
   [[ -d "$stage_dir" ]] || return 1
   [[ -f "${stage_dir}/install.sh" && -f "${stage_dir}/cac" && -f "${stage_dir}/src/main.sh" && -f "${stage_dir}/docker/docker-compose.yml" ]] || return 1
   bash -n "${stage_dir}/install.sh" "${stage_dir}/cac" "${stage_dir}/src/main.sh" >/dev/null 2>&1 || return 1
-  CAC_ROOT="$stage_dir" bash "${stage_dir}/cac" --help >/dev/null 2>&1 || return 1
+  bash "${stage_dir}/cac" --help >/dev/null 2>&1 || return 1
 }
 
 _self_sync_source_tree() {
-  local src="$1" dst="$2" delete_mode="${3:-0}"
+  local src="$1" dst="$2" delete_mode="${3:-0}" sync_script=""
   if command -v rsync >/dev/null 2>&1; then
     local -a opts=(-a)
     [[ "$delete_mode" == "1" ]] && opts+=(--delete)
@@ -65,86 +74,20 @@ _self_sync_source_tree() {
       "${src}/" "${dst}/"
     return $?
   fi
-  python3 - "$src" "$dst" "$delete_mode" <<'PY'
-import os, shutil, sys
-
-src_root, dst_root, delete_mode = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3] == "1"
-exclude_dirs = {"docker/data", "docker/.secrets"}
-exclude_files = {"docker/.env", "docker/mounts.json", "docker/docker-compose.mounts.yml"}
-
-os.makedirs(dst_root, exist_ok=True)
-expected_dirs = {""}
-expected_files = set()
-
-for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False):
-    rel_dir = os.path.relpath(root, src_root).replace(os.sep, "/")
-    rel_dir = "" if rel_dir == "." else rel_dir
-    kept = []
-    for d in dirs:
-        r = f"{rel_dir}/{d}" if rel_dir else d
-        if r in exclude_dirs:
-            continue
-        sd, dd = os.path.join(root, d), os.path.join(dst_root, r)
-        if os.path.islink(sd):
-            expected_files.add(r)
-            if os.path.isdir(dd) and not os.path.islink(dd):
-                shutil.rmtree(dd)
-            elif os.path.lexists(dd):
-                os.unlink(dd)
-            os.symlink(os.readlink(sd), dd)
-        else:
-            expected_dirs.add(r)
-            if os.path.islink(dd) or (os.path.exists(dd) and not os.path.isdir(dd)):
-                os.unlink(dd)
-            os.makedirs(dd, exist_ok=True)
-            shutil.copystat(sd, dd, follow_symlinks=False)
-            kept.append(d)
-    dirs[:] = kept
-    for f in files:
-        r = f"{rel_dir}/{f}" if rel_dir else f
-        if r in exclude_files:
-            continue
-        expected_files.add(r)
-        sf, df = os.path.join(root, f), os.path.join(dst_root, r)
-        os.makedirs(os.path.dirname(df), exist_ok=True)
-        if os.path.islink(sf):
-            if os.path.isdir(df) and not os.path.islink(df):
-                shutil.rmtree(df)
-            elif os.path.lexists(df):
-                os.unlink(df)
-            os.symlink(os.readlink(sf), df)
-        else:
-            if os.path.isdir(df) and not os.path.islink(df):
-                shutil.rmtree(df)
-            elif os.path.islink(df):
-                os.unlink(df)
-            shutil.copy2(sf, df)
-
-if delete_mode:
-    for root, dirs, files in os.walk(dst_root, topdown=True, followlinks=False):
-        rel_dir = os.path.relpath(root, dst_root).replace(os.sep, "/")
-        rel_dir = "" if rel_dir == "." else rel_dir
-        kept = []
-        for d in dirs:
-            r = f"{rel_dir}/{d}" if rel_dir else d
-            if r in exclude_dirs:
-                continue
-            dd = os.path.join(root, d)
-            if os.path.islink(dd):
-                if r not in expected_files:
-                    os.unlink(dd)
-            elif r not in expected_dirs:
-                shutil.rmtree(dd)
-            else:
-                kept.append(d)
-        dirs[:] = kept
-        for f in files:
-            r = f"{rel_dir}/{f}" if rel_dir else f
-            if r in exclude_files:
-                continue
-            if r not in expected_files:
-                os.unlink(os.path.join(root, f))
-PY
+  for sync_script in "${src}/docker/lib/sync_tree.py" "${dst}/docker/lib/sync_tree.py" "${CAC_ROOT:-}/docker/lib/sync_tree.py"; do
+    [[ -n "$sync_script" && -f "$sync_script" ]] && break
+    sync_script=""
+  done
+  [[ -n "$sync_script" ]] || return 1
+  local -a py_args=()
+  [[ "$delete_mode" == "1" ]] && py_args+=(--delete)
+  python3 "$sync_script" ${py_args[@]+"${py_args[@]}"} \
+    --exclude-path 'docker/data' \
+    --exclude-path 'docker/.env' \
+    --exclude-path 'docker/.secrets' \
+    --exclude-path 'docker/mounts.json' \
+    --exclude-path 'docker/docker-compose.mounts.yml' \
+    "$src" "$dst"
 }
 
 _self_backup_current_install() {
@@ -209,6 +152,14 @@ _self_backup_current_install() {
     _self_copy_if_present_with_progress "$docker_dir" "${backup_dir}/docker-dir" "Backing up Docker resources" || return 1
   fi
 
+  # Record pre-upgrade state manifest for BOTH in-place and migrated upgrades so validation is never a no-op.
+  : > "${backup_dir}/preserved-manifest" || return 1
+  for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
+    if [[ -e "${docker_dir}/${item}" || -L "${docker_dir}/${item}" ]]; then
+      printf '%s\n' "$item" >> "${backup_dir}/preserved-manifest" || return 1
+    fi
+  done
+
   printf '1\n' > "${backup_dir}/backup-complete" || return 1
 }
 
@@ -231,14 +182,18 @@ _self_restore_install_backup() {
     if [[ -f "${backup_dir}/docker-link-target" ]]; then
       target="$(cat "${backup_dir}/docker-link-target" 2>/dev/null || true)"
       if [[ -n "$target" ]]; then
+        if [[ -e "$docker_dir" && ! -L "$docker_dir" ]]; then
+          _self_safe_rm_path "$docker_dir" || rc=1
+        fi
         ln -sfn "$target" "$docker_dir" || rc=1
       fi
     fi
+    _self_harden_docker_state_perms "$docker_dir"
   else
     _self_safe_rm_path "$source_dir" || rc=1
     if [[ -e "${backup_dir}/source" ]]; then
       mkdir -p "$(dirname "$source_dir")" || rc=1
-      cp -R "${backup_dir}/source" "$source_dir" || rc=1
+      cp -RPp "${backup_dir}/source" "$source_dir" || rc=1
       _self_normalize_copy_permissions "$source_dir" || rc=1
     fi
 
@@ -255,16 +210,17 @@ _self_restore_install_backup() {
       fi
     elif [[ -e "${backup_dir}/docker-dir" ]]; then
       mkdir -p "$(dirname "$docker_dir")" || rc=1
-      cp -R "${backup_dir}/docker-dir" "$docker_dir" || rc=1
+      cp -RPp "${backup_dir}/docker-dir" "$docker_dir" || rc=1
       _self_normalize_copy_permissions "$docker_dir" || rc=1
     fi
+    _self_harden_docker_state_perms "$docker_dir"
   fi
 
   mkdir -p "$HOME/.cac/bin" || rc=1
 
   if [[ -f "${backup_dir}/has-cac-entry" ]]; then
     _self_safe_rm_path "$bin_entry" || rc=1
-    cp -R "${backup_dir}/cac-entry" "$bin_entry" || rc=1
+    cp -RPp "${backup_dir}/cac-entry" "$bin_entry" || rc=1
     _self_normalize_copy_permissions "$bin_entry" || rc=1
   else
     _self_safe_rm_path "$bin_entry" || rc=1
@@ -273,7 +229,7 @@ _self_restore_install_backup() {
   if [[ -f "${backup_dir}/has-cac-clip" ]]; then
     if [[ -L "${backup_dir}/cac-clip" ]]; then
       _self_safe_rm_path "$clip_entry" || rc=1
-      cp -R "${backup_dir}/cac-clip" "$clip_entry" || rc=1
+      cp -RPp "${backup_dir}/cac-clip" "$clip_entry" || rc=1
     else
       tmp_clip="${clip_entry}.restore.$$"
       if cp "${backup_dir}/cac-clip" "$tmp_clip" && chmod 0755 "$tmp_clip" && mv -f "$tmp_clip" "$clip_entry"; then
@@ -340,22 +296,43 @@ _self_validate_upgraded_install() {
 
 _self_validate_preserved_state() {
   local backup_dir="$1" docker_dir="$HOME/.cac/docker" item
-  for item in .env data mounts.json docker-compose.mounts.yml; do
+  if [[ -f "${backup_dir}/preserved-manifest" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] || continue
+      [[ -e "${docker_dir}/${item}" || -L "${docker_dir}/${item}" ]] || return 1
+    done < "${backup_dir}/preserved-manifest"
+    return 0
+  fi
+  for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
     [[ ! -e "${backup_dir}/docker-state/${item}" && ! -e "${backup_dir}/docker-dir/${item}" ]] || [[ -e "${docker_dir}/${item}" ]] || return 1
   done
 }
 
 _self_curl_github() {
   local url="$1" output="$2" accept="${3:-application/vnd.github+json}" token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  [[ "$url" == https://* ]] || return 1
   local -a args=(--proto '=https' --tlsv1.2 -fsSL -H "Accept: ${accept}" -H "X-GitHub-Api-Version: 2022-11-28")
   if [[ -z "$token" ]] && command -v gh >/dev/null 2>&1; then
     token="$(gh auth token 2>/dev/null || true)"
   fi
-  [[ -n "$token" ]] && args+=(-H "Authorization: Bearer ${token}")
+  local cfg=""
+  if [[ -n "$token" ]]; then
+    local escaped_tok="${token//\\/\\\\}"
+    escaped_tok="${escaped_tok//\"/\\\"}"
+    cfg="header = \"Authorization: Bearer ${escaped_tok}\""
+  fi
   if [[ -n "$output" ]]; then
-    curl "${args[@]}" -o "$output" "$url"
+    if [[ -n "$cfg" ]]; then
+      printf '%s\n' "$cfg" | curl -K - "${args[@]}" -o "$output" "$url"
+    else
+      curl "${args[@]}" -o "$output" "$url"
+    fi
   else
-    curl "${args[@]}" "$url"
+    if [[ -n "$cfg" ]]; then
+      printf '%s\n' "$cfg" | curl -K - "${args[@]}" "$url"
+    else
+      curl "${args[@]}" "$url"
+    fi
   fi
 }
 
@@ -370,13 +347,20 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 if data.get("draft") or data.get("prerelease"):
     raise SystemExit("latest release is not stable")
 
+SAFE_ZIP_RE = re.compile(r"cac-docker-claude-source-[A-Za-z0-9._-]+\.zip")
 assets = data.get("assets") or []
 zip_assets = [
     item for item in assets
-    if re.match(r"^cac-docker-claude-source-.+\.zip$", str(item.get("name", "")))
+    if SAFE_ZIP_RE.fullmatch(str(item.get("name", "")))
 ]
 if not zip_assets:
     raise SystemExit("stable release has no cac-docker-claude source zip asset")
+
+def safe_https_url(item):
+    if not item:
+        return ""
+    u = str(item.get("url") or item.get("browser_download_url") or "")
+    return u if u.startswith("https://") else ""
 
 zip_asset = sorted(zip_assets, key=lambda item: str(item.get("name", "")))[-1]
 expected_sha_name = str(zip_asset.get("name", ""))[:-4] + ".sha256"
@@ -384,26 +368,18 @@ sha_asset = next((item for item in assets if item.get("name") == expected_sha_na
 expected_sig_name = str(zip_asset.get("name", "")) + ".sig"
 sig_asset = next((item for item in assets if item.get("name") == expected_sig_name), None)
 
-print(data.get("tag_name") or "")
-print(zip_asset.get("name") or "")
-print(zip_asset.get("url") or zip_asset.get("browser_download_url") or "")
-print(sha_asset.get("name") if sha_asset else "")
-print((sha_asset.get("url") or sha_asset.get("browser_download_url") or "") if sha_asset else "")
-print(sig_asset.get("name") if sig_asset else "")
-print((sig_asset.get("url") or sig_asset.get("browser_download_url") or "") if sig_asset else "")
+print(str(data.get("tag_name") or "").replace("\n", ""))
+print(str(zip_asset.get("name") or ""))
+print(safe_https_url(zip_asset))
+print(str(sha_asset.get("name")) if sha_asset else "")
+print(safe_https_url(sha_asset))
+print(str(sig_asset.get("name")) if sig_asset else "")
+print(safe_https_url(sig_asset))
 PY
 }
 
 _self_host_clip_artifact_name() {
-  local host_os host_arch
-  host_os="$(_cac_host_os 2>/dev/null || true)"
-  host_arch="$(_cac_host_arch 2>/dev/null || true)"
-  [[ -n "$host_os" && -n "$host_arch" ]] || return 1
-  case "$host_os" in
-    macos) printf 'cac-clip-darwin-%s\n' "$host_arch" ;;
-    linux) printf 'cac-clip-linux-%s\n' "$host_arch" ;;
-    *) return 1 ;;
-  esac
+  _cac_host_clip_artifact_name
 }
 
 _self_stage_release_clip_binary() {
@@ -445,7 +421,7 @@ PY
   echo "  Downloading: $art" >&2
   _self_curl_github "$bin_url" "${clip_dl}/${art}" "application/octet-stream" || _die "failed to download ${art}"
   _self_curl_github "$sha_url" "${clip_dl}/${art}.sha256" "application/octet-stream" || _die "failed to download ${art}.sha256"
-  _verify_sha256_file "$clip_dl" "${art}.sha256" || _die "checksum verification failed for ${art}"
+  _verify_sha256_file "$clip_dl" "${art}.sha256" "$art" || _die "checksum verification failed for ${art}"
   if [[ -n "$verify_pubkey" ]]; then
     _self_curl_github "$sig_url" "${clip_dl}/${art}.sig" "application/octet-stream" || _die "failed to download ${art}.sig"
     _verify_ssh_signature "${clip_dl}/${art}" "${clip_dl}/${art}.sig" "$verify_pubkey" || _die "signature verification failed for ${art}"
@@ -498,7 +474,7 @@ _self_download_latest_stable_release() {
   sha_path="$tmp_dir/$sha_name"
   _self_curl_github "$sha_url" "$sha_path" "application/octet-stream" &
   _wait_with_progress "Downloading $sha_name" "$!" || _die "failed to download $sha_name"
-  _verify_sha256_file "$tmp_dir" "$sha_name" || _die "checksum verification failed for $zip_name"
+  _verify_sha256_file "$tmp_dir" "$sha_name" "$zip_name" || _die "checksum verification failed for $zip_name"
   echo "  Checksum: $(_green "OK")" >&2
 
   if [[ -n "$verify_pubkey" ]]; then
@@ -558,7 +534,11 @@ PY
     return 1
   fi
 
-  backup_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-upgrade-backup.XXXXXX")" || {
+  mkdir -p "$HOME/.cac" || {
+    _self_safe_rm_path "$tmp_dir" || true
+    return 1
+  }
+  backup_dir="$(mktemp -d "${HOME}/.cac/.upgrade-backup.XXXXXX")" || {
     _self_safe_rm_path "$tmp_dir" || true
     return 1
   }
@@ -624,9 +604,20 @@ _self_cmd_update_stable() {
 }
 
 _self_reject_plaintext_http() {
-  local candidate="$1"
-  if [[ "$candidate" == http://* ]]; then
-    printf '%b\n' "$(_red "error:") plaintext HTTP source is disabled (${candidate}); use SSH (ssh://...) or verified HTTPS (https://...)" >&2
+  local candidate="$1" lower=""
+  lower="$(printf '%s' "$candidate" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    -*|http://*|git://*)
+      printf '%b\n' "$(_red "error:") insecure or invalid repository source (${candidate}); use SSH (ssh://...) or verified HTTPS (https://...)" >&2
+      return 1
+      ;;
+  esac
+}
+
+_self_validate_git_ref() {
+  local ref="$1"
+  if [[ -z "$ref" || "$ref" == -* || "$ref" == *$'\n'* || "$ref" == *$'\r'* ]]; then
+    printf '%b\n' "$(_red "error:") invalid git ref: ${ref}" >&2
     return 1
   fi
 }
@@ -642,20 +633,26 @@ PY
 }
 
 _self_lan_run_git() {
-  local repo_url="$1" ca_bundle="${2:-${CAC_HTTPS_CA_BUNDLE:-}}"
+  local repo_url="$1" ca_bundle="${2:-${CAC_HTTPS_CA_BUNDLE:-}}" lower_url=""
   shift 2
   _self_reject_plaintext_http "$repo_url" || return 1
+  lower_url="$(printf '%s' "$repo_url" | tr '[:upper:]' '[:lower:]')"
   local -a git_args=()
-  if [[ "$repo_url" == https://* ]]; then
+  local -a env_args=(GIT_TERMINAL_PROMPT=0)
+  if [[ "$lower_url" == https://* ]]; then
     git_args+=(-c "http.sslVerify=true" -c "http.followRedirects=initial")
     [[ -n "$ca_bundle" ]] && git_args+=(-c "http.sslCAInfo=${ca_bundle}")
     if [[ -n "${GITEA_TOKEN:-}" ]]; then
       local origin=""
       origin="$(_self_git_https_origin "$repo_url")" || return 1
-      git_args+=(-c "http.${origin}/.extraHeader=Authorization: token ${GITEA_TOKEN}")
+      env_args+=(
+        GIT_CONFIG_COUNT=1
+        "GIT_CONFIG_KEY_0=http.${origin}/.extraHeader"
+        "GIT_CONFIG_VALUE_0=Authorization: token ${GITEA_TOKEN}"
+      )
     fi
   fi
-  GIT_TERMINAL_PROMPT=0 git ${git_args[@]+"${git_args[@]}"} "$@"
+  env "${env_args[@]}" git ${git_args[@]+"${git_args[@]}"} "$@"
 }
 
 _self_lan_https_endpoints() {
@@ -695,7 +692,7 @@ _self_lan_verify_archive() {
       return 1
     fi
   elif [[ -n "$sha_sidecar" && -s "$sha_sidecar" ]]; then
-    if ! _verify_sha256_file "$(dirname "$archive_path")" "$(basename "$sha_sidecar")"; then
+    if ! _verify_sha256_file "$(dirname "$archive_path")" "$(basename "$sha_sidecar")" "$(basename "$archive_path")"; then
       printf '%b\n' "$(_red "error:") SHA-256 sidecar verification failed" >&2
       return 1
     fi
@@ -729,7 +726,7 @@ _self_lan_fetch_https_archive() {
 import json, re, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 assets = data.get("assets") or []
-zips = [a for a in assets if re.match(r"^cac-docker-claude-source-.+\.zip$", str(a.get("name", "")))]
+zips = [a for a in assets if re.fullmatch(r"cac-docker-claude-source-[A-Za-z0-9._-]+\.zip", str(a.get("name", "")))]
 if not zips:
     raise SystemExit(1)
 z = sorted(zips, key=lambda a: str(a.get("name", "")))[-1]
@@ -809,11 +806,12 @@ PY
 _self_lan_fetch_git_archive() {
   local repo_url="$1" ref="$2" src_dir="$3" expected_sha256="${4:-}" verify_pubkey="${5:-}"
   _self_reject_plaintext_http "$repo_url" || return 1
+  _self_validate_git_ref "$ref" || return 1
   [[ -z "$expected_sha256" && -z "$verify_pubkey" ]] || return 1
   command -v git >/dev/null 2>&1 || return 1
   rm -rf "$src_dir"
   mkdir -p "$src_dir" || return 1
-  if git archive --remote="$repo_url" "$ref" | tar -x -C "$src_dir" && [[ -f "${src_dir}/install.sh" ]]; then
+  if git archive --remote="$repo_url" "$ref" -- | tar -x -C "$src_dir" && [[ -f "${src_dir}/install.sh" ]]; then
     printf '%s\n' "$src_dir"
     return 0
   fi
@@ -824,6 +822,7 @@ _self_lan_fetch_git_archive() {
 _self_lan_fetch_git_clone() {
   local repo_url="$1" ref="$2" src_dir="$3" expected_sha256="${4:-}" verify_pubkey="${5:-}" ca_bundle="${6:-}"
   _self_reject_plaintext_http "$repo_url" || return 1
+  _self_validate_git_ref "$ref" || return 1
   if [[ -n "$expected_sha256" ]]; then
     printf '%b\n' "$(_red "error:") --sha256 applies to release/archive downloads, not raw git clone (${repo_url})" >&2
     return 1
@@ -832,8 +831,8 @@ _self_lan_fetch_git_clone() {
   rm -rf "$src_dir"
   mkdir -p "$(dirname "$src_dir")" || return 1
 
-  local verify_target="HEAD"
-  if _self_lan_run_git "$repo_url" "$ca_bundle" clone --depth 1 --branch "$ref" "$repo_url" "$src_dir" 2>/dev/null; then
+  local verify_target="HEAD" head_commit="" target_commit=""
+  if _self_lan_run_git "$repo_url" "$ca_bundle" clone --depth 1 --branch "$ref" -- "$repo_url" "$src_dir" 2>/dev/null; then
     if git -C "$src_dir" rev-parse --verify "refs/tags/${ref}" >/dev/null 2>&1; then
       verify_target="refs/tags/${ref}"
     fi
@@ -841,17 +840,17 @@ _self_lan_fetch_git_clone() {
     rm -rf "$src_dir"
     mkdir -p "$src_dir" || return 1
     git -C "$src_dir" init -q || return 1
-    git -C "$src_dir" remote add origin "$repo_url" || return 1
+    git -C "$src_dir" remote add -- origin "$repo_url" || return 1
     if _self_lan_run_git "$repo_url" "$ca_bundle" -C "$src_dir" fetch --depth 1 origin "refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null; then
-      git -C "$src_dir" checkout -q "refs/tags/${ref}" || return 1
+      git -C "$src_dir" checkout -q "refs/tags/${ref}" -- || return 1
       verify_target="refs/tags/${ref}"
     elif _self_lan_run_git "$repo_url" "$ca_bundle" -C "$src_dir" fetch --depth 1 origin "$ref" 2>/dev/null; then
-      git -C "$src_dir" checkout -q FETCH_HEAD || return 1
+      git -C "$src_dir" checkout -q FETCH_HEAD -- || return 1
       verify_target="FETCH_HEAD"
     else
       rm -rf "$src_dir"
-      _self_lan_run_git "$repo_url" "$ca_bundle" clone "$repo_url" "$src_dir" || return 1
-      git -C "$src_dir" checkout -q "$ref" || return 1
+      _self_lan_run_git "$repo_url" "$ca_bundle" clone -- "$repo_url" "$src_dir" || return 1
+      git -C "$src_dir" checkout -q "$ref" -- || return 1
       if git -C "$src_dir" rev-parse --verify "refs/tags/${ref}" >/dev/null 2>&1; then
         verify_target="refs/tags/${ref}"
       fi
@@ -859,6 +858,12 @@ _self_lan_fetch_git_clone() {
   fi
 
   if [[ -n "$verify_pubkey" ]]; then
+    head_commit="$(git -C "$src_dir" rev-parse "HEAD^{commit}" 2>/dev/null || true)"
+    target_commit="$(git -C "$src_dir" rev-parse "${verify_target}^{commit}" 2>/dev/null || true)"
+    if [[ -z "$head_commit" || "$head_commit" != "$target_commit" ]]; then
+      # If branch and tag share a name but point to different commits, verify HEAD itself instead of the tag.
+      verify_target="HEAD"
+    fi
     if ! _verify_git_ref_signature "$src_dir" "$verify_target" "$verify_pubkey"; then
       printf '%b\n' "$(_red "error:") Git tag/commit signature verification failed for ${ref}" >&2
       return 1
@@ -896,7 +901,9 @@ _self_fetch_lan_source() {
 
   _self_reject_plaintext_http "$repo" || return 1
   echo "  LAN source: $(_cyan "$repo") ($(_cyan "$ref"))" >&2
-  case "$repo" in
+  local lower_repo=""
+  lower_repo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
+  case "$lower_repo" in
     https://*)
       if resolved="$(_self_lan_fetch_https_archive "$repo" "$ref" "$src_dir" "$tmp_dir" "$expected_sha256" "$verify_pubkey" "$ca_bundle")"; then
         printf '%s\n' "$resolved"

@@ -16,8 +16,18 @@ LABEL com.cac-docker-claude.project="true" \
 # Clean Linux workstation packages + uv (no sing-box, no nftables, no proxy binaries)
 ARG UV_VERSION=0.13.13
 RUN set -eu; \
-    CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
-    export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    do_curl() { \
+      if [ -n "${BUILD_PROXY:-}" ]; then \
+        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+      else \
+        curl --retry 3 --retry-delay 2 "$@"; \
+      fi; \
+    }; \
     apt-get update && apt-get install -y --no-install-recommends \
       build-essential bubblewrap ca-certificates curl git iproute2 \
       jq fd-find locales procps python3 python3-venv \
@@ -27,7 +37,7 @@ RUN set -eu; \
     && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_CN\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
     && locale-gen \
     && corepack enable \
-    && $CURL -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | UV_INSTALL_DIR=/usr/local sh \
+    && do_curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | UV_INSTALL_DIR=/usr/local sh \
     && ln -sf /usr/local/uv /usr/local/bin/uv \
     && ln -sf /usr/local/uvx /usr/local/bin/uvx \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
@@ -36,8 +46,18 @@ RUN set -eu; \
 # GitHub CLI (gh) — official multi-arch binary with SHA-256 verification
 ARG GH_CLI_VERSION=2.107.0
 RUN set -eu; \
-    CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
-    export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    do_curl() { \
+      if [ -n "${BUILD_PROXY:-}" ]; then \
+        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+      else \
+        curl --retry 3 --retry-delay 2 "$@"; \
+      fi; \
+    }; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
       amd64) gh_sha256="3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270" ;; \
@@ -46,7 +66,7 @@ RUN set -eu; \
     esac; \
     tmp_dir="$(mktemp -d /tmp/gh-install.XXXXXX)"; \
     tarball="gh_${GH_CLI_VERSION}_linux_${arch}.tar.gz"; \
-    $CURL -fsSL -o "${tmp_dir}/${tarball}" \
+    do_curl -fsSL -o "${tmp_dir}/${tarball}" \
       "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/${tarball}"; \
     printf '%s  %s\n' "$gh_sha256" "${tmp_dir}/${tarball}" | sha256sum -c -; \
     tar -xzf "${tmp_dir}/${tarball}" -C "$tmp_dir"; \
@@ -56,6 +76,11 @@ RUN set -eu; \
 
 # Virtual desktop (Xvfb + Openbox + D-Bus + X11 clipboard) & headed browser runtime deps + Japanese CJK fonts
 RUN set -eux; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
     apt-get update && apt-get install -y --no-install-recommends \
       xvfb openbox x11-xserver-utils x11-utils xauth xclip xsel xdotool \
       dbus-x11 xdg-utils at-spi2-core \
@@ -72,55 +97,37 @@ ARG OHMYZSH_COMMIT=8e3f188f0163b652e8c899bc47aae5ba66cfce45
 ARG ZSH_AUTOSUGGESTIONS_VERSION=v0.7.1
 ARG ZSH_SYNTAX_HIGHLIGHTING_VERSION=0.8.0
 RUN set -eu; \
-    CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}"; \
-    export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    do_curl() { \
+      if [ -n "${BUILD_PROXY:-}" ]; then \
+        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+      else \
+        curl --retry 3 --retry-delay 2 "$@"; \
+      fi; \
+    }; \
     mkdir -p /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins/plugins; \
-    $CURL -fsSL "https://github.com/ohmyzsh/ohmyzsh/archive/${OHMYZSH_COMMIT}.tar.gz" \
+    do_curl -fsSL "https://github.com/ohmyzsh/ohmyzsh/archive/${OHMYZSH_COMMIT}.tar.gz" \
       | tar xz --strip-components=1 -C /usr/local/share/oh-my-zsh; \
     mkdir -p /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions; \
-    $CURL -fsSL "https://github.com/zsh-users/zsh-autosuggestions/archive/refs/tags/${ZSH_AUTOSUGGESTIONS_VERSION}.tar.gz" \
+    do_curl -fsSL "https://github.com/zsh-users/zsh-autosuggestions/archive/refs/tags/${ZSH_AUTOSUGGESTIONS_VERSION}.tar.gz" \
       | tar xz --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions; \
     mkdir -p /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting; \
-    $CURL -fsSL "https://github.com/zsh-users/zsh-syntax-highlighting/archive/refs/tags/${ZSH_SYNTAX_HIGHLIGHTING_VERSION}.tar.gz" \
+    do_curl -fsSL "https://github.com/zsh-users/zsh-syntax-highlighting/archive/refs/tags/${ZSH_SYNTAX_HIGHLIGHTING_VERSION}.tar.gz" \
       | tar xz --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting
 
 RUN set -eux; \
     getent group "${CAC_FAKE_GID}" >/dev/null || groupadd -g "${CAC_FAKE_GID}" "${CAC_FAKE_USER}"; \
     id -u "${CAC_FAKE_USER}" >/dev/null 2>&1 || useradd -m -u "${CAC_FAKE_UID}" -g "${CAC_FAKE_GID}" -s /bin/bash "${CAC_FAKE_USER}"; \
     usermod -aG sudo "${CAC_FAKE_USER}"; \
-    mkdir -p /home/"${CAC_FAKE_USER}"/.local/bin; \
-    mkdir -p /run/sshd /etc/ssh/sshd_config.d; \
+    mkdir -p /home/"${CAC_FAKE_USER}"/.local/bin /run/sshd /etc/ssh/sshd_config.d; \
     printf 'Defaults !fqdn\nDefaults rootpw\nDefaults timestamp_timeout=0\n%s ALL=(ALL:ALL) ALL\n' "${CAC_FAKE_USER}" > /etc/sudoers.d/90-cac-runtime-user; \
     chmod 0440 /etc/sudoers.d/90-cac-runtime-user; \
     visudo -cf /etc/sudoers.d/90-cac-runtime-user; \
-    passwd -l root >/dev/null 2>&1 || true; \
-    printf '%s\n' \
-      'Port 22' \
-      'AddressFamily inet' \
-      'ListenAddress 0.0.0.0' \
-      'PermitRootLogin no' \
-      'PasswordAuthentication yes' \
-      'KbdInteractiveAuthentication no' \
-      'ChallengeResponseAuthentication no' \
-      'PubkeyAuthentication yes' \
-      'AuthorizedKeysFile .ssh/authorized_keys' \
-      "AllowUsers ${CAC_FAKE_USER}" \
-      'UsePAM yes' \
-      'UseDNS no' \
-      'ClientAliveInterval 60' \
-      'ClientAliveCountMax 3' \
-      'X11Forwarding no' \
-      'AllowAgentForwarding no' \
-      'AllowStreamLocalForwarding no' \
-      'AllowTcpForwarding yes' \
-      'GatewayPorts no' \
-      'PermitTunnel no' \
-      'PermitUserEnvironment no' \
-      'MaxAuthTries 4' \
-      'MaxSessions 16' \
-      'MaxStartups 10:30:30' \
-      'PrintMotd no' \
-      > /etc/ssh/sshd_config.d/cac.conf
+    passwd -l root >/dev/null 2>&1 || true
 
 # Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude (always latest agent)
 RUN set -eu; \

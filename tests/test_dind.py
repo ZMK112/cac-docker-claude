@@ -89,6 +89,7 @@ class DinDIsolationTests(unittest.TestCase):
             }
             cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
             env = os.environ.copy()
+            env["PYTHONPATH"] = str(ROOT / "docker")
             env["CAC_ALLOW_LAN_CIDRS"] = ""
             script = f"""
 set -euo pipefail
@@ -377,6 +378,11 @@ fi
         self.assertIn('ip -4 route replace unreachable "${bridge_ip}/32"', dind_ep)
         self.assertIn('"ipv6": false', dind_ep)
         self.assertIn("dockerd-entrypoint.sh \\\n    dockerd \\", dind_ep)
+        # Rootless DinD must reset HOME/USER/XDG_RUNTIME_DIR, use 2750 socket dir, and never chown -R .local.
+        self.assertIn("HOME=/home/rootless", dind_ep)
+        self.assertIn("chmod 2750 \"$CAC_DIND_SOCK_DIR\"", dind_ep)
+        self.assertNotIn("chmod 2770", dind_ep)
+        self.assertNotIn("chown -R 1000:1000 /home/rootless/.config /home/rootless/.local", dind_ep)
 
         # 3) Gateway kill-switch forward chain must drop all non-tun0 WAN forwarding and strictly guard SSH input.
         net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")
@@ -392,6 +398,7 @@ fi
         self.assertNotIn("192.168.", ks_block)
 
     def test_install_killswitch_enables_oneway_dind_forward_and_blocks_internal_ssh(self) -> None:
+        fn_iface = extract_bash_function(ROOT / "docker/net-entrypoint.sh", "iface_for_ip")
         fn = extract_bash_function(ROOT / "docker/net-entrypoint.sh", "install_killswitch")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -436,6 +443,7 @@ CAC_MAIN_IP="${{CAC_MAIN_IP:-192.168.188.10}}"
 CAC_DIND_GATEWAY_IP="${{CAC_DIND_GATEWAY_IP:-192.168.189.2}}"
 CAC_DIND_LAN_SUBNET="${{CAC_DIND_LAN_SUBNET:-192.168.189.0/24}}"
 CAC_DIND_IP="${{CAC_DIND_IP:-192.168.189.20}}"
+{fn_iface}
 {fn}
 install_killswitch
 """

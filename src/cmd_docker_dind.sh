@@ -412,6 +412,12 @@ _dk_cmd_dind() {
       fi
 
       proj_name="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "${CAC_NET_CONTAINER_NAME:-boris-net}" 2>/dev/null || true)"
+      if [[ -z "$proj_name" ]]; then
+        proj_name="$(_dk_compose config --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name",""))' 2>/dev/null || true)"
+      fi
+      if [[ -z "$proj_name" ]]; then
+        proj_name="$(basename "$(_docker_dir)" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+      fi
       if [[ -n "$proj_name" ]]; then
         _dk_host_docker volume rm "${proj_name}_cac_dind_sock" >/dev/null 2>&1 || true
         _dk_host_docker network rm "${proj_name}_cac_dind_lan" >/dev/null 2>&1 || true

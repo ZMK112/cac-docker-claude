@@ -31,25 +31,38 @@ die() { printf '[cac-install-lan] error: %s\n' "$*" >&2; exit 1; }
 # Define shared verification/download primitives when invoked standalone (e.g. piped via git archive).
 if ! declare -F _verify_sha256_file >/dev/null 2>&1; then
   _verify_sha256_file() {
-    local dir="$1" sha_file="$2"
-    python3 - "$dir" "$sha_file" <<'PY'
-import hashlib, os, sys
-base, sha_name = sys.argv[1:3]
+    local dir="$1" sha_file="$2" expected_name="${3:-}"
+    python3 - "$dir" "$sha_file" "$expected_name" <<'PY'
+import hashlib, os, re, sys
+base, sha_name, expected_name = sys.argv[1:4]
 with open(os.path.join(base, sha_name), "r", encoding="utf-8") as fh:
-    lines = [line.strip() for line in fh if line.strip()]
+    lines = [line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")]
 if not lines:
     raise SystemExit(1)
+matched_expected = False
 for line in lines:
     parts = line.split(None, 1)
     if len(parts) != 2:
         raise SystemExit(1)
-    expected, rel = parts[0].lower(), parts[1].lstrip("* ")
+    expected_hex, rel = parts[0].lower(), parts[1].lstrip("* ")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_hex):
+        raise SystemExit(1)
+    if not rel or "/" in rel or "\\" in rel or rel in (".", ".."):
+        raise SystemExit(1)
+    if expected_name and rel != expected_name:
+        continue
+    target_path = os.path.join(base, rel)
+    if not os.path.isfile(target_path):
+        raise SystemExit(1)
     h = hashlib.sha256()
-    with open(os.path.join(base, rel), "rb") as target:
+    with open(target_path, "rb") as target:
         for chunk in iter(lambda: target.read(65536), b""):
             h.update(chunk)
-    if h.hexdigest().lower() != expected:
+    if h.hexdigest().lower() != expected_hex:
         raise SystemExit(1)
+    matched_expected = True
+if expected_name and not matched_expected:
+    raise SystemExit(1)
 PY
   }
 
@@ -75,7 +88,7 @@ PY
     local spec="$1" raw=""
     [[ -n "$spec" ]] || return 1
     if [[ -f "$spec" ]]; then
-      raw="$(grep -v '^[[:space:]]*#' "$spec" | head -n1 || true)"
+      raw="$(grep -Ev '^[[:space:]]*(#|$)' "$spec" | head -n1 || true)"
     else
       raw="$spec"
     fi
@@ -295,9 +308,19 @@ check_supported_platform() {
 }
 
 reject_plaintext_http() {
-  local candidate="$1"
-  if [[ "$candidate" == http://* ]]; then
-    die "plaintext HTTP source is disabled (${candidate}); use SSH (ssh://...) or verified HTTPS (https://...)"
+  local candidate="$1" lower=""
+  lower="$(printf '%s' "$candidate" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    -*|http://*|git://*)
+      die "insecure or invalid repository source (${candidate}); use SSH (ssh://...) or verified HTTPS (https://...)"
+      ;;
+  esac
+}
+
+validate_git_ref() {
+  local ref="$1"
+  if [[ -z "$ref" || "$ref" == -* || "$ref" == *$'\n'* || "$ref" == *$'\r'* ]]; then
+    die "invalid git ref: ${ref}"
   fi
 }
 
@@ -312,20 +335,26 @@ PY
 }
 
 run_git() {
-  local repo_url="$1"
+  local repo_url="$1" lower_url=""
   shift
   reject_plaintext_http "$repo_url"
+  lower_url="$(printf '%s' "$repo_url" | tr '[:upper:]' '[:lower:]')"
   local -a git_args=()
-  if [[ "$repo_url" == https://* ]]; then
+  local -a env_args=(GIT_TERMINAL_PROMPT=0)
+  if [[ "$lower_url" == https://* ]]; then
     git_args+=(-c "http.sslVerify=true" -c "http.followRedirects=initial")
     [[ -n "$CA_BUNDLE" ]] && git_args+=(-c "http.sslCAInfo=${CA_BUNDLE}")
     if [[ -n "${GITEA_TOKEN:-}" ]]; then
       local origin
       origin="$(git_https_origin "$repo_url")" || die "invalid HTTPS repository URL: ${repo_url}"
-      git_args+=(-c "http.${origin}/.extraHeader=Authorization: token ${GITEA_TOKEN}")
+      env_args+=(
+        GIT_CONFIG_COUNT=1
+        "GIT_CONFIG_KEY_0=http.${origin}/.extraHeader"
+        "GIT_CONFIG_VALUE_0=Authorization: token ${GITEA_TOKEN}"
+      )
     fi
   fi
-  GIT_TERMINAL_PROMPT=0 git ${git_args[@]+"${git_args[@]}"} "$@"
+  env "${env_args[@]}" git ${git_args[@]+"${git_args[@]}"} "$@"
 }
 
 gitea_https_endpoints() {
@@ -366,7 +395,7 @@ verify_downloaded_archive() {
     fi
     log "Checksum verified (--sha256)"
   elif [[ -n "$sha_sidecar" && -s "$sha_sidecar" ]]; then
-    if ! _verify_sha256_file "$(dirname "$archive_path")" "$(basename "$sha_sidecar")"; then
+    if ! _verify_sha256_file "$(dirname "$archive_path")" "$(basename "$sha_sidecar")" "$(basename "$archive_path")"; then
       log "error: SHA-256 sidecar verification failed"
       return 2
     fi
@@ -402,7 +431,7 @@ fetch_via_https_release_or_archive() {
 import json, re, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 assets = data.get("assets") or []
-zips = [a for a in assets if re.match(r"^cac-docker-claude-source-.+\.zip$", str(a.get("name", "")))]
+zips = [a for a in assets if re.fullmatch(r"cac-docker-claude-source-[A-Za-z0-9._-]+\.zip", str(a.get("name", "")))]
 if not zips:
     raise SystemExit(1)
 z = sorted(zips, key=lambda a: str(a.get("name", "")))[-1]
@@ -482,12 +511,13 @@ PY
 fetch_via_git_archive() {
   local repo_url="$1" src_dir="$2"
   reject_plaintext_http "$repo_url"
+  validate_git_ref "$REF"
   # git archive cannot carry commit/tag signatures or match a tarball sha256; require clone when verifying.
   [[ -z "$VERIFY_PUBKEY" && -z "$EXPECTED_SHA256" ]] || return 1
   command -v git >/dev/null 2>&1 || return 1
   rm -rf "$src_dir"
   mkdir -p "$src_dir"
-  if git archive --remote="$repo_url" "$REF" | tar -x -C "$src_dir" && [[ -f "${src_dir}/install.sh" ]]; then
+  if git archive --remote="$repo_url" "$REF" -- | tar -x -C "$src_dir" && [[ -f "${src_dir}/install.sh" ]]; then
     printf '%s\n' "$src_dir"
     return 0
   fi
@@ -498,13 +528,14 @@ fetch_via_git_archive() {
 fetch_via_git_clone() {
   local repo_url="$1" src_dir="$2"
   reject_plaintext_http "$repo_url"
+  validate_git_ref "$REF"
   [[ -z "$EXPECTED_SHA256" ]] || die "--sha256 applies to release/archive downloads, not raw git clone (${repo_url})"
   require_cmd git
   rm -rf "$src_dir"
   mkdir -p "$(dirname "$src_dir")"
 
-  local verify_target="HEAD"
-  if run_git "$repo_url" clone --depth 1 --branch "$REF" "$repo_url" "$src_dir" 2>/dev/null; then
+  local verify_target="HEAD" head_commit="" target_commit=""
+  if run_git "$repo_url" clone --depth 1 --branch "$REF" -- "$repo_url" "$src_dir" 2>/dev/null; then
     if git -C "$src_dir" rev-parse --verify "refs/tags/${REF}" >/dev/null 2>&1; then
       verify_target="refs/tags/${REF}"
     fi
@@ -512,17 +543,17 @@ fetch_via_git_clone() {
     rm -rf "$src_dir"
     mkdir -p "$src_dir"
     git -C "$src_dir" init -q || return 1
-    git -C "$src_dir" remote add origin "$repo_url" || return 1
+    git -C "$src_dir" remote add -- origin "$repo_url" || return 1
     if run_git "$repo_url" -C "$src_dir" fetch --depth 1 origin "refs/tags/${REF}:refs/tags/${REF}" 2>/dev/null; then
-      git -C "$src_dir" checkout -q "refs/tags/${REF}" || return 1
+      git -C "$src_dir" checkout -q "refs/tags/${REF}" -- || return 1
       verify_target="refs/tags/${REF}"
     elif run_git "$repo_url" -C "$src_dir" fetch --depth 1 origin "$REF" 2>/dev/null; then
-      git -C "$src_dir" checkout -q FETCH_HEAD || return 1
+      git -C "$src_dir" checkout -q FETCH_HEAD -- || return 1
       verify_target="FETCH_HEAD"
     else
       rm -rf "$src_dir"
-      run_git "$repo_url" clone "$repo_url" "$src_dir" || return 1
-      git -C "$src_dir" checkout -q "$REF" || return 1
+      run_git "$repo_url" clone -- "$repo_url" "$src_dir" || return 1
+      git -C "$src_dir" checkout -q "$REF" -- || return 1
       if git -C "$src_dir" rev-parse --verify "refs/tags/${REF}" >/dev/null 2>&1; then
         verify_target="refs/tags/${REF}"
       fi
@@ -530,6 +561,11 @@ fetch_via_git_clone() {
   fi
 
   if [[ -n "$VERIFY_PUBKEY" ]]; then
+    head_commit="$(git -C "$src_dir" rev-parse "HEAD^{commit}" 2>/dev/null || true)"
+    target_commit="$(git -C "$src_dir" rev-parse "${verify_target}^{commit}" 2>/dev/null || true)"
+    if [[ -z "$head_commit" || "$head_commit" != "$target_commit" ]]; then
+      verify_target="HEAD"
+    fi
     _verify_git_ref_signature "$src_dir" "$verify_target" "$VERIFY_PUBKEY" \
       || die "Git tag/commit signature verification failed for ${REF}"
     log "Git signature verified (${REF})"
@@ -566,7 +602,9 @@ fetch_source_tree() {
 
   reject_plaintext_http "$REPO"
   log "Fetching ${REPO} (${REF})"
-  case "$REPO" in
+  local lower_repo=""
+  lower_repo="$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+  case "$lower_repo" in
     https://*)
       if resolved="$(fetch_via_https_release_or_archive "$REPO" "$src_dir")"; then
         printf '%s\n' "$resolved"

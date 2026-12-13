@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker"))
 
 from lib import config as cc_config  # noqa: E402
-from lib import geo  # noqa: E402
 from lib.protocols import parse  # noqa: E402
 from lib.singbox import render  # noqa: E402
 
@@ -147,14 +146,34 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertEqual(proxy.port, 33335)
         self.assertEqual(proxy.password, "00000000-0000-0000-0000-000000000000")
         self.assertEqual(proxy.extra.get("pin_sha256"), "aabbccddeeff0011")
-        cfg = render(
-            proxy,
-            dns_server="https://1.1.1.1/dns-query",
-            direct_dns_server="127.0.0.11",
-            direct_domain_keywords=[],
-            tun_address="172.19.0.1/30",
-            tun_mtu=9000,
-        )
+        # pinSHA256 must fail closed by default (refusing silent downgrade to insecure: true).
+        with self.assertRaises(ValueError):
+            render(
+                proxy,
+                dns_server="https://1.1.1.1/dns-query",
+                direct_dns_server="127.0.0.11",
+                direct_domain_keywords=[],
+                tun_address="172.19.0.1/30",
+                tun_mtu=9000,
+            )
+
+        # Explicit opt-out via CAC_ALLOW_UNVERIFIED_HY2_PIN=1 permits rendering with insecure: true.
+        old_opt = os.environ.get("CAC_ALLOW_UNVERIFIED_HY2_PIN")
+        os.environ["CAC_ALLOW_UNVERIFIED_HY2_PIN"] = "1"
+        try:
+            cfg = render(
+                proxy,
+                dns_server="https://1.1.1.1/dns-query",
+                direct_dns_server="127.0.0.11",
+                direct_domain_keywords=[],
+                tun_address="172.19.0.1/30",
+                tun_mtu=9000,
+            )
+        finally:
+            if old_opt is None:
+                os.environ.pop("CAC_ALLOW_UNVERIFIED_HY2_PIN", None)
+            else:
+                os.environ["CAC_ALLOW_UNVERIFIED_HY2_PIN"] = old_opt
         out = cfg["outbounds"][0]
         self.assertEqual(out["type"], "hysteria2")
         self.assertEqual(out["server"], "198.51.100.49")
@@ -170,6 +189,11 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
                 "alpn": ["h3"],
             },
         )
+
+        # Non-IPv6 colon port range must not be mangled by rsplit.
+        colon_range_proxy = parse("hy2://sec@hy2.example.com:20000:30000/?sni=hy2.example.com")
+        self.assertEqual(colon_range_proxy.server, "hy2.example.com")
+        self.assertEqual(colon_range_proxy.extra.get("server_ports"), ["20000:30000"])
 
         hop_uri = (
             "hy2://alice:pa%3Ass@hy2.example.com:443"
@@ -227,12 +251,19 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         self.assertEqual((dns_in["type"], dns_in["listen"], dns_in["listen_port"]), ("direct", "192.168.188.2", 53))
         self.assertEqual(out_main["route"]["rules"][0], {"inbound": "dns-in", "action": "hijack-dns"})
 
-    def test_geo_sanitization_blocks_shell_injection(self) -> None:
-        self.assertEqual(geo._sanitize_timezone("$(id > /tmp/pwn)"), geo.DEFAULT_TIMEZONE)
-        self.assertEqual(geo._sanitize_timezone("Asia/Tokyo; rm -rf /"), geo.DEFAULT_TIMEZONE)
-        self.assertEqual(geo._sanitize_timezone("../../etc/passwd"), geo.DEFAULT_TIMEZONE)
-        self.assertEqual(geo._sanitize_timezone("Asia/Tokyo"), "Asia/Tokyo")
-        self.assertEqual(geo.accept_language_for_locale("ja_JP.UTF-8"), "ja,en-US;q=0.9,en;q=0.8")
+    def test_forbidden_link_local_and_wildcard_direct_cidrs_rejected(self) -> None:
+        proxy = parse("socks5://198.51.100.20:1080")
+        for bad in ("169.254.0.0/16", "169.254.169.254/32", "0.0.0.0/0"):
+            with self.assertRaises(ValueError):
+                render(
+                    proxy,
+                    dns_server="https://1.1.1.1/dns-query",
+                    direct_dns_server="127.0.0.11",
+                    direct_domain_keywords=[],
+                    tun_address="172.19.0.1/30",
+                    tun_mtu=9000,
+                    allow_private_cidrs=[bad],
+                )
 
     def test_resolve_local_proxy_host_only_resolves_local_aliases(self) -> None:
         self.assertEqual(cc_config.resolve_local_proxy_host("localhost"), "127.0.0.1")

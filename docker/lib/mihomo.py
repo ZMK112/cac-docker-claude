@@ -22,10 +22,24 @@ if __package__ in (None, ""):
         normalize_hy2_ports,
         parse_mbps_value,
     )
-    from lib.singbox import build_outbound, dns_inbound, dns_section, tun_inbound  # type: ignore[no-redef]
+    from lib.singbox import (  # type: ignore[no-redef]
+        DEFAULT_ALLOW_PRIVATE_CIDRS,
+        build_outbound,
+        dns_inbound,
+        dns_section,
+        is_forbidden_direct_cidr,
+        tun_inbound,
+    )
 else:
     from .protocols import ProxyConfig, normalize_hop_interval, normalize_hy2_ports, parse_mbps_value
-    from .singbox import build_outbound, dns_inbound, dns_section, tun_inbound
+    from .singbox import (
+        DEFAULT_ALLOW_PRIVATE_CIDRS,
+        build_outbound,
+        dns_inbound,
+        dns_section,
+        is_forbidden_direct_cidr,
+        tun_inbound,
+    )
 
 try:
     import yaml
@@ -35,12 +49,7 @@ except ImportError:  # pragma: no cover - optional dependency
 
 DEFAULT_POLICY = "Claude-专用链路"
 TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-DEFAULT_LAN_CIDRS = [
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-]
+DEFAULT_LAN_CIDRS = list(DEFAULT_ALLOW_PRIVATE_CIDRS)
 DEFAULT_INTERNAL_CIDRS = [
     "127.0.0.0/8",
     *DEFAULT_LAN_CIDRS,
@@ -134,8 +143,23 @@ def parse_scalar(raw: str) -> Any:
                     k, v = pair.split(":", 1)
                     result[str(parse_scalar(k)).strip()] = parse_scalar(v)
         return result
-    if len(value) >= 2 and value[0] in {"'", '"'} and value[-1] == value[0]:
-        return value[1:-1]
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        inner = value[1:-1]
+        escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+        out: list[str] = []
+        idx = 0
+        while idx < len(inner):
+            ch = inner[idx]
+            if ch == "\\" and idx + 1 < len(inner):
+                nxt = inner[idx + 1]
+                out.append(escapes.get(nxt, nxt))
+                idx += 2
+                continue
+            out.append(ch)
+            idx += 1
+        return "".join(out)
     lowered = value.lower()
     if lowered == "true":
         return True
@@ -197,10 +221,10 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
             if current is None:
                 continue
 
-            while nested_stack and indent < nested_stack[-1][0]:
-                nested_stack.pop()
-
             if stripped.startswith("-"):
+                # Standard YAML allows sequence items (`- item`) at the same indent as their parent key.
+                while nested_stack and indent < nested_stack[-1][0]:
+                    nested_stack.pop()
                 val = parse_scalar(stripped[1:].strip())
                 if nested_stack:
                     _, parent_dict, pending_key = nested_stack[-1]
@@ -210,6 +234,9 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
                         parent_dict[pending_key].append(val)
                 continue
 
+            while nested_stack and indent <= nested_stack[-1][0]:
+                nested_stack.pop()
+
             if ":" not in stripped:
                 continue
             key, value = stripped.split(":", 1)
@@ -218,17 +245,15 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
             target_dict = current
             if nested_stack:
                 top_indent, parent_dict, pending_key = nested_stack[-1]
-                if indent >= top_indent and pending_key:
+                if indent > top_indent and pending_key:
                     existing = parent_dict.get(pending_key)
                     if not isinstance(existing, dict):
                         existing = {}
                         parent_dict[pending_key] = existing
                     target_dict = existing
-                elif indent == top_indent and not pending_key:
-                    target_dict = parent_dict
 
             if not value:
-                nested_stack.append((indent + 1, target_dict, key))
+                nested_stack.append((indent, target_dict, key))
             else:
                 target_dict[key] = parse_scalar(value)
             continue
@@ -532,8 +557,12 @@ def build_config(
     internal_rules: list[dict[str, Any]] = []
     if internal_cidrs:
         internal_rules.append({"ip_cidr": internal_cidrs, "outbound": "internal-direct"})
-    if internal_domains:
-        internal_rules.append({"domain": internal_domains, "outbound": "internal-direct"})
+    route_internal_domains = [
+        d for d in internal_domains
+        if d.rstrip(".").lower() != "localhost" and not d.rstrip(".").lower().endswith(".localhost")
+    ]
+    if route_internal_domains:
+        internal_rules.append({"domain": route_internal_domains, "ip_is_private": True, "outbound": "internal-direct"})
     internal_rules.append({"ip_is_private": True, "action": "reject"})
     if direct_domain_keywords:
         internal_rules.append({"domain_keyword": direct_domain_keywords, "outbound": "internal-direct"})
@@ -650,8 +679,10 @@ def validate_internal_cidrs(cidrs: list[str]) -> None:
             network = ipaddress.ip_network(cidr, strict=False)
         except ValueError as exc:
             raise SystemExit(f"invalid internal CIDR: {cidr}") from exc
+        if is_forbidden_direct_cidr(network):
+            raise SystemExit(f"refusing forbidden link-local/wildcard direct CIDR: {cidr}")
         is_cgnat = isinstance(network, ipaddress.IPv4Network) and network.subnet_of(TAILSCALE_CGNAT_NET)
-        if not (network.is_private or network.is_loopback or network.is_link_local or is_cgnat):
+        if not (network.is_private or network.is_loopback or is_cgnat):
             raise SystemExit(f"refusing non-internal direct CIDR: {cidr}")
 
 

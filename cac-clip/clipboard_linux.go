@@ -167,7 +167,7 @@ func readX11ClipboardImagePNGPureGo(maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 
-	targetsRaw, _, err := requestX11Selection(conn, win, atomClipboard, atomTargets, atomProp)
+	targetsRaw, _, err := requestX11Selection(conn, win, atomClipboard, atomTargets, atomProp, MaxRemoteOutputBytes)
 	if err != nil || len(targetsRaw) < 4 {
 		return nil, ErrNoImage
 	}
@@ -192,8 +192,14 @@ func readX11ClipboardImagePNGPureGo(maxBytes int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, _, err := requestX11Selection(conn, win, atomClipboard, atomMime, atomProp)
-	if err != nil || len(raw) == 0 {
+	raw, _, err := requestX11Selection(conn, win, atomClipboard, atomMime, atomProp, rawInputCapBytes(maxBytes))
+	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return nil, err
+		}
+		return nil, ErrNoImage
+	}
+	if len(raw) == 0 {
 		return nil, ErrNoImage
 	}
 	return NormalizeToPNGWithLimit(raw, maxBytes)
@@ -207,7 +213,7 @@ func internAtom(conn *xgb.Conn, name string) (xproto.Atom, error) {
 	return rep.Atom, nil
 }
 
-func requestX11Selection(conn *xgb.Conn, win xproto.Window, selection, target, prop xproto.Atom) ([]byte, xproto.Atom, error) {
+func requestX11Selection(conn *xgb.Conn, win xproto.Window, selection, target, prop xproto.Atom, maxRawBytes int64) ([]byte, xproto.Atom, error) {
 	xproto.DeleteProperty(conn, win, prop)
 	if err := xproto.ConvertSelectionChecked(conn, win, selection, target, prop, xproto.TimeCurrentTime).Check(); err != nil {
 		return nil, 0, err
@@ -236,20 +242,26 @@ func requestX11Selection(conn *xgb.Conn, win xproto.Window, selection, target, p
 			return nil, 0, err
 		}
 		if rep.Type == atomIncr {
-			return readX11IncrProperty(conn, win, prop)
+			return readX11IncrProperty(conn, win, prop, maxRawBytes)
 		}
 		xproto.DeleteProperty(conn, win, prop)
+		if maxRawBytes > 0 && int64(len(rep.Value)) > maxRawBytes {
+			return nil, 0, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxRawBytes)
+		}
 		return rep.Value, rep.Type, nil
 	}
 	return nil, 0, errors.New("X11 selection timeout")
 }
 
-func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom) ([]byte, xproto.Atom, error) {
+func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom, maxRawBytes int64) ([]byte, xproto.Atom, error) {
 	if err := xproto.ChangeWindowAttributesChecked(conn, win, xproto.CwEventMask, []uint32{xproto.EventMaskPropertyChange}).Check(); err != nil {
 		return nil, 0, err
 	}
 	xproto.DeleteProperty(conn, win, prop)
 
+	if maxRawBytes <= 0 || maxRawBytes > MaxHardRawInputBytes {
+		maxRawBytes = rawInputCapBytes(MaxImageBytes)
+	}
 	var buf bytes.Buffer
 	var propType xproto.Atom
 	deadline := time.Now().Add(5 * time.Second)
@@ -274,10 +286,10 @@ func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom) ([
 			return buf.Bytes(), propType, nil
 		}
 		propType = rep.Type
-		buf.Write(rep.Value)
-		if int64(buf.Len()) > rawInputCapBytes(MaxImageBytes) {
-			return nil, 0, ErrImageTooLarge
+		if int64(buf.Len())+int64(len(rep.Value)) > maxRawBytes {
+			return nil, 0, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxRawBytes)
 		}
+		buf.Write(rep.Value)
 	}
 	return nil, 0, errors.New("X11 INCR clipboard timeout")
 }

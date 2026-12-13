@@ -51,13 +51,15 @@ func NormalizeToPNGWithLimit(raw []byte, maxBytes int) ([]byte, error) {
 		return nil, ErrNoImage
 	}
 
+	effLimit := effectiveMaxPNGBytes(maxBytes)
+
 	if bytes.HasPrefix(raw, pngSignature) {
 		trimmed, err := trimPNGToIEND(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid png: %v", ErrNoImage, err)
 		}
-		if maxBytes > 0 && len(trimmed) > maxBytes {
-			return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(trimmed), maxBytes)
+		if len(trimmed) > effLimit {
+			return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(trimmed), effLimit)
 		}
 		cfg, err := png.DecodeConfig(bytes.NewReader(trimmed))
 		if err != nil {
@@ -89,7 +91,6 @@ func NormalizeToPNGWithLimit(raw []byte, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 
-	effLimit := effectiveMaxPNGBytes(maxBytes)
 	encBuf := newLimitedBuffer(effLimit, nil)
 	if err := png.Encode(encBuf, img); err != nil {
 		if encBuf.Overflowed() || errors.Is(err, ErrOutputOverflow) {
@@ -117,6 +118,13 @@ func trimPNGToIEND(raw []byte) ([]byte, error) {
 		chunkType := string(raw[off+4 : off+8])
 		end := off + 12 + int(chunkLen)
 		if chunkType == "IEND" {
+			if chunkLen != 0 {
+				return nil, errors.New("invalid non-empty PNG IEND chunk")
+			}
+			crc := binary.BigEndian.Uint32(raw[off+8 : off+12])
+			if crc != 0xAE426082 {
+				return nil, errors.New("invalid PNG IEND CRC")
+			}
 			return raw[:end], nil
 		}
 		off = end

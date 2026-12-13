@@ -86,18 +86,10 @@ PY
 
 _dk_next_free_host_port() {
   local bind_addr="$1" start_port="$2"
-  shift 2
-  local -a reserved=("$@")
-  local port="$start_port" limit=$((start_port + 100)) skip reserved_port
+  local port="$start_port" limit=$((start_port + 100))
+  (( limit > 65535 )) && limit=65535
   while [[ "$port" -le "$limit" ]]; do
-    skip=0
-    for reserved_port in "${reserved[@]:-}"; do
-      if [[ -n "$reserved_port" && "$port" == "$reserved_port" ]]; then
-        skip=1
-        break
-      fi
-    done
-    if [[ "$skip" -eq 0 ]] && [[ "$(_dk_host_port_available "$bind_addr" "$port")" == "1" ]]; then
+    if [[ "$(_dk_host_port_available "$bind_addr" "$port")" == "1" ]]; then
       printf '%s\n' "$port"
       return 0
     fi
@@ -152,84 +144,19 @@ print(path)
 PY
 }
 
-_dk_validate_host_mount_path() {
-  local path="$1" allow_env="${2:-CAC_ALLOW_UNSAFE_WORKSPACE}"
+_dk_validate_host_path() {
+  local mode="$1" path="$2" allow_env="$3" docker_dir="${4:-}"
   if [[ "${!allow_env:-0}" == "1" ]]; then
     return 0
   fi
-  python3 - "$path" "${HOME:-}" <<'PY'
+  python3 - "$mode" "$path" "${HOME:-}" "$docker_dir" <<'PY'
 import os, sys
 
-raw_path, home_env = sys.argv[1:3]
-target = os.path.realpath(raw_path)
-home = os.path.realpath(home_env) if home_env else ""
-
-blocked = {}
-for base, desc in (
-    ("/", "host filesystem root '/'"),
-    ("/Users", "host /Users directory"),
-    ("/home", "host /home directory"),
-    ("/etc", "host /etc"),
-    ("/proc", "host /proc"),
-    ("/sys", "host /sys"),
-    ("/dev", "host /dev"),
-    ("/run", "host /run"),
-    ("/var/run", "host /var/run"),
-):
-    blocked[base] = desc
-    blocked[os.path.realpath(base)] = desc
-
-sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".cac")
-if home:
-    blocked[home] = f"host home directory ({home})"
-    for sub in sensitive_home_subs:
-        sub_abs = os.path.realpath(os.path.join(home, sub))
-        blocked[sub_abs] = f"host sensitive directory (~/{sub})"
-
-if target in blocked:
-    print(blocked[target])
+mode, raw_path, home_env, docker_dir_raw = sys.argv[1:5]
+if any(ch in raw_path for ch in ("\x00", "\n", "\r", "\t")):
+    print("path containing control characters")
     raise SystemExit(1)
 
-for sys_dir in ("/etc", "/proc", "/sys", "/dev"):
-    for prefix in {sys_dir, os.path.realpath(sys_dir)}:
-        if target.startswith(prefix.rstrip("/") + "/"):
-            print(f"path under {sys_dir}")
-            raise SystemExit(1)
-
-if home:
-    for sub in sensitive_home_subs:
-        sub_abs = os.path.realpath(os.path.join(home, sub))
-        if target.startswith(sub_abs.rstrip("/") + "/"):
-            print(f"path inside sensitive directory (~/{sub})")
-            raise SystemExit(1)
-PY
-}
-
-_dk_assert_safe_host_mount_path() {
-  local path="$1" kind="${2:-/workspace}" allow_env="${3:-CAC_ALLOW_UNSAFE_WORKSPACE}" reason=""
-  if reason="$(_dk_validate_host_mount_path "$path" "$allow_env")"; then
-    return 0
-  fi
-  _err "Refusing to mount ${reason} as ${kind}: ${path}"
-  if [[ "$kind" == "/workspace" ]]; then
-    _info "Run from a project directory instead (or pass CAC_WORKSPACE_HOST=/path/to/project)."
-    _info "Override only if intentional: ${allow_env}=1 cac docker start"
-  else
-    _info "Choose a project or data subdirectory instead, or override with: ${allow_env}=1"
-  fi
-  return 1
-}
-
-_dk_validate_data_dir_path() {
-  local path="$1" allow_env="${2:-CAC_ALLOW_UNSAFE_DATA_DIR}" docker_dir=""
-  if [[ "${!allow_env:-0}" == "1" ]]; then
-    return 0
-  fi
-  docker_dir="$(_docker_dir)"
-  python3 - "$path" "${HOME:-}" "$docker_dir" <<'PY'
-import os, sys
-
-raw_path, home_env, docker_dir_raw = sys.argv[1:4]
 target = os.path.realpath(raw_path)
 home = os.path.realpath(home_env) if home_env else ""
 docker_dir = os.path.realpath(docker_dir_raw) if docker_dir_raw else ""
@@ -251,37 +178,38 @@ for base, desc in (
 
 secrets_dir = ""
 lib_dir = ""
-if docker_dir:
+if mode == "data" and docker_dir:
     blocked[docker_dir] = f"Docker config root ({docker_dir})"
     secrets_dir = os.path.realpath(os.path.join(docker_dir, ".secrets"))
     lib_dir = os.path.realpath(os.path.join(docker_dir, "lib"))
     blocked[secrets_dir] = "Docker secrets directory (.secrets)"
     blocked[lib_dir] = "Docker runtime library directory (docker/lib)"
 
-sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker")
+sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker") if mode == "data" else (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".cac")
 if home:
     blocked[home] = f"host home directory ({home})"
     for sub in sensitive_home_subs:
         sub_abs = os.path.realpath(os.path.join(home, sub))
         blocked[sub_abs] = f"host sensitive directory (~/{sub})"
-    cac_root = os.path.realpath(os.path.join(home, ".cac"))
-    blocked[cac_root] = "host ~/.cac root directory"
-    for cac_sub in ("bin", "source"):
-        sub_abs = os.path.realpath(os.path.join(cac_root, cac_sub))
-        blocked[sub_abs] = f"host ~/.cac/{cac_sub} directory"
+    if mode == "data":
+        cac_root = os.path.realpath(os.path.join(home, ".cac"))
+        blocked[cac_root] = "host ~/.cac root directory"
+        for cac_sub in ("bin", "source"):
+            sub_abs = os.path.realpath(os.path.join(cac_root, cac_sub))
+            blocked[sub_abs] = f"host ~/.cac/{cac_sub} directory"
 
 if target in blocked:
     print(blocked[target])
     raise SystemExit(1)
 
-for sys_dir in ("/etc", "/proc", "/sys", "/dev"):
+for sys_dir in ("/etc", "/proc", "/sys", "/dev", "/run", "/var/run"):
     for prefix in {sys_dir, os.path.realpath(sys_dir)}:
         if target.startswith(prefix.rstrip("/") + "/"):
             print(f"path under {sys_dir}")
             raise SystemExit(1)
 
 is_docker_data_subdir = False
-if docker_dir:
+if mode == "data" and docker_dir:
     if secrets_dir and target.startswith(secrets_dir.rstrip("/") + "/"):
         print("path inside Docker .secrets directory")
         raise SystemExit(1)
@@ -297,16 +225,43 @@ if home:
         if target.startswith(sub_abs.rstrip("/") + "/"):
             print(f"path inside sensitive directory (~/{sub})")
             raise SystemExit(1)
-    cac_root = os.path.realpath(os.path.join(home, ".cac"))
-    bin_abs = os.path.realpath(os.path.join(cac_root, "bin"))
-    if target.startswith(bin_abs.rstrip("/") + "/"):
-        print("path inside ~/.cac/bin")
-        raise SystemExit(1)
-    src_abs = os.path.realpath(os.path.join(cac_root, "source"))
-    if not is_docker_data_subdir and target.startswith(src_abs.rstrip("/") + "/"):
-        print("path inside ~/.cac/source")
-        raise SystemExit(1)
+    if mode == "data":
+        cac_root = os.path.realpath(os.path.join(home, ".cac"))
+        bin_abs = os.path.realpath(os.path.join(cac_root, "bin"))
+        if target.startswith(bin_abs.rstrip("/") + "/"):
+            print("path inside ~/.cac/bin")
+            raise SystemExit(1)
+        src_abs = os.path.realpath(os.path.join(cac_root, "source"))
+        if not is_docker_data_subdir and target.startswith(src_abs.rstrip("/") + "/"):
+            print("path inside ~/.cac/source")
+            raise SystemExit(1)
 PY
+}
+
+_dk_validate_host_mount_path() {
+  local path="$1" allow_env="${2:-CAC_ALLOW_UNSAFE_WORKSPACE}"
+  _dk_validate_host_path mount "$path" "$allow_env"
+}
+
+_dk_assert_safe_host_mount_path() {
+  local path="$1" kind="${2:-/workspace}" allow_env="${3:-CAC_ALLOW_UNSAFE_WORKSPACE}" reason=""
+  if reason="$(_dk_validate_host_mount_path "$path" "$allow_env")"; then
+    return 0
+  fi
+  _err "Refusing to mount ${reason} as ${kind}: ${path}"
+  if [[ "$kind" == "/workspace" ]]; then
+    _info "Run from a project directory instead (or pass CAC_WORKSPACE_HOST=/path/to/project)."
+    _info "Override only if intentional: ${allow_env}=1 cac docker start"
+  else
+    _info "Choose a project or data subdirectory instead, or override with: ${allow_env}=1"
+  fi
+  return 1
+}
+
+_dk_validate_data_dir_path() {
+  local path="$1" allow_env="${2:-CAC_ALLOW_UNSAFE_DATA_DIR}" docker_dir=""
+  docker_dir="$(_docker_dir)"
+  _dk_validate_host_path data "$path" "$allow_env" "$docker_dir"
 }
 
 _dk_assert_safe_data_dir_path() {
@@ -340,7 +295,7 @@ PY
 
 _dk_mount_target_reserved() {
   case "$1" in
-    /|/root|/root/*|/home|/home/*|/workspace|/workspace/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/etc|/etc/*|/usr|/usr/*|/var|/var/*)
+    /|/root|/root/*|/home|/home/*|/workspace|/workspace/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/etc|/etc/*|/usr|/usr/*|/var|/var/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/boot|/boot/*|/opt|/opt/*|/tmp|/tmp/*|/ms-playwright|/ms-playwright/*)
       return 0
       ;;
     *)
@@ -387,8 +342,11 @@ _dk_mounts_upsert() {
   local host_path="$1" target_path="$2" state_file
   state_file="$(_dk_mounts_state_file)"
   python3 - "$state_file" "$host_path" "$target_path" <<'PY'
-import json, os, sys
+import json, os, sys, tempfile
 path, host_path, target_path = sys.argv[1:4]
+for val in (host_path, target_path):
+    if any(ch in val for ch in ("\x00", "\n", "\r", "\t")):
+        raise SystemExit("mount path cannot contain control characters")
 data = []
 if os.path.exists(path):
     with open(path, "r", encoding="utf-8") as fh:
@@ -403,9 +361,15 @@ for item in data:
 if not updated:
     data.append({"host_path": host_path, "container_path": target_path, "mode": "rw"})
 data = sorted(data, key=lambda x: x["container_path"])
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\n")
+fd, tmp_path = tempfile.mkstemp(prefix=".mounts.json.", dir=os.path.dirname(os.path.abspath(path)))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp_path, path)
+finally:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
 PY
 }
 
@@ -413,7 +377,7 @@ _dk_mounts_remove() {
   local target_path="$1" state_file
   state_file="$(_dk_mounts_state_file)"
   python3 - "$state_file" "$target_path" <<'PY'
-import json, os, sys
+import json, os, sys, tempfile
 path, target_path = sys.argv[1:3]
 if not os.path.exists(path):
     raise SystemExit(1)
@@ -423,16 +387,22 @@ new_data = [item for item in data if item.get("container_path") != target_path]
 if len(new_data) == len(data):
     raise SystemExit(1)
 if new_data:
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(sorted(new_data, key=lambda x: x["container_path"]), fh, indent=2)
-        fh.write("\n")
+    fd, tmp_path = tempfile.mkstemp(prefix=".mounts.json.", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(sorted(new_data, key=lambda x: x["container_path"]), fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 else:
     os.remove(path)
 PY
 }
 
 _dk_mounts_refresh_compose() {
-  local state_file compose_file lines host_path target_path _mode norm_target
+  local state_file compose_file
   state_file="$(_dk_mounts_state_file)"
   compose_file="$(_dk_mounts_compose_file)"
   if [[ ! -f "$state_file" ]]; then
@@ -440,29 +410,11 @@ _dk_mounts_refresh_compose() {
     return 0
   fi
 
-  lines="$(_dk_mounts_list_tsv)" || return 1
-  if [[ -n "$lines" ]]; then
-    while IFS=$'\t' read -r host_path target_path _mode; do
-      [[ -n "$host_path" || -n "$target_path" ]] || continue
-      if [[ -z "$host_path" || "$host_path" != /* ]]; then
-        _err "Invalid persisted mount source in ${state_file}: ${host_path:-<empty>}"
-        return 1
-      fi
-      _dk_assert_safe_host_mount_path "$host_path" "persisted extra mount" CAC_ALLOW_UNSAFE_MOUNT || return 1
-      norm_target="$(_dk_mount_target_normalize "$target_path" 2>/dev/null)" || {
-        _err "Invalid persisted mount target in ${state_file}: ${target_path}"
-        return 1
-      }
-      if [[ "$norm_target" != "$target_path" ]] || _dk_mount_target_reserved "$norm_target"; then
-        _err "Refusing reserved or non-canonical persisted mount target in ${state_file}: ${target_path}"
-        return 1
-      fi
-    done <<< "$lines"
-  fi
+  # Single-pass JSON parse, safety validation (host + reserved container targets), and atomic YAML write.
+  python3 - "$state_file" "$compose_file" "${HOME:-}" "${CAC_ALLOW_UNSAFE_MOUNT:-0}" <<'PY'
+import json, os, posixpath, sys, tempfile
 
-  python3 - "$state_file" "$compose_file" <<'PY'
-import json, os, posixpath, sys
-state_path, compose_path = sys.argv[1:3]
+state_path, compose_path, home_env, allow_unsafe = sys.argv[1:5]
 items = []
 if os.path.exists(state_path):
     with open(state_path, "r", encoding="utf-8") as fh:
@@ -475,33 +427,113 @@ if not items:
         os.remove(compose_path)
     raise SystemExit(0)
 
+RESERVED_TARGETS = (
+    "/", "/root", "/home", "/workspace", "/proc", "/sys", "/dev", "/run",
+    "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+    "/opt", "/tmp", "/ms-playwright",
+)
+
+def is_reserved_target(dst: str) -> bool:
+    for base in RESERVED_TARGETS:
+        if base == "/":
+            if dst == "/":
+                return True
+        elif dst == base or dst.startswith(base + "/"):
+            return True
+    return False
+
+home = os.path.realpath(home_env) if home_env else ""
+blocked_hosts = {}
+for base, desc in (
+    ("/", "host filesystem root '/'"),
+    ("/Users", "host /Users directory"),
+    ("/home", "host /home directory"),
+    ("/etc", "host /etc"),
+    ("/proc", "host /proc"),
+    ("/sys", "host /sys"),
+    ("/dev", "host /dev"),
+    ("/run", "host /run"),
+    ("/var/run", "host /var/run"),
+):
+    blocked_hosts[base] = desc
+    blocked_hosts[os.path.realpath(base)] = desc
+
+sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".cac")
+if home:
+    blocked_hosts[home] = f"host home directory ({home})"
+    for sub in sensitive_home_subs:
+        sub_abs = os.path.realpath(os.path.join(home, sub))
+        blocked_hosts[sub_abs] = f"host sensitive directory (~/{sub})"
+
+def validate_host(raw_src: str) -> None:
+    if allow_unsafe == "1":
+        return
+    target = os.path.realpath(raw_src)
+    if target in blocked_hosts:
+        raise SystemExit(f"Refusing to mount {blocked_hosts[target]} as persisted extra mount: {raw_src}")
+    for sys_dir in ("/etc", "/proc", "/sys", "/dev", "/run", "/var/run"):
+        for prefix in {sys_dir, os.path.realpath(sys_dir)}:
+            if target.startswith(prefix.rstrip("/") + "/"):
+                raise SystemExit(f"Refusing to mount path under {sys_dir} as persisted extra mount: {raw_src}")
+    if home:
+        for sub in sensitive_home_subs:
+            sub_abs = os.path.realpath(os.path.join(home, sub))
+            if target.startswith(sub_abs.rstrip("/") + "/"):
+                raise SystemExit(f"Refusing to mount path inside sensitive directory (~/{sub}): {raw_src}")
+
 seen_targets = set()
 validated = []
 for item in items:
     if not isinstance(item, dict):
         raise SystemExit("mounts.json entries must be objects")
-    raw_src = str(item.get("host_path") or "").strip()
-    raw_dst = str(item.get("container_path") or "").strip()
+    raw_src = str(item.get("host_path") or "")
+    raw_dst = str(item.get("container_path") or "")
+    if any(ch in raw_src or ch in raw_dst for ch in ("\x00", "\n", "\r", "\t")):
+        raise SystemExit("mounts.json paths cannot contain control characters")
+    raw_src = raw_src.strip()
+    raw_dst = raw_dst.strip()
     if not raw_src.startswith("/") or not raw_dst.startswith("/"):
         raise SystemExit("mounts.json paths must be absolute")
+    validate_host(raw_src)
     dst = posixpath.normpath(raw_dst)
+    if dst != raw_dst or is_reserved_target(dst):
+        raise SystemExit(f"Refusing reserved or non-canonical persisted mount target in {state_path}: {raw_dst}")
     if dst in seen_targets:
         raise SystemExit(f"duplicate mount target in mounts.json: {dst}")
     seen_targets.add(dst)
     validated.append({"host_path": raw_src, "container_path": dst})
 
-with open(compose_path, "w", encoding="utf-8") as fh:
-    fh.write("# Generated by `cac docker mount`; do not edit by hand.\n")
-    fh.write("services:\n")
-    fh.write("  cac:\n")
-    fh.write("    volumes:\n")
-    for item in sorted(validated, key=lambda x: x["container_path"]):
-        src_escaped = item["host_path"].replace("$", "$$")
-        dst_escaped = item["container_path"].replace("$", "$$")
-        fh.write("      - type: bind\n")
-        fh.write(f"        source: {json.dumps(src_escaped)}\n")
-        fh.write(f"        target: {json.dumps(dst_escaped)}\n")
-        fh.write("        read_only: false\n")
+lines = [
+    "# Generated by `cac docker mount`; do not edit by hand.\n",
+    "services:\n",
+    "  cac:\n",
+    "    volumes:\n",
+]
+for item in sorted(validated, key=lambda x: x["container_path"]):
+    src_escaped = item["host_path"].replace("$", "$$")
+    dst_escaped = item["container_path"].replace("$", "$$")
+    lines.append("      - type: bind\n")
+    lines.append(f"        source: {json.dumps(src_escaped)}\n")
+    lines.append(f"        target: {json.dumps(dst_escaped)}\n")
+    lines.append("        read_only: false\n")
+content = "".join(lines)
+
+if os.path.isfile(compose_path) and not os.path.islink(compose_path):
+    try:
+        with open(compose_path, "r", encoding="utf-8") as fh:
+            if fh.read() == content:
+                raise SystemExit(0)
+    except OSError:
+        pass
+
+fd, tmp_path = tempfile.mkstemp(prefix=".mounts.yml.", dir=os.path.dirname(os.path.abspath(compose_path)))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp_path, compose_path)
+finally:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
 PY
 }
 
@@ -521,40 +553,33 @@ _dk_secrets_dir() {
 }
 
 _dk_sync_secret_files() {
-  local secrets_dir="" env_file="" proxy_val="" b64_val="" ssh_pw="" root_pw="" root_hash=""
+  local secrets_dir="" env_file="" docker_dir=""
   secrets_dir="$(_dk_secrets_dir)" || return 0
+  docker_dir="$(_docker_dir)"
   env_file="${_dk_env_file:-}"
 
-  if [[ -n "${PROXY_URI+x}" ]]; then
-    proxy_val="$PROXY_URI"
-  elif [[ -n "$env_file" && -f "$env_file" ]] && declare -F _dk_read_env >/dev/null 2>&1; then
-    proxy_val="$(_dk_read_env PROXY_URI 2>/dev/null || true)"
-  fi
-  if [[ -n "${CAC_SINGBOX_CONFIG_B64+x}" ]]; then
-    b64_val="$CAC_SINGBOX_CONFIG_B64"
-  elif [[ -n "$env_file" && -f "$env_file" ]] && declare -F _dk_read_env >/dev/null 2>&1; then
-    b64_val="$(_dk_read_env CAC_SINGBOX_CONFIG_B64 2>/dev/null || true)"
-  fi
-  if [[ -n "${CAC_SSH_PASSWORD+x}" ]]; then
-    ssh_pw="$CAC_SSH_PASSWORD"
-  elif [[ -n "$env_file" && -f "$env_file" ]] && declare -F _dk_read_env >/dev/null 2>&1; then
-    ssh_pw="$(_dk_read_env CAC_SSH_PASSWORD 2>/dev/null || true)"
-  fi
-  if [[ -n "${CAC_ROOT_PASSWORD+x}" ]]; then
-    root_pw="$CAC_ROOT_PASSWORD"
-  elif [[ -n "$env_file" && -f "$env_file" ]] && declare -F _dk_read_env >/dev/null 2>&1; then
-    root_pw="$(_dk_read_env CAC_ROOT_PASSWORD 2>/dev/null || true)"
-  fi
-  if [[ -n "${CAC_ROOT_PASSWORD_HASH+x}" ]]; then
-    root_hash="$CAC_ROOT_PASSWORD_HASH"
-  elif [[ -n "$env_file" && -f "$env_file" ]] && declare -F _dk_read_env >/dev/null 2>&1; then
-    root_hash="$(_dk_read_env CAC_ROOT_PASSWORD_HASH 2>/dev/null || true)"
-  fi
+  # Read secret values directly from .env / environment inside Python (never via argv,
+  # preventing /proc/<pid>/cmdline exposure and Linux 128 KiB MAX_ARG_STRLEN E2BIG).
+  # Skip os.replace when content and 0600 permissions already match to preserve single-file bind mount inodes.
+  python3 - "$secrets_dir" "$env_file" "$docker_dir" <<'PY'
+import os, shutil, stat, sys, tempfile
+from pathlib import Path
 
-  python3 - "$secrets_dir" "$proxy_val" "$b64_val" "$ssh_pw" "$root_pw" "$root_hash" <<'PY'
-import os, shutil, sys, tempfile
+secrets_dir, env_file, docker_dir = sys.argv[1:4]
+env_data = {}
+if env_file and os.path.isfile(env_file):
+    if docker_dir and docker_dir not in sys.path:
+        sys.path.insert(0, docker_dir)
+    try:
+        from lib.dotenv import parse
+        env_data = dict(parse(Path(env_file)))
+    except Exception:
+        env_data = {}
 
-secrets_dir, proxy_val, b64_val, ssh_pw, root_pw, root_hash = sys.argv[1:7]
+def resolve_secret(key: str) -> str:
+    if key in os.environ:
+        return os.environ[key]
+    return env_data.get(key, "")
 
 if os.path.islink(secrets_dir):
     os.unlink(secrets_dir)
@@ -572,8 +597,19 @@ def encode_val(value: str) -> str:
     )
     return f'"{escaped}"'
 
-def write_secret_env(filename: str, pairs: list[tuple[str, str]]) -> None:
+def write_secret_env(filename: str, keys: tuple[str, ...]) -> None:
     target = os.path.join(secrets_dir, filename)
+    content = "".join(f"{k}={encode_val(v)}\n" for k in keys if (v := resolve_secret(k)))
+    if os.path.isfile(target) and not os.path.islink(target):
+        try:
+            st = os.stat(target)
+            with open(target, "r", encoding="utf-8") as fh:
+                if fh.read() == content:
+                    if stat.S_IMODE(st.st_mode) != 0o600:
+                        os.chmod(target, 0o600)
+                    return
+        except OSError:
+            pass
     if os.path.isdir(target) and not os.path.islink(target):
         shutil.rmtree(target)
     elif os.path.islink(target):
@@ -582,9 +618,7 @@ def write_secret_env(filename: str, pairs: list[tuple[str, str]]) -> None:
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            for k, v in pairs:
-                if v:
-                    fh.write(f"{k}={encode_val(v)}\n")
+            fh.write(content)
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -593,15 +627,8 @@ def write_secret_env(filename: str, pairs: list[tuple[str, str]]) -> None:
             pass
         raise
 
-write_secret_env("net.env", [("PROXY_URI", proxy_val), ("CAC_SINGBOX_CONFIG_B64", b64_val)])
-write_secret_env(
-    "cac.env",
-    [
-        ("CAC_SSH_PASSWORD", ssh_pw),
-        ("CAC_ROOT_PASSWORD", root_pw),
-        ("CAC_ROOT_PASSWORD_HASH", root_hash),
-    ],
-)
+write_secret_env("net.env", ("PROXY_URI", "CAC_SINGBOX_CONFIG_B64"))
+write_secret_env("cac.env", ("CAC_SSH_PASSWORD", "CAC_ROOT_PASSWORD", "CAC_ROOT_PASSWORD_HASH"))
 PY
 }
 
@@ -694,15 +721,35 @@ _dk_prepare_host_ports() {
 }
 
 _dk_mask_proxy_display() {
-  local proxy="${1:-}" masked=""
+  local proxy="${1:-}" masked="" scheme=""
   [[ -n "$proxy" ]] || return 0
   if [[ "$proxy" == *"://"* ]]; then
+    scheme="${proxy%%://*}"
+    case "$scheme" in
+      vmess)
+        printf 'vmess://***\n'
+        return 0
+        ;;
+      ss)
+        if [[ "$proxy" != *"://"*"@"* ]]; then
+          printf 'ss://***\n'
+          return 0
+        fi
+        ;;
+    esac
     masked="$proxy"
     if [[ "$masked" == *"://"*"@"* ]]; then
-      masked="$(printf '%s\n' "$masked" | sed 's|://[^@]*@|://***@|')"
+      # Greedy match up to the last '@' so passwords containing '@' are never leaked.
+      masked="$(printf '%s\n' "$masked" | sed 's|://.*@|://***@|')"
     fi
     masked="$(printf '%s\n' "$masked" | sed -E 's/([?&](obfs-password|obfs_password|obfsParam|auth|password)=)[^&#]*/\1***/g')"
     printf '%s\n' "$masked"
+    return 0
+  fi
+  if [[ "$proxy" == \[*\]* ]]; then
+    local host_part="${proxy%%]*}]" rest="${proxy#*]:}" port=""
+    port="${rest%%:*}"
+    printf '%s:%s:***\n' "$host_part" "$port"
     return 0
   fi
   if [[ "$proxy" == *:*:*:* ]]; then

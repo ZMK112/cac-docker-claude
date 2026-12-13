@@ -9,11 +9,18 @@ import (
 	"strings"
 )
 
-// LoadProxyURIFromFile reads PROXY_URI from a 0600-protected env file
-// (such as /run/cac-secrets/net.env) so credentials are never exposed via
-// CLI flags or /proc/<pid>/environ.
+// LoadProxyURIFromFile reads PROXY_URI from a 0600-protected regular file
+// (such as /run/cac-secrets/net.env) without following symlinks so credentials
+// are never exposed via CLI flags or /proc/<pid>/environ and cannot be redirected
+// via TOCTOU symlink swaps.
 func LoadProxyURIFromFile(path string) (string, error) {
-	info, err := os.Stat(path)
+	f, err := openSecretsNoFollow(path)
+	if err != nil {
+		return "", fmt.Errorf("open secrets file %s: %w", path, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("stat secrets file %s: %w", path, err)
 	}
@@ -23,12 +30,6 @@ func LoadProxyURIFromFile(path string) (string, error) {
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		return "", fmt.Errorf("secrets file %s has insecure permissions %04o (require 0600 or stricter)", path, perm)
 	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("open secrets file %s: %w", path, err)
-	}
-	defer f.Close()
 
 	return ParseProxyURIFromReader(f)
 }
@@ -59,14 +60,16 @@ func ParseProxyURIFromReader(r io.Reader) (string, error) {
 		}
 		if k, v, ok := strings.Cut(line, "="); ok {
 			key := strings.TrimSpace(k)
-			if key == "PROXY_URI" {
-				val := unquoteEnvValue(strings.TrimSpace(v))
-				if val == "" {
-					return "", errors.New("PROXY_URI is empty in secrets source")
+			if isEnvKey(key) {
+				if key == "PROXY_URI" {
+					val := unquoteEnvValue(strings.TrimSpace(v))
+					if val == "" {
+						return "", errors.New("PROXY_URI is empty in secrets source")
+					}
+					return val, nil
 				}
-				return val, nil
+				continue
 			}
-			continue
 		}
 		if fallbackRaw == "" {
 			fallbackRaw = line
@@ -79,6 +82,24 @@ func ParseProxyURIFromReader(r io.Reader) (string, error) {
 		return fallbackRaw, nil
 	}
 	return "", errors.New("PROXY_URI not found in secrets source")
+}
+
+func isEnvKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func unquoteEnvValue(v string) string {

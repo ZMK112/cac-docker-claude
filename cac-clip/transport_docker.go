@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 )
+
+var validDockerContainerRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
 // DockerConfig configures host-to-container transfers via `docker exec`.
 type DockerConfig struct {
@@ -26,8 +29,16 @@ type DockerSender struct {
 }
 
 func NewDockerSender(cfg DockerConfig) (*DockerSender, error) {
-	if strings.TrimSpace(cfg.Container) == "" {
+	cfg.Container = strings.TrimSpace(cfg.Container)
+	if cfg.Container == "" {
 		return nil, errors.New("container name is required for --docker mode")
+	}
+	if !validDockerContainerRe.MatchString(cfg.Container) {
+		return nil, fmt.Errorf("invalid docker container name %q", cfg.Container)
+	}
+	cfg.User = strings.TrimSpace(cfg.User)
+	if strings.HasPrefix(cfg.User, "-") || strings.ContainsAny(cfg.User, "\r\n") {
+		return nil, fmt.Errorf("invalid docker user %q", cfg.User)
 	}
 	if strings.TrimSpace(cfg.DockerBin) == "" {
 		cfg.DockerBin = "docker"
@@ -50,10 +61,10 @@ func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData
 	if stdinData != nil {
 		args = append(args, "-i")
 	}
-	if strings.TrimSpace(d.cfg.User) != "" {
+	if d.cfg.User != "" {
 		args = append(args, "-u", d.cfg.User)
 	}
-	args = append(args, d.cfg.Container, "sh", "-c", script)
+	args = append(args, "--", d.cfg.Container, "sh", "-c", script)
 
 	cmd := exec.CommandContext(runCtx, d.cfg.DockerBin, args...)
 	if d.cfg.CleanDockerEnv {
@@ -92,35 +103,11 @@ func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData
 }
 
 func (d *DockerSender) Check(ctx context.Context) (string, error) {
-	script, err := BuildRemotePingScript(d.cfg.Display)
-	if err != nil {
-		return "", err
-	}
-	out, err := d.execCommand(ctx, script, nil)
-	if err != nil {
-		return "", err
-	}
-	return parseRemoteReadyLine(out)
+	return checkWithRunner(ctx, d.cfg.Display, d.execCommand)
 }
 
 func (d *DockerSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	if len(pngData) == 0 {
-		return PushResult{}, ErrNoImage
-	}
-	expectedSHA := sha256Hex(pngData)
-	maxBytes := d.cfg.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = MaxImageBytes
-	}
-	script, err := BuildRemotePushScript(d.cfg.Display, len(pngData), expectedSHA, maxBytes)
-	if err != nil {
-		return PushResult{}, err
-	}
-	out, err := d.execCommand(ctx, script, pngData)
-	if err != nil {
-		return PushResult{}, err
-	}
-	return parseRemoteOKLine(out, len(pngData), expectedSHA)
+	return pushPNGWithRunner(ctx, d.cfg.Display, d.cfg.MaxBytes, pngData, d.execCommand)
 }
 
 func (d *DockerSender) Close() error {

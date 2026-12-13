@@ -47,32 +47,25 @@ func (e *SpliceEngine) Relay(ctx context.Context, client, upstream *net.TCPConn,
 
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- e.spliceOneWay(upstream, client)
+		errCh <- spliceOneWay(upstream, client, e.collector)
 	}()
 	go func() {
-		errCh <- e.spliceOneWay(client, upstream)
+		errCh <- spliceOneWay(client, upstream, e.collector)
 	}()
 
 	err1 := <-errCh
+	if err1 != nil {
+		// Unblock the reverse direction immediately on one-sided RST/write errors.
+		past := time.Now().Add(-time.Second)
+		_ = client.SetDeadline(past)
+		_ = upstream.SetDeadline(past)
+	}
 	err2 := <-errCh
 	return errors.Join(err1, err2)
 }
 
-func (e *SpliceEngine) spliceOneWay(dst, src *net.TCPConn) error {
+func spliceOneWay(dst, src *net.TCPConn, collector *metrics.Collector) error {
 	// Passing bare *net.TCPConn directly to io.Copy triggers net.TCPConn.ReadFrom -> splice(2).
-	n, err := io.Copy(dst, src)
-	if e.collector != nil && n > 0 {
-		e.collector.BytesSplice.Add(uint64(n))
-	}
-	if err == nil {
-		_ = dst.CloseWrite()
-		return nil
-	}
-	return err
-}
-
-// spliceOneWayOnly finishes a single half-open direction after sockmap detach.
-func spliceOneWayOnly(dst, src *net.TCPConn, collector *metrics.Collector) error {
 	n, err := io.Copy(dst, src)
 	if collector != nil && n > 0 {
 		collector.BytesSplice.Add(uint64(n))
@@ -82,4 +75,15 @@ func spliceOneWayOnly(dst, src *net.TCPConn, collector *metrics.Collector) error
 		return nil
 	}
 	return err
+}
+
+// spliceOneWayOnly finishes a single half-open direction with context cancellation support.
+func spliceOneWayOnly(ctx context.Context, dst, src *net.TCPConn, collector *metrics.Collector) error {
+	stopCancel := context.AfterFunc(ctx, func() {
+		past := time.Now().Add(-time.Second)
+		_ = dst.SetDeadline(past)
+		_ = src.SetDeadline(past)
+	})
+	defer stopCancel()
+	return spliceOneWay(dst, src, collector)
 }

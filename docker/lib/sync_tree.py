@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Safe directory tree synchronization with exclusions and read-only tolerance.
+
+Used as a portable fallback (or direct engine) by install.sh, src/cmd_self.sh,
+and scripts/package-source.sh. Fixes read-only dir/file PermissionErrors and
+protects excluded paths even when they are broken symlinks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import os
+import shutil
+import stat
+import sys
+
+
+def _make_writable(path: str) -> None:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISLNK(st.st_mode):
+            os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IWUSR | (stat.S_IXUSR if stat.S_ISDIR(st.st_mode) else 0))
+    except OSError:
+        pass
+
+
+def _rmtree_onerror(func, path, _exc_info) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        _make_writable(parent)
+    _make_writable(path)
+    func(path)
+
+
+def _safe_rmtree(path: str) -> None:
+    _make_writable(path)
+    shutil.rmtree(path, onerror=_rmtree_onerror)
+
+
+def _safe_unlink(path: str) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        _make_writable(parent)
+    _make_writable(path)
+    os.unlink(path)
+
+
+def _replace_symlink(link_target: str, dst: str) -> None:
+    if os.path.isdir(dst) and not os.path.islink(dst):
+        _safe_rmtree(dst)
+    elif os.path.lexists(dst):
+        _safe_unlink(dst)
+    os.symlink(link_target, dst)
+
+
+def _copy_file_safe(src: str, dst: str) -> None:
+    if os.path.isdir(dst) and not os.path.islink(dst):
+        _safe_rmtree(dst)
+    elif os.path.lexists(dst):
+        # Unlink existing symlinks or read-only files so copy2 never fails with EACCES.
+        if os.path.islink(dst) or not os.access(dst, os.W_OK):
+            _safe_unlink(dst)
+    shutil.copy2(src, dst)
+
+
+def sync_tree(
+    src_root: str,
+    dst_root: str,
+    *,
+    exclude_paths: set[str],
+    exclude_names: tuple[str, ...],
+    delete: bool = False,
+) -> None:
+    src_root = os.path.abspath(src_root)
+    dst_root = os.path.abspath(dst_root)
+
+    exclude_ancestors: set[str] = set()
+    for ep in exclude_paths:
+        parts = ep.split("/")
+        for i in range(1, len(parts)):
+            exclude_ancestors.add("/".join(parts[:i]))
+
+    def is_excluded(rel: str) -> bool:
+        parts = rel.split("/")
+        for part in parts:
+            if any(fnmatch.fnmatch(part, pat) for pat in exclude_names):
+                return True
+        if rel in exclude_paths:
+            return True
+        for ep in exclude_paths:
+            if rel.startswith(ep + "/"):
+                return True
+        return False
+
+    os.makedirs(dst_root, exist_ok=True)
+    expected_dirs: set[str] = {""}
+    expected_files: set[str] = set()
+    dir_stats: list[tuple[str, str]] = []
+
+    for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False):
+        rel_dir = os.path.relpath(root, src_root).replace(os.sep, "/")
+        if rel_dir == ".":
+            rel_dir = ""
+        kept_dirs: list[str] = []
+        for d in dirs:
+            r = f"{rel_dir}/{d}" if rel_dir else d
+            if is_excluded(r):
+                continue
+            src_d = os.path.join(root, d)
+            dst_d = os.path.join(dst_root, r)
+            if os.path.islink(src_d):
+                expected_files.add(r)
+                _replace_symlink(os.readlink(src_d), dst_d)
+            else:
+                expected_dirs.add(r)
+                if os.path.islink(dst_d) or (os.path.exists(dst_d) and not os.path.isdir(dst_d)):
+                    _safe_unlink(dst_d)
+                os.makedirs(dst_d, exist_ok=True)
+                _make_writable(dst_d)
+                dir_stats.append((src_d, dst_d))
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for f in files:
+            r = f"{rel_dir}/{f}" if rel_dir else f
+            if is_excluded(r):
+                continue
+            expected_files.add(r)
+            src_f = os.path.join(root, f)
+            dst_f = os.path.join(dst_root, r)
+            os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+            if os.path.islink(src_f):
+                _replace_symlink(os.readlink(src_f), dst_f)
+            else:
+                _copy_file_safe(src_f, dst_f)
+
+    if delete:
+        for root, dirs, files in os.walk(dst_root, topdown=True, followlinks=False):
+            rel_dir = os.path.relpath(root, dst_root).replace(os.sep, "/")
+            if rel_dir == ".":
+                rel_dir = ""
+            kept_dirs = []
+            for d in dirs:
+                r = f"{rel_dir}/{d}" if rel_dir else d
+                if is_excluded(r):
+                    continue
+                dst_d = os.path.join(root, d)
+                if os.path.islink(dst_d):
+                    if r not in expected_files:
+                        _safe_unlink(dst_d)
+                elif r in exclude_ancestors:
+                    kept_dirs.append(d)
+                elif r not in expected_dirs:
+                    _safe_rmtree(dst_d)
+                else:
+                    kept_dirs.append(d)
+            dirs[:] = kept_dirs
+            for f in files:
+                r = f"{rel_dir}/{f}" if rel_dir else f
+                if is_excluded(r):
+                    continue
+                if r not in expected_files:
+                    _safe_unlink(os.path.join(root, f))
+
+    # Apply directory metadata bottom-up so read-only source directories do not block child writes.
+    for src_d, dst_d in reversed(dir_stats):
+        try:
+            shutil.copystat(src_d, dst_d, follow_symlinks=False)
+        except OSError:
+            pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("src")
+    parser.add_argument("dst")
+    parser.add_argument("--delete", action="store_true")
+    parser.add_argument("--exclude-path", action="append", default=[])
+    parser.add_argument("--exclude-name", action="append", default=[])
+    args = parser.parse_args()
+
+    exclude_paths = {p.strip("/") for p in args.exclude_path if p.strip("/")}
+    exclude_names = tuple(n for n in args.exclude_name if n)
+    sync_tree(
+        args.src,
+        args.dst,
+        exclude_paths=exclude_paths,
+        exclude_names=exclude_names,
+        delete=args.delete,
+    )
+
+
+if __name__ == "__main__":
+    main()

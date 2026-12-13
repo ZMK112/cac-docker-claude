@@ -137,4 +137,36 @@ func TestLoadProxyURIFromFilePermissions(t *testing.T) {
 	if got != "socks5://alice:secret@203.0.113.1:1080" {
 		t.Fatalf("unexpected URI: %q", got)
 	}
+
+	// Symlink must be rejected on Linux via O_NOFOLLOW.
+	linkPath := filepath.Join(dir, "net-link.env")
+	if err := os.Symlink(path, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadProxyURIFromFile(linkPath); err == nil {
+		t.Fatal("expected symlink secrets file to be rejected")
+	}
+}
+
+func TestParseSOCKS5URIRedactsPasswordOnParseError(t *testing.T) {
+	secret := "UltraSecretPass999"
+	_, err := ParseSOCKS5URI("socks5://alice:" + secret + "%ZZ@203.0.113.1:1080")
+	if err == nil {
+		t.Fatal("expected parse error for malformed percent escape")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("parse error leaked plaintext password: %v", err)
+	}
+}
+
+func TestParseProxyURIFromReaderRawURIWithEquals(t *testing.T) {
+	b64 := base64.StdEncoding.EncodeToString([]byte("alice:pw")) // contains '=' padding
+	raw := "socks://" + b64 + "@198.51.100.5:1080\n"
+	got, err := ParseProxyURIFromReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("unexpected error for raw URI with '=': %v", err)
+	}
+	if got != strings.TrimSpace(raw) {
+		t.Fatalf("got %q, want %q", got, strings.TrimSpace(raw))
+	}
 }

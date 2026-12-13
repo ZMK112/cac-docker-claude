@@ -468,7 +468,7 @@ def _split_hy2_host_and_ports(hostport: str) -> tuple[str, str]:
             raise ValueError(f"Invalid host:port in Hysteria2 URI: {hostport}")
         return host, rest[1:]
     if ":" in cleaned:
-        host, port_spec = cleaned.rsplit(":", 1)
+        host, port_spec = cleaned.split(":", 1)
         return _strip_brackets(host), port_spec
     return _strip_brackets(cleaned), ""
 

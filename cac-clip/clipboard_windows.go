@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"syscall"
@@ -97,13 +98,19 @@ func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 		if err == nil {
 			return NormalizeToPNGWithLimit(raw, effMax)
 		}
+		if errors.Is(err, ErrImageTooLarge) {
+			return nil, err
+		}
 	}
 
 	dib, err := readClipboardFormatBytes(cfDIB, rawLimit)
 	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return nil, err
+		}
 		return nil, ErrNoImage
 	}
-	pngBytes, err := DecodeDIBToPNG(dib)
+	pngBytes, err := DecodeDIBToPNGWithLimit(dib, effMax)
 	if err != nil {
 		return nil, err
 	}

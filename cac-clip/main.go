@@ -371,6 +371,45 @@ type triggerRequest struct {
 	replyCh chan string
 }
 
+func daemonCompressAndPushPNG(
+	daemonCtx context.Context,
+	sender Sender,
+	opts cliOptions,
+	rawPNG []byte,
+	needNormalize bool,
+	start time.Time,
+) string {
+	pngData := rawPNG
+	if needNormalize {
+		normalized, err := NormalizeToPNGWithLimit(pngData, opts.maxBytes)
+		if err != nil {
+			logLine("normalize image error: %v", err)
+			return fmt.Sprintf("ERR %v", err)
+		}
+		pngData = normalized
+	}
+	origBytes := len(pngData)
+	compressed, didCompress, err := CompressPNGIfNeeded(pngData, opts.compressThreshold, opts.maxBytes)
+	if err != nil {
+		logLine("compress image error: %v", err)
+		return fmt.Sprintf("ERR %v", err)
+	}
+	if didCompress {
+		logLine("compressed PNG (%s -> %s, threshold %s)", formatBytes(origBytes), formatBytes(len(compressed)), formatBytes(opts.compressThreshold))
+	}
+
+	pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
+	defer cancelPush()
+	res, err := sender.PushPNG(pushCtx, compressed)
+	if err != nil {
+		logLine("push failed: %v", err)
+		return fmt.Sprintf("ERR %v", err)
+	}
+	dur := time.Since(start).Round(time.Millisecond)
+	logLine("synced PNG (%s -> %s in %s)", formatBytes(res.Bytes), res.Display, dur)
+	return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), res.Display, res.Bytes)
+}
+
 func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 	var spec HotkeySpec
 	if opts.noHotkey {
@@ -409,33 +448,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 	)
 
 	pushDataNow := func(pngData []byte) string {
-		start := time.Now()
-		normalized, err := NormalizeToPNGWithLimit(pngData, opts.maxBytes)
-		if err != nil {
-			logLine("normalize image error: %v", err)
-			return fmt.Sprintf("ERR %v", err)
-		}
-		origBytes := len(pngData)
-		var didCompress bool
-		pngData, didCompress, err = CompressPNGIfNeeded(pngData, opts.compressThreshold, opts.maxBytes)
-		if err != nil {
-			logLine("compress image error: %v", err)
-			return fmt.Sprintf("ERR %v", err)
-		}
-		if didCompress {
-			logLine("compressed PNG (%s -> %s, threshold %s)", formatBytes(origBytes), formatBytes(len(pngData)), formatBytes(opts.compressThreshold))
-		}
-
-		pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
-		defer cancelPush()
-		res, err := sender.PushPNG(pushCtx, normalized)
-		if err != nil {
-			logLine("push failed: %v", err)
-			return fmt.Sprintf("ERR %v", err)
-		}
-		dur := time.Since(start).Round(time.Millisecond)
-		logLine("synced PNG (%s -> %s in %s)", formatBytes(res.Bytes), res.Display, dur)
-		return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), res.Display, res.Bytes)
+		return daemonCompressAndPushPNG(daemonCtx, sender, opts, pngData, true, time.Now())
 	}
 
 	syncClipboardNow := func() string {
@@ -450,28 +463,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			logLine("read clipboard error: %v", err)
 			return fmt.Sprintf("ERR %v", err)
 		}
-
-		origBytes := len(pngData)
-		var didCompress bool
-		pngData, didCompress, err = CompressPNGIfNeeded(pngData, opts.compressThreshold, opts.maxBytes)
-		if err != nil {
-			logLine("compress image error: %v", err)
-			return fmt.Sprintf("ERR %v", err)
-		}
-		if didCompress {
-			logLine("compressed PNG (%s -> %s, threshold %s)", formatBytes(origBytes), formatBytes(len(pngData)), formatBytes(opts.compressThreshold))
-		}
-
-		pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
-		defer cancelPush()
-		res, err := sender.PushPNG(pushCtx, pngData)
-		if err != nil {
-			logLine("push failed: %v", err)
-			return fmt.Sprintf("ERR %v", err)
-		}
-		dur := time.Since(start).Round(time.Millisecond)
-		logLine("synced PNG (%s -> %s in %s)", formatBytes(res.Bytes), res.Display, dur)
-		return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), res.Display, res.Bytes)
+		return daemonCompressAndPushPNG(daemonCtx, sender, opts, pngData, false, start)
 	}
 
 	go func() {

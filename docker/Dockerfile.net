@@ -14,11 +14,21 @@ LABEL com.cac-docker-claude.project="true" \
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN set -eu; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    do_curl() { \
+      if [ -n "${BUILD_PROXY:-}" ]; then \
+        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+      else \
+        curl --retry 3 --retry-delay 2 "$@"; \
+      fi; \
+    }; \
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl iproute2 nftables procps socat tar \
     && rm -rf /var/lib/apt/lists/* \
-    && CURL="curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x $BUILD_PROXY}" \
-    && export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}" \
     && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && case "$ARCH" in \
          amd64) SB_ARCH=amd64; SB_SHA256="$SINGBOX_SHA256_AMD64" ;; \
@@ -26,14 +36,20 @@ RUN set -eu; \
          *) echo "unsupported: $ARCH" >&2; exit 1 ;; \
        esac \
     && tmp_tgz="$(mktemp /tmp/sing-box.XXXXXX.tar.gz)" \
-    && $CURL -fsSL -o "$tmp_tgz" "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
+    && do_curl -fsSL -o "$tmp_tgz" "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
     && printf '%s  %s\n' "$SB_SHA256" "$tmp_tgz" | sha256sum -c - \
     && tar xzO -f "$tmp_tgz" "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /usr/local/bin/sing-box \
     && rm -f "$tmp_tgz" \
     && chmod +x /usr/local/bin/sing-box \
     && /usr/local/bin/sing-box version >/dev/null
 
-COPY docker/lib/ /opt/ccimage/ccimage/
+COPY docker/lib/__init__.py \
+     docker/lib/__main__.py \
+     docker/lib/config.py \
+     docker/lib/dotenv.py \
+     docker/lib/protocols.py \
+     docker/lib/singbox.py \
+     /opt/ccimage/ccimage/
 COPY docker/net-entrypoint.sh /usr/local/bin/net-entrypoint.sh
 RUN chmod +x /usr/local/bin/net-entrypoint.sh
 

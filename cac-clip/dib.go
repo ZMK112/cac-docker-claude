@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -18,12 +17,18 @@ const (
 // DecodeDIBToPNG converts Windows CF_DIB / CF_DIBV5 clipboard bytes (24-bit BGR
 // or 32-bit BGRA / BI_BITFIELDS, top-down or bottom-up) into canonical PNG bytes.
 func DecodeDIBToPNG(dib []byte) ([]byte, error) {
+	return DecodeDIBToPNGWithLimit(dib, MaxImageBytes)
+}
+
+// DecodeDIBToPNGWithLimit converts DIB bytes into canonical PNG bytes while
+// bounding the encoded output buffer to effectiveMaxPNGBytes(maxBytes).
+func DecodeDIBToPNGWithLimit(dib []byte, maxBytes int) ([]byte, error) {
 	if len(dib) < 40 {
 		return nil, fmt.Errorf("%w: dib header too short (%d bytes)", ErrNoImage, len(dib))
 	}
 
 	biSize := binary.LittleEndian.Uint32(dib[0:4])
-	if biSize < 40 || int(biSize) > len(dib) {
+	if biSize < 40 || uint64(biSize) > uint64(len(dib)) {
 		return nil, fmt.Errorf("%w: invalid dib header size %d", ErrNoImage, biSize)
 	}
 
@@ -153,11 +158,15 @@ func DecodeDIBToPNG(dib []byte) ([]byte, error) {
 		}
 	}
 
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	effLimit := effectiveMaxPNGBytes(maxBytes)
+	encBuf := newLimitedBuffer(effLimit, nil)
+	if err := png.Encode(encBuf, img); err != nil {
+		if encBuf.Overflowed() || errors.Is(err, ErrOutputOverflow) {
+			return nil, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, effLimit)
+		}
 		return nil, errors.Join(ErrNoImage, err)
 	}
-	return buf.Bytes(), nil
+	return encBuf.Bytes(), nil
 }
 
 func extractMaskByte(val, mask uint32) byte {

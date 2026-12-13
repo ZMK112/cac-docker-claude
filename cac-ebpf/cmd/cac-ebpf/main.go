@@ -182,20 +182,13 @@ func main() {
 	}
 	defer ln.Close()
 
-	var listenPort uint16
-	if ap, err := netip.ParseAddrPort(ln.Addr().String()); err == nil {
-		listenPort = ap.Port()
-	}
-
 	guard := policy.NewGuard(policy.GuardConfig{
 		GatewayIPs:        localIPs,
-		ListenPort:        listenPort,
 		UpstreamAddrs:     upstreamAddrs,
 		AllowPrivateCIDRs: allowCIDRs,
 	})
 
 	srv, err := server.New(server.Options{
-		ListenAddr:    *listenAddr,
 		InterceptMode: imode,
 		DirectTarget:  dTarget,
 		Upstream:      upstream,

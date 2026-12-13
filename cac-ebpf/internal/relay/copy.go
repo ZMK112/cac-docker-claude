@@ -54,19 +54,22 @@ func (e *CopyEngine) Relay(ctx context.Context, client, upstream *net.TCPConn, t
 
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- e.copyOneWay(upstream, client)
+		errCh <- copyOneWayOnly(upstream, client, e.collector)
 	}()
 	go func() {
-		errCh <- e.copyOneWay(client, upstream)
+		errCh <- copyOneWayOnly(client, upstream, e.collector)
 	}()
 
 	err1 := <-errCh
+	if err1 != nil {
+		// Unblock the reverse goroutine promptly on one-sided RST or write failure
+		// so a wedged peer cannot leak goroutines and session slots.
+		past := time.Now().Add(-time.Second)
+		_ = client.SetDeadline(past)
+		_ = upstream.SetDeadline(past)
+	}
 	err2 := <-errCh
 	return errors.Join(err1, err2)
-}
-
-func (e *CopyEngine) copyOneWay(dst, src *net.TCPConn) error {
-	return copyOneWayOnly(dst, src, e.collector)
 }
 
 func copyOneWayOnly(dst, src *net.TCPConn, collector *metrics.Collector) error {

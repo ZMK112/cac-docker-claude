@@ -26,6 +26,11 @@ class PinnedDependencyTests(unittest.TestCase):
             dind_df,
             re.compile(r"^ARG DOCKER_DIND_ROOTLESS_TAG=\d+\.\d+\.\d+-dind-rootless@sha256:[0-9a-f]{64}$", re.MULTILINE),
         )
+        ebpf_df = (ROOT / "cac-ebpf/Dockerfile").read_text(encoding="utf-8")
+        self.assertRegex(
+            ebpf_df,
+            re.compile(r"^ARG DEBIAN_TAG=bookworm-slim@sha256:[0-9a-f]{64}$", re.MULTILINE),
+        )
 
     def test_workstation_dockerfile_pins_base_env_and_keeps_agents_latest(self) -> None:
         df = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")

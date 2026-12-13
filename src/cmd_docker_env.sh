@@ -27,6 +27,17 @@ _dk_env_is_loaded() {
   esac
 }
 
+_dk_env_key_allowed() {
+  case "${1:-}" in
+    CAC_*|PROXY_URI|BUILD_PROXY|DNS_SERVER|TUN_*|SINGBOX_*|DISABLE_IPV6|HEALTHCHECK)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 _dk_load_env() {
   local tool parsed key value
   [[ -f "$_dk_env_file" ]] || {
@@ -34,12 +45,13 @@ _dk_load_env() {
     return 0
   }
   tool="$(_dk_env_tool)" || return 1
-  parsed="$(mktemp)"
+  parsed="$(umask 077 && mktemp)"
   if ! python3 "$tool" "$_dk_env_file" export0 > "$parsed"; then
     rm -f "$parsed"
     return 1
   fi
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    _dk_env_key_allowed "$key" || continue
     # Preserve explicit caller-supplied CLI environment overrides.
     if [[ -n "${!key+x}" ]] && ! _dk_env_is_loaded "$key"; then
       continue
@@ -68,7 +80,7 @@ _dk_read_env() {
 _dk_write_env() {
   local key="$1" value="$2" tool
   tool="$(_dk_env_tool)" || return 1
-  python3 "$tool" "$_dk_env_file" set -- "$key" "$value" || return 1
+  printf '%s' "$value" | python3 "$tool" "$_dk_env_file" set --value-stdin --mode 0600 -- "$key" || return 1
   printf -v "$key" '%s' "$value"
   export "${key?}"
   _dk_env_mark_loaded "$key"
@@ -78,7 +90,7 @@ _dk_delete_env_keys() {
   local tool key
   if [[ -f "$_dk_env_file" ]]; then
     tool="$(_dk_env_tool)" || return 1
-    python3 "$tool" "$_dk_env_file" delete "$@" || return 1
+    python3 "$tool" "$_dk_env_file" delete --mode 0600 -- "$@" || return 1
   fi
   for key in "$@"; do
     unset "$key" 2>/dev/null || true

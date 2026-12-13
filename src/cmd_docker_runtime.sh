@@ -136,11 +136,6 @@ _dk_assert_supported_platform() {
 }
 
 _dk_docker_platform() {
-  if [[ -n "${CAC_DOCKER_PLATFORM:-}" ]]; then
-    _cac_validate_docker_platform "$CAC_DOCKER_PLATFORM" || return 1
-    printf '%s\n' "$CAC_DOCKER_PLATFORM"
-    return 0
-  fi
   _cac_docker_platform
 }
 
@@ -433,56 +428,44 @@ print("\t".join([proxy.type, proxy.server, str(proxy.port), proxy.username, prox
 PY
 }
 
-_dk_canonicalize_proxy_uri() {
-  local raw="$1" docker_dir
-  case "$raw" in
-    socks://*)
-      docker_dir="$(_docker_dir)"
-      python3 - "$docker_dir" "$raw" <<'PY'
+_dk_format_socks5_uri() {
+  local scheme="$1" raw="$2" docker_dir=""
+  docker_dir="$(_docker_dir)"
+  python3 -c '
 import sys
 from urllib.parse import quote
 sys.path.insert(0, sys.argv[1])
 from lib.protocols import parse
 
-proxy = parse(sys.argv[2])
+proxy = parse(sys.stdin.read().strip())
 auth = ""
 if proxy.username:
     auth = quote(proxy.username, safe="")
     if proxy.password:
-        auth += f":{quote(proxy.password, safe='')}"
+        auth += ":" + quote(proxy.password, safe="")
     auth += "@"
 host = f"[{proxy.server}]" if ":" in proxy.server and not proxy.server.startswith("[") else proxy.server
-print(f"socks5://{auth}{host}:{proxy.port}")
-PY
-      return 0
+print(f"{sys.argv[2]}://{auth}{host}:{proxy.port}")
+' "$docker_dir" "$scheme" <<<"$raw"
+}
+
+_dk_canonicalize_proxy_uri() {
+  local raw="$1"
+  case "$raw" in
+    socks://*)
+      _dk_format_socks5_uri "socks5" "$raw"
+      return $?
       ;;
   esac
   printf '%s\n' "$raw"
 }
 
 _dk_proxy_uri_for_host_probe() {
-  local raw="$1" probe_uri="" docker_dir=""
+  local raw="$1" probe_uri=""
   probe_uri="$(_dk_canonicalize_proxy_uri "$raw")" || return 1
   probe_uri="${probe_uri//host.docker.internal/127.0.0.1}"
   if [[ "$probe_uri" != *"://"* ]]; then
-    docker_dir="$(_docker_dir)"
-    probe_uri="$(python3 - "$docker_dir" "$probe_uri" <<'PY'
-import sys
-from urllib.parse import quote
-sys.path.insert(0, sys.argv[1])
-from lib.protocols import parse
-
-proxy = parse(sys.argv[2])
-auth = ""
-if proxy.username:
-    auth = quote(proxy.username, safe="")
-    if proxy.password:
-        auth += f":{quote(proxy.password, safe='')}"
-    auth += "@"
-host = f"[{proxy.server}]" if ":" in proxy.server and not proxy.server.startswith("[") else proxy.server
-print(f"socks5h://{auth}{host}:{proxy.port}")
-PY
-)" || return 1
+    probe_uri="$(_dk_format_socks5_uri "socks5h" "$probe_uri")" || return 1
   fi
   printf '%s\n' "$probe_uri"
 }
@@ -517,9 +500,11 @@ PY
 }
 
 _dk_proxy_http_probe() {
-  local proxy_url="$1" url
+  local proxy_url="$1" url escaped_proxy=""
+  escaped_proxy="${proxy_url//\\/\\\\}"
+  escaped_proxy="${escaped_proxy//\"/\\\"}"
   for url in "https://api.ipify.org" "https://www.google.com/generate_204"; do
-    if curl --proxy "$proxy_url" --connect-timeout 8 --max-time 15 -fsS -o /dev/null "$url" >/dev/null 2>&1; then
+    if printf 'proxy = "%s"\n' "$escaped_proxy" | curl -K - --connect-timeout 8 --max-time 15 -fsS -o /dev/null "$url" >/dev/null 2>&1; then
       return 0
     fi
   done
@@ -594,8 +579,8 @@ _dk_normalize_proxy_uri() {
       scheme="${raw%%://*}"
       rest="${raw#*://}"
       if [[ "$rest" == *"@"* ]]; then
-        auth="${rest%%@*}@"
-        target="${rest#*@}"
+        auth="${rest%@*}@"
+        target="${rest##*@}"
       else
         target="$rest"
       fi
@@ -686,7 +671,11 @@ _dk_compose() {
   local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
   local -a files=()
   _dk_mounts_refresh_compose || return 1
-  _dk_sync_secret_files || return 1
+  case "$subcmd" in
+    up|create|run|restart)
+      _dk_sync_secret_files || return 1
+      ;;
+  esac
   _dk_compose_files || return 1
   files=("${_dk_compose_files_result[@]}")
   workspace_host=$(_dk_workspace_host_abs) || return 1
@@ -777,12 +766,16 @@ _dk_wait_net_ready() {
   local net_state="" ready_rc="" singbox_enabled=""
   singbox_enabled="${SINGBOX_ENABLE:-$(_dk_read_env SINGBOX_ENABLE)}"
   singbox_enabled="${singbox_enabled:-1}"
+  [[ "$singbox_enabled" == "0" || "$singbox_enabled" == "1" ]] || {
+    _err "Invalid SINGBOX_ENABLE value: ${singbox_enabled} (expected 0 or 1)"
+    return 1
+  }
   for _ in $(seq 1 60); do
     net_state=$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null || echo "")
     if [[ "$net_state" == "running" ]]; then
       ready_rc="$(
-        _dk_compose exec -T "$_dk_net_service" sh -lc \
-          "test -f /run/cac-net/ready && test \"\$(cat /run/cac-net/ready)\" = \"\$(awk '{print \$22}' /proc/1/stat)\" && { [ '${singbox_enabled}' != '1' ] || { ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; }; }; printf '%s' \$?" \
+        _dk_compose exec -T -e SINGBOX_ENABLE="$singbox_enabled" "$_dk_net_service" sh -lc \
+          'test -f /run/cac-net/ready && test "$(cat /run/cac-net/ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && { [ "$SINGBOX_ENABLE" != "1" ] || { ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; }; }; printf "%s" $?' \
           2>/dev/null | tr -d '\r\n'
       )"
       [[ "$ready_rc" == "0" ]] && return 0

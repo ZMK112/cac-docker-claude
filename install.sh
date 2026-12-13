@@ -67,6 +67,10 @@ parse_args() {
 }
 
 verify_source_tree() {
+  command -v python3 >/dev/null 2>&1 || {
+    red "error: python3 is required to install cac-docker-claude"
+    exit 1
+  }
   [[ -f "${SCRIPT_DIR}/cac" && -f "${SCRIPT_DIR}/src/main.sh" && -d "${SCRIPT_DIR}/src" && -f "${SCRIPT_DIR}/docker/docker-compose.yml" ]] || {
     red "error: install.sh must be run from a valid cac-docker-claude source tree"
     red "hint: for remote installation, use scripts/install-stable.sh from a GitHub release"
@@ -76,7 +80,7 @@ verify_source_tree() {
     red "error: source tree failed shell syntax check before install"
     exit 1
   }
-  CAC_ROOT="${SCRIPT_DIR}" bash "${SCRIPT_DIR}/cac" --help >/dev/null || {
+  bash "${SCRIPT_DIR}/cac" --help >/dev/null || {
     red "error: staged cac entrypoint failed self-check before install"
     exit 1
   }
@@ -152,18 +156,27 @@ copy_if_present() {
   safe_rm_path "$tmp" || return 1
   if [[ -n "$label" ]]; then
     echo "$label ..."
-    cp -R "$src" "$tmp" &
+    cp -RPp "$src" "$tmp" &
     if ! wait_with_progress "$label" "$!"; then
       safe_rm_path "$tmp" || true
       return 1
     fi
-  elif ! cp -R "$src" "$tmp"; then
+  elif ! cp -RPp "$src" "$tmp"; then
     safe_rm_path "$tmp" || true
     return 1
   fi
   normalize_copy_permissions "$tmp"
   safe_rm_path "$dst" || return 1
   mv "$tmp" "$dst"
+}
+
+harden_docker_state_perms() {
+  local dir="$1"
+  [[ -f "${dir}/.env" && ! -L "${dir}/.env" ]] && chmod 0600 "${dir}/.env" 2>/dev/null || true
+  if [[ -d "${dir}/.secrets" && ! -L "${dir}/.secrets" ]]; then
+    chmod 0700 "${dir}/.secrets" 2>/dev/null || true
+    chmod 0600 "${dir}/.secrets"/* 2>/dev/null || true
+  fi
 }
 
 docker_state_exists() {
@@ -211,115 +224,33 @@ install_source_tree() {
       --exclude '*.pyo' \
       --exclude '.DS_Store' \
       "${SCRIPT_DIR}/" "${SOURCE_DIR}/" &
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 - "${SCRIPT_DIR}" "${SOURCE_DIR}" <<'PY' &
-import fnmatch, os, shutil, sys
-
-src_root, dst_root = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-exclude_dirs = {
-    ".git", ".github", "tests", ".cac", ".cac-dist",
-    "cac-clip/dist", "cac-ebpf/dist", "dist", "release",
-    "docker/.secrets", "docker/data",
-}
-exclude_files = {
-    ".gitignore", "cac-clip/cac-clip", "cac-clip/cac-clip.exe",
-    "cac-ebpf/cac-ebpf", "docker/.env", "docker/mounts.json",
-    "docker/docker-compose.mounts.yml",
-}
-exclude_name_patterns = ("*.pyc", "*.pyo", ".DS_Store")
-
-def is_excluded(rel: str, is_dir: bool) -> bool:
-    parts = rel.split("/")
-    if "__pycache__" in parts:
-        return True
-    name = parts[-1]
-    if any(fnmatch.fnmatch(name, pat) for pat in exclude_name_patterns):
-        return True
-    if is_dir and rel in exclude_dirs:
-        return True
-    if not is_dir and rel in exclude_files:
-        return True
-    return False
-
-os.makedirs(dst_root, exist_ok=True)
-expected_dirs = {""}
-expected_files = set()
-
-for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False):
-    rel_dir = os.path.relpath(root, src_root).replace(os.sep, "/")
-    if rel_dir == ".":
-        rel_dir = ""
-    kept_dirs = []
-    for d in dirs:
-        r = f"{rel_dir}/{d}" if rel_dir else d
-        if is_excluded(r, True):
-            continue
-        src_d = os.path.join(root, d)
-        dst_d = os.path.join(dst_root, r)
-        if os.path.islink(src_d):
-            expected_files.add(r)
-            if os.path.isdir(dst_d) and not os.path.islink(dst_d):
-                shutil.rmtree(dst_d)
-            elif os.path.lexists(dst_d):
-                os.unlink(dst_d)
-            os.symlink(os.readlink(src_d), dst_d)
-        else:
-            expected_dirs.add(r)
-            if os.path.islink(dst_d) or (os.path.exists(dst_d) and not os.path.isdir(dst_d)):
-                os.unlink(dst_d)
-            os.makedirs(dst_d, exist_ok=True)
-            shutil.copystat(src_d, dst_d, follow_symlinks=False)
-            kept_dirs.append(d)
-    dirs[:] = kept_dirs
-    for f in files:
-        r = f"{rel_dir}/{f}" if rel_dir else f
-        if is_excluded(r, False):
-            continue
-        expected_files.add(r)
-        src_f = os.path.join(root, f)
-        dst_f = os.path.join(dst_root, r)
-        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
-        if os.path.islink(src_f):
-            if os.path.isdir(dst_f) and not os.path.islink(dst_f):
-                shutil.rmtree(dst_f)
-            elif os.path.lexists(dst_f):
-                os.unlink(dst_f)
-            os.symlink(os.readlink(src_f), dst_f)
-        else:
-            if os.path.isdir(dst_f) and not os.path.islink(dst_f):
-                shutil.rmtree(dst_f)
-            elif os.path.islink(dst_f):
-                os.unlink(dst_f)
-            shutil.copy2(src_f, dst_f)
-
-# Delete stale non-excluded paths in dst_root (preserving excluded state like docker/.env & docker/data/).
-for root, dirs, files in os.walk(dst_root, topdown=True, followlinks=False):
-    rel_dir = os.path.relpath(root, dst_root).replace(os.sep, "/")
-    if rel_dir == ".":
-        rel_dir = ""
-    kept_dirs = []
-    for d in dirs:
-        r = f"{rel_dir}/{d}" if rel_dir else d
-        dst_d = os.path.join(root, d)
-        if is_excluded(r, True):
-            continue
-        if os.path.islink(dst_d):
-            if r not in expected_files:
-                os.unlink(dst_d)
-        elif r not in expected_dirs:
-            shutil.rmtree(dst_d)
-        else:
-            kept_dirs.append(d)
-    dirs[:] = kept_dirs
-    for f in files:
-        r = f"{rel_dir}/{f}" if rel_dir else f
-        if is_excluded(r, False):
-            continue
-        if r not in expected_files:
-            os.unlink(os.path.join(root, f))
-PY
+  elif command -v python3 >/dev/null 2>&1 && [[ -f "${SCRIPT_DIR}/docker/lib/sync_tree.py" ]]; then
+    python3 "${SCRIPT_DIR}/docker/lib/sync_tree.py" --delete \
+      --exclude-path '.git' \
+      --exclude-path '.github' \
+      --exclude-path '.gitignore' \
+      --exclude-path 'tests' \
+      --exclude-path '.cac' \
+      --exclude-path '.cac-dist' \
+      --exclude-path 'cac-clip/dist' \
+      --exclude-path 'cac-clip/cac-clip' \
+      --exclude-path 'cac-clip/cac-clip.exe' \
+      --exclude-path 'cac-ebpf/dist' \
+      --exclude-path 'cac-ebpf/cac-ebpf' \
+      --exclude-path 'dist' \
+      --exclude-path 'release' \
+      --exclude-path 'docker/.env' \
+      --exclude-path 'docker/.secrets' \
+      --exclude-path 'docker/mounts.json' \
+      --exclude-path 'docker/docker-compose.mounts.yml' \
+      --exclude-path 'docker/data' \
+      --exclude-name '__pycache__' \
+      --exclude-name '*.pyc' \
+      --exclude-name '*.pyo' \
+      --exclude-name '.DS_Store' \
+      "${SCRIPT_DIR}" "${SOURCE_DIR}" &
   else
-    echo "error: either rsync or python3 is required to install source tree" >&2
+    echo "error: rsync or python3 with docker/lib/sync_tree.py is required to install source tree" >&2
     return 1
   fi
   wait_with_progress "Installing full source tree" "$!"
@@ -426,6 +357,7 @@ link_docker_resources() {
   fi
 
   if docker_state_exists "$state_dir"; then
+    harden_docker_state_perms "$source_abs"
     cyan "Migrated existing Docker state into ${target_dir}"
     [[ -n "$old_link_target" ]] && cyan "Previous Docker resource link target: ${old_link_target}"
   fi
@@ -486,10 +418,10 @@ out = []
 i = 0
 n = len(lines)
 while i < n:
-    if lines[i].startswith("# >>> cac"):
+    if lines[i].startswith("# >>> cac-docker-claude") or lines[i].startswith("# >>> cac —") or lines[i].startswith("# >>> cac "):
         end = None
         for j in range(i + 1, n):
-            if lines[j].startswith("# <<< cac"):
+            if lines[j].startswith("# <<< cac-docker-claude") or lines[j].startswith("# <<< cac —") or lines[j].startswith("# <<< cac "):
                 end = j
                 break
         if end is not None:

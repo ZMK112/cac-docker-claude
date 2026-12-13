@@ -8,8 +8,27 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"testing"
 )
+
+func makeNoisyRGBA(w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var x uint32 = 0x12345678
+	for y := 0; y < h; y++ {
+		for px := 0; px < w; px++ {
+			x ^= x << 13
+			x ^= x >> 17
+			x ^= x << 5
+			img.SetRGBA(px, y, color.RGBA{R: uint8(x), G: uint8(x >> 8), B: uint8(x >> 16), A: 255})
+		}
+	}
+	return img
+}
+
+func encodePNG(w io.Writer, img image.Image) error {
+	return png.Encode(w, img)
+}
 
 func crc32IEEE(b []byte) uint32 {
 	return crc32.ChecksumIEEE(b)
@@ -119,5 +138,12 @@ func TestNormalizeToPNG_RejectsOversizedDimensionsBeforeDecode(t *testing.T) {
 
 	if _, err := NormalizeToPNG(oversized); !errors.Is(err, ErrImageDimensions) {
 		t.Fatalf("expected ErrImageDimensions for 20000x20000 PNG, got %v", err)
+	}
+
+	// Corrupted IEND CRC must be rejected.
+	badIEND := append([]byte{}, orig...)
+	badIEND[len(badIEND)-1] ^= 0xff
+	if _, err := NormalizeToPNG(badIEND); !errors.Is(err, ErrNoImage) {
+		t.Fatalf("expected ErrNoImage for corrupted IEND CRC, got %v", err)
 	}
 }

@@ -483,7 +483,8 @@ check_sshd() {
   grep -q '^PasswordAuthentication yes$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^PubkeyAuthentication yes$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^AuthorizedKeysFile .ssh/authorized_keys$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
-  timeout 3 bash -lc "echo >/dev/tcp/127.0.0.1/${port}" 2>/dev/null || return 1
+  [[ "$port" =~ ^[1-9][0-9]*$ ]] && (( 10#$port <= 65535 )) || return 1
+  timeout 3 bash -lc 'echo >/dev/tcp/127.0.0.1/"$1"' _ "$port" 2>/dev/null || return 1
   echo "sshd listening on ${port} with password+pubkey auth"
 }
 
@@ -494,7 +495,8 @@ check_desktop() {
   pgrep -x openbox >/dev/null 2>&1 || { echo "openbox is not running"; return 1; }
   res="$(xdpyinfo -display "$disp" 2>/dev/null | awk '/dimensions:/{print $2; exit}' || true)"
   [[ -n "$res" ]] || { echo "X11 display ${disp} is unreachable"; return 1; }
-  dbus_sock="${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
+  dbus_sock="${DBUS_SESSION_BUS_ADDRESS:-}"
+  dbus_sock="${dbus_sock#unix:path=}"
   [[ -n "$dbus_sock" && -S "$dbus_sock" ]] || { echo "D-Bus session socket missing (${DBUS_SESSION_BUS_ADDRESS:-unset})"; return 1; }
   command -v xclip >/dev/null 2>&1 && command -v xsel >/dev/null 2>&1 || { echo "xclip/xsel missing"; return 1; }
   # Use X11 SECONDARY selection so user's CLIPBOARD and PRIMARY contents are never overwritten.

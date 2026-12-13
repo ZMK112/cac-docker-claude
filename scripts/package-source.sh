@@ -47,48 +47,28 @@ if command -v rsync >/dev/null 2>&1; then
     --exclude '.DS_Store' \
     "${ROOT_DIR}/" "${PKG_ROOT}/"
 else
-  python3 - "${ROOT_DIR}" "${PKG_ROOT}" <<'PY'
-import fnmatch, os, shutil, sys
-
-src_root, dst_root = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-exclude_dirs = {
-    ".git", ".cac", ".cac-dist", "cac-clip/dist", "cac-ebpf/dist",
-    "dist", "release", "tmp", "docker/.secrets", "docker/data",
-}
-exclude_files = {
-    "cac-clip/cac-clip", "cac-clip/cac-clip.exe", "cac-ebpf/cac-ebpf",
-    "docker/.env", "docker/mounts.json", "docker/docker-compose.mounts.yml",
-}
-exclude_pats = ("*.pyc", "*.pyo", ".DS_Store")
-
-os.makedirs(dst_root, exist_ok=True)
-for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False):
-    rel_dir = os.path.relpath(root, src_root).replace(os.sep, "/")
-    rel_dir = "" if rel_dir == "." else rel_dir
-    kept = []
-    for d in dirs:
-        r = f"{rel_dir}/{d}" if rel_dir else d
-        if d == "__pycache__" or r in exclude_dirs or any(fnmatch.fnmatch(d, p) for p in exclude_pats):
-            continue
-        src_d, dst_d = os.path.join(root, d), os.path.join(dst_root, r)
-        if os.path.islink(src_d):
-            os.symlink(os.readlink(src_d), dst_d)
-        else:
-            os.makedirs(dst_d, exist_ok=True)
-            shutil.copystat(src_d, dst_d, follow_symlinks=False)
-            kept.append(d)
-    dirs[:] = kept
-    for f in files:
-        r = f"{rel_dir}/{f}" if rel_dir else f
-        if r in exclude_files or any(fnmatch.fnmatch(f, p) for p in exclude_pats):
-            continue
-        src_f, dst_f = os.path.join(root, f), os.path.join(dst_root, r)
-        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
-        if os.path.islink(src_f):
-            os.symlink(os.readlink(src_f), dst_f)
-        else:
-            shutil.copy2(src_f, dst_f)
-PY
+  python3 "${ROOT_DIR}/docker/lib/sync_tree.py" \
+    --exclude-path '.git' \
+    --exclude-path '.cac' \
+    --exclude-path '.cac-dist' \
+    --exclude-path 'cac-clip/dist' \
+    --exclude-path 'cac-clip/cac-clip' \
+    --exclude-path 'cac-clip/cac-clip.exe' \
+    --exclude-path 'cac-ebpf/dist' \
+    --exclude-path 'cac-ebpf/cac-ebpf' \
+    --exclude-path 'dist' \
+    --exclude-path 'release' \
+    --exclude-path 'tmp' \
+    --exclude-path 'docker/.env' \
+    --exclude-path 'docker/.secrets' \
+    --exclude-path 'docker/mounts.json' \
+    --exclude-path 'docker/docker-compose.mounts.yml' \
+    --exclude-path 'docker/data' \
+    --exclude-name '__pycache__' \
+    --exclude-name '*.pyc' \
+    --exclude-name '*.pyo' \
+    --exclude-name '.DS_Store' \
+    "${ROOT_DIR}" "${PKG_ROOT}"
 fi
 
 echo "Creating source zip archive ..."

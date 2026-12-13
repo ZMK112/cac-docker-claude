@@ -86,6 +86,37 @@ class MihomoConverterTests(unittest.TestCase):
         self.assertEqual(proxies["exit-hy2"]["alpn"], ["h3"])
         self.assertEqual(data["proxy-groups"][0]["proxies"], ["exit-vless", "exit-h2", "exit-hy2"])
 
+    def test_subset_parser_handles_zero_indent_sequences_and_quoted_escapes(self) -> None:
+        zero_indent_yaml = """\
+proxies:
+  - name: jump
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+    password: "p\\"a\\\\ss"
+    username: 'o''ne'
+  - name: exit
+    type: http
+    server: 198.51.100.20
+    port: 443
+    dialer-proxy: jump
+proxy-groups:
+  - name: Claude-专用链路
+    type: select
+    proxies:
+    - exit
+rules:
+  - MATCH,Claude-专用链路
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "zero.yaml"
+            p.write_text(zero_indent_yaml, encoding="utf-8")
+            data = mcs.load_mihomo_subset(p)
+        proxies = {item["name"]: item for item in data["proxies"]}
+        self.assertEqual(proxies["jump"]["password"], 'p"a\\ss')
+        self.assertEqual(proxies["jump"]["username"], "o'ne")
+        self.assertEqual(data["proxy-groups"][0]["proxies"], ["exit"])
+
     def test_build_config_singbox_1_12_compliance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "chain.yaml"
@@ -136,6 +167,8 @@ class MihomoConverterTests(unittest.TestCase):
         self.assertNotIn("169.254.0.0/16", mcs.DEFAULT_INTERNAL_CIDRS)
         self.assertNotIn("host.docker.internal", mcs.DEFAULT_INTERNAL_DOMAINS)
         self.assertIn({"ip_is_private": True, "action": "reject"}, route_rules)
+        # localhost must NOT appear in gateway route.rules (would let Host: localhost bypass proxy to public IPs).
+        self.assertFalse(any("localhost" in (r.get("domain") or []) for r in route_rules))
         self.assertTrue(any(r.get("ip_cidr") == ["198.51.100.0/24"] and r.get("outbound") == "Claude-专用链路" for r in route_rules))
 
     def test_cli_direct_invocation_and_direct_dns_default(self) -> None:
@@ -175,8 +208,9 @@ class MihomoConverterTests(unittest.TestCase):
 
     def test_no_default_lan_and_tailscale_cgnat_validation(self) -> None:
         mcs.validate_internal_cidrs(["100.64.0.0/10", "100.100.100.100/32", "192.168.31.173/32"])
-        with self.assertRaises(SystemExit):
-            mcs.validate_internal_cidrs(["8.8.8.8/32"])
+        for bad_cidr in ("8.8.8.8/32", "169.254.0.0/16", "169.254.169.254/32", "0.0.0.0/0"):
+            with self.assertRaises(SystemExit):
+                mcs.validate_internal_cidrs([bad_cidr])
 
         with tempfile.TemporaryDirectory() as td:
             in_yaml = Path(td) / "chain.yaml"
@@ -263,13 +297,15 @@ _dk_render_mihomo_chain_b64 '{yaml_path}' ''
                     "rules": [
                         {"action": "sniff"},
                         {"protocol": "dns", "action": "hijack-dns"},
-                        {"ip_cidr": ["127.0.0.0/8", "169.254.0.0/16"], "outbound": "internal-direct"},
-                        {"ip_is_private": True, "action": "reject"},
+                        {"domain": ["localhost"], "outbound": "internal-direct"},
+                        {"ip_cidr": ["127.0.0.0/8", "169.254.0.0/16", "169.254.169.254/32"], "outbound": "internal-direct"},
+                        {"domain_keyword": ["timeresearch"], "outbound": "internal-direct"},
                     ]
                 },
             }
             cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
             env = os.environ.copy()
+            env["PYTHONPATH"] = str(ROOT / "docker")
             for key in ("CAC_ALLOW_LAN_CIDRS", "CAC_ENABLE_DIND", "CAC_DIND_IP", "CAC_DIND_GATEWAY_IP", "CAC_DIND_LAN_SUBNET"):
                 env.pop(key, None)
             script = f"""
@@ -284,13 +320,22 @@ patch_gateway_singbox_config '{cfg_path}'
             rules = patched["route"]["rules"]
             allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "internal-direct"})
             reject_idx = rules.index({"ip_is_private": True, "action": "reject"})
+            kw_idx = rules.index({"domain_keyword": ["timeresearch"], "outbound": "internal-direct"})
             self.assertLess(allow_idx, reject_idx)
-            # Metadata 169.254.0.0/16 must remain stripped & rejected.
+            self.assertLess(reject_idx, kw_idx)
+            # Metadata CIDRs and unscoped localhost route bypass must be stripped.
             self.assertFalse(any("169.254.0.0/16" in (r.get("ip_cidr") or []) for r in rules))
+            self.assertFalse(any("169.254.169.254/32" in (r.get("ip_cidr") or []) for r in rules))
+            self.assertFalse(any("localhost" in (r.get("domain") or []) for r in rules))
             # Running patch a second time must not duplicate allow rules.
             subprocess.run(["bash", "-c", script], env=env, check=True)
             patched2 = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(patched2["route"]["rules"].count({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "internal-direct"}), 1)
+            # Explicit empty CAC_ALLOW_LAN_CIDRS="" must revoke previously baked-in direct ip_cidr rules.
+            env_empty = dict(env, CAC_ALLOW_LAN_CIDRS="")
+            subprocess.run(["bash", "-c", script], env=env_empty, check=True)
+            patched_empty = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(any("ip_cidr" in r and r.get("outbound") == "internal-direct" for r in patched_empty["route"]["rules"]))
 
 
 if __name__ == "__main__":

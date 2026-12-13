@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,6 +46,10 @@ func handleTriggerConnWithQuota(
 	onPushPNG func([]byte) string,
 ) {
 	defer c.Close()
+	if err := verifyUnixPeerUID(c); err != nil {
+		_, _ = fmt.Fprintf(c, "ERR %s\n", sanitizeSocketReply(err.Error()))
+		return
+	}
 	effMax := effectiveMaxPNGBytes(maxBytes)
 	_ = c.SetDeadline(time.Now().Add(ipcSocketTimeout))
 	r := bufio.NewReaderSize(c, 1024)
@@ -54,8 +60,7 @@ func handleTriggerConnWithQuota(
 			return
 		}
 		if errors.Is(err, io.EOF) && strings.TrimSpace(line) == "" {
-			reply := sanitizeSocketReply(onTrigger())
-			_, _ = fmt.Fprintln(c, reply)
+			// Ignore zero-byte health probes / connect-and-close checks without triggering a sync.
 			return
 		}
 		_, _ = fmt.Fprintf(c, "ERR failed reading IPC command: %s\n", sanitizeSocketReply(err.Error()))
@@ -92,12 +97,18 @@ func handleTriggerConnWithQuota(
 				return
 			}
 		}
-		buf := make([]byte, n)
-		if _, err := io.ReadFull(r, buf); err != nil {
+		// Read incrementally so a bogus "push-png 26214400" header followed by EOF
+		// cannot force an upfront 25 MiB heap allocation.
+		var payloadBuf bytes.Buffer
+		if _, err := io.Copy(&payloadBuf, io.LimitReader(r, int64(n))); err != nil {
 			_, _ = fmt.Fprintf(c, "ERR failed reading PNG payload: %s\n", sanitizeSocketReply(err.Error()))
 			return
 		}
-		reply := sanitizeSocketReply(onPushPNG(buf))
+		if payloadBuf.Len() != n {
+			_, _ = fmt.Fprintf(c, "ERR truncated PNG payload: got %d of %d bytes\n", payloadBuf.Len(), n)
+			return
+		}
+		reply := sanitizeSocketReply(onPushPNG(payloadBuf.Bytes()))
 		_, _ = fmt.Fprintln(c, reply)
 	default:
 		_, _ = fmt.Fprintln(c, "ERR unknown command")
@@ -119,7 +130,16 @@ func startTriggerSocket(
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	_ = os.Remove(sockPath)
+	if info, lerr := os.Lstat(sockPath); lerr == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("refusing to remove non-socket path %s", sockPath)
+		}
+		if rerr := os.Remove(sockPath); rerr != nil {
+			return nil, fmt.Errorf("remove stale trigger socket %s: %w", sockPath, rerr)
+		}
+	} else if !os.IsNotExist(lerr) {
+		return nil, fmt.Errorf("stat trigger socket %s: %w", sockPath, lerr)
+	}
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return nil, fmt.Errorf("listen trigger socket %s: %w", sockPath, err)
@@ -153,9 +173,12 @@ func startTriggerSocket(
 		}
 	}()
 
+	var stopOnce sync.Once
 	stop := func() {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
+		stopOnce.Do(func() {
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+		})
 	}
 	go func() {
 		<-ctx.Done()
@@ -180,6 +203,11 @@ func sendPushPNGOnConn(conn net.Conn, pngData []byte) (string, bool, error) {
 		return "", true, err
 	}
 	if _, err := conn.Write(pngData); err != nil {
+		// Server may have rejected the header (e.g. oversize) and closed the connection
+		// immediately after writing an ERR line; prefer that structured error over EPIPE.
+		if reply, used, rerr := readSocketReply(conn); rerr != nil && strings.HasPrefix(reply, "ERR ") {
+			return reply, used, rerr
+		}
 		return "", true, err
 	}
 	return readSocketReply(conn)

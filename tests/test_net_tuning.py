@@ -168,6 +168,7 @@ apply_net_tuning
 
     def test_apply_net_qos_handles_wan_dind_shaping_validation_and_fallback(self) -> None:
         ep = ROOT / "docker/net-entrypoint.sh"
+        fn_iface = _extract_shell_func(ep, "iface_for_ip")
         fn_qos = _extract_shell_func(ep, "apply_net_qos")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,6 +212,7 @@ set -euo pipefail
 _WAN_ROUTE_SPECS=('eth0|172.20.0.2|100')
 CAC_ENABLE_DIND="${{CAC_ENABLE_DIND:-1}}"
 CAC_DIND_GATEWAY_IP="${{CAC_DIND_GATEWAY_IP:-192.168.189.2}}"
+{fn_iface}
 {fn_qos}
 apply_net_qos
 """

@@ -3,7 +3,7 @@
 # - `cac` attaches ONLY to the internal LAN network (no direct internet, no tun0, no sing-box, no proxy env).
 services:
   net:
-    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.16}
+    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.17}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_NET_CONTAINER_NAME:-boris-net}
     mem_limit: ${CAC_NET_MEM_LIMIT:-512m}
@@ -63,14 +63,14 @@ services:
         ipv4_address: ${CAC_GATEWAY_IP:-192.168.188.2}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "test -f /run/cac-net/ready && test \"$$(cat /run/cac-net/ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && nft list chain inet cac_killswitch forward >/dev/null 2>&1 && { [ \"${DISABLE_IPV6:-1}\" != 1 ] || nft list table ip6 cac_block_v6 >/dev/null 2>&1; } && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -x socat >/dev/null; }"]
+      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "test -f /run/cac-net/ready && test \"$$(cat /run/cac-net/ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && nft list chain inet cac_killswitch forward >/dev/null 2>&1 && nft list chain inet cac_killswitch input >/dev/null 2>&1 && { [ \"${DISABLE_IPV6:-1}\" != 1 ] || nft list table ip6 cac_block_v6 >/dev/null 2>&1; } && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -P 1 -x socat >/dev/null; }"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 5s
 
   cac:
-    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.16}
+    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.17}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_CONTAINER_NAME:-boris-main}
     hostname: ${CAC_CONTAINER_RUNTIME_HOSTNAME:-boris-main}
@@ -113,7 +113,7 @@ services:
       CAC_FAKE_OS_PRETTY_NAME: "${CAC_FAKE_OS_PRETTY_NAME:-Debian GNU/Linux 12 (bookworm)}"
       CAC_FAKE_DISTRO_ID: ${CAC_FAKE_DISTRO_ID:-debian}
       CAC_FAKE_DISTRO_VERSION: ${CAC_FAKE_DISTRO_VERSION:-12}
-      CAC_FAKE_PROC_VERSION: "${CAC_FAKE_PROC_VERSION:-Linux version 6.6.31-boris builder@cherny SMP PREEMPT_DYNAMIC}"
+      CAC_FAKE_PROC_VERSION: "${CAC_FAKE_PROC_VERSION:-Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC}"
       CAC_FAKE_CGROUP_TEXT: "${CAC_FAKE_CGROUP_TEXT:-0::/}"
       CAC_FAKE_MOUNTINFO_TEXT: "${CAC_FAKE_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
       HOME: ${CAC_FAKE_HOME:-/home/${CAC_FAKE_USER:-cherny}}

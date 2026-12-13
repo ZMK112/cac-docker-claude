@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-shell-modules.XXXXXX")"
-trap 'rm -rf "$tmp_dir"' EXIT
+trap 'chmod -R u+w "$tmp_dir" 2>/dev/null || true; rm -rf "$tmp_dir"' EXIT
 
 source "$repo_root/src/utils.sh"
 source "$repo_root/src/cmd_docker_common.sh"
@@ -226,23 +226,24 @@ import re, subprocess, sys
 from pathlib import Path
 
 ep = Path(sys.argv[1]).read_text(encoding="utf-8")
+mv = re.search(r"^version_gt\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
 m = re.search(r"^ensure_claude_binary\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
-assert m, "ensure_claude_binary not found"
-fn = m.group(0).replace("/usr/local/share/cac-claude-seed", f"{sys.argv[2]}/seed").replace("/usr/local/bin/claude", f"{sys.argv[2]}/legacy-claude")
+assert mv and m, "version_gt or ensure_claude_binary not found"
+assert "rm -f /usr/local/bin/claude /usr/local/bin/agy" in ep
+fn = m.group(0).replace("/usr/local/share/cac-claude-seed", f"{sys.argv[2]}/seed")
 root = Path(sys.argv[2])
 home = root / "home"
-(root / "legacy-claude").write_text("legacy", encoding="utf-8")
 
 script = f"""
 set -euo pipefail
 PROFILE_HOME='{home}'
 CURRENT_RUNTIME_UID="$(id -u)"
 CURRENT_RUNTIME_GID="$(id -g)"
+{mv.group(0)}
 {fn}
 ensure_claude_binary
 """
 subprocess.run(["bash", "-c", script], check=True)
-assert not (root / "legacy-claude").exists()
 link = home / ".local/bin/claude"
 assert link.is_symlink()
 assert link.resolve() == (home / ".local/share/claude/versions/2.1.0").resolve()
@@ -391,8 +392,9 @@ import re, subprocess, sys
 from pathlib import Path
 
 ep = Path(sys.argv[1]).read_text(encoding="utf-8")
+mv = re.search(r"^version_gt\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
 m = re.search(r"^ensure_agy_binary\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
-assert m, "ensure_agy_binary not found"
+assert mv and m, "version_gt or ensure_agy_binary not found"
 
 root = Path(sys.argv[2])
 seed = root / "seed"
@@ -405,19 +407,18 @@ seed_bin.write_text("#!/bin/sh\necho 1.5.26\n", encoding="utf-8")
 seed_bin.chmod(0o755)
 (seed / "version").write_text("1.5.26\n", encoding="utf-8")
 
-fn = m.group(0).replace("/usr/local/share/cac-agy-seed", str(seed)).replace("/usr/local/bin/agy", str(root / "legacy-agy"))
-(root / "legacy-agy").write_text("#!/bin/sh\necho legacy\n", encoding="utf-8")
+fn = m.group(0).replace("/usr/local/share/cac-agy-seed", str(seed))
 
 script = f"""
 set -euo pipefail
 PROFILE_HOME='{home}'
 CURRENT_RUNTIME_UID="$(id -u)"
 CURRENT_RUNTIME_GID="$(id -g)"
+{mv.group(0)}
 {fn}
 ensure_agy_binary
 """
 subprocess.run(["bash", "-c", script], check=True)
-assert not (root / "legacy-agy").exists()
 target = home / ".local/bin/agy"
 assert target.is_file()
 assert subprocess.check_output([str(target), "--version"], text=True).strip() == "1.5.26"
@@ -1447,6 +1448,79 @@ CT_STUB
   grep -q 'Compress:[[:space:]]*disabled' <<<"$st_dis"
   env "${ct_env[@]}" "$ct_home/.cac/bin/cac" clip stop >/dev/null
 )
+
+# 30. Audit regression suite: sha256 filename binding, port validation & DinD wan_net selection,
+#     mounts.json TSV injection & /bin + /run/* blocking, proxy masking, env allowlist, sync_tree read-only tolerance.
+(
+  sec_dir="$tmp_dir/audit-regressions"
+  mkdir -p "$sec_dir/sha" "$sec_dir/docker/lib" "$sec_dir/ro-src/sub" "$sec_dir/ro-dst/docker"
+  cp "$repo_root/docker/lib/dotenv.py" "$sec_dir/docker/lib/dotenv.py"
+
+  # 30a. _verify_sha256_file rejects filename mismatch, /dev/null traversal, and empty files.
+  printf 'real-payload\n' > "$sec_dir/sha/real.zip"
+  printf 'other-payload\n' > "$sec_dir/sha/other.json"
+  other_sum="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$sec_dir/sha/other.json")"
+  real_sum="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$sec_dir/sha/real.zip")"
+  null_sum="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  printf '%s  other.json\n' "$other_sum" > "$sec_dir/sha/mismatch.sha256"
+  printf '%s  /dev/null\n' "$null_sum" > "$sec_dir/sha/devnull.sha256"
+  : > "$sec_dir/sha/empty.sha256"
+  printf '%s  real.zip\n' "$real_sum" > "$sec_dir/sha/good.sha256"
+  ! _verify_sha256_file "$sec_dir/sha" mismatch.sha256 real.zip
+  ! _verify_sha256_file "$sec_dir/sha" devnull.sha256 real.zip
+  ! _verify_sha256_file "$sec_dir/sha" empty.sha256 real.zip
+  _verify_sha256_file "$sec_dir/sha" good.sha256 real.zip
+
+  # 30b. _dk_validate_port rejects leading-zero octal and out-of-range values; _dk_port_select_wan_net skips internal cac_dind_lan.
+  ! _dk_validate_port "08080"
+  ! _dk_validate_port "0"
+  ! _dk_validate_port "65536"
+  _dk_validate_port "8080"
+  _dk_host_docker() {
+    if [[ "$1" == "inspect" ]]; then
+      printf 'proj_cac_dind_lan\nproj_cac_lan\nproj_cac_wan\n'
+    elif [[ "$1" == "network" && "$2" == "inspect" ]]; then
+      [[ "$5" == "proj_cac_wan" ]] && printf 'false\n' || printf 'true\n'
+    fi
+  }
+  [[ "$(_dk_port_select_wan_net boris-net proj_cac_lan)" == "proj_cac_wan" ]]
+
+  # 30c. mounts.json rejects tab-injection, /run/* subdir, and /bin reserved target.
+  _docker_dir() { printf '%s\n' "$sec_dir/docker"; }
+  printf '[{"host_path":"/tmp/safe\\t/mnt/ok","container_path":"/root/hijack","mode":"rw"}]\n' > "$sec_dir/docker/mounts.json"
+  ! _dk_mounts_refresh_compose >/dev/null 2>&1
+  printf '[{"host_path":"/run/user/1000","container_path":"/mnt/runuser","mode":"rw"}]\n' > "$sec_dir/docker/mounts.json"
+  ! _dk_mounts_refresh_compose >/dev/null 2>&1
+  printf '[{"host_path":"/tmp/okdir","container_path":"/bin","mode":"rw"}]\n' > "$sec_dir/docker/mounts.json"
+  ! _dk_mounts_refresh_compose >/dev/null 2>&1
+  rm -f "$sec_dir/docker/mounts.json" "$sec_dir/docker/docker-compose.mounts.yml"
+
+  # 30d. _dk_mask_proxy_display masks vmess://, legacy ss://, and passwords containing '@'; _dk_normalize_proxy_uri splits on last '@'.
+  [[ "$(_dk_mask_proxy_display 'vmess://eyJhZGQiOiIxLjIuMy40In0=')" == "vmess://***" ]]
+  [[ "$(_dk_mask_proxy_display 'ss://YWVzLTI1Ni1nY206c2VjcmV0QDEuMi4zLjQ6ODM4OA==')" == "ss://***" ]]
+  [[ "$(_dk_mask_proxy_display 'http://alice:p@ss@proxy.test:8080')" == "http://***@proxy.test:8080" ]]
+  [[ "$(_dk_normalize_proxy_uri 'http://alice:p@ss@127.0.0.1:8080')" == "http://alice:p@ss@host.docker.internal:8080" ]]
+
+  # 30e. _dk_load_env blocks non-allowlisted vars (e.g. BASH_ENV, LD_PRELOAD).
+  _dk_env_file="$sec_dir/docker/.env"
+  printf 'CAC_FAKE_USER=alice\nBASH_ENV=/tmp/pwn\nLD_PRELOAD=/tmp/pwn.so\n' > "$_dk_env_file"
+  unset CAC_FAKE_USER BASH_ENV LD_PRELOAD
+  _dk_load_env
+  [[ "${CAC_FAKE_USER:-}" == "alice" ]]
+  [[ -z "${BASH_ENV:-}" && -z "${LD_PRELOAD:-}" ]]
+
+  # 30f. sync_tree.py tolerates read-only dirs/files and preserves broken docker/data symlink.
+  printf 'v1\n' > "$sec_dir/ro-src/sub/file.txt"
+  chmod 0444 "$sec_dir/ro-src/sub/file.txt"
+  chmod 0555 "$sec_dir/ro-src/sub"
+  ln -s "/nonexistent/target" "$sec_dir/ro-dst/docker/data"
+  python3 "$repo_root/docker/lib/sync_tree.py" --delete --exclude-path 'docker/data' "$sec_dir/ro-src" "$sec_dir/ro-dst"
+  [[ -L "$sec_dir/ro-dst/docker/data" ]]
+  [[ "$(cat "$sec_dir/ro-dst/sub/file.txt")" == "v1" ]]
+  chmod 0755 "$sec_dir/ro-src/sub" "$sec_dir/ro-dst/sub"
+  chmod 0644 "$sec_dir/ro-src/sub/file.txt" "$sec_dir/ro-dst/sub/file.txt"
+)
+
 
 
 

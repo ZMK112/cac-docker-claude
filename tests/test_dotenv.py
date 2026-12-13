@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,6 +126,31 @@ class DotenvTests(unittest.TestCase):
                 # `docker compose config` escapes literal `$` as `$$` in rendered compose output.
                 actual = rendered[key].replace("$$", "$")
                 self.assertEqual(actual, expected, f"mismatch for {key}")
+
+    def test_value_stdin_set_batch_and_force_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text("OLD=1\nKEEP=yes\n", encoding="utf-8")
+            env_path.chmod(0o644)
+            script = Path(__file__).resolve().parents[1] / "docker/lib/dotenv.py"
+            subprocess.run(
+                [sys.executable, str(script), str(env_path), "set", "--value-stdin", "--mode", "0600", "SECRET"],
+                input="s'ecret\\$val\nline2",
+                text=True,
+                check=True,
+            )
+            self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+            self.assertEqual(dict(dotenv.parse(env_path))["SECRET"], "s'ecret\\$val\nline2")
+            subprocess.run(
+                [sys.executable, str(script), str(env_path), "set-batch", "--mode", "0600"],
+                input=json.dumps({"OLD": None, "NEW_KEY": "val123"}),
+                text=True,
+                check=True,
+            )
+            parsed = dict(dotenv.parse(env_path))
+            self.assertNotIn("OLD", parsed)
+            self.assertEqual(parsed["KEEP"], "yes")
+            self.assertEqual(parsed["NEW_KEY"], "val123")
 
 
 if __name__ == "__main__":

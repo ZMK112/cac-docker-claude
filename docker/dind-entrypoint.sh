@@ -16,6 +16,38 @@ DISABLE_IPV6="${DISABLE_IPV6:-1}"
 # Never expose TCP 2375/2376 listeners on the sidecar; control plane is strictly Unix socket.
 export DOCKER_TLS_CERTDIR=""
 
+validate_ipv4() {
+  printf '%s\n' "$1" | awk -F. 'NF==4 {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i+0<0 || $i+0>255) exit 1; exit 0} {exit 1}'
+}
+
+validate_cidr() {
+  ip_part="${1%/*}"
+  mask_part="${1#*/}"
+  [ "$ip_part" != "$1" ] || return 1
+  validate_ipv4 "$ip_part" || return 1
+  case "$mask_part" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$mask_part" -ge 0 ] && [ "$mask_part" -le 32 ]
+}
+
+if [ -n "$CAC_DIND_GATEWAY_IP" ] && ! validate_ipv4 "$CAC_DIND_GATEWAY_IP"; then
+  echo "error: invalid CAC_DIND_GATEWAY_IP: ${CAC_DIND_GATEWAY_IP}" >&2
+  exit 1
+fi
+validate_cidr "$CAC_DIND_BIP" || { echo "error: invalid CAC_DIND_BIP: ${CAC_DIND_BIP}" >&2; exit 1; }
+validate_cidr "$CAC_DIND_POOL_BASE" || { echo "error: invalid CAC_DIND_POOL_BASE: ${CAC_DIND_POOL_BASE}" >&2; exit 1; }
+case "$CAC_DIND_POOL_SIZE" in
+  ''|*[!0-9]*) echo "error: invalid CAC_DIND_POOL_SIZE: ${CAC_DIND_POOL_SIZE}" >&2; exit 1 ;;
+esac
+if [ "$CAC_DIND_POOL_SIZE" -lt 8 ] || [ "$CAC_DIND_POOL_SIZE" -gt 30 ]; then
+  echo "error: invalid CAC_DIND_POOL_SIZE: ${CAC_DIND_POOL_SIZE} (expected 8-30)" >&2
+  exit 1
+fi
+case "$CAC_DIND_SOCK_GID" in
+  ''|*[!0-9]*) echo "error: invalid CAC_DIND_SOCK_GID: ${CAC_DIND_SOCK_GID}" >&2; exit 1 ;;
+esac
+
 if [ "$DISABLE_IPV6" = "1" ]; then
   for p in \
     /proc/sys/net/ipv6/conf/all/disable_ipv6 \
@@ -82,12 +114,23 @@ rm -f "${CAC_DIND_SOCK_DIR}/docker.sock"
 
 if [ "$CAC_DIND_MODE" = "rootless" ]; then
   chown 1000:"${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
-  chmod 2770 "$CAC_DIND_SOCK_DIR"
+  chmod 2750 "$CAC_DIND_SOCK_DIR"
   write_daemon_json /home/rootless/.config/docker/daemon.json
-  chown -R 1000:1000 /home/rootless/.config /home/rootless/.local 2>/dev/null || true
+  mkdir -p /home/rootless/.local/share/docker /run/user/1000
+  # Only chown .config recursively; never recursively chown /home/rootless/.local/share/docker
+  # because rootless image layers and container volumes use mapped subordinate UIDs (100000+).
+  chown -R 1000:1000 /home/rootless/.config 2>/dev/null || true
+  chown 1000:1000 /home/rootless /home/rootless/.local /home/rootless/.local/share /home/rootless/.local/share/docker 2>/dev/null || true
+  chown 1000:1000 /run/user/1000
+  chmod 0700 /run/user/1000
   umask 007
   # Pass explicit `dockerd` as $1 so upstream dockerd-entrypoint.sh does NOT inject tcp://0.0.0.0:2375.
-  exec su-exec rootless dockerd-entrypoint.sh \
+  # Explicitly reset HOME/USER/XDG_RUNTIME_DIR because `su-exec` preserves root's environment.
+  exec env \
+    HOME=/home/rootless \
+    USER=rootless \
+    XDG_RUNTIME_DIR=/run/user/1000 \
+    su-exec rootless dockerd-entrypoint.sh \
     dockerd \
     --host="unix://${CAC_DIND_SOCK_DIR}/docker.sock" \
     "$@"

@@ -466,6 +466,32 @@ func TestRelayRSTAndRapidFDReuse(t *testing.T) {
 				cancel()
 			}
 
+			// 1b. One-sided RST while the opposite peer stays open and idle must still
+			// tear down promptly without leaking goroutines or session slots.
+			{
+				cApp, pCli, pUp, sApp := tcpPair(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				relayDone := make(chan error, 1)
+				go func() {
+					relayDone <- eng.Relay(ctx, pCli, pUp, nil)
+				}()
+				time.Sleep(10 * time.Millisecond)
+				// Trigger an abrupt RST on the client side ONLY; keep sApp open/idle.
+				_, _ = cApp.Write([]byte("half-boom"))
+				_ = cApp.SetLinger(0)
+				_ = cApp.Close()
+
+				select {
+				case <-relayDone:
+				case <-time.After(3 * time.Second):
+					cancel()
+					_ = sApp.Close()
+					t.Fatal("Relay leaked/hung after one-sided client RST while upstream stayed open")
+				}
+				_ = sApp.Close()
+				cancel()
+			}
+
 			// 2. Rapid sequential/concurrent FD reuse (50 short sessions).
 			var wg sync.WaitGroup
 			for i := 0; i < 50; i++ {

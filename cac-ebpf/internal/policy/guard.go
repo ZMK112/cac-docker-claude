@@ -29,8 +29,6 @@ type GuardConfig struct {
 	// GatewayIPs are all IPv4 addresses owned by the gateway container
 	// (e.g., CAC_GATEWAY_IP, CAC_DIND_GATEWAY_IP, WAN IP).
 	GatewayIPs []netip.Addr
-	// ListenPort is the TPROXY listener port; combined with GatewayIPs prevents self-loop.
-	ListenPort uint16
 	// UpstreamAddrs are resolved IP:Port endpoints of the upstream SOCKS5 proxy
 	// (preventing proxy-to-self forwarding loops / FD+CPU DoS).
 	UpstreamAddrs []netip.AddrPort
@@ -45,7 +43,6 @@ type GuardConfig struct {
 // Guard validates every accepted TPROXY original destination before dialing upstream.
 type Guard struct {
 	gatewayIPs       map[netip.Addr]struct{}
-	listenPort       uint16
 	upstreamAddrs    map[netip.AddrPort]struct{}
 	allowPrivate     []netip.Prefix
 	allowLoopback    bool
@@ -72,7 +69,6 @@ func NewGuard(cfg GuardConfig) *Guard {
 	}
 	return &Guard{
 		gatewayIPs:    gw,
-		listenPort:    cfg.ListenPort,
 		upstreamAddrs: up,
 		allowPrivate:  append([]netip.Prefix(nil), cfg.AllowPrivateCIDRs...),
 		allowLoopback: cfg.AllowLoopbackForTest,
@@ -88,8 +84,8 @@ func NewGuard(cfg GuardConfig) *Guard {
 	}
 }
 
-// DiscoverLocalIPv4s collects all non-loopback IPv4 addresses on local interfaces
-// so the gateway automatically blocks connections targeting any of its own NICs.
+// DiscoverLocalIPv4s collects all IPv4 addresses on local interfaces (including
+// loopback) so the gateway automatically blocks connections targeting its own NICs.
 func DiscoverLocalIPv4s() ([]netip.Addr, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {

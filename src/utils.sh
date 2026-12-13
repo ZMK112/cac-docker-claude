@@ -1,7 +1,7 @@
 # ── utils: shared constants, colors, checksum, progress, timers ─────────
 
 # shellcheck disable=SC2034  # referenced across sourced src/*.sh modules
-CAC_VERSION="0.2.16"
+CAC_VERSION="0.2.17"
 # shellcheck disable=SC2034
 CAC_DOCKER_IMAGE_REPO="${CAC_DOCKER_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude}"
 # shellcheck disable=SC2034
@@ -13,9 +13,9 @@ CAC_DIND_ROOTLESS_IMAGE_REPO="${CAC_DIND_ROOTLESS_IMAGE_REPO:-ghcr.io/zmk112/cac
 # shellcheck disable=SC2034
 CAC_DIND_CLIENT_IMAGE_REPO="${CAC_DIND_CLIENT_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-dind-client}"
 # shellcheck disable=SC2034
-CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.16}"
+CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.17}"
 
-_die()        { printf '%b\n' "$(_red "error:") $*" >&2; exit 1; }
+_die()        { printf '%s %s\n' "$(_red "error:")" "$*" >&2; exit 1; }
 _bold()       { printf '\033[1m%s\033[0m' "$*"; }
 _green()      { printf '\033[32m%s\033[0m' "$*"; }
 _red()        { printf '\033[31m%s\033[0m' "$*"; }
@@ -25,32 +25,44 @@ _dim()        { printf '\033[2m%s\033[0m' "$*"; }
 _green_bold() { printf '\033[1;32m%s\033[0m' "$*"; }
 
 _verify_sha256_file() {
-  local dir="$1" sha_file="$2"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$dir" && sha256sum -c "$sha_file") >/dev/null
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "$dir" && shasum -a 256 -c "$sha_file") >/dev/null
-  else
-    python3 - "$dir" "$sha_file" <<'PY'
-import hashlib, os, sys
-base, sha_name = sys.argv[1:3]
-with open(os.path.join(base, sha_name), "r", encoding="utf-8") as fh:
-    lines = [line.strip() for line in fh if line.strip()]
+  local dir="$1" sha_file="$2" expected_name="${3:-}"
+  python3 - "$dir" "$sha_file" "$expected_name" <<'PY'
+import hashlib, os, re, sys
+
+base, sha_name, expected_name = sys.argv[1:4]
+sha_path = os.path.join(base, sha_name)
+with open(sha_path, "r", encoding="utf-8") as fh:
+    lines = [line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")]
 if not lines:
     raise SystemExit(1)
+
+matched_expected = False
 for line in lines:
     parts = line.split(None, 1)
     if len(parts) != 2:
         raise SystemExit(1)
-    expected, rel = parts[0].lower(), parts[1].lstrip("* ")
+    expected_hex, rel = parts[0].lower(), parts[1].lstrip("* ")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_hex):
+        raise SystemExit(1)
+    # Refuse absolute paths or directory traversal inside .sha256 sidecars.
+    if not rel or "/" in rel or "\\" in rel or rel in (".", ".."):
+        raise SystemExit(1)
+    if expected_name and rel != expected_name:
+        continue
+    target_path = os.path.join(base, rel)
+    if not os.path.isfile(target_path):
+        raise SystemExit(1)
     h = hashlib.sha256()
-    with open(os.path.join(base, rel), "rb") as target:
+    with open(target_path, "rb") as target:
         for chunk in iter(lambda: target.read(65536), b""):
             h.update(chunk)
-    if h.hexdigest().lower() != expected:
+    if h.hexdigest().lower() != expected_hex:
         raise SystemExit(1)
+    matched_expected = True
+
+if expected_name and not matched_expected:
+    raise SystemExit(1)
 PY
-  fi
 }
 
 _verify_sha256_value() {
@@ -75,7 +87,7 @@ _extract_ssh_pubkey_line() {
   local spec="$1" raw=""
   [[ -n "$spec" ]] || return 1
   if [[ -f "$spec" ]]; then
-    raw="$(grep -v '^[[:space:]]*#' "$spec" | head -n1 || true)"
+    raw="$(grep -Ev '^[[:space:]]*(#|$)' "$spec" | head -n1 || true)"
   else
     raw="$spec"
   fi
@@ -124,7 +136,7 @@ _verify_git_ref_signature() {
 
 _secure_https_download() {
   local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-${CAC_HTTPS_CA_BUNDLE:-}}" same_origin_only="${5:-1}"
-  python3 - "$url" "$output" "$token_header" "$ca_bundle" "$same_origin_only" <<'PY'
+  CAC_HTTPS_AUTH_HEADER="${token_header:-${CAC_HTTPS_AUTH_HEADER:-}}" python3 - "$url" "$output" "$ca_bundle" "$same_origin_only" <<'PY'
 import os
 import shutil
 import ssl
@@ -133,7 +145,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-url, out_path, token_header, ca_bundle, same_origin_flag = sys.argv[1:6]
+url, out_path, ca_bundle, same_origin_flag = sys.argv[1:5]
+token_header = os.environ.get("CAC_HTTPS_AUTH_HEADER", "")
 same_origin_only = same_origin_flag == "1"
 
 parsed = urllib.parse.urlsplit(url)
@@ -318,5 +331,17 @@ _cac_docker_platform() {
   case "$arch" in
     arm64) printf 'linux/arm64\n' ;;
     amd64) printf 'linux/amd64\n' ;;
+  esac
+}
+
+_cac_host_clip_artifact_name() {
+  local host_os host_arch
+  host_os="$(_cac_host_os 2>/dev/null || true)"
+  host_arch="$(_cac_host_arch 2>/dev/null || true)"
+  [[ -n "$host_os" && -n "$host_arch" ]] || return 1
+  case "$host_os" in
+    macos) printf 'cac-clip-darwin-%s\n' "$host_arch" ;;
+    linux) printf 'cac-clip-linux-%s\n' "$host_arch" ;;
+    *) return 1 ;;
   esac
 }

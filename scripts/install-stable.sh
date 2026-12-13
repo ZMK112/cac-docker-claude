@@ -106,12 +106,20 @@ check_supported_platform() {
 
 curl_github() {
   local url="$1" output="$2" accept="$3" token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  [[ "$url" == https://* ]] || die "refusing non-HTTPS URL: ${url}"
   if [[ -z "$token" ]] && command -v gh >/dev/null 2>&1; then
     token="$(gh auth token 2>/dev/null || true)"
   fi
-  local -a args=(-fsSL -H "Accept: ${accept}" -H "X-GitHub-Api-Version: 2022-11-28")
-  [[ -n "$token" ]] && args+=(-H "Authorization: Bearer ${token}")
-  curl "${args[@]}" -o "$output" "$url" || die "failed to download ${url}; if private, run 'gh auth login' or set GH_TOKEN"
+  local -a args=(--proto '=https' --tlsv1.2 -fsSL -H "Accept: ${accept}" -H "X-GitHub-Api-Version: 2022-11-28")
+  if [[ -n "$token" ]]; then
+    local escaped_tok="${token//\\/\\\\}"
+    escaped_tok="${escaped_tok//\"/\\\"}"
+    printf 'header = "Authorization: Bearer %s"\n' "$escaped_tok" | curl -K - "${args[@]}" -o "$output" "$url" \
+      || die "failed to download ${url}; if private, run 'gh auth login' or set GH_TOKEN"
+  else
+    curl "${args[@]}" -o "$output" "$url" \
+      || die "failed to download ${url}; if private, run 'gh auth login' or set GH_TOKEN"
+  fi
 }
 
 latest_asset_info() {
@@ -122,54 +130,74 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
 if data.get("draft") or data.get("prerelease"):
     raise SystemExit("latest release is not stable")
+SAFE_ZIP_RE = re.compile(r"cac-docker-claude-source-[A-Za-z0-9._-]+\.zip")
 assets = data.get("assets") or []
 zip_assets = [
     item for item in assets
-    if re.match(r"^cac-docker-claude-source-.+\.zip$", str(item.get("name", "")))
+    if SAFE_ZIP_RE.fullmatch(str(item.get("name", "")))
 ]
 if not zip_assets:
     raise SystemExit("stable release has no cac-docker-claude source zip asset")
+
+def safe_https_url(item):
+    if not item:
+        return ""
+    u = str(item.get("url") or item.get("browser_download_url") or "")
+    return u if u.startswith("https://") else ""
+
 zip_asset = sorted(zip_assets, key=lambda item: str(item.get("name", "")))[-1]
 expected_sha = str(zip_asset.get("name", ""))[:-4] + ".sha256"
 sha_asset = next((item for item in assets if item.get("name") == expected_sha), None)
 expected_sig = str(zip_asset.get("name", "")) + ".sig"
 sig_asset = next((item for item in assets if item.get("name") == expected_sig), None)
 
-print(data.get("tag_name") or "")
-print(zip_asset.get("name") or "")
-print(zip_asset.get("url") or "")
-print(sha_asset.get("name") if sha_asset else "")
-print(sha_asset.get("url") if sha_asset else "")
-print(sig_asset.get("name") if sig_asset else "")
-print(sig_asset.get("url") if sig_asset else "")
+print(str(data.get("tag_name") or "").replace("\n", ""))
+print(str(zip_asset.get("name") or ""))
+print(safe_https_url(zip_asset))
+print(str(sha_asset.get("name")) if sha_asset else "")
+print(safe_https_url(sha_asset))
+print(str(sig_asset.get("name")) if sig_asset else "")
+print(safe_https_url(sig_asset))
 PY
 }
 
 verify_sha256_file() {
-  local dir="$1" sha_file="$2"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$dir" && sha256sum -c "$sha_file") >/dev/null
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "$dir" && shasum -a 256 -c "$sha_file") >/dev/null
-  else
-    python3 - "$dir" "$sha_file" <<'PY'
-import hashlib, os, sys
-base, sha_name = sys.argv[1:3]
+  local dir="$1" sha_file="$2" expected_name="${3:-}"
+  python3 - "$dir" "$sha_file" "$expected_name" <<'PY'
+import hashlib, os, re, sys
+
+base, sha_name, expected_name = sys.argv[1:4]
 with open(os.path.join(base, sha_name), "r", encoding="utf-8") as fh:
-    lines = [line.strip() for line in fh if line.strip()]
+    lines = [line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")]
+if not lines:
+    raise SystemExit(1)
+
+matched_expected = False
 for line in lines:
     parts = line.split(None, 1)
     if len(parts) != 2:
         raise SystemExit(1)
-    expected, rel = parts[0].lower(), parts[1].lstrip("* ")
+    expected_hex, rel = parts[0].lower(), parts[1].lstrip("* ")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_hex):
+        raise SystemExit(1)
+    if not rel or "/" in rel or "\\" in rel or rel in (".", ".."):
+        raise SystemExit(1)
+    if expected_name and rel != expected_name:
+        continue
+    target_path = os.path.join(base, rel)
+    if not os.path.isfile(target_path):
+        raise SystemExit(1)
     h = hashlib.sha256()
-    with open(os.path.join(base, rel), "rb") as target:
+    with open(target_path, "rb") as target:
         for chunk in iter(lambda: target.read(65536), b""):
             h.update(chunk)
-    if h.hexdigest().lower() != expected:
+    if h.hexdigest().lower() != expected_hex:
         raise SystemExit(1)
+    matched_expected = True
+
+if expected_name and not matched_expected:
+    raise SystemExit(1)
 PY
-  fi
 }
 
 verify_ssh_signature() {
@@ -177,14 +205,14 @@ verify_ssh_signature() {
   local raw="" pub_line="" allowed_file="" rc=0
   command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is required for --verify-pubkey"
   if [[ -f "$pubkey_spec" ]]; then
-    raw="$(grep -v '^[[:space:]]*#' "$pubkey_spec" | head -n1 || true)"
+    raw="$(grep -Ev '^[[:space:]]*(#|$)' "$pubkey_spec" | head -n1 || true)"
   else
     raw="$pubkey_spec"
   fi
   pub_line="$(python3 - "$raw" <<'PY'
 import sys
 fields = sys.argv[1].strip().split()
-if len(fields) < 2:
+if len(fields) < 2 or not (fields[0].startswith("ssh-") or fields[0].startswith("ecdsa-") or fields[0].startswith("sk-")):
     raise SystemExit(1)
 print(f"{fields[0]} {fields[1]}")
 PY
@@ -225,7 +253,7 @@ download_latest_stable() {
   sha_path="$TMP_DIR/$sha_name"
   curl_github "$sha_url" "$sha_path" "application/octet-stream" &
   wait_with_progress "Downloading ${sha_name}" "$!"
-  verify_sha256_file "$TMP_DIR" "$sha_name" || die "checksum verification failed for ${zip_name}"
+  verify_sha256_file "$TMP_DIR" "$sha_name" "$zip_name" || die "checksum verification failed for ${zip_name}"
   log "Checksum OK"
 
   if [[ -n "$VERIFY_PUBKEY" ]]; then
@@ -278,9 +306,9 @@ if not b:
     raise SystemExit(1)
 s = next((a for a in assets if a.get("name") == want + ".sha256"), None)
 g = next((a for a in assets if a.get("name") == want + ".sig"), None)
-print(b.get("url") or "")
-print(s.get("url") if s else "")
-print(g.get("url") if g else "")
+print(b.get("url") or b.get("browser_download_url") or "")
+print((s.get("url") or s.get("browser_download_url") or "") if s else "")
+print((g.get("url") or g.get("browser_download_url") or "") if g else "")
 PY
   then
     return 0
@@ -299,7 +327,7 @@ PY
   log "Downloading ${art}"
   curl_github "$bin_url" "${clip_dir}/${art}" "application/octet-stream"
   curl_github "$sha_url" "${clip_dir}/${art}.sha256" "application/octet-stream"
-  verify_sha256_file "$clip_dir" "${art}.sha256" || die "checksum verification failed for ${art}"
+  verify_sha256_file "$clip_dir" "${art}.sha256" "$art" || die "checksum verification failed for ${art}"
   if [[ -n "$VERIFY_PUBKEY" ]]; then
     curl_github "$sig_url" "${clip_dir}/${art}.sig" "application/octet-stream"
     verify_ssh_signature "${clip_dir}/${art}" "${clip_dir}/${art}.sig" "$VERIFY_PUBKEY" || die "signature verification failed for ${art}"
