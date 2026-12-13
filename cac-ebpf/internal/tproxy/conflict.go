@@ -8,6 +8,20 @@ import (
 	"strings"
 )
 
+// ParseInterceptMode validates and normalizes an intercept mode flag.
+func ParseInterceptMode(raw string) (InterceptMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(InterceptTPROXY):
+		return InterceptTPROXY, nil
+	case string(InterceptRedirect):
+		return InterceptRedirect, nil
+	case string(InterceptDirect):
+		return InterceptDirect, nil
+	default:
+		return "", fmt.Errorf("unknown intercept mode %q (want tproxy, redirect, or direct)", raw)
+	}
+}
+
 // ConflictReport summarizes pre-existing nftables / ip rule conflicts detected
 // before installing TPROXY or REDIRECT interception rules (design doc §2.2).
 type ConflictReport struct {
@@ -15,12 +29,13 @@ type ConflictReport struct {
 	HasSSHBypass    bool
 	ConflictingMark bool
 	ConflictingTbl  bool
+	ProbeFailed     bool
 	Details         []string
 }
 
-// HasConflicts reports whether any blocking conflict was detected.
+// HasConflicts reports whether any blocking conflict or preflight probe error was detected.
 func (r ConflictReport) HasConflicts() bool {
-	return len(r.Details) > 0
+	return r.ProbeFailed || len(r.Details) > 0
 }
 
 // ConflictCheckConfig specifies the mark and routing table that cac-ebpf intends to claim.
@@ -95,14 +110,44 @@ func InspectRules(nftRuleset, ipRules string, cfg ConflictCheckConfig) ConflictR
 	return rep
 }
 
+var runPreflightCmd = func(name string, args ...string) ([]byte, error) {
+	return exec.Command(name, args...).CombinedOutput()
+}
+
 // RunPreflightConflictCheck executes `nft list tables` and `ip -4 rule show` on the local netns.
+// Fails closed (sets ProbeFailed and returns an error) if either probe cannot be executed,
+// so missing CAP_NET_ADMIN or missing nft/ip binaries never silently bypass conflict detection.
 func RunPreflightConflictCheck(cfg ConflictCheckConfig) (ConflictReport, error) {
-	var nftOut, ipOut string
-	if out, err := exec.Command("nft", "list", "tables").CombinedOutput(); err == nil {
+	var (
+		nftOut, ipOut string
+		probeErrs     []string
+	)
+	if out, err := runPreflightCmd("nft", "list", "tables"); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			probeErrs = append(probeErrs, fmt.Sprintf("nft list tables failed (%v: %s)", err, msg))
+		} else {
+			probeErrs = append(probeErrs, fmt.Sprintf("nft list tables failed (%v)", err))
+		}
+	} else {
 		nftOut = string(out)
 	}
-	if out, err := exec.Command("ip", "-4", "rule", "show").CombinedOutput(); err == nil {
+	if out, err := runPreflightCmd("ip", "-4", "rule", "show"); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			probeErrs = append(probeErrs, fmt.Sprintf("ip -4 rule show failed (%v: %s)", err, msg))
+		} else {
+			probeErrs = append(probeErrs, fmt.Sprintf("ip -4 rule show failed (%v)", err))
+		}
+	} else {
 		ipOut = string(out)
 	}
-	return InspectRules(nftOut, ipOut, cfg), nil
+
+	rep := InspectRules(nftOut, ipOut, cfg)
+	if len(probeErrs) > 0 {
+		rep.ProbeFailed = true
+		rep.Details = append(rep.Details, probeErrs...)
+		return rep, fmt.Errorf("preflight probe failed: %s", strings.Join(probeErrs, "; "))
+	}
+	return rep, nil
 }

@@ -435,11 +435,62 @@ subprocess.run(["bash", "-c", script], check=True)
 assert subprocess.check_output([str(target), "--version"], text=True).strip() == "2.0.0"
 PY
 
+copy_tree_for_test() {
+  local src="$1" dst="$2"
+  shift 2
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a "$@" "$src/" "$dst/"
+  else
+    python3 - "$src" "$dst" "$@" <<'PY'
+import os, shutil, sys
+src, dst = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+excl_dirs, excl_files = set(), set()
+i = 3
+while i < len(sys.argv):
+    if sys.argv[i] == "--exclude" and i + 1 < len(sys.argv):
+        pat = sys.argv[i + 1]
+        if pat.endswith("/"):
+            excl_dirs.add(pat.rstrip("/"))
+        else:
+            excl_files.add(pat)
+        i += 2
+    else:
+        i += 1
+os.makedirs(dst, exist_ok=True)
+for root, dirs, files in os.walk(src, topdown=True, followlinks=False):
+    rel = os.path.relpath(root, src).replace(os.sep, "/")
+    rel = "" if rel == "." else rel
+    kept = []
+    for d in dirs:
+        r = f"{rel}/{d}" if rel else d
+        if r in excl_dirs:
+            continue
+        sd, dd = os.path.join(root, d), os.path.join(dst, r)
+        if os.path.islink(sd):
+            os.symlink(os.readlink(sd), dd)
+        else:
+            os.makedirs(dd, exist_ok=True)
+            kept.append(d)
+    dirs[:] = kept
+    for f in files:
+        r = f"{rel}/{f}" if rel else f
+        if r in excl_files:
+            continue
+        sf, df = os.path.join(root, f), os.path.join(dst, r)
+        os.makedirs(os.path.dirname(df), exist_ok=True)
+        if os.path.islink(sf):
+            os.symlink(os.readlink(sf), df)
+        else:
+            shutil.copy2(sf, df)
+PY
+  fi
+}
+
 # 20. scripts/install-lan.sh & cac update --lan enforce verified SSH/HTTPS sources, token origin isolation, and checksum/signature checks (G2).
 bash "$repo_root/scripts/install-lan.sh" --help >/dev/null
 lan_repo="$tmp_dir/lan-worktree-repo"
 mkdir -p "$lan_repo"
-rsync -a --exclude '.git/' --exclude 'docker/.env' --exclude 'docker/data/' --exclude 'dist/' --exclude 'cac-clip/dist/' "$repo_root/" "$lan_repo/"
+copy_tree_for_test "$repo_root" "$lan_repo" --exclude '.git/' --exclude 'docker/.env' --exclude 'docker/data/' --exclude 'dist/' --exclude 'cac-clip/dist/' --exclude 'cac-ebpf/dist/'
 git -C "$lan_repo" init -q
 git -C "$lan_repo" config user.name test
 git -C "$lan_repo" config user.email test@example.com
@@ -904,7 +955,7 @@ CLIP_OLD
   # 26b. Mid-install failure (after modifying ~/.cac/source and replacing cac-clip) rolls back cac, cac-clip, source, .env, and data cleanly.
   bad_repo="$tmp_dir/g3-bad-repo"
   mkdir -p "$bad_repo"
-  rsync -a --exclude '.git/' "$lan_repo/" "$bad_repo/"
+  copy_tree_for_test "$lan_repo" "$bad_repo" --exclude '.git/'
   cat > "$bad_repo/install.sh" <<'BAD_INSTALL'
 #!/usr/bin/env bash
 set -euo pipefail

@@ -332,7 +332,6 @@ main() {
   check_supported_platform
   require_cmd curl
   require_cmd python3
-  require_cmd rsync
   require_cmd unzip
 
   local zip_path

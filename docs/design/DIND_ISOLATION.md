@@ -82,7 +82,7 @@ flowchart TD
 | --- | --- |
 | **P1-1 特权边界** | 文档与 CLI 如实标注同 VM 边界；原生 Linux 开启 `privileged` 需显式确认，推荐 `rootless` 或独立 VM |
 | **P1-2 mTLS 卷漏洞** | 全面替换为专用 Unix socket 目录卷 `/run/cac-dind`（`0750`，`docker.sock` `0660`，仅授权 `CAC_FAKE_GID`），无 TCP 端口与证书卷 |
-| **P1-3 同桥二层暴露** | 新增独立 `internal: true` 网络 `cac_dind_lan`，`dind` 不加入 `cac_lan`；工作站访问 `dind:<port>` 经由 `net` 三层路由 |
+| **P1-3 同桥二层暴露** | 新增独立 `internal: true` 网络 `cac_dind_lan`，`dind` 不加入 `cac_lan`；工作站访问 `dind:<port>` 经由 `net` 网关 `cac_killswitch` 严格限定的单向有状态转发规则（`cac -> dind` 放行，回包仅 `ct state established,related`），`dind` 侧不可向工作站发起新连接，且网关 `input` 链阻断 `cac_dind_lan`/`cac_lan` 访问网关外部 SSH 转发端口（22） |
 | **P1-4/P1-5 网关规则与 DNS/ARP** | `net` 网关同时为 `cac_dind_lan` 提供 `route_exclude_address`、`dns-in-dind`、`nft` 放行与 GARP 广播；`cac` 侧由 `entrypoint.sh` 将 `192.168.189.20 dind boris-dind` 写入 `/etc/hosts`（不依赖被覆写的 `/etc/resolv.conf`） |
 | **P1-6 CLI 卷反向提权** | 移除共享 CLI 卷；改为基于基础镜像的只读构建产物 `docker/Dockerfile.cac-dind`，预装固定版本 `docker:27-cli`（含 Compose/Buildx） |
 | **P1-7 `/workspace` 敏感文件** | 启动 `dind` 前扫描工作区是否存在高敏目录（如 `docker/.secrets`）并告警；支持 `CAC_DIND_WORKSPACE_RO=1` 只读绑定模式 |

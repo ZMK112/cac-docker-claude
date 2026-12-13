@@ -16,11 +16,28 @@ sys.path.insert(0, str(ROOT / "docker"))
 
 
 def extract_bash_function(path: Path, name: str) -> str:
-    text = path.read_text(encoding="utf-8")
-    match = re.search(rf"^{name}\(\) \{{.*?^\}}", text, re.MULTILINE | re.DOTALL)
-    if not match:
-        raise AssertionError(f"function {name} not found in {path}")
-    return match.group(0)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    out: list[str] = []
+    in_fn = False
+    heredoc_end: str | None = None
+    for line in lines:
+        if not in_fn:
+            if line.startswith(f"{name}() {{"):
+                in_fn = True
+                out.append(line)
+            continue
+        out.append(line)
+        if heredoc_end is not None:
+            if line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+        m = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", line)
+        if m:
+            heredoc_end = m.group(1)
+            continue
+        if line == "}\n" or line == "}":
+            return "".join(out)
+    raise AssertionError(f"function {name} not found in {path}")
 
 
 class DinDIsolationTests(unittest.TestCase):
@@ -361,16 +378,87 @@ fi
         self.assertIn('"ipv6": false', dind_ep)
         self.assertIn("dockerd-entrypoint.sh \\\n    dockerd \\", dind_ep)
 
-        # 3) Gateway kill-switch forward chain must drop all non-tun0 forwarding (fail-closed for both cac & dind).
+        # 3) Gateway kill-switch forward chain must drop all non-tun0 WAN forwarding and strictly guard SSH input.
         net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")
         m = re.search(r"table inet cac_killswitch \{.*?\n\}", net_ep, re.DOTALL)
         self.assertIsNotNone(m)
         ks_block = m.group(0)
+        self.assertIn("chain input {", ks_block)
+        self.assertIn("chain forward {", ks_block)
         self.assertIn("policy drop;", ks_block)
         self.assertIn('iifname "tun0" accept', ks_block)
         self.assertIn('oifname "tun0" accept', ks_block)
-        self.assertNotIn("cac_dind_lan", ks_block)
+        self.assertNotIn("cac_wan", ks_block)
         self.assertNotIn("192.168.", ks_block)
+
+    def test_install_killswitch_enables_oneway_dind_forward_and_blocks_internal_ssh(self) -> None:
+        fn = extract_bash_function(ROOT / "docker/net-entrypoint.sh", "install_killswitch")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_bin = tmp_path / "bin"
+            mock_bin.mkdir()
+            nft_capture = tmp_path / "nft.rules"
+
+            ip_bin = mock_bin / "ip"
+            ip_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo '2: eth0    inet 192.168.188.2/24 brd 192.168.188.255 scope global eth0'\n"
+                "echo '3: eth1    inet 172.20.0.2/16 brd 172.20.255.255 scope global eth1'\n"
+                "echo '4: eth2    inet 192.168.189.2/24 brd 192.168.189.255 scope global eth2'\n",
+                encoding="utf-8",
+            )
+            ip_bin.chmod(0o755)
+
+            nft_bin = mock_bin / "nft"
+            nft_bin.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"if [[ \"$1\" == \"-f\" && \"$2\" == \"-\" ]]; then\n"
+                f"  cat > '{nft_capture}'\n"
+                f"fi\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            nft_bin.chmod(0o755)
+
+            base_env = os.environ.copy()
+            base_env["PATH"] = f"{mock_bin}:{base_env.get('PATH', '')}"
+
+            def run_case(extra_env: dict[str, str]) -> str:
+                nft_capture.unlink(missing_ok=True)
+                env = dict(base_env, **extra_env)
+                script = f"""
+set -euo pipefail
+CAC_ENABLE_DIND="${{CAC_ENABLE_DIND:-0}}"
+CAC_ENABLE_SSH="${{CAC_ENABLE_SSH:-1}}"
+CAC_SSH_CONTAINER_PORT="${{CAC_SSH_CONTAINER_PORT:-22}}"
+CAC_GATEWAY_IP="${{CAC_GATEWAY_IP:-192.168.188.2}}"
+CAC_MAIN_IP="${{CAC_MAIN_IP:-192.168.188.10}}"
+CAC_DIND_GATEWAY_IP="${{CAC_DIND_GATEWAY_IP:-192.168.189.2}}"
+CAC_DIND_LAN_SUBNET="${{CAC_DIND_LAN_SUBNET:-192.168.189.0/24}}"
+CAC_DIND_IP="${{CAC_DIND_IP:-192.168.189.20}}"
+{fn}
+install_killswitch
+"""
+                subprocess.run(["bash", "-c", script], check=True, env=env, capture_output=True, text=True)
+                return nft_capture.read_text(encoding="utf-8")
+
+            # Case 1: DinD disabled -> zero inter-LAN forward rules; LAN SSH input blocked; WAN eth1 untouched.
+            rules_off = run_case({"CAC_ENABLE_DIND": "0", "CAC_ENABLE_SSH": "1"})
+            self.assertIn('iifname "eth0" tcp dport 22 drop', rules_off)
+            self.assertNotIn('iifname "eth2"', rules_off)
+            self.assertNotIn("192.168.189.20", rules_off)
+            self.assertNotIn("eth1", rules_off)
+
+            # Case 2: DinD enabled -> one-way stateful cac -> dind forward allowed; both LAN and DinD blocked from gw :22; WAN eth1 never allowed in forward.
+            rules_on = run_case({"CAC_ENABLE_DIND": "1", "CAC_ENABLE_SSH": "1"})
+            self.assertIn('iifname "eth0" oifname "eth2" ip saddr 192.168.188.10 ip daddr 192.168.189.20 accept', rules_on)
+            self.assertIn(
+                'iifname "eth2" oifname "eth0" ip saddr 192.168.189.20 ip daddr 192.168.188.10 ct state established,related accept',
+                rules_on,
+            )
+            self.assertIn('iifname "eth0" tcp dport 22 drop', rules_on)
+            self.assertIn('iifname "eth2" tcp dport 22 drop', rules_on)
+            self.assertNotIn("eth1", rules_on)
 
 
 if __name__ == "__main__":

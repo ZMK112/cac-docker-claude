@@ -78,6 +78,13 @@ func (c *Collector) SetReady(ready bool) {
 	c.ready.Store(ready)
 }
 
+func (c *Collector) SetModeInfo(effectiveMode, fallbackReason string) {
+	c.mu.Lock()
+	c.effectiveMode = effectiveMode
+	c.fallbackReason = fallbackReason
+	c.mu.Unlock()
+}
+
 func (c *Collector) IncRejectReason(reason string) {
 	c.TotalRejectedPolicy.Add(1)
 	c.mu.Lock()
@@ -87,6 +94,8 @@ func (c *Collector) IncRejectReason(reason string) {
 
 func (c *Collector) Snapshot() Snapshot {
 	c.mu.Lock()
+	effectiveMode := c.effectiveMode
+	fallbackReason := c.fallbackReason
 	reasons := make(map[string]uint64, len(c.rejectReasons))
 	for k, v := range c.rejectReasons {
 		reasons[k] = v
@@ -95,8 +104,8 @@ func (c *Collector) Snapshot() Snapshot {
 
 	return Snapshot{
 		ConfiguredMode:       c.configuredMode,
-		EffectiveMode:        c.effectiveMode,
-		FallbackReason:       c.fallbackReason,
+		EffectiveMode:        effectiveMode,
+		FallbackReason:       fallbackReason,
 		Ready:                c.ready.Load(),
 		StartedAt:            c.startedAt,
 		UpdatedAt:            time.Now().UTC(),

@@ -1,6 +1,55 @@
 package tproxy
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestParseInterceptMode(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want InterceptMode
+	}{
+		{"tproxy", InterceptTPROXY},
+		{" TPROXY ", InterceptTPROXY},
+		{"redirect", InterceptRedirect},
+		{"direct", InterceptDirect},
+	} {
+		got, err := ParseInterceptMode(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseInterceptMode(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "bogus", "tun", "nat"} {
+		if _, err := ParseInterceptMode(bad); err == nil {
+			t.Fatalf("ParseInterceptMode(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestRunPreflightConflictCheckFailsClosedOnProbeError(t *testing.T) {
+	orig := runPreflightCmd
+	defer func() { runPreflightCmd = orig }()
+
+	runPreflightCmd = func(name string, args ...string) ([]byte, error) {
+		if name == "nft" {
+			return []byte("Operation not permitted"), errors.New("exit status 1")
+		}
+		return []byte("0:\tfrom all lookup local\n"), nil
+	}
+
+	rep, err := RunPreflightConflictCheck(DefaultConflictConfig())
+	if err == nil {
+		t.Fatal("expected fail-closed error when nft probe fails")
+	}
+	if !rep.ProbeFailed || !rep.HasConflicts() {
+		t.Fatalf("expected ProbeFailed=true and HasConflicts=true, got %+v", rep)
+	}
+	if !strings.Contains(strings.Join(rep.Details, "; "), "nft list tables failed") {
+		t.Fatalf("expected diagnostic detail mentioning nft failure, got %v", rep.Details)
+	}
+}
 
 func TestInspectRulesDetectsSingBoxAndMarkCollisions(t *testing.T) {
 	nftSample := `table inet cac_killswitch

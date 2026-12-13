@@ -891,12 +891,12 @@ prepend_fingerprint_options() {
 
   case " ${NODE_OPTIONS:-} " in
     *" --require $hook "*) ;;
-    *) export NODE_OPTIONS="--require $hook ${NODE_OPTIONS:-}" ;;
+    *) export NODE_OPTIONS="--require ${hook}${NODE_OPTIONS:+ ${NODE_OPTIONS}}" ;;
   esac
 
   case " ${BUN_OPTIONS:-} " in
     *" --preload $hook "*) ;;
-    *) export BUN_OPTIONS="--preload $hook ${BUN_OPTIONS:-}" ;;
+    *) export BUN_OPTIONS="--preload ${hook}${BUN_OPTIONS:+ ${BUN_OPTIONS}}" ;;
   esac
 }
 
@@ -1552,7 +1552,7 @@ else
 fi
 
 cat >> "$CAC_RUNTIME_ENV_TMP" <<EOF
-_cac_clean_path="\$(printf '%s' "\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}" | tr ':' '\n' | awk '\$0 != "" && \$0 != "/root/.local/bin" && \$0 != "${PROFILE_HOME}/.local/bin" && \$0 != "${CAC_DIR}/shim-bin" && !seen[\$0]++' | paste -sd ':' -)"
+_cac_clean_path="\$(printf '%s:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "\${PATH:-}" | tr ':' '\n' | awk '\$0 != "" && \$0 != "/root/.local/bin" && \$0 != "${PROFILE_HOME}/.local/bin" && \$0 != "${CAC_DIR}/shim-bin" && !seen[\$0]++' | paste -sd ':' -)"
 export PATH="${CAC_DIR}/shim-bin:${PROFILE_HOME}/.local/bin\${_cac_clean_path:+:\${_cac_clean_path}}"
 unset _cac_clean_path
 EOF

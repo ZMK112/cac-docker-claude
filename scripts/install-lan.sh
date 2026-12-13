@@ -593,7 +593,6 @@ main() {
   check_supported_platform
   require_cmd tar
   require_cmd python3
-  require_cmd rsync
 
   local src_dir
   src_dir="$(fetch_source_tree)"

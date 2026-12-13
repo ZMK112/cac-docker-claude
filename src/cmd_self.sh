@@ -51,6 +51,102 @@ _self_validate_staged_source() {
   CAC_ROOT="$stage_dir" bash "${stage_dir}/cac" --help >/dev/null 2>&1 || return 1
 }
 
+_self_sync_source_tree() {
+  local src="$1" dst="$2" delete_mode="${3:-0}"
+  if command -v rsync >/dev/null 2>&1; then
+    local -a opts=(-a)
+    [[ "$delete_mode" == "1" ]] && opts+=(--delete)
+    rsync "${opts[@]}" \
+      --exclude 'docker/data/' \
+      --exclude 'docker/.env' \
+      --exclude 'docker/.secrets/' \
+      --exclude 'docker/mounts.json' \
+      --exclude 'docker/docker-compose.mounts.yml' \
+      "${src}/" "${dst}/"
+    return $?
+  fi
+  python3 - "$src" "$dst" "$delete_mode" <<'PY'
+import os, shutil, sys
+
+src_root, dst_root, delete_mode = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3] == "1"
+exclude_dirs = {"docker/data", "docker/.secrets"}
+exclude_files = {"docker/.env", "docker/mounts.json", "docker/docker-compose.mounts.yml"}
+
+os.makedirs(dst_root, exist_ok=True)
+expected_dirs = {""}
+expected_files = set()
+
+for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False):
+    rel_dir = os.path.relpath(root, src_root).replace(os.sep, "/")
+    rel_dir = "" if rel_dir == "." else rel_dir
+    kept = []
+    for d in dirs:
+        r = f"{rel_dir}/{d}" if rel_dir else d
+        if r in exclude_dirs:
+            continue
+        sd, dd = os.path.join(root, d), os.path.join(dst_root, r)
+        if os.path.islink(sd):
+            expected_files.add(r)
+            if os.path.isdir(dd) and not os.path.islink(dd):
+                shutil.rmtree(dd)
+            elif os.path.lexists(dd):
+                os.unlink(dd)
+            os.symlink(os.readlink(sd), dd)
+        else:
+            expected_dirs.add(r)
+            if os.path.islink(dd) or (os.path.exists(dd) and not os.path.isdir(dd)):
+                os.unlink(dd)
+            os.makedirs(dd, exist_ok=True)
+            shutil.copystat(sd, dd, follow_symlinks=False)
+            kept.append(d)
+    dirs[:] = kept
+    for f in files:
+        r = f"{rel_dir}/{f}" if rel_dir else f
+        if r in exclude_files:
+            continue
+        expected_files.add(r)
+        sf, df = os.path.join(root, f), os.path.join(dst_root, r)
+        os.makedirs(os.path.dirname(df), exist_ok=True)
+        if os.path.islink(sf):
+            if os.path.isdir(df) and not os.path.islink(df):
+                shutil.rmtree(df)
+            elif os.path.lexists(df):
+                os.unlink(df)
+            os.symlink(os.readlink(sf), df)
+        else:
+            if os.path.isdir(df) and not os.path.islink(df):
+                shutil.rmtree(df)
+            elif os.path.islink(df):
+                os.unlink(df)
+            shutil.copy2(sf, df)
+
+if delete_mode:
+    for root, dirs, files in os.walk(dst_root, topdown=True, followlinks=False):
+        rel_dir = os.path.relpath(root, dst_root).replace(os.sep, "/")
+        rel_dir = "" if rel_dir == "." else rel_dir
+        kept = []
+        for d in dirs:
+            r = f"{rel_dir}/{d}" if rel_dir else d
+            if r in exclude_dirs:
+                continue
+            dd = os.path.join(root, d)
+            if os.path.islink(dd):
+                if r not in expected_files:
+                    os.unlink(dd)
+            elif r not in expected_dirs:
+                shutil.rmtree(dd)
+            else:
+                kept.append(d)
+        dirs[:] = kept
+        for f in files:
+            r = f"{rel_dir}/{f}" if rel_dir else f
+            if r in exclude_files:
+                continue
+            if r not in expected_files:
+                os.unlink(os.path.join(root, f))
+PY
+}
+
 _self_backup_current_install() {
   local backup_dir="$1"
   local bin_entry="$HOME/.cac/bin/cac"
@@ -93,13 +189,7 @@ _self_backup_current_install() {
   if [[ -d "$source_dir" ]]; then
     if [[ "$in_place" -eq 1 ]]; then
       mkdir -p "${backup_dir}/source" || return 1
-      rsync -a \
-        --exclude 'docker/data/' \
-        --exclude 'docker/.env' \
-        --exclude 'docker/.secrets/' \
-        --exclude 'docker/mounts.json' \
-        --exclude 'docker/docker-compose.mounts.yml' \
-        "${source_dir}/" "${backup_dir}/source/" &
+      _self_sync_source_tree "$source_dir" "${backup_dir}/source" 0 &
       _wait_with_progress "Backing up source tree" "$!" || return 1
       printf '1\n' > "${backup_dir}/docker-in-place" || return 1
     else
@@ -137,13 +227,7 @@ _self_restore_install_backup() {
 
   if [[ -f "${backup_dir}/docker-in-place" && -d "${backup_dir}/source" ]]; then
     mkdir -p "$source_dir" || rc=1
-    rsync -a --delete \
-      --exclude 'docker/data/' \
-      --exclude 'docker/.env' \
-      --exclude 'docker/.secrets/' \
-      --exclude 'docker/mounts.json' \
-      --exclude 'docker/docker-compose.mounts.yml' \
-      "${backup_dir}/source/" "${source_dir}/" || rc=1
+    _self_sync_source_tree "${backup_dir}/source" "$source_dir" 1 || rc=1
     if [[ -f "${backup_dir}/docker-link-target" ]]; then
       target="$(cat "${backup_dir}/docker-link-target" 2>/dev/null || true)"
       if [[ -n "$target" ]]; then

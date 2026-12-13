@@ -78,18 +78,26 @@ func main() {
 	}
 
 	if *preflightOnly {
-		rep, _ := tproxy.RunPreflightConflictCheck(conflictCfg)
+		rep, preErr := tproxy.RunPreflightConflictCheck(conflictCfg)
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(rep)
-		if rep.HasConflicts() {
+		if preErr != nil || rep.HasConflicts() {
 			os.Exit(1)
 		}
 		return
 	}
 
-	if !*skipPreflight && *interceptMode != string(tproxy.InterceptDirect) {
-		rep, _ := tproxy.RunPreflightConflictCheck(conflictCfg)
+	imode, err := tproxy.ParseInterceptMode(*interceptMode)
+	if err != nil {
+		logger.Fatalf("%v", err)
+	}
+
+	if !*skipPreflight && imode != tproxy.InterceptDirect {
+		rep, preErr := tproxy.RunPreflightConflictCheck(conflictCfg)
+		if preErr != nil {
+			logger.Fatalf("preflight routing/nftables check failed (use --skip-preflight only in isolated tests): %v", preErr)
+		}
 		if rep.HasConflicts() {
 			logger.Fatalf("preflight routing/nftables conflict detected: %s", strings.Join(rep.Details, "; "))
 		}
@@ -127,22 +135,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Initialize relay engine (with optional truthful fallback from sockmap -> splice).
-	tmpCollector := metrics.NewCollector(string(reqMode), string(reqMode), "", effMax)
-	eng, fallbackReason, err := relay.NewEngine(reqMode, tmpCollector, *fallbackToSplice)
+	// Initialize relay engine once (with optional truthful fallback from sockmap -> splice).
+	collector := metrics.NewCollector(string(reqMode), string(reqMode), "", effMax)
+	eng, fallbackReason, err := relay.NewEngine(reqMode, collector, *fallbackToSplice)
 	if err != nil {
 		logger.Fatalf("init relay engine (%s): %v", reqMode, err)
 	}
 	defer eng.Close()
-
-	collector := metrics.NewCollector(string(reqMode), string(eng.Mode()), fallbackReason, effMax)
-	// Re-bind collector into final engine cleanly.
-	_ = eng.Close()
-	eng, fallbackReason, err = relay.NewEngine(reqMode, collector, *fallbackToSplice)
-	if err != nil {
-		logger.Fatalf("re-init relay engine (%s): %v", reqMode, err)
-	}
-	defer eng.Close()
+	collector.SetModeInfo(string(eng.Mode()), fallbackReason)
 
 	if fallbackReason != "" {
 		logger.Printf("mode=%s unavailable (%s); degraded cleanly to mode=%s", reqMode, fallbackReason, eng.Mode())
@@ -162,7 +162,6 @@ func main() {
 		logger.Fatalf("invalid --allow-private-cidrs: %v", err)
 	}
 
-	imode := tproxy.InterceptMode(strings.ToLower(strings.TrimSpace(*interceptMode)))
 	var dTarget netip.AddrPort
 	if imode == tproxy.InterceptDirect {
 		if *directTarget == "" {

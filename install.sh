@@ -186,28 +186,142 @@ install_source_tree() {
 
   mkdir -p "$CAC_HOME"
   echo "Installing full source tree ..."
-  rsync -a --delete \
-    --exclude '.git/' \
-    --exclude '.github/' \
-    --exclude '.gitignore' \
-    --exclude 'tests/' \
-    --exclude '.cac/' \
-    --exclude '.cac-dist/' \
-    --exclude 'cac-clip/dist/' \
-    --exclude 'cac-clip/cac-clip' \
-    --exclude 'cac-clip/cac-clip.exe' \
-    --exclude 'dist/' \
-    --exclude 'release/' \
-    --exclude 'docker/.env' \
-    --exclude 'docker/.secrets/' \
-    --exclude 'docker/mounts.json' \
-    --exclude 'docker/docker-compose.mounts.yml' \
-    --exclude 'docker/data/' \
-    --exclude '__pycache__/' \
-    --exclude '*.pyc' \
-    --exclude '*.pyo' \
-    --exclude '.DS_Store' \
-    "${SCRIPT_DIR}/" "${SOURCE_DIR}/" &
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete \
+      --exclude '.git/' \
+      --exclude '.github/' \
+      --exclude '.gitignore' \
+      --exclude 'tests/' \
+      --exclude '.cac/' \
+      --exclude '.cac-dist/' \
+      --exclude 'cac-clip/dist/' \
+      --exclude 'cac-clip/cac-clip' \
+      --exclude 'cac-clip/cac-clip.exe' \
+      --exclude 'cac-ebpf/dist/' \
+      --exclude 'cac-ebpf/cac-ebpf' \
+      --exclude 'dist/' \
+      --exclude 'release/' \
+      --exclude 'docker/.env' \
+      --exclude 'docker/.secrets/' \
+      --exclude 'docker/mounts.json' \
+      --exclude 'docker/docker-compose.mounts.yml' \
+      --exclude 'docker/data/' \
+      --exclude '__pycache__/' \
+      --exclude '*.pyc' \
+      --exclude '*.pyo' \
+      --exclude '.DS_Store' \
+      "${SCRIPT_DIR}/" "${SOURCE_DIR}/" &
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "${SCRIPT_DIR}" "${SOURCE_DIR}" <<'PY' &
+import fnmatch, os, shutil, sys
+
+src_root, dst_root = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+exclude_dirs = {
+    ".git", ".github", "tests", ".cac", ".cac-dist",
+    "cac-clip/dist", "cac-ebpf/dist", "dist", "release",
+    "docker/.secrets", "docker/data",
+}
+exclude_files = {
+    ".gitignore", "cac-clip/cac-clip", "cac-clip/cac-clip.exe",
+    "cac-ebpf/cac-ebpf", "docker/.env", "docker/mounts.json",
+    "docker/docker-compose.mounts.yml",
+}
+exclude_name_patterns = ("*.pyc", "*.pyo", ".DS_Store")
+
+def is_excluded(rel: str, is_dir: bool) -> bool:
+    parts = rel.split("/")
+    if "__pycache__" in parts:
+        return True
+    name = parts[-1]
+    if any(fnmatch.fnmatch(name, pat) for pat in exclude_name_patterns):
+        return True
+    if is_dir and rel in exclude_dirs:
+        return True
+    if not is_dir and rel in exclude_files:
+        return True
+    return False
+
+os.makedirs(dst_root, exist_ok=True)
+expected_dirs = {""}
+expected_files = set()
+
+for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False):
+    rel_dir = os.path.relpath(root, src_root).replace(os.sep, "/")
+    if rel_dir == ".":
+        rel_dir = ""
+    kept_dirs = []
+    for d in dirs:
+        r = f"{rel_dir}/{d}" if rel_dir else d
+        if is_excluded(r, True):
+            continue
+        src_d = os.path.join(root, d)
+        dst_d = os.path.join(dst_root, r)
+        if os.path.islink(src_d):
+            expected_files.add(r)
+            if os.path.isdir(dst_d) and not os.path.islink(dst_d):
+                shutil.rmtree(dst_d)
+            elif os.path.lexists(dst_d):
+                os.unlink(dst_d)
+            os.symlink(os.readlink(src_d), dst_d)
+        else:
+            expected_dirs.add(r)
+            if os.path.islink(dst_d) or (os.path.exists(dst_d) and not os.path.isdir(dst_d)):
+                os.unlink(dst_d)
+            os.makedirs(dst_d, exist_ok=True)
+            shutil.copystat(src_d, dst_d, follow_symlinks=False)
+            kept_dirs.append(d)
+    dirs[:] = kept_dirs
+    for f in files:
+        r = f"{rel_dir}/{f}" if rel_dir else f
+        if is_excluded(r, False):
+            continue
+        expected_files.add(r)
+        src_f = os.path.join(root, f)
+        dst_f = os.path.join(dst_root, r)
+        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+        if os.path.islink(src_f):
+            if os.path.isdir(dst_f) and not os.path.islink(dst_f):
+                shutil.rmtree(dst_f)
+            elif os.path.lexists(dst_f):
+                os.unlink(dst_f)
+            os.symlink(os.readlink(src_f), dst_f)
+        else:
+            if os.path.isdir(dst_f) and not os.path.islink(dst_f):
+                shutil.rmtree(dst_f)
+            elif os.path.islink(dst_f):
+                os.unlink(dst_f)
+            shutil.copy2(src_f, dst_f)
+
+# Delete stale non-excluded paths in dst_root (preserving excluded state like docker/.env & docker/data/).
+for root, dirs, files in os.walk(dst_root, topdown=True, followlinks=False):
+    rel_dir = os.path.relpath(root, dst_root).replace(os.sep, "/")
+    if rel_dir == ".":
+        rel_dir = ""
+    kept_dirs = []
+    for d in dirs:
+        r = f"{rel_dir}/{d}" if rel_dir else d
+        dst_d = os.path.join(root, d)
+        if is_excluded(r, True):
+            continue
+        if os.path.islink(dst_d):
+            if r not in expected_files:
+                os.unlink(dst_d)
+        elif r not in expected_dirs:
+            shutil.rmtree(dst_d)
+        else:
+            kept_dirs.append(d)
+    dirs[:] = kept_dirs
+    for f in files:
+        r = f"{rel_dir}/{f}" if rel_dir else f
+        if is_excluded(r, False):
+            continue
+        if r not in expected_files:
+            os.unlink(os.path.join(root, f))
+PY
+  else
+    echo "error: either rsync or python3 is required to install source tree" >&2
+    return 1
+  fi
   wait_with_progress "Installing full source tree" "$!"
   chmod +x "${SOURCE_DIR}/cac"
 }

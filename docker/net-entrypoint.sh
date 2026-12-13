@@ -86,21 +86,74 @@ EOF
   }
 fi
 
-# Install and verify hard forward-chain kill-switch (fail-closed) BEFORE forwarding traffic.
-nft delete table inet cac_killswitch 2>/dev/null || true
-nft -f - <<'EOF' || { echo "Failed to install gateway forward kill-switch" >&2; exit 1; }
+# Install and verify hard kill-switch (fail-closed forward + internal SSH port guard) BEFORE forwarding traffic.
+install_killswitch() {
+  local lan_dev="" dind_dev="" forward_extra="" input_rules="" ssh_port="${CAC_SSH_CONTAINER_PORT:-22}"
+  if [[ -n "${CAC_GATEWAY_IP:-}" ]]; then
+    lan_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$CAC_GATEWAY_IP" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
+    lan_dev="${lan_dev%%@*}"
+  fi
+  if [[ "$CAC_ENABLE_DIND" == "1" && -n "${CAC_DIND_GATEWAY_IP:-}" ]]; then
+    dind_dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$CAC_DIND_GATEWAY_IP" '$4 ~ ("^" ip "/") {print $2; exit}' || true)"
+    dind_dev="${dind_dev%%@*}"
+  fi
+
+  # When isolated DinD is enabled, permit strictly scoped one-way stateful traffic
+  # from workstation ($CAC_MAIN_IP) -> DinD engine ($CAC_DIND_IP) across the two
+  # internal-only LAN interfaces so published container ports (`dind:<port>`,
+  # TESTCONTAINERS_HOST_OVERRIDE=dind) work without weakening WAN fail-closed isolation
+  # or permitting DinD containers to initiate connections back to the workstation.
+  if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
+    if [[ -n "$lan_dev" && -n "$dind_dev" && "$lan_dev" != "$dind_dev" ]] &&
+       [[ "${CAC_MAIN_IP:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] &&
+       [[ "${CAC_DIND_IP:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      forward_extra+="    iifname \"${lan_dev}\" oifname \"${dind_dev}\" ip saddr ${CAC_MAIN_IP} ip daddr ${CAC_DIND_IP} accept"$'\n'
+      forward_extra+="    iifname \"${dind_dev}\" oifname \"${lan_dev}\" ip saddr ${CAC_DIND_IP} ip daddr ${CAC_MAIN_IP} ct state established,related accept"$'\n'
+    else
+      echo "Warning: skipping workstation->DinD forward rule (unresolved LAN/DinD interfaces or IPs)" >&2
+    fi
+  fi
+
+  # Prevent internal LAN/DinD containers from reaching the gateway's external SSH forwarder
+  # (socat listens on TCP :22 for WAN-published host SSH only; outbound SSH to external hosts
+  # is already redirected to sing-box's ephemeral port in dstnat or routed via tun0).
+  if [[ "$CAC_ENABLE_SSH" == "1" && "$ssh_port" =~ ^[0-9]+$ ]]; then
+    if [[ -n "$lan_dev" ]]; then
+      input_rules+="    iifname \"${lan_dev}\" tcp dport ${ssh_port} drop"$'\n'
+    fi
+    if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
+      if [[ -n "$dind_dev" ]]; then
+        input_rules+="    iifname \"${dind_dev}\" tcp dport ${ssh_port} drop"$'\n'
+      elif [[ -n "${CAC_DIND_LAN_SUBNET:-}" ]]; then
+        input_rules+="    ip saddr ${CAC_DIND_LAN_SUBNET} tcp dport ${ssh_port} drop"$'\n'
+      fi
+    fi
+  fi
+
+  nft delete table inet cac_killswitch 2>/dev/null || true
+  nft -f - <<EOF || { echo "Failed to install gateway forward kill-switch" >&2; exit 1; }
 table inet cac_killswitch {
+  chain input {
+    type filter hook input priority filter; policy accept;
+${input_rules}  }
   chain forward {
     type filter hook forward priority filter; policy drop;
     iifname "tun0" accept
     oifname "tun0" accept
-  }
+${forward_extra}  }
 }
 EOF
-nft list chain inet cac_killswitch forward >/dev/null 2>&1 || {
-  echo "Gateway forward kill-switch verification failed" >&2
-  exit 1
+  nft list chain inet cac_killswitch forward >/dev/null 2>&1 || {
+    echo "Gateway forward kill-switch verification failed" >&2
+    exit 1
+  }
+  nft list chain inet cac_killswitch input >/dev/null 2>&1 || {
+    echo "Gateway input kill-switch verification failed" >&2
+    exit 1
+  }
 }
+
+install_killswitch
 
 # Enable IPv4 forwarding and loose rp_filter (pre-set via compose sysctls when non-privileged).
 if [[ -w /proc/sys/net/ipv4/ip_forward ]]; then
@@ -712,7 +765,8 @@ _shutdown() {
 trap _shutdown EXIT INT TERM
 
 while true; do
-  if ! nft list chain inet cac_killswitch forward >/dev/null 2>&1; then
+  if ! nft list chain inet cac_killswitch forward >/dev/null 2>&1 ||
+     ! nft list chain inet cac_killswitch input >/dev/null 2>&1; then
     echo "Gateway nftables kill-switch missing; stopping gateway immediately" >&2
     exit 1
   fi

@@ -35,6 +35,11 @@ type ListenConfig struct {
 
 // Listen creates a TCP listener configured for TPROXY (IP_TRANSPARENT) or REDIRECT.
 func Listen(ctx context.Context, cfg ListenConfig) (*net.TCPListener, error) {
+	mode, err := ParseInterceptMode(string(cfg.Mode))
+	if err != nil {
+		return nil, err
+	}
+	cfg.Mode = mode
 	lc := net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
 			var sockErr error
