@@ -34,6 +34,8 @@ jobs:
             src/cmd_docker_dind.sh \
             src/cmd_docker.sh \
             cac-clip/scripts/build.sh \
+            cac-ebpf/scripts/build.sh \
+            cac-ebpf/scripts/gen-bpf.sh \
             src/cmd_version.sh \
             src/cmd_help.sh \
             src/main.sh
@@ -78,4 +80,22 @@ jobs:
           go test -v -race ./...
           go vet ./...
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+          bash scripts/build.sh
+
+  cac-ebpf:
+    name: Build & test cac-ebpf
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cac-ebpf/go.mod
+
+      - name: Test and cross-compile cac-ebpf (Linux amd64 & arm64)
+        run: |
+          cd cac-ebpf
+          go test -v -race ./...
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet ./...
           bash scripts/build.sh

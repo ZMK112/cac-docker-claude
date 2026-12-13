@@ -1,0 +1,91 @@
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// LoadProxyURIFromFile reads PROXY_URI from a 0600-protected env file
+// (such as /run/cac-secrets/net.env) so credentials are never exposed via
+// CLI flags or /proc/<pid>/environ.
+func LoadProxyURIFromFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("stat secrets file %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("secrets path %s must be a regular file", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return "", fmt.Errorf("secrets file %s has insecure permissions %04o (require 0600 or stricter)", path, perm)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open secrets file %s: %w", path, err)
+	}
+	defer f.Close()
+
+	return ParseProxyURIFromReader(f)
+}
+
+// LoadProxyURIFromFD reads PROXY_URI from a controlled file descriptor
+// (e.g., an inherited secret pipe/memfd) without touching argv or environ.
+func LoadProxyURIFromFD(fd uintptr) (string, error) {
+	f := os.NewFile(fd, "proxy-secret-fd")
+	if f == nil {
+		return "", fmt.Errorf("invalid secret fd: %d", fd)
+	}
+	defer f.Close()
+	return ParseProxyURIFromReader(f)
+}
+
+// ParseProxyURIFromReader extracts PROXY_URI from KEY=VALUE lines or a single raw URI line.
+func ParseProxyURIFromReader(r io.Reader) (string, error) {
+	limited := io.LimitReader(r, 64*1024)
+	scanner := bufio.NewScanner(limited)
+	var fallbackRaw string
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			key := strings.TrimSpace(k)
+			if key == "PROXY_URI" {
+				val := unquoteEnvValue(strings.TrimSpace(v))
+				if val == "" {
+					return "", errors.New("PROXY_URI is empty in secrets source")
+				}
+				return val, nil
+			}
+			continue
+		}
+		if fallbackRaw == "" {
+			fallbackRaw = line
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("read secrets source: %w", err)
+	}
+	if fallbackRaw != "" {
+		return fallbackRaw, nil
+	}
+	return "", errors.New("PROXY_URI not found in secrets source")
+}
+
+func unquoteEnvValue(v string) string {
+	if len(v) >= 2 {
+		if (v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'') {
+			return v[1 : len(v)-1]
+		}
+	}
+	return v
+}

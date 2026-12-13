@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Small local SOCKS5 proxy for Docker-mode fail-closed tests.
+"""Small local SOCKS5 proxy for Docker-mode fail-closed and half-close tests.
 
 Supports:
-- NO AUTHENTICATION REQUIRED
-- CONNECT
-- IPv4 and domain-name targets
+- NO AUTHENTICATION REQUIRED (default)
+- RFC 1929 USERNAME/PASSWORD authentication (when --username is configured)
+- CONNECT (IPv4, IPv6, and domain-name targets)
+- Half-close (TCP FIN / SHUT_WR propagation without dropping reverse traffic)
 """
 
 from __future__ import annotations
@@ -29,20 +30,25 @@ def recv_exact(sock: socket.socket, size: int) -> bytes:
 
 
 def pump(a: socket.socket, b: socket.socket) -> None:
-    sockets = [a, b]
+    open_readers = [a, b]
     try:
-        while True:
-            readable, _, _ = select.select(sockets, [], [], 30)
+        while open_readers:
+            readable, _, _ = select.select(open_readers, [], [], 30)
             if not readable:
                 continue
-            for src in readable:
+            for src in list(readable):
                 dst = b if src is a else a
                 data = src.recv(65536)
                 if not data:
-                    return
+                    open_readers.remove(src)
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    continue
                 dst.sendall(data)
     finally:
-        for sock in sockets:
+        for sock in (a, b):
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -142,14 +148,36 @@ def connect_via_upstream(host: str, port: int, upstream: str) -> socket.socket:
     return sock
 
 
-def handle_client(client: socket.socket, upstream_proxy: str = "") -> None:
+def handle_client(
+    client: socket.socket,
+    upstream_proxy: str = "",
+    username: str = "",
+    password: str = "",
+) -> None:
     try:
         version, methods_len = recv_exact(client, 2)
         methods = recv_exact(client, methods_len)
-        if version != 5 or 0 not in methods:
+        if version != 5:
             client.sendall(b"\x05\xff")
             return
-        client.sendall(b"\x05\x00")
+        if username:
+            if 2 not in methods:
+                client.sendall(b"\x05\xff")
+                return
+            client.sendall(b"\x05\x02")
+            auth_ver, ulen = recv_exact(client, 2)
+            req_user = recv_exact(client, ulen).decode("utf-8", "replace")
+            plen = recv_exact(client, 1)[0]
+            req_pass = recv_exact(client, plen).decode("utf-8", "replace")
+            if auth_ver != 1 or req_user != username or req_pass != password:
+                client.sendall(b"\x01\x01")
+                return
+            client.sendall(b"\x01\x00")
+        else:
+            if 0 not in methods:
+                client.sendall(b"\x05\xff")
+                return
+            client.sendall(b"\x05\x00")
 
         host, port = read_target(client)
         print(f"CONNECT {host}:{port}", flush=True)
@@ -180,7 +208,13 @@ def handle_client(client: socket.socket, upstream_proxy: str = "") -> None:
             pass
 
 
-def serve(host: str, port: int, upstream_proxy: str = "") -> None:
+def serve(
+    host: str,
+    port: int,
+    upstream_proxy: str = "",
+    username: str = "",
+    password: str = "",
+) -> None:
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((host, port))
@@ -191,7 +225,11 @@ def serve(host: str, port: int, upstream_proxy: str = "") -> None:
     try:
         while True:
             client, _ = server.accept()
-            threading.Thread(target=handle_client, args=(client, upstream_proxy), daemon=True).start()
+            threading.Thread(
+                target=handle_client,
+                args=(client, upstream_proxy, username, password),
+                daemon=True,
+            ).start()
     finally:
         server.close()
 
@@ -201,8 +239,10 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=17890)
     parser.add_argument("--upstream", default="")
+    parser.add_argument("--username", default="")
+    parser.add_argument("--password", default="")
     args = parser.parse_args()
-    serve(args.host, args.port, args.upstream)
+    serve(args.host, args.port, args.upstream, args.username, args.password)
 
 
 if __name__ == "__main__":

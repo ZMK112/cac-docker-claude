@@ -15,6 +15,7 @@ class PinnedDependencyTests(unittest.TestCase):
             "docker/Dockerfile.net": r"^ARG PYTHON_TAG=\d+\.\d+\.\d+-slim-bookworm@sha256:[0-9a-f]{64}$",
             "docker/Dockerfile.dind": r"^ARG DOCKER_DIND_TAG=\d+\.\d+\.\d+-dind@sha256:[0-9a-f]{64}$",
             "docker/Dockerfile.cac-dind": r"^ARG DOCKER_CLI_TAG=\d+\.\d+\.\d+-cli@sha256:[0-9a-f]{64}$",
+            "cac-ebpf/Dockerfile": r"^ARG GO_TAG=\d+\.\d+\.\d+-bookworm@sha256:[0-9a-f]{64}$",
         }
         for rel, pattern in checks.items():
             text = (ROOT / rel).read_text(encoding="utf-8")

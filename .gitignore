@@ -33,4 +33,6 @@ docker/docker-compose.mounts.yml
 cac-clip/dist/
 cac-clip/cac-clip
 cac-clip/cac-clip.exe
+cac-ebpf/dist/
+cac-ebpf/cac-ebpf
 CLAUDE.local.md

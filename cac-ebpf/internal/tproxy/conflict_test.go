@@ -1,0 +1,40 @@
+package tproxy
+
+import "testing"
+
+func TestInspectRulesDetectsSingBoxAndMarkCollisions(t *testing.T) {
+	nftSample := `table inet cac_killswitch
+table inet sing-box
+table inet cac_ssh_bypass
+`
+	ipRulesSample := `0:	from all lookup local
+85:	from 192.168.97.2 ipproto tcp sport 22 lookup 100
+9000:	from all fwmark 0x2024 goto 9002
+9001:	from all fwmark 0x2023 lookup 2022
+32766:	from all lookup main
+`
+
+	// Standalone mode flags table inet sing-box
+	rep := InspectRules(nftSample, ipRulesSample, DefaultConflictConfig())
+	if !rep.HasSingBoxTable {
+		t.Fatal("expected HasSingBoxTable=true")
+	}
+	if !rep.HasConflicts() {
+		t.Fatal("expected conflict in standalone mode when table inet sing-box exists")
+	}
+
+	// Coexist mode with disjoint mark/table passes
+	coexist := DefaultConflictConfig()
+	coexist.AllowCoexist = true
+	rep2 := InspectRules(nftSample, ipRulesSample, coexist)
+	if rep2.HasConflicts() {
+		t.Fatalf("unexpected conflicts in coexist mode: %v", rep2.Details)
+	}
+
+	// Colliding fwmark / route table always flagged
+	bad := ConflictCheckConfig{FWMark: 0x2023, RouteTable: 2022, AllowCoexist: true}
+	rep3 := InspectRules(nftSample, ipRulesSample, bad)
+	if !rep3.ConflictingMark || !rep3.ConflictingTbl || !rep3.HasConflicts() {
+		t.Fatalf("expected mark & table collision, got %+v", rep3)
+	}
+}

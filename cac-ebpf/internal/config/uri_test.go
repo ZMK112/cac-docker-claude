@@ -1,0 +1,140 @@
+package config
+
+import (
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseSOCKS5URIAllFormats(t *testing.T) {
+	b64UserPass := base64.StdEncoding.EncodeToString([]byte("alice:s3cr3t"))
+	b64Full := base64.StdEncoding.EncodeToString([]byte("bob:p@ss@198.51.100.7:1080"))
+
+	cases := []struct {
+		name     string
+		uri      string
+		wantHost string
+		wantPort int
+		wantUser string
+		wantPass string
+		wantErr  bool
+	}{
+		{
+			name:     "compact no auth",
+			uri:      "203.0.113.10:1080",
+			wantHost: "203.0.113.10",
+			wantPort: 1080,
+		},
+		{
+			name:     "compact with auth and colon in password",
+			uri:      "203.0.113.10:1080:myuser:pa:ss:word",
+			wantHost: "203.0.113.10",
+			wantPort: 1080,
+			wantUser: "myuser",
+			wantPass: "pa:ss:word",
+		},
+		{
+			name:     "socks5 URL with percent-encoded auth",
+			uri:      "socks5://user%40x:p%3Ass@proxy.example.com:1081",
+			wantHost: "proxy.example.com",
+			wantPort: 1081,
+			wantUser: "user@x",
+			wantPass: "p:ss",
+		},
+		{
+			name:     "socks5h default port",
+			uri:      "socks5h://host.docker.internal",
+			wantHost: "host.docker.internal",
+			wantPort: 1080,
+		},
+		{
+			name:     "socks scheme base64 userinfo",
+			uri:      "socks://" + b64UserPass + "@198.51.100.5:7891#tag",
+			wantHost: "198.51.100.5",
+			wantPort: 7891,
+			wantUser: "alice",
+			wantPass: "s3cr3t",
+		},
+		{
+			name:     "socks scheme full base64",
+			uri:      "socks://" + b64Full + "#remark",
+			wantHost: "198.51.100.7",
+			wantPort: 1080,
+			wantUser: "bob",
+			wantPass: "p@ss",
+		},
+		{
+			name:     "socks scheme plain host:port",
+			uri:      "socks://198.51.100.8:1088",
+			wantHost: "198.51.100.8",
+			wantPort: 1088,
+		},
+		{
+			name:    "reject non-socks5 scheme",
+			uri:     "vless://uuid@example.com:443",
+			wantErr: true,
+		},
+		{
+			name:    "reject RFC 1929 empty password when user set",
+			uri:     "socks5://onlyuser@203.0.113.10:1080",
+			wantErr: true,
+		},
+		{
+			name:    "reject RFC 1929 username > 255 bytes",
+			uri:     "203.0.113.10:1080:" + strings.Repeat("a", 256) + ":pw",
+			wantErr: true,
+		},
+		{
+			name:    "reject RFC 1929 password > 255 bytes",
+			uri:     "203.0.113.10:1080:user:" + strings.Repeat("b", 256),
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseSOCKS5URI(tc.uri)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.Host != tc.wantHost || got.Port != tc.wantPort || got.Username != tc.wantUser || got.Password != tc.wantPass {
+				t.Fatalf("got (%q,%d,%q,%q), want (%q,%d,%q,%q)",
+					got.Host, got.Port, got.Username, got.Password,
+					tc.wantHost, tc.wantPort, tc.wantUser, tc.wantPass)
+			}
+			if tc.wantPass != "" && strings.Contains(got.String(), tc.wantPass) {
+				t.Fatalf("String() leaked password: %s", got.String())
+			}
+		})
+	}
+}
+
+func TestLoadProxyURIFromFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "net.env")
+	content := "# comment\nexport PROXY_URI=\"socks5://alice:secret@203.0.113.1:1080\"\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadProxyURIFromFile(path); err == nil {
+		t.Fatal("expected error for 0644 secrets file")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadProxyURIFromFile(path)
+	if err != nil {
+		t.Fatalf("unexpected error for 0600 file: %v", err)
+	}
+	if got != "socks5://alice:secret@203.0.113.1:1080" {
+		t.Fatalf("unexpected URI: %q", got)
+	}
+}

@@ -1,0 +1,215 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/config"
+	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/metrics"
+	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/policy"
+	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/relay"
+	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/socks5"
+	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/tproxy"
+)
+
+// startMockSOCKS5Server implements RFC 1928 + RFC 1929 with half-close support.
+func startMockSOCKS5Server(t *testing.T, wantUser, wantPass string) netip.AddrPort {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.AcceptTCP()
+			if err != nil {
+				return
+			}
+			go handleMockSOCKS5(c, wantUser, wantPass)
+		}
+	}()
+	return netip.MustParseAddrPort(ln.Addr().String())
+}
+
+func handleMockSOCKS5(c *net.TCPConn, wantUser, wantPass string) {
+	defer c.Close()
+	var hdr [2]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil || hdr[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return
+	}
+	if wantUser != "" {
+		_, _ = c.Write([]byte{0x05, 0x02})
+		var ah [2]byte
+		if _, err := io.ReadFull(c, ah[:]); err != nil || ah[0] != 0x01 {
+			return
+		}
+		u := make([]byte, ah[1])
+		_, _ = io.ReadFull(c, u)
+		var pl [1]byte
+		_, _ = io.ReadFull(c, pl[:])
+		p := make([]byte, pl[0])
+		_, _ = io.ReadFull(c, p)
+		if string(u) != wantUser || string(p) != wantPass {
+			_, _ = c.Write([]byte{0x01, 0x01})
+			return
+		}
+		_, _ = c.Write([]byte{0x01, 0x00})
+	} else {
+		_, _ = c.Write([]byte{0x05, 0x00})
+	}
+
+	var req [4]byte
+	if _, err := io.ReadFull(c, req[:]); err != nil || req[0] != 0x05 || req[1] != 0x01 || req[3] != 0x01 {
+		return
+	}
+	var ip4 [4]byte
+	var portBuf [2]byte
+	_, _ = io.ReadFull(c, ip4[:])
+	_, _ = io.ReadFull(c, portBuf[:])
+	dst := netip.AddrPortFrom(netip.AddrFrom4(ip4), binary.BigEndian.Uint16(portBuf[:]))
+
+	up, err := net.DialTCP("tcp4", nil, net.TCPAddrFromAddrPort(dst))
+	if err != nil {
+		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer up.Close()
+
+	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(up, c)
+		_ = up.CloseWrite()
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(c, up)
+		_ = c.CloseWrite()
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
+
+func startEchoServer(t *testing.T) netip.AddrPort {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.AcceptTCP()
+			if err != nil {
+				return
+			}
+			go func(conn *net.TCPConn) {
+				defer conn.Close()
+				data, _ := io.ReadAll(conn)
+				_, _ = conn.Write(append([]byte("ECHO:"), data...))
+				_ = conn.CloseWrite()
+			}(c)
+		}
+	}()
+	return netip.MustParseAddrPort(ln.Addr().String())
+}
+
+func TestServerEndToEndModesAndGuard(t *testing.T) {
+	echoAddr := startEchoServer(t)
+	socksAddr := startMockSOCKS5Server(t, "cacuser", "cacpass")
+	upstream := config.UpstreamSOCKS5{
+		Host:     socksAddr.Addr().String(),
+		Port:     int(socksAddr.Port()),
+		Username: "cacuser",
+		Password: "cacpass",
+	}
+
+	modes := []relay.Mode{relay.ModeCopy, relay.ModeSplice, relay.ModeSockmap}
+	for _, mode := range modes {
+		t.Run(string(mode), func(t *testing.T) {
+			col := metrics.NewCollector(string(mode), string(mode), "", 16)
+			eng, _, err := relay.NewEngine(mode, col, false)
+			if err != nil {
+				if mode == relay.ModeSockmap {
+					t.Skipf("sockmap unavailable in current test environment: %v", err)
+				}
+				t.Fatal(err)
+			}
+			defer eng.Close()
+
+			ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			guard := policy.NewGuard(policy.GuardConfig{
+				UpstreamAddrs:        []netip.AddrPort{socksAddr},
+				AllowLoopbackForTest: true,
+			})
+
+			statusPath := filepath.Join(t.TempDir(), "status.json")
+			srv, err := New(Options{
+				InterceptMode:    tproxy.InterceptDirect,
+				DirectTarget:     echoAddr,
+				Upstream:         upstream,
+				HandshakeTimeout: socks5.HandshakeTimeouts{Stage: 2 * time.Second, Total: 5 * time.Second},
+				MaxSessions:      16,
+				Guard:            guard,
+				Engine:           eng,
+				Collector:        col,
+				StatusFile:       statusPath,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- srv.Serve(ctx, ln) }()
+
+			conn, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := []byte("hello-cac-ebpf-end-to-end")
+			if _, err := conn.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.CloseWrite()
+
+			got, err := io.ReadAll(conn)
+			_ = conn.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := append([]byte("ECHO:"), payload...)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+
+			cancel()
+			if err := <-serveDone; err != nil {
+				t.Fatalf("Serve error: %v", err)
+			}
+			if col.Snapshot().TotalCompleted != 1 {
+				t.Fatalf("expected 1 completed session, got %+v", col.Snapshot())
+			}
+		})
+	}
+}

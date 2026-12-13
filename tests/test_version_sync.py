@@ -64,6 +64,9 @@ class VersionSyncTests(unittest.TestCase):
             "src/cmd_docker_clip.sh",
             "src/cmd_docker_dind.sh",
             "cac-clip/go.mod",
+            "cac-ebpf/go.mod",
+            "cac-ebpf/seccomp-sockmap.json",
+            "cac-ebpf/internal/relay/bpf_bpfel.o",
         ):
             self.assertTrue((ROOT / rel).is_file(), f"missing {rel}")
 
