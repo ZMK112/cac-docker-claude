@@ -722,6 +722,7 @@ _dk_compose_files() {
 
 _dk_compose() {
   local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
+  local runtime_uid runtime_gid
   local -a files=()
   _dk_mounts_refresh_compose || return 1
   case "$subcmd" in
@@ -733,6 +734,8 @@ _dk_compose() {
   files=("${_dk_compose_files_result[@]}")
   workspace_host=$(_dk_workspace_host_abs) || return 1
   platform="$(_dk_docker_platform)" || return 1
+  runtime_uid="$(_dk_runtime_uid)"
+  runtime_gid="$(_dk_runtime_gid)"
   if declare -F _dk_dind_mode >/dev/null 2>&1; then
     dind_mode="${_dk_force_dind_mode:-$(_dk_dind_mode 2>/dev/null || echo privileged)}"
   fi
@@ -763,6 +766,8 @@ _dk_compose() {
     DOCKER_DEFAULT_PLATFORM="$platform" \
     CAC_IMAGE_VERSION="${CAC_IMAGE_VERSION:-${CAC_DOCKER_IMAGE_TAG:-v${CAC_VERSION:-dev}}}" \
     CAC_WORKSPACE_HOST="$workspace_host" \
+    CAC_FAKE_UID="$runtime_uid" \
+    CAC_FAKE_GID="$runtime_gid" \
     CAC_DIND_MODE="$dind_mode" \
     CAC_DIND_WORKSPACE_MODE="$dind_ws_mode" \
     docker compose "${files[@]}" "$@"

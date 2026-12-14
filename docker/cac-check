@@ -273,10 +273,27 @@ PY
 }
 
 check_workspace_write() {
-  local probe="/workspace/.cac-write-check.$$"
-  printf 'ok\n' >"$probe" || return 1
-  rm -f "$probe" || return 1
-  echo "/workspace writable"
+  local ws_dir="${CAC_WORKSPACE_DIR:-/workspace}"
+  local probe="${ws_dir}/.cac-write-check.$$"
+  local cur_user cur_uid cur_gid ws_owner ws_mode
+  if ! { printf 'ok\n' >"$probe"; } 2>/dev/null; then
+    cur_user="$(/usr/bin/id -un 2>/dev/null || id -un 2>/dev/null || echo unknown)"
+    cur_uid="$(/usr/bin/id -u 2>/dev/null || id -u 2>/dev/null || echo '?')"
+    cur_gid="$(/usr/bin/id -g 2>/dev/null || id -g 2>/dev/null || echo '?')"
+    ws_owner="$(stat -c '%u:%g' "$ws_dir" 2>/dev/null || echo unknown)"
+    ws_mode="$(stat -c '%a' "$ws_dir" 2>/dev/null || echo unknown)"
+    if [[ "$ws_owner" != "unknown" && "$ws_owner" != "${cur_uid}:${cur_gid}" ]]; then
+      echo "${ws_dir} not writable by ${cur_user} (${cur_uid}:${cur_gid}; dir owner=${ws_owner} mode=${ws_mode}) — on Linux align CAC_FAKE_UID/CAC_FAKE_GID or run: setfacl -R -m u:${cur_uid}:rwX -m d:u:${cur_uid}:rwX <workspace>"
+    else
+      echo "${ws_dir} not writable by ${cur_user} (${cur_uid}:${cur_gid}; dir owner=${ws_owner} mode=${ws_mode})"
+    fi
+    return 1
+  fi
+  rm -f "$probe" 2>/dev/null || {
+    echo "failed to clean up write probe in ${ws_dir}"
+    return 1
+  }
+  echo "${ws_dir} writable"
 }
 
 # ── Identity checks ─────────────────────────────────────────────────

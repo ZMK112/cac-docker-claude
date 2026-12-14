@@ -694,6 +694,45 @@ _dk_runtime_user_name() {
   printf '%s\n' "${user:-cherny}"
 }
 
+_dk_host_uid() { id -u; }
+_dk_host_gid() { id -g; }
+
+_dk_runtime_uid() {
+  local uid host_os host_uid
+  uid="${CAC_FAKE_UID:-$(_dk_read_env CAC_FAKE_UID 2>/dev/null || true)}"
+  if [[ -n "$uid" ]]; then
+    printf '%s\n' "$uid"
+    return 0
+  fi
+  host_os="$(_cac_host_os 2>/dev/null || echo macos)"
+  if [[ "$host_os" == "linux" ]]; then
+    host_uid="$(_dk_host_uid 2>/dev/null || true)"
+    if [[ "$host_uid" =~ ^[0-9]+$ ]] && (( 10#$host_uid >= 1000 && 10#$host_uid < 65534 )); then
+      printf '%s\n' "$host_uid"
+      return 0
+    fi
+  fi
+  printf '1001\n'
+}
+
+_dk_runtime_gid() {
+  local gid host_os host_gid
+  gid="${CAC_FAKE_GID:-$(_dk_read_env CAC_FAKE_GID 2>/dev/null || true)}"
+  if [[ -n "$gid" ]]; then
+    printf '%s\n' "$gid"
+    return 0
+  fi
+  host_os="$(_cac_host_os 2>/dev/null || echo macos)"
+  if [[ "$host_os" == "linux" ]]; then
+    host_gid="$(_dk_host_gid 2>/dev/null || true)"
+    if [[ "$host_gid" =~ ^[0-9]+$ ]] && (( 10#$host_gid >= 1000 && 10#$host_gid < 65534 )); then
+      printf '%s\n' "$host_gid"
+      return 0
+    fi
+  fi
+  printf '1001\n'
+}
+
 _dk_claude_state_detected() {
   local data_dir="${1:-$(_dk_data_dir_abs)}" runtime_user="${2:-$(_dk_runtime_user_name)}"
   [[ -d "${data_dir}/home/${runtime_user}/.cac" ]] && return 0

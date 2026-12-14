@@ -159,6 +159,34 @@ class YouTubePremiumCheckTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(res.stdout.strip(), "v0.2.20 (dind-client)")
 
+    def test_workspace_write_check(self) -> None:
+        ws_fn = extract_function(CAC_CHECK.read_text(encoding="utf-8"), "check_workspace_write")
+
+        def run_ws(ws_dir: Path) -> subprocess.CompletedProcess[str]:
+            env = os.environ.copy()
+            env["CAC_WORKSPACE_DIR"] = str(ws_dir)
+            script = f"set -uo pipefail\n{ws_fn}\ncheck_workspace_write\n"
+            return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            res = run_ws(ws)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), f"{ws} writable")
+
+            if os.geteuid() != 0:
+                ws.chmod(0o555)
+                try:
+                    res_ro = run_ws(ws)
+                finally:
+                    ws.chmod(0o755)
+                self.assertNotEqual(res_ro.returncode, 0)
+                self.assertEqual(res_ro.stderr.strip(), "")
+                self.assertIn(f"{ws} not writable by ", res_ro.stdout)
+                self.assertIn("dir owner=", res_ro.stdout)
+                self.assertIn("mode=555", res_ro.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

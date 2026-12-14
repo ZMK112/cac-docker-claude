@@ -61,6 +61,8 @@ SCRIPT_SELF="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)/$(
 # Keep PID 1 (root) completely isolated from the runtime user's home and PATH.
 if [[ "${1:-}" != "--source-only" ]]; then
   [[ "$CAC_FAKE_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid CAC_FAKE_USER: ${CAC_FAKE_USER}" >&2; exit 1; }
+  [[ "$CAC_FAKE_UID" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid CAC_FAKE_UID: ${CAC_FAKE_UID}" >&2; exit 1; }
+  [[ "$CAC_FAKE_GID" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid CAC_FAKE_GID: ${CAC_FAKE_GID}" >&2; exit 1; }
   [[ "$CAC_SSH_CONTAINER_PORT" =~ ^[1-9][0-9]*$ ]] && (( 10#$CAC_SSH_CONTAINER_PORT <= 65535 )) || {
     echo "Invalid CAC_SSH_CONTAINER_PORT: ${CAC_SSH_CONTAINER_PORT}" >&2
     exit 1
@@ -1201,15 +1203,64 @@ start_desktop_session() {
 CURRENT_RUNTIME_UID="$CAC_FAKE_UID"
 CURRENT_RUNTIME_GID="$CAC_FAKE_GID"
 
+_find_free_system_id() {
+  local db="$1" start="${2:-60000}"
+  getent "$db" 2>/dev/null | awk -F: -v start="$start" '
+    { used[$3] = 1 }
+    END {
+      for (id = start; id >= 10000; id--) {
+        if (!used[id]) {
+          print id
+          exit 0
+        }
+      }
+      exit 1
+    }
+  '
+}
+
+_relocate_conflicting_groups() {
+  local target_gid="$1" keep_group="$2" other_group="" free_gid=""
+  [[ "$target_gid" =~ ^[0-9]+$ ]] || return 0
+  (( 10#$target_gid >= 1000 && 10#$target_gid < 65534 )) || return 0
+  while IFS= read -r other_group; do
+    [[ -n "$other_group" && "$other_group" != "$keep_group" ]] || continue
+    free_gid="$(_find_free_system_id group 60000)" || return 0
+    groupmod -g "$free_gid" "$other_group" >/dev/null 2>&1 || true
+  done < <(getent group 2>/dev/null | awk -F: -v gid="$target_gid" -v keep="$keep_group" '$3 == gid && $1 != keep { print $1 }')
+}
+
+_relocate_conflicting_users() {
+  local target_uid="$1" keep_user="$2" other_user="" other_home="" free_uid=""
+  [[ "$target_uid" =~ ^[0-9]+$ ]] || return 0
+  (( 10#$target_uid >= 1000 && 10#$target_uid < 65534 )) || return 0
+  while IFS= read -r other_user; do
+    [[ -n "$other_user" && "$other_user" != "$keep_user" ]] || continue
+    free_uid="$(_find_free_system_id passwd 60000)" || return 0
+    other_home="$(getent passwd "$other_user" 2>/dev/null | cut -d: -f6 || true)"
+    if [[ -n "$other_home" && "$other_home" == "$PROFILE_HOME" ]]; then
+      usermod -d /nonexistent "$other_user" >/dev/null 2>&1 || true
+    fi
+    usermod -u "$free_uid" "$other_user" >/dev/null 2>&1 || true
+  done < <(getent passwd 2>/dev/null | awk -F: -v uid="$target_uid" -v keep="$keep_user" '$3 == uid && $1 != keep { print $1 }')
+}
+
 prepare_runtime_user() {
   local current_uid current_gid current_group_name target_group_name owner_marker desired_owner current_owner sudoers_tmp
+  _relocate_conflicting_groups "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER"
+  _relocate_conflicting_users "$CURRENT_RUNTIME_UID" "$CAC_FAKE_USER"
+
   if ! id -u "$CAC_FAKE_USER" >/dev/null 2>&1; then
     target_group_name="$(getent group "$CURRENT_RUNTIME_GID" 2>/dev/null | cut -d: -f1 || true)"
     if [[ -z "$target_group_name" ]]; then
-      groupadd -o -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" 2>/dev/null || true
+      if getent group "$CAC_FAKE_USER" >/dev/null 2>&1; then
+        groupmod -o -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
+      else
+        groupadd -o -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
+      fi
     fi
-    useradd -M -d "$PROFILE_HOME" -o -u "$CURRENT_RUNTIME_UID" -g "$CURRENT_RUNTIME_GID" -s "$CAC_FAKE_SHELL" "$CAC_FAKE_USER" 2>/dev/null || true
-    usermod -aG sudo "$CAC_FAKE_USER" 2>/dev/null || true
+    useradd -M -d "$PROFILE_HOME" -o -u "$CURRENT_RUNTIME_UID" -g "$CURRENT_RUNTIME_GID" -s "$CAC_FAKE_SHELL" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
+    usermod -aG sudo "$CAC_FAKE_USER" >/dev/null 2>&1 || true
   fi
 
   current_uid="$(id -u "$CAC_FAKE_USER" 2>/dev/null || echo "$CAC_FAKE_UID")"
@@ -1219,15 +1270,21 @@ prepare_runtime_user() {
   if [[ "$CURRENT_RUNTIME_GID" != "$current_gid" ]]; then
     target_group_name="$(getent group "$CURRENT_RUNTIME_GID" 2>/dev/null | cut -d: -f1 || true)"
     if [[ -n "$target_group_name" ]]; then
-      usermod -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" 2>/dev/null || true
+      usermod -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
+    elif [[ "$current_group_name" == "$CAC_FAKE_USER" ]]; then
+      groupmod -o -g "$CURRENT_RUNTIME_GID" "$current_group_name" >/dev/null 2>&1 || true
+      usermod -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
+    elif getent group "$CAC_FAKE_USER" >/dev/null 2>&1; then
+      groupmod -o -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
+      usermod -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
     else
-      groupmod -o -g "$CURRENT_RUNTIME_GID" "$current_group_name" 2>/dev/null || true
-      usermod -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" 2>/dev/null || true
+      groupadd -o -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
+      usermod -g "$CURRENT_RUNTIME_GID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
     fi
   fi
-  [[ "$CURRENT_RUNTIME_UID" != "$current_uid" ]] && usermod -o -u "$CURRENT_RUNTIME_UID" "$CAC_FAKE_USER" 2>/dev/null || true
+  [[ "$CURRENT_RUNTIME_UID" != "$current_uid" ]] && usermod -o -u "$CURRENT_RUNTIME_UID" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
 
-  usermod -d "$PROFILE_HOME" -s "$CAC_FAKE_SHELL" "$CAC_FAKE_USER" 2>/dev/null || true
+  usermod -d "$PROFILE_HOME" -s "$CAC_FAKE_SHELL" "$CAC_FAKE_USER" >/dev/null 2>&1 || true
   sudoers_tmp="$(mktemp /etc/sudoers.d/.90-cac-runtime-user.XXXXXX)"
   printf 'Defaults !fqdn\nDefaults rootpw\nDefaults timestamp_timeout=0\n%s ALL=(ALL:ALL) ALL\n' "$CAC_FAKE_USER" > "$sudoers_tmp"
   chmod 0440 "$sudoers_tmp"

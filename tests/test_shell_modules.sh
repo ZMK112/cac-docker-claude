@@ -1801,6 +1801,121 @@ JSON
   )
 )
 
+# 32. Native Linux UID/GID auto-alignment & colliding built-in UID/GID relocation (node:1000).
+(
+  uid_dir="$tmp_dir/uid-align/docker"
+  mkdir -p "$uid_dir/lib" "$tmp_dir/uid-align/ws"
+  cp "$repo_root/docker/docker-compose.yml" "$uid_dir/docker-compose.yml"
+  cp "$repo_root/docker/lib/dotenv.py" "$uid_dir/lib/dotenv.py"
+  _docker_dir() { printf '%s\n' "$uid_dir"; }
+  _dk_env_file="$uid_dir/.env"
+  : > "$_dk_env_file"
+  unset CAC_FAKE_UID CAC_FAKE_GID
+
+  # 32a. Native Linux non-root host (>=1000) aligns to host UID/GID; root/system IDs fall back to 1001.
+  _cac_host_os() { printf 'linux\n'; }
+  _dk_host_uid() { printf '1000\n'; }
+  _dk_host_gid() { printf '1000\n'; }
+  [[ "$(_dk_runtime_uid)" == "1000" ]]
+  [[ "$(_dk_runtime_gid)" == "1000" ]]
+
+  _dk_host_uid() { printf '1000\n'; }
+  _dk_host_gid() { printf '100\n'; }
+  [[ "$(_dk_runtime_uid)" == "1000" ]]
+  [[ "$(_dk_runtime_gid)" == "1001" ]]
+
+  _dk_host_uid() { printf '0\n'; }
+  _dk_host_gid() { printf '0\n'; }
+  [[ "$(_dk_runtime_uid)" == "1001" ]]
+  [[ "$(_dk_runtime_gid)" == "1001" ]]
+
+  # 32b. macOS always defaults to 1001:1001 even when host UID is >=1000 or 501.
+  _cac_host_os() { printf 'macos\n'; }
+  _dk_host_uid() { printf '501\n'; }
+  _dk_host_gid() { printf '20\n'; }
+  [[ "$(_dk_runtime_uid)" == "1001" ]]
+  [[ "$(_dk_runtime_gid)" == "1001" ]]
+
+  # 32c. Explicit .env and environment overrides take precedence over auto-alignment.
+  _cac_host_os() { printf 'linux\n'; }
+  _dk_host_uid() { printf '1000\n'; }
+  _dk_host_gid() { printf '1000\n'; }
+  _dk_write_env CAC_FAKE_UID "1042"
+  _dk_write_env CAC_FAKE_GID "1043"
+  unset CAC_FAKE_UID CAC_FAKE_GID
+  [[ "$(_dk_runtime_uid)" == "1042" ]]
+  [[ "$(_dk_runtime_gid)" == "1043" ]]
+  [[ "$(CAC_FAKE_UID=1099 _dk_runtime_uid)" == "1099" ]]
+  [[ "$(CAC_FAKE_GID=1098 _dk_runtime_gid)" == "1098" ]]
+
+  # 32d. _dk_compose passes resolved CAC_FAKE_UID/CAC_FAKE_GID to docker compose.
+  : > "$_dk_env_file"
+  unset CAC_FAKE_UID CAC_FAKE_GID
+  _dk_host_uid() { printf '1000\n'; }
+  _dk_host_gid() { printf '1000\n'; }
+  _dk_workspace_host_abs() { printf '%s\n' "$tmp_dir/uid-align/ws"; }
+  _dk_docker_platform() { printf 'linux/amd64\n'; }
+  _dk_mounts_refresh_compose() { return 0; }
+  _dk_compose_files() { _dk_compose_files_result=(-f "$uid_dir/docker-compose.yml"); }
+  mock_docker_dir="$tmp_dir/uid-align/bin"
+  mkdir -p "$mock_docker_dir"
+  cat > "$mock_docker_dir/docker" <<'MOCK'
+#!/usr/bin/env bash
+printf 'UID=%s GID=%s\n' "${CAC_FAKE_UID:-}" "${CAC_FAKE_GID:-}"
+MOCK
+  chmod 0755 "$mock_docker_dir/docker"
+  compose_out="$(PATH="$mock_docker_dir:$PATH" _dk_compose ps)"
+  [[ "$compose_out" == "UID=1000 GID=1000" ]]
+
+  # 32e. docker/entrypoint.sh relocates colliding >=1000 users/groups (e.g. node:1000), skips <1000, and guards PROFILE_HOME.
+  (
+    # shellcheck disable=SC1091
+    source "$repo_root/docker/entrypoint.sh" --source-only
+    PROFILE_HOME="/home/cherny"
+    reloc_log="$tmp_dir/uid-align/reloc.log"
+    : > "$reloc_log"
+    getent() {
+      case "$1" in
+        group)
+          if [[ -n "${2:-}" ]]; then
+            return 1
+          fi
+          printf 'root:x:0:\ndialout:x:20:\nnode:x:1000:\ncherny:x:1001:\n'
+          ;;
+        passwd)
+          if [[ "${2:-}" == "node" ]]; then
+            printf 'node:x:1000:1000::/home/node:/bin/bash\n'
+          elif [[ "${2:-}" == "shadow" ]]; then
+            printf 'shadow:x:1002:1002::/home/cherny:/bin/bash\n'
+          else
+            printf 'root:x:0:0::/root:/bin/bash\nnode:x:1000:1000::/home/node:/bin/bash\ncherny:x:1001:1001::/home/cherny:/bin/bash\nshadow:x:1002:1002::/home/cherny:/bin/bash\n'
+          fi
+          ;;
+      esac
+    }
+    groupmod() { printf 'groupmod %s\n' "$*" >> "$reloc_log"; }
+    usermod() { printf 'usermod %s\n' "$*" >> "$reloc_log"; }
+
+    _relocate_conflicting_groups 1000 cherny
+    _relocate_conflicting_users 1000 cherny
+    grep -q '^groupmod -g 60000 node$' "$reloc_log"
+    grep -q '^usermod -u 60000 node$' "$reloc_log"
+    ! grep -q 'usermod -d /nonexistent node' "$reloc_log"
+
+    # Guard: colliding user sharing PROFILE_HOME has home moved to /nonexistent before -u.
+    : > "$reloc_log"
+    _relocate_conflicting_users 1002 cherny
+    grep -q '^usermod -d /nonexistent shadow$' "$reloc_log"
+    grep -q '^usermod -u 60000 shadow$' "$reloc_log"
+
+    # Guard: system IDs (<1000) are never relocated.
+    : > "$reloc_log"
+    _relocate_conflicting_groups 20 cherny
+    _relocate_conflicting_users 0 cherny
+    [[ ! -s "$reloc_log" ]]
+  )
+)
+
 
 
 
