@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+set -E
+
+_test_on_err() {
+  local rc=$?
+  printf '=== test_shell_modules.sh failed at line %s (rc=%s): %s ===\n' "${BASH_LINENO[0]}" "$rc" "${BASH_COMMAND}" >&2
+}
+trap _test_on_err ERR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-shell-modules.XXXXXX")"
@@ -1679,13 +1686,27 @@ EOF
   grep -q 'preserved to prevent data loss' <<<"$safe_out"
   grep -q 'non-symlink ~/bin/cac' <<<"$safe_out"
 
-  # 31c. _dk_migrate_inspect_stack detects legacy single-container, old v0.2.17 container, and clean modern stack.
+  # 31c. _dk_migrate_inspect_stack handles Docker's empty '[]' inspect output, legacy single-container, and clean modern stack.
   (
+    _dk_host_docker() {
+      if [[ "$1" == "inspect" ]]; then
+        printf '[]\n'
+        return 1
+      fi
+      return 1
+    }
+    _dk_image_platform() { printf '\n'; }
+    ins_none="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 rootless main:v2 net:v2 dind:v2 linux/amd64)"
+    grep -q '^EXISTS=0$' <<<"$ins_none"
+
     _dk_host_docker() {
       if [[ "$1" == "inspect" && "$2" == "boris-main" ]]; then
         cat <<'JSON'
 [{"Image":"sha256:oldmain","State":{"Status":"running"},"HostConfig":{"Devices":[{"PathOnHost":"/dev/net/tun"}],"SecurityOpt":["seccomp:unconfined"],"CapAdd":["NET_ADMIN"]},"Config":{"Env":[]},"Mounts":[{"Destination":"/workspace","Source":"/tmp/ws1"}],"NetworkSettings":{"Networks":{"bridge":{}}}}]
 JSON
+      elif [[ "$1" == "inspect" ]]; then
+        printf '[]\n'
+        return 1
       elif [[ "$1" == "image" && "$2" == "inspect" ]]; then
         printf 'sha256:newimg\n'
       else

@@ -172,20 +172,34 @@ _dk_dind_host_inspect_check() {
   ws_mode="$(_dk_dind_workspace_mode)"
 
   printf "\033[1mIsolated DinD Sidecar (Host Audit)\033[0m\n"
-  dind_json="$(_dk_host_docker inspect "$dind_name" 2>/dev/null || true)"
-  if [[ -z "$dind_json" ]]; then
+  dind_json="$(_dk_host_docker inspect "$dind_name" 2>/dev/null)" || dind_json=""
+  if [[ -z "$dind_json" || "$dind_json" == "[]" ]]; then
     _err "DinD container '${dind_name}' is not created (run: cac docker start)"
     return 1
   fi
-  main_json="$(_dk_host_docker inspect "$main_name" 2>/dev/null || true)"
+  main_json="$(_dk_host_docker inspect "$main_name" 2>/dev/null)" || main_json=""
 
   local py_rc=0
   python3 - "$dind_json" "$main_json" "$mode" "$ws_mode" <<'PY' || py_rc=$?
 import json, sys
 
+def load_first(raw: str):
+    if not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        return parsed[0]
+    return None
+
 dind_raw, main_raw, expected_mode, expected_ws_mode = sys.argv[1:5]
-dind = json.loads(dind_raw)[0]
-main = json.loads(main_raw)[0] if main_raw.strip() else None
+dind = load_first(dind_raw)
+if dind is None:
+    print("FAIL:dind container inspect returned empty result")
+    raise SystemExit(1)
+main = load_first(main_raw)
 
 errors = []
 state = (dind.get("State") or {}).get("Status") or "unknown"

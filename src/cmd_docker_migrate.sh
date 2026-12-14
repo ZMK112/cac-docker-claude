@@ -428,9 +428,11 @@ _dk_migrate_inspect_stack() {
   local target_main_id="" target_net_id="" target_dind_id=""
   local main_plat="" net_plat="" dind_plat=""
 
-  main_json="$(_dk_host_docker inspect "$main_name" 2>/dev/null || true)"
-  net_json="$(_dk_host_docker inspect "$net_name" 2>/dev/null || true)"
-  [[ "$dind_on" == "1" ]] && dind_json="$(_dk_host_docker inspect "$dind_name" 2>/dev/null || true)"
+  main_json="$(_dk_host_docker inspect "$main_name" 2>/dev/null)" || main_json=""
+  net_json="$(_dk_host_docker inspect "$net_name" 2>/dev/null)" || net_json=""
+  if [[ "$dind_on" == "1" ]]; then
+    dind_json="$(_dk_host_docker inspect "$dind_name" 2>/dev/null)" || dind_json=""
+  fi
 
   target_main_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$target_main_img" 2>/dev/null || true)"
   target_net_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$target_net_img" 2>/dev/null || true)"
@@ -451,10 +453,21 @@ import json, sys
     target_platform, main_plat, net_plat, dind_plat,
 ) = sys.argv[1:13]
 
+def load_first(raw: str):
+    if not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        return parsed[0]
+    return None
+
 dind_on = dind_on_s == "1"
-main = json.loads(main_raw)[0] if main_raw.strip() else None
-net = json.loads(net_raw)[0] if net_raw.strip() else None
-dind = json.loads(dind_raw)[0] if dind_raw.strip() else None
+main = load_first(main_raw)
+net = load_first(net_raw)
+dind = load_first(dind_raw)
 
 has_any = any(x is not None for x in (main, net, dind))
 reasons = []
@@ -610,14 +623,17 @@ _dk_migrate_cleanup_conflicting_networks() {
       *_cac_lan|*_cac_dind_lan|cac_lan|cac_dind_lan) ;;
       *) continue ;;
     esac
-    net_inspect="$(_dk_host_docker network inspect "$net_name" 2>/dev/null || true)"
+    net_inspect="$(_dk_host_docker network inspect "$net_name" 2>/dev/null)" || continue
     [[ -n "$net_inspect" ]] || continue
     if python3 - "$net_inspect" "$lan_subnet" "$dind_subnet" "$current_proj" <<'PY'
 import json, sys
 
 raw, lan_sub, dind_sub, cur_proj = sys.argv[1:5]
-data = json.loads(raw)
-if not data:
+try:
+    data = json.loads(raw)
+except Exception:
+    raise SystemExit(1)
+if not isinstance(data, list) or not data or not isinstance(data[0], dict):
     raise SystemExit(1)
 net = data[0]
 labels = net.get("Labels") or {}
