@@ -81,10 +81,10 @@ git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scri
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.19
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.20
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.19 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.20 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -135,6 +135,7 @@ cac docker rebuild
 | `cac docker create` | Build or pull both workstation and gateway images. | 构建或拉取主容器与网关容器镜像。 |
 | `CAC_DOCKER_REBUILD=1 cac docker create` | Force local image rebuilds. | 强制重新本地构建镜像。 |
 | `cac docker rebuild` | Force rebuild, recreate containers when needed, then offer old-image cleanup. | 强制重建并在完成后询问是否清理旧镜像。 |
+| `BUILD_PROXY` in `docker/.env` | Set a proxy reachable from the builder if Claude Code downloads stall. Progress reports show temporary disk usage every 30 seconds. | Claude Code 下载缓慢时，请配置构建环境可访问的代理。安装期间每 30 秒显示临时目录占用。 |
 | `cac docker start` | Start gateway + workstation; no-op if already running. | 启动双容器栈；已运行时直接返回状态。 |
 | `cac docker stop` | Stop containers without deleting data. | 停止容器，不删除数据。 |
 | `cac docker restart [net]` | Restart stack & remount `/workspace`, or pass `net` to restart ONLY the gateway without stopping the workstation. | 重启栈并重挂 `/workspace`；加 `net` 只重启网关容器，主容器不断会话自动重连。 |
@@ -246,7 +247,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.19 bash scripts/package-source.sh
+PKG_VERSION=v0.2.20 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.19.zip`, `dist/cac-docker-claude-source-v0.2.19.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.20.zip`, `dist/cac-docker-claude-source-v0.2.20.sha256`, and `scripts/install-stable.sh` to the GitHub release.

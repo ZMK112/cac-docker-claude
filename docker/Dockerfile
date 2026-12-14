@@ -188,7 +188,23 @@ RUN set -eu; \
              http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
     fi; \
     TMP_CLAUDE_HOME="$(mktemp -d /tmp/claude-install.XXXXXX)"; \
-    HOME="$TMP_CLAUDE_HOME" curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | HOME="$TMP_CLAUDE_HOME" bash; \
+    echo "Downloading Claude Code installer from claude.ai"; \
+    curl --connect-timeout 15 --max-time 60 --retry 2 --retry-all-errors --retry-delay 2 \
+      ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh -o "$TMP_CLAUDE_HOME/install.sh"; \
+    printf '%s\n' 'connect-timeout = 15' 'speed-limit = 16384' 'speed-time = 90' 'max-time = 900' \
+      'retry = 1' 'retry-all-errors' 'retry-delay = 2' > "$TMP_CLAUDE_HOME/.curlrc"; \
+    echo "Installing Claude Code (downloads.claude.ai, 20 minute limit)"; \
+    HOME="$TMP_CLAUDE_HOME" CURL_HOME="$TMP_CLAUDE_HOME" timeout -k 10s 20m bash "$TMP_CLAUDE_HOME/install.sh" & \
+    installer=$!; \
+    elapsed=0; \
+    while kill -0 "$installer" 2>/dev/null; do \
+      sleep 2; \
+      elapsed=$((elapsed + 2)); \
+      if [ $((elapsed % 30)) -eq 0 ]; then \
+        echo "Claude Code: ${elapsed}s elapsed, $(du -sh "$TMP_CLAUDE_HOME" | cut -f1) in temporary directory"; \
+      fi; \
+    done; \
+    wait "$installer" || { status=$?; echo "Claude Code installer failed ($status). Check downloads.claude.ai connectivity and BUILD_PROXY." >&2; exit "$status"; }; \
     CLAUDE_LINK="$TMP_CLAUDE_HOME/.local/bin/claude"; \
     test -x "$CLAUDE_LINK"; \
     CLAUDE_REAL="$(readlink -f "$CLAUDE_LINK")"; \

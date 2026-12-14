@@ -65,7 +65,11 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertNotIn("ARG CLAUDE_CODE_VERSION=", df)
         self.assertNotIn("ARG CODEX_VERSION=", df)
         self.assertIn("npm install -g @openai/codex;", df)
-        self.assertIn("https://claude.ai/install.sh | HOME=\"$TMP_CLAUDE_HOME\" bash;", df)
+        self.assertIn('https://claude.ai/install.sh -o "$TMP_CLAUDE_HOME/install.sh"', df)
+        self.assertIn('CURL_HOME="$TMP_CLAUDE_HOME" timeout -k 10s 20m', df)
+        self.assertIn('speed-time = 90', df)
+        self.assertIn("'retry-all-errors'", df)
+        self.assertIn('wait "$installer" ||', df)
 
         # Locale & font hygiene: keep zh_TW and fonts-noto-cjk, omit zh_CN and purge Playwright's fonts-wqy-zenhei.
         self.assertNotIn("zh_CN", df)
