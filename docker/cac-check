@@ -139,9 +139,15 @@ check_http() {
 }
 
 check_exit_ip() {
-  local ip
-  ip=$(timeout 10 curl -sf https://ifconfig.me 2>/dev/null || true)
-  [[ -n "$ip" ]] && echo "$ip"
+  local ip="" url=""
+  for url in https://ifconfig.me https://api.ipify.org https://icanhazip.com; do
+    ip="$(timeout 8 curl -sf "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+      echo "$ip"
+      return 0
+    fi
+  done
+  return 1
 }
 
 check_geo() {
@@ -484,7 +490,7 @@ check_sshd() {
   grep -q '^PubkeyAuthentication yes$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^AuthorizedKeysFile .ssh/authorized_keys$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   [[ "$port" =~ ^[1-9][0-9]*$ ]] && (( 10#$port <= 65535 )) || return 1
-  timeout 3 bash -lc 'echo >/dev/tcp/127.0.0.1/"$1"' _ "$port" 2>/dev/null || return 1
+  timeout 3 bash --noprofile --norc -c 'echo >/dev/tcp/127.0.0.1/"$1"' _ "$port" 2>/dev/null || return 1
   echo "sshd listening on ${port} with password+pubkey auth"
 }
 
@@ -531,7 +537,7 @@ check_dind() {
   [[ -n "$srv_ver" ]] || { echo "cannot reach isolated DinD daemon at ${expected_host}"; return 1; }
   compose_ver="$(timeout 8 docker compose version --short 2>/dev/null | head -n1 || true)"
   ps_names="$(timeout 8 docker ps -a --format '{{.Names}}' 2>/dev/null || true)"
-  for forbidden in boris-net boris-main "${CAC_NET_CONTAINER_NAME:-}" "${CAC_CONTAINER_NAME:-}"; do
+  for forbidden in boris-net boris-main boris-dind "${CAC_NET_CONTAINER_NAME:-}" "${CAC_CONTAINER_NAME:-}" "${CAC_DIND_CONTAINER_NAME:-}"; do
     [[ -n "$forbidden" ]] || continue
     if grep -Fxq "$forbidden" <<<"$ps_names"; then
       echo "host stack container '${forbidden}' visible in docker ps (isolation broken)"
@@ -539,6 +545,17 @@ check_dind() {
     fi
   done
   echo "isolated ${expected_host} (mode=${CAC_DIND_MODE:-privileged}, server=${srv_ver}, compose=${compose_ver:-missing}, host socket absent)"
+}
+
+check_unpriv_sandbox() {
+  command -v unshare >/dev/null 2>&1 || { echo "unshare binary missing"; return 1; }
+  local err=""
+  if err="$(timeout 5 unshare --user --map-root-user --pid --fork --mount-proc true 2>&1)"; then
+    echo "unprivileged user+pid+mount-proc sandbox available (agy auto mode ready)"
+    return 0
+  fi
+  echo "unshare --mount-proc blocked (${err:-EPERM}); recreate container with security_opt: systempaths=unconfined"
+  return 1
 }
 
 check_container_traces() {
@@ -579,6 +596,7 @@ run_check "ARCH"  "Container architecture or claude binary failed" check_arch
 run_check "CLD"   "claude binary missing or duplicated in PATH" check_claude_binary
 run_check "CDX"   "codex binary missing or failed to run" check_codex_binary
 run_check "AGY"   "agy binary missing, duplicated, or failed to run" check_agy_binary
+run_check "SBOX"  "Unprivileged user+pid+mount-proc sandbox unavailable (agy auto mode requires systempaths=unconfined)" check_unpriv_sandbox
 run_check "HOST"  "Hostname not spoofed" check_hostname
 run_check "USER"  "User/home persona not spoofed" check_persona
 run_info_check "PID1"  "PID 1 unavailable" check_pid1_supervisor

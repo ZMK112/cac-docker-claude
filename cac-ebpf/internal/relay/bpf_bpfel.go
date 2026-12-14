@@ -16,7 +16,7 @@ type bpfSockMeta struct {
 	LastRedirectNs  uint64
 	RedirectedBytes uint64
 	RedirectErrors  uint32
-	Pad             uint32
+	SkPassCount     uint32
 }
 
 // loadBpf returns the embedded CollectionSpec for bpf.

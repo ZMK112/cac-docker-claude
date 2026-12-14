@@ -74,7 +74,12 @@ _dk_port_forward() {
   lan_net=$(_dk_host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$target_name" 2>/dev/null | head -n1)
   [[ -n "$lan_net" ]] || { _err "Cannot determine container LAN network (is ${target_name} running?)"; return 1; }
   wan_net="$(_dk_port_select_wan_net "$net_name" "$lan_net" || true)"
-  helper_image=$(_dk_host_docker inspect -f '{{.Config.Image}}' "$target_name" 2>/dev/null || printf '%s' "$_dk_image")
+  # Prefer the lightweight python3-slim gateway image over the multi-GB workstation image.
+  helper_image="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$net_name" 2>/dev/null || true)"
+  if [[ -z "$helper_image" ]]; then
+    helper_image="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$target_name" 2>/dev/null || printf '%s' "${_dk_net_image:-$_dk_image}")"
+  fi
+  local helper_listen_port=18080
 
   _dk_host_docker rm -f "$helper_name" >/dev/null 2>&1 || true
   if ! _dk_host_docker create --rm \
@@ -85,14 +90,27 @@ _dk_port_forward() {
     --read-only \
     --memory 64m \
     --pids-limit 128 \
-    -p "127.0.0.1:${port}:${port}" \
+    -p "127.0.0.1:${port}:${helper_listen_port}" \
     --entrypoint python3 \
     "$helper_image" \
     -c '
-import socket, sys, threading
-host, port = sys.argv[1], int(sys.argv[2])
+import signal, socket, sys, threading
+host, target_port, listen_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 sem = threading.Semaphore(32)
-def fwd(src, dst, done_cb=None):
+idle_timeout = 300
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", listen_port))
+s.listen(32)
+def _stop(_sig, _frame):
+    try:
+        s.close()
+    except OSError:
+        pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+def fwd(src, dst):
     try:
         while True:
             data = src.recv(65536)
@@ -106,12 +124,12 @@ def fwd(src, dst, done_cb=None):
             dst.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-        if done_cb is not None:
-            done_cb()
 def handle(c):
     try:
+        c.settimeout(idle_timeout)
         try:
-            r = socket.create_connection((host, port), timeout=5)
+            r = socket.create_connection((host, target_port), timeout=5)
+            r.settimeout(idle_timeout)
         except OSError:
             c.close()
             return
@@ -126,10 +144,6 @@ def handle(c):
                 pass
     finally:
         sem.release()
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("0.0.0.0", port))
-s.listen(32)
 while True:
     c, _ = s.accept()
     if not sem.acquire(blocking=False):
@@ -137,7 +151,7 @@ while True:
         continue
     threading.Thread(target=handle, args=(c,), daemon=True).start()
 ' \
-    "$target_ip" "$port" >/dev/null; then
+    "$target_ip" "$port" "$helper_listen_port" >/dev/null; then
     _err "Failed to create helper container for port $port"
     return 1
   fi

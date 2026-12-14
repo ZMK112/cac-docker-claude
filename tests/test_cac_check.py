@@ -106,6 +106,23 @@ class YouTubePremiumCheckTests(unittest.TestCase):
         self.assertIn('run_check "YTP"', text)
         self.assertIn("check_youtube_premium", text)
 
+    def test_cac_check_hardening_details(self) -> None:
+        text = CAC_CHECK.read_text(encoding="utf-8")
+        sshd_fn = extract_function(text, "check_sshd")
+        self.assertIn("bash --noprofile --norc -c", sshd_fn)
+        self.assertNotIn("bash -lc", sshd_fn)
+
+        exit_fn = extract_function(text, "check_exit_ip")
+        self.assertIn("https://ifconfig.me", exit_fn)
+        self.assertIn("https://api.ipify.org", exit_fn)
+
+        dind_fn = extract_function(text, "check_dind")
+        self.assertIn("boris-dind", dind_fn)
+
+        sbox_fn = extract_function(text, "check_unpriv_sandbox")
+        self.assertIn("unshare --user --map-root-user --pid --fork --mount-proc true", sbox_fn)
+        self.assertIn('run_check "SBOX"', text)
+
 
 if __name__ == "__main__":
     unittest.main()

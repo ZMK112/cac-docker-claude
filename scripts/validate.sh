@@ -29,7 +29,7 @@ done
 
 pass() { printf '[PASS] %s\n' "$1"; }
 
-bash -n cac install.sh scripts/install-stable.sh scripts/install-lan.sh scripts/package-source.sh scripts/integration-docker.sh cac-clip/scripts/build.sh
+bash -n cac install.sh scripts/install-stable.sh scripts/install-lan.sh scripts/package-source.sh scripts/integration-docker.sh scripts/setup-agy-permissions.sh cac-clip/scripts/build.sh
 bash -n src/utils.sh src/cmd_self.sh src/cmd_docker_common.sh src/cmd_docker_env.sh src/cmd_docker_runtime.sh src/cmd_docker_ports.sh src/cmd_docker_clip.sh src/cmd_docker_dind.sh src/cmd_docker.sh src/cmd_version.sh src/cmd_help.sh src/main.sh
 bash -n docker/entrypoint.sh docker/net-entrypoint.sh docker/cac-check tests/test_shell_modules.sh
 sh -n docker/dind-entrypoint.sh

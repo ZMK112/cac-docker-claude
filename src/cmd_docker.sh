@@ -1353,19 +1353,31 @@ _dk_cmd_check() {
   printf "\033[1mExit IP Comparison\033[0m\n"
   echo ""
 
-  local container_ip host_ip
-  container_ip=$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 10 curl -sf https://ifconfig.me 2>/dev/null || echo "")
+  local container_ip="" host_ip="" ip_url=""
+  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com; do
+    container_ip="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 8 curl -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$container_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+      break
+    fi
+    container_ip=""
+  done
   if [[ -n "$container_ip" ]]; then
     _ok "Container exit: \033[1m${container_ip}\033[0m"
   else
-    _err "Container cannot reach ifconfig.me"
+    _err "Container cannot reach exit IP probe endpoints"
   fi
 
-  host_ip=$(curl --connect-timeout 5 --max-time 10 -sf https://ifconfig.me 2>/dev/null || echo "")
+  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com; do
+    host_ip="$(curl --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$host_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+      break
+    fi
+    host_ip=""
+  done
   if [[ -n "$host_ip" ]]; then
     _ok "Host exit:      \033[1m${host_ip}\033[0m"
   else
-    _info "Host cannot reach ifconfig.me (blocked or no proxy — this is fine)"
+    _info "Host cannot reach exit IP probe endpoints (blocked or no proxy — this is fine)"
   fi
 
   echo ""
@@ -1514,17 +1526,32 @@ _dk_cmd_status() {
 
 _dk_cmd_destroy() {
   _dk_init || return 1
-  local down_rc=0 dind_mode="privileged"
+  local down_rc=0 dind_mode="privileged" proj_name=""
   if _dk_prompt_yes_no "Remove container and image?" "N"; then
     _dk_port_stop_all
     _dk_clip_stop --quiet || true
     if declare -F _dk_dind_mode >/dev/null 2>&1; then
       dind_mode="$(_dk_dind_mode 2>/dev/null || echo privileged)"
     fi
+    proj_name="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || echo boris-net)}" 2>/dev/null || true)"
+    if [[ -z "$proj_name" ]]; then
+      proj_name="$(_dk_compose config --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name",""))' 2>/dev/null || true)"
+    fi
+    if [[ -z "$proj_name" ]]; then
+      proj_name="$(basename "$(_docker_dir)" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+    fi
     if [[ -f "$(_docker_dir)/docker-compose.dind.yml" ]] && declare -F _dk_dind_compose_with_files >/dev/null 2>&1; then
       _dk_dind_compose_with_files "$dind_mode" down --rmi local --volumes --remove-orphans || down_rc=$?
     else
       _dk_compose down --rmi local --volumes --remove-orphans || down_rc=$?
+    fi
+    if [[ -n "$proj_name" ]]; then
+      # Clean up both privileged and rootless DinD data volumes in case the user ever switched modes.
+      _dk_host_docker volume rm \
+        "${proj_name}_cac_dind_sock" \
+        "${proj_name}_cac_dind_data" \
+        "${proj_name}_cac_dind_rootless_data" >/dev/null 2>&1 || true
+      _dk_host_docker network rm "${proj_name}_cac_dind_lan" >/dev/null 2>&1 || true
     fi
     if [[ "$down_rc" -ne 0 ]]; then
       _err "Failed to remove one or more containers/volumes (exit ${down_rc})"

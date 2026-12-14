@@ -11,3 +11,4 @@ services:
       dockerfile: docker/Dockerfile
       args:
         BUILD_PROXY: ${BUILD_PROXY:-}
+        CAC_AGENT_CACHE_BUST: ${CAC_AGENT_CACHE_BUST:-0}

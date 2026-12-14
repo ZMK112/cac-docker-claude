@@ -277,15 +277,16 @@ _dk_build_runtime_image_locally() {
   fi
 
   if _dk_force_local_rebuild; then
+    local agent_bust="${CAC_AGENT_CACHE_BUST:-$(date +%s)}"
     _info "Rebuilding local images (main + gateway) for \033[1m${platform}\033[0m..."
 # shellcheck disable=SC2034
-    if ! _dk_suppress_dind_compose=1 _dk_compose build; then
+    if ! CAC_AGENT_CACHE_BUST="$agent_bust" _dk_suppress_dind_compose=1 _dk_compose build; then
       _dk_build_proxy_hint "$proxy_uri"
       return 1
     fi
     if [[ "$dind_on" -eq 1 ]]; then
       _info "Rebuilding DinD images (${dind_img} + ${dind_client_img}) for \033[1m${platform}\033[0m..."
-      if ! _dk_compose build dind "$_dk_service"; then
+      if ! CAC_AGENT_CACHE_BUST="$agent_bust" _dk_compose build dind "$_dk_service"; then
         _dk_build_proxy_hint "$proxy_uri"
         return 1
       fi

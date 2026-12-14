@@ -21,6 +21,11 @@ DEFAULT_ALLOW_PRIVATE_CIDRS: tuple[str, ...] = (
     "100.64.0.0/10",
 )
 
+# Sentinel passed by docker-compose.yml when CAC_ALLOW_LAN_CIDRS is unset on the host,
+# allowing net-entrypoint/config.py to distinguish "unset (use defaults & keep safe baked-in CIDRs)"
+# from explicit empty CAC_ALLOW_LAN_CIDRS="" (block all private LANs).
+UNSET_ALLOW_LAN_SENTINEL = "__CAC_UNSET__"
+
 
 def render(
     proxy: ProxyConfig,
@@ -531,6 +536,8 @@ def patch_gateway_config(
     )
     direct_tags.update({"direct", "internal-direct"})
 
+    if allow_lan_cidrs_raw == UNSET_ALLOW_LAN_SENTINEL:
+        allow_lan_cidrs_raw = None
     explicit_override = allow_lan_cidrs_raw is not None
     if explicit_override:
         raw_parts = [p.strip() for p in (allow_lan_cidrs_raw or "").split(",") if p.strip()]

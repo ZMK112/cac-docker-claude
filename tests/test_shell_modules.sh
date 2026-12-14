@@ -1519,6 +1519,16 @@ CT_STUB
   [[ "$(cat "$sec_dir/ro-dst/sub/file.txt")" == "v1" ]]
   chmod 0755 "$sec_dir/ro-src/sub" "$sec_dir/ro-dst/sub"
   chmod 0644 "$sec_dir/ro-src/sub/file.txt" "$sec_dir/ro-dst/sub/file.txt"
+
+  # 30g. Standalone install-lan.sh passes auth header via env (not argv); entrypoint avoids g+rwX & cleans CAC_FAKE_*.
+  grep -q 'CAC_HTTPS_AUTH_HEADER=' "$repo_root/scripts/install-lan.sh"
+  ! grep -q 'python3 - "$url" "$output" "$token_header"' "$repo_root/scripts/install-lan.sh"
+  ! grep -q 'chmod -R u+rwX,g+rwX' "$repo_root/docker/entrypoint.sh"
+  grep -q 'append_runtime_export HOSTNAME "\$CAC_HOSTNAME"' "$repo_root/docker/entrypoint.sh"
+  grep -q 'CAC_FAKE_USER' "$repo_root/docker/entrypoint.sh"
+  grep -q 'CAC_AGENT_CACHE_BUST' "$repo_root/src/cmd_docker_runtime.sh"
+  grep -q 'helper_listen_port=18080' "$repo_root/src/cmd_docker_ports.sh"
+  grep -q 'systempaths=unconfined' "$repo_root/docker/docker-compose.yml"
 )
 
 

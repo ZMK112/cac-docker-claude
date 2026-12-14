@@ -113,7 +113,7 @@ func run(args []string) int {
 			if readErr != nil {
 				return reportPushReadError(readErr, opts.allowNoImage)
 			}
-			reply, used, sockErr := tryPushPNGViaSocket(opts.socketPath, pngData)
+			reply, used, sockErr := tryPushPNGExactViaSocket(opts.socketPath, pngData)
 			if used {
 				if sockErr != nil {
 					fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
@@ -367,8 +367,9 @@ func readImageForPush(opts cliOptions) ([]byte, error) {
 }
 
 type triggerRequest struct {
-	pngData []byte
-	replyCh chan string
+	pngData      []byte
+	skipCompress bool
+	replyCh      chan string
 }
 
 func daemonCompressAndPushPNG(
@@ -447,8 +448,12 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		sockErr      error
 	)
 
-	pushDataNow := func(pngData []byte) string {
-		return daemonCompressAndPushPNG(daemonCtx, sender, opts, pngData, true, time.Now())
+	pushDataNow := func(pngData []byte, skipCompress bool) string {
+		pushOpts := opts
+		if skipCompress {
+			pushOpts.compressThreshold = 0
+		}
+		return daemonCompressAndPushPNG(daemonCtx, sender, pushOpts, pngData, true, time.Now())
 	}
 
 	syncClipboardNow := func() string {
@@ -475,7 +480,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			case req := <-triggerCh:
 				var res string
 				if len(req.pngData) > 0 {
-					res = pushDataNow(req.pngData)
+					res = pushDataNow(req.pngData, req.skipCompress)
 				} else {
 					res = syncClipboardNow()
 				}
@@ -502,10 +507,10 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 	}
 
-	enqueueSocketReq := func(pngData []byte) string {
+	enqueueSocketReq := func(pngData []byte, skipCompress bool) string {
 		replyCh := make(chan string, 1)
 		select {
-		case triggerCh <- triggerRequest{pngData: pngData, replyCh: replyCh}:
+		case triggerCh <- triggerRequest{pngData: pngData, skipCompress: skipCompress, replyCh: replyCh}:
 		default:
 			return "ERR sync already in progress"
 		}
@@ -518,10 +523,10 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 	}
 
 	onSocketTrigger := func() string {
-		return enqueueSocketReq(nil)
+		return enqueueSocketReq(nil, false)
 	}
-	onSocketPushPNG := func(pngData []byte) string {
-		return enqueueSocketReq(pngData)
+	onSocketPushPNG := func(pngData []byte, skipCompress bool) string {
+		return enqueueSocketReq(pngData, skipCompress)
 	}
 
 	initSocketAndLog := func(modeDesc string) {
@@ -556,7 +561,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=%s (image-only mode)", sender.Name(), disp, spec.FormatForOS(runtime.GOOS)))
 		}, onHotkey)
 		if errors.Is(hkErr, errWaylandNoX11) {
-			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s (Wayland socket mode)", sender.Name(), disp))
+			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (Wayland socket mode)", sender.Name(), disp))
 			if opts.socketPath != "" {
 				logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac clip push` (socket %s)", opts.socketPath)
 			} else {

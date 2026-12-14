@@ -513,44 +513,56 @@ if cfg.server:
 }
 
 capture_named_route() {
-  local target="$1" resolved="" route_line="" host_alias=""
+  local target="$1" resolved="" route_line="" host_alias="" first=1
   [[ -z "$target" ]] && return 0
+  local -a addrs=()
   if [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    resolved="$target"
+    addrs=("$target")
   else
-    resolved="$(getent ahostsv4 "$target" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+    while IFS= read -r resolved; do
+      [[ -n "$resolved" ]] && addrs+=("$resolved")
+    done < <(getent ahostsv4 "$target" 2>/dev/null | awk '!seen[$1]++ {print $1}' || true)
     host_alias="$target"
   fi
-  [[ -z "$resolved" ]] && return 0
+  [[ "${#addrs[@]}" -gt 0 ]] || return 0
 
-  route_line="$(ip -4 route get "$resolved" 2>/dev/null | head -n1 || true)"
-  [[ -z "$route_line" ]] && return 0
-
-  local dev via src
-  dev="$(awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<<"$route_line")"
-  via="$(awk '{for (i = 1; i <= NF; i++) if ($i == "via") {print $(i + 1); exit}}' <<<"$route_line")"
-  src="$(awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}' <<<"$route_line")"
-  [[ -z "$dev" ]] && return 0
-  printf '%s|%s|%s|%s|%s\n' "${resolved}/32" "$dev" "$via" "$src" "$host_alias"
+  local dev via src alias_field
+  for resolved in "${addrs[@]}"; do
+    route_line="$(ip -4 route get "$resolved" 2>/dev/null | head -n1 || true)"
+    [[ -z "$route_line" ]] && continue
+    dev="$(awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<<"$route_line")"
+    via="$(awk '{for (i = 1; i <= NF; i++) if ($i == "via") {print $(i + 1); exit}}' <<<"$route_line")"
+    src="$(awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}' <<<"$route_line")"
+    [[ -z "$dev" ]] && continue
+    alias_field=""
+    if [[ "$first" -eq 1 && -n "$host_alias" ]]; then
+      alias_field="$host_alias"
+      first=0
+    fi
+    printf '%s|%s|%s|%s|%s\n' "${resolved}/32" "$dev" "$via" "$src" "$alias_field"
+  done
 }
 
 pin_named_route() {
   local spec="$1"
   [[ -z "$spec" ]] && return 0
-  local dst dev via src host
-  IFS='|' read -r dst dev via src host <<<"$spec"
-  [[ -z "$dst" || -z "$dev" ]] && return 0
+  local line dst dev via src host
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    IFS='|' read -r dst dev via src host <<<"$line"
+    [[ -z "$dst" || -z "$dev" ]] && continue
 
-  local cmd=(ip route replace "$dst" dev "$dev")
-  [[ -n "$via" ]] && cmd+=(via "$via")
-  [[ -n "$src" ]] && cmd+=(src "$src")
-  "${cmd[@]}" 2>/dev/null || true
-  if [[ -n "$host" ]]; then
-    awk -v h="$host" '
-      { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if ($i == h) { found = 1; exit 0 } }
-      END { exit(found ? 0 : 1) }
-    ' /etc/hosts 2>/dev/null || printf '%s %s\n' "${dst%/32}" "$host" >> /etc/hosts
-  fi
+    local cmd=(ip route replace "$dst" dev "$dev")
+    [[ -n "$via" ]] && cmd+=(via "$via")
+    [[ -n "$src" ]] && cmd+=(src "$src")
+    "${cmd[@]}" 2>/dev/null || true
+    if [[ -n "$host" ]]; then
+      awk -v h="$host" '
+        { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if ($i == h) { found = 1; exit 0 } }
+        END { exit(found ? 0 : 1) }
+      ' /etc/hosts 2>/dev/null || printf '%s %s\n' "${dst%/32}" "$host" >> /etc/hosts
+    fi
+  done <<<"$spec"
 }
 
 patch_gateway_singbox_config() {
@@ -617,8 +629,9 @@ capture_wan_routes
 apply_net_qos
 while IFS= read -r _proxy_target; do
   [[ -n "$_proxy_target" ]] || continue
-  _spec="$(capture_named_route "$_proxy_target")"
-  [[ -n "$_spec" ]] && _PROXY_ROUTE_SPECS+=("$_spec")
+  while IFS= read -r _spec; do
+    [[ -n "$_spec" ]] && _PROXY_ROUTE_SPECS+=("$_spec")
+  done < <(capture_named_route "$_proxy_target")
 done < <(proxy_host_targets)
 
 if [[ "$SINGBOX_ENABLE" == "1" ]]; then

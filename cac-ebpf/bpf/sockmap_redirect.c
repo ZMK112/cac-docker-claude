@@ -47,7 +47,7 @@ struct sock_meta {
 	__u64 last_redirect_ns;
 	__u64 redirected_bytes;
 	__u32 redirect_errors;
-	__u32 pad;
+	__u32 sk_pass_count;
 };
 
 struct {
@@ -74,12 +74,15 @@ static __always_inline void inc_stat(__u32 key, __u64 delta) {
 
 SEC("sk_skb/stream_verdict")
 int cac_sockmap_verdict(struct __sk_buff *skb) {
-	// Never redirect 0-byte control/FIN skbs into peer egress: on Linux 6.6+,
-	// sk_psock egress handling of a 0-byte FIN skb sets peer->sk_err = EPIPE,
-	// which corrupts half-close reverse reads. Returning SK_PASS lets the
-	// local socket deliver EPOLLRDHUP cleanly to userspace.
+	// Drop 0-byte control/FIN skbs instead of redirecting OR returning SK_PASS:
+	// tcp_fin() has already set RCV_SHUTDOWN/TCP_CLOSE_WAIT before verdict runs,
+	// so EPOLLRDHUP is still delivered cleanly to userspace. Returning SK_PASS
+	// when the same socket's psock->ingress_skb backlog is non-empty (under
+	// simultaneous bidirectional load on Linux 6.6+) queues the 0-byte skb onto
+	// sk_psock_backlog, where ret==0 triggers sk_psock_report_error(EPIPE) and
+	// clears SK_PSOCK_TX_ENABLED, silently truncating in-flight egress bytes.
 	if (skb->len == 0) {
-		return SK_PASS;
+		return SK_DROP;
 	}
 
 	__u64 src_cookie = bpf_get_socket_cookie(skb);
@@ -90,6 +93,10 @@ int cac_sockmap_verdict(struct __sk_buff *skb) {
 
 	__u64 *dst_cookie = bpf_map_lookup_elem(&peer_map, &src_cookie);
 	if (!dst_cookie) {
+		struct sock_meta *meta = bpf_map_lookup_elem(&meta_map, &src_cookie);
+		if (meta) {
+			__sync_fetch_and_add(&meta->sk_pass_count, 1);
+		}
 		inc_stat(STAT_NO_PEER, 1);
 		return SK_PASS;
 	}
@@ -105,6 +112,7 @@ int cac_sockmap_verdict(struct __sk_buff *skb) {
 		struct sock_meta *meta = bpf_map_lookup_elem(&meta_map, &src_cookie);
 		if (meta) {
 			__sync_fetch_and_add(&meta->redirect_errors, 1);
+			__sync_fetch_and_add(&meta->sk_pass_count, 1);
 		}
 		inc_stat(STAT_REDIRECT_ERR, 1);
 		return SK_PASS;

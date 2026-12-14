@@ -12,7 +12,11 @@ import socket
 import sys
 
 from .protocols import parse
-from .singbox import DEFAULT_ALLOW_PRIVATE_CIDRS, render_json
+from .singbox import (
+    DEFAULT_ALLOW_PRIVATE_CIDRS,
+    UNSET_ALLOW_LAN_SENTINEL,
+    render_json,
+)
 
 
 DEFAULT_DIRECT_DOMAIN_KEYWORDS = "akamai-access.com,timeresearch,rockbund"
@@ -92,8 +96,9 @@ def main() -> None:
     dind_gateway_ip = os.environ.get("CAC_DIND_GATEWAY_IP", "").strip() if dind_enabled else ""
     dind_lan_subnet = os.environ.get("CAC_DIND_LAN_SUBNET", "").strip() if dind_enabled else ""
     dind_ip = os.environ.get("CAC_DIND_IP", "").strip() if dind_enabled else ""
-    if "CAC_ALLOW_LAN_CIDRS" in os.environ:
-        raw_allow_lan_cidrs = os.environ["CAC_ALLOW_LAN_CIDRS"]
+    raw_env_allow_lan = os.environ.get("CAC_ALLOW_LAN_CIDRS")
+    if raw_env_allow_lan is not None and raw_env_allow_lan != UNSET_ALLOW_LAN_SENTINEL:
+        raw_allow_lan_cidrs = raw_env_allow_lan
     else:
         raw_allow_lan_cidrs = ",".join(DEFAULT_ALLOW_PRIVATE_CIDRS)
     allow_private_cidrs = split_csv(raw_allow_lan_cidrs)

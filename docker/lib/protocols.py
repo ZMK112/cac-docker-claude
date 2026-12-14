@@ -46,8 +46,12 @@ def parse(uri: str) -> ProxyConfig:
         parser = parsers.get(scheme)
         if not parser:
             raise ValueError(f"Unsupported protocol: {scheme}")
-        return parser(uri)
-    return _parse_compact(uri)
+        cfg = parser(uri)
+    else:
+        cfg = _parse_compact(uri)
+    if not (1 <= cfg.port <= 65535):
+        raise ValueError(f"Port out of range (1-65535): {cfg.port}")
+    return cfg
 
 
 def _strip_brackets(host: str) -> str:
@@ -66,9 +70,9 @@ def _split_host_port(raw: str) -> tuple[str, int]:
         rest = hostport[end + 1:]
         if not rest.startswith(":"):
             raise ValueError(f"Missing port in host:port: {raw}")
-        return host, int(rest[1:])
+        return host, _parse_port_number(rest[1:])
     host, port_str = hostport.rsplit(":", 1)
-    return _strip_brackets(host), int(port_str)
+    return _strip_brackets(host), _parse_port_number(port_str)
 
 
 # ---------------------------------------------------------------------------
@@ -78,18 +82,27 @@ def _split_host_port(raw: str) -> tuple[str, int]:
 def _parse_compact(uri: str) -> ProxyConfig:
     parts = uri.split(":", 3)
     if len(parts) == 2:
-        return ProxyConfig(type="socks5", server=parts[0], port=int(parts[1]))
+        return ProxyConfig(type="socks5", server=parts[0], port=_parse_port_number(parts[1]))
     if len(parts) == 4:
         return ProxyConfig(
             type="socks5",
             server=parts[0],
-            port=int(parts[1]),
+            port=_parse_port_number(parts[1]),
             username=parts[2],
             password=parts[3],
         )
     raise ValueError(
-        f"Invalid compact format (expect ip:port or ip:port:user:pass): {uri}"
+        "Invalid compact format (expect ip:port or ip:port:user:pass)"
     )
+
+
+def _extract_urlparse_port(parsed, default_port: int) -> int:
+    port = parsed.port
+    if port is None:
+        return default_port
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range (1-65535): {port}")
+    return port
 
 
 def _parse_socks5(uri: str) -> ProxyConfig:
@@ -97,7 +110,7 @@ def _parse_socks5(uri: str) -> ProxyConfig:
     return ProxyConfig(
         type="socks5",
         server=parsed.hostname or "",
-        port=parsed.port or 1080,
+        port=_extract_urlparse_port(parsed, 1080),
         username=unquote(parsed.username or ""),
         password=unquote(parsed.password or ""),
     )
@@ -157,7 +170,7 @@ def _parse_http(uri: str) -> ProxyConfig:
     return ProxyConfig(
         type="http",
         server=parsed.hostname or "",
-        port=parsed.port or (443 if parsed.scheme == "https" else 80),
+        port=_extract_urlparse_port(parsed, 443 if parsed.scheme == "https" else 80),
         username=unquote(parsed.username or ""),
         password=unquote(parsed.password or ""),
         tls=parsed.scheme == "https",
@@ -278,7 +291,7 @@ def _parse_vless(uri: str) -> ProxyConfig:
     return ProxyConfig(
         type="vless",
         server=parsed.hostname or "",
-        port=parsed.port or 443,
+        port=_extract_urlparse_port(parsed, 443),
         uuid=parsed.username or "",
         tls=security_mode in ("tls", "reality"),
         sni=sni,
@@ -324,7 +337,7 @@ def _parse_trojan(uri: str) -> ProxyConfig:
     return ProxyConfig(
         type="trojan",
         server=parsed.hostname or "",
-        port=parsed.port or 443,
+        port=_extract_urlparse_port(parsed, 443),
         password=raw_password,
         tls=params.get("security", ["tls"])[0].lower() != "none",
         sni=sni,
@@ -487,7 +500,7 @@ def _parse_hysteria2(uri: str) -> ProxyConfig:
 
     host, port_spec = _split_hy2_host_and_ports(hostport)
     if not host:
-        raise ValueError(f"Missing server host in Hysteria2 URI: {uri}")
+        raise ValueError("Missing server host in Hysteria2 URI")
 
     mport_spec = ",".join(_split_csv_params(params, "mport", "ports"))
     port, server_ports = normalize_hy2_ports(port_spec, mport_spec)

@@ -15,6 +15,8 @@ LABEL com.cac-docker-claude.project="true" \
 
 # Clean Linux workstation packages + uv (no sing-box, no nftables, no proxy binaries)
 ARG UV_VERSION=0.13.13
+ARG UV_SHA256_AMD64=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+ARG UV_SHA256_ARM64=0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e
 RUN set -eu; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
@@ -37,9 +39,22 @@ RUN set -eu; \
     && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_CN\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
     && locale-gen \
     && corepack enable \
-    && do_curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | UV_INSTALL_DIR=/usr/local sh \
-    && ln -sf /usr/local/uv /usr/local/bin/uv \
-    && ln -sf /usr/local/uvx /usr/local/bin/uvx \
+    && arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "$arch" in \
+         amd64) uv_arch="x86_64"; uv_sha256="$UV_SHA256_AMD64" ;; \
+         arm64) uv_arch="aarch64"; uv_sha256="$UV_SHA256_ARM64" ;; \
+         *) echo "Unsupported architecture for uv: ${arch}" >&2; exit 1 ;; \
+       esac \
+    && tmp_uv="$(mktemp -d /tmp/uv-install.XXXXXX)" \
+    && uv_tgz="uv-${uv_arch}-unknown-linux-gnu.tar.gz" \
+    && do_curl -fsSL -o "${tmp_uv}/${uv_tgz}" \
+         "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${uv_tgz}" \
+    && printf '%s  %s\n' "$uv_sha256" "${tmp_uv}/${uv_tgz}" | sha256sum -c - \
+    && tar -xzf "${tmp_uv}/${uv_tgz}" -C "$tmp_uv" \
+    && install -m 0755 "${tmp_uv}/uv-${uv_arch}-unknown-linux-gnu/uv" /usr/local/bin/uv \
+    && install -m 0755 "${tmp_uv}/uv-${uv_arch}-unknown-linux-gnu/uvx" /usr/local/bin/uvx \
+    && rm -rf "$tmp_uv" \
+    && uv --version \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && ln -sf /usr/bin/batcat /usr/local/bin/bat
 
@@ -74,7 +89,8 @@ RUN set -eu; \
     rm -rf "$tmp_dir"; \
     gh --version
 
-# Virtual desktop (Xvfb + Openbox + D-Bus + X11 clipboard) & headed browser runtime deps + Japanese CJK fonts
+# Virtual desktop (Xvfb + Openbox + D-Bus + X11 clipboard) & Japanese CJK / Emoji fonts
+# Chromium shared libraries are installed in a single pass via `playwright install-deps chromium` below.
 RUN set -eux; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
@@ -83,19 +99,17 @@ RUN set -eux; \
     fi; \
     apt-get update && apt-get install -y --no-install-recommends \
       xvfb openbox x11-xserver-utils x11-utils xauth xclip xsel xdotool \
-      dbus-x11 xdg-utils at-spi2-core \
-      libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
-      libcairo2 libcups2 libdbus-1-3 libdrm2 libegl1 libgbm1 libgl1 libgl1-mesa-dri \
-      libglib2.0-0 libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libvulkan1 \
-      libx11-6 libx11-xcb1 libxcb1 libxcomposite1 libxdamage1 libxext6 \
-      libxfixes3 libxkbcommon0 libxrandr2 libxshmfence1 libxss1 libxtst6 \
+      dbus-x11 xdg-utils at-spi2-core libnss3 libgbm1 libvulkan1 libgl1-mesa-dri \
       fontconfig fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/* \
     && fc-cache -f
 
 ARG OHMYZSH_COMMIT=8e3f188f0163b652e8c899bc47aae5ba66cfce45
+ARG OHMYZSH_SHA256=b0c8b5981b27e0295e3018f20a48e545df5ca17d551eb617a66d06daaefd69d9
 ARG ZSH_AUTOSUGGESTIONS_VERSION=v0.7.1
+ARG ZSH_AUTOSUGGESTIONS_SHA256=0df7affff21cd87ed298e6a3970ed08a1dd66a6efa676454ee5b091ad503badf
 ARG ZSH_SYNTAX_HIGHLIGHTING_VERSION=0.8.0
+ARG ZSH_SYNTAX_HIGHLIGHTING_SHA256=5981c19ebaab027e356fe1ee5284f7a021b89d4405cc53dc84b476c3aee9cc32
 RUN set -eu; \
     if [ -n "${BUILD_PROXY:-}" ]; then \
       export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
@@ -109,15 +123,18 @@ RUN set -eu; \
         curl --retry 3 --retry-delay 2 "$@"; \
       fi; \
     }; \
-    mkdir -p /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins/plugins; \
-    do_curl -fsSL "https://github.com/ohmyzsh/ohmyzsh/archive/${OHMYZSH_COMMIT}.tar.gz" \
-      | tar xz --strip-components=1 -C /usr/local/share/oh-my-zsh; \
-    mkdir -p /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions; \
-    do_curl -fsSL "https://github.com/zsh-users/zsh-autosuggestions/archive/refs/tags/${ZSH_AUTOSUGGESTIONS_VERSION}.tar.gz" \
-      | tar xz --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions; \
-    mkdir -p /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting; \
-    do_curl -fsSL "https://github.com/zsh-users/zsh-syntax-highlighting/archive/refs/tags/${ZSH_SYNTAX_HIGHLIGHTING_VERSION}.tar.gz" \
-      | tar xz --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting
+    tmp_zsh="$(mktemp -d /tmp/zsh-install.XXXXXX)"; \
+    mkdir -p /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting; \
+    do_curl -fsSL -o "${tmp_zsh}/ohmyzsh.tar.gz" "https://github.com/ohmyzsh/ohmyzsh/archive/${OHMYZSH_COMMIT}.tar.gz"; \
+    printf '%s  %s\n' "$OHMYZSH_SHA256" "${tmp_zsh}/ohmyzsh.tar.gz" | sha256sum -c -; \
+    tar -xzf "${tmp_zsh}/ohmyzsh.tar.gz" --strip-components=1 -C /usr/local/share/oh-my-zsh; \
+    do_curl -fsSL -o "${tmp_zsh}/autosug.tar.gz" "https://github.com/zsh-users/zsh-autosuggestions/archive/refs/tags/${ZSH_AUTOSUGGESTIONS_VERSION}.tar.gz"; \
+    printf '%s  %s\n' "$ZSH_AUTOSUGGESTIONS_SHA256" "${tmp_zsh}/autosug.tar.gz" | sha256sum -c -; \
+    tar -xzf "${tmp_zsh}/autosug.tar.gz" --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-autosuggestions; \
+    do_curl -fsSL -o "${tmp_zsh}/syntax.tar.gz" "https://github.com/zsh-users/zsh-syntax-highlighting/archive/refs/tags/${ZSH_SYNTAX_HIGHLIGHTING_VERSION}.tar.gz"; \
+    printf '%s  %s\n' "$ZSH_SYNTAX_HIGHLIGHTING_SHA256" "${tmp_zsh}/syntax.tar.gz" | sha256sum -c -; \
+    tar -xzf "${tmp_zsh}/syntax.tar.gz" --strip-components=1 -C /usr/local/share/zsh-plugins/plugins/zsh-syntax-highlighting; \
+    rm -rf "$tmp_zsh"
 
 RUN set -eux; \
     getent group "${CAC_FAKE_GID}" >/dev/null || groupadd -g "${CAC_FAKE_GID}" "${CAC_FAKE_USER}"; \
@@ -129,28 +146,7 @@ RUN set -eux; \
     visudo -cf /etc/sudoers.d/90-cac-runtime-user; \
     passwd -l root >/dev/null 2>&1 || true
 
-# Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude (always latest agent)
-RUN set -eu; \
-    export ALL_PROXY="${BUILD_PROXY:-}" all_proxy="${BUILD_PROXY:-}"; \
-    TMP_CLAUDE_HOME="$(mktemp -d /tmp/claude-install.XXXXXX)"; \
-    HOME="$TMP_CLAUDE_HOME" curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | HOME="$TMP_CLAUDE_HOME" bash; \
-    CLAUDE_LINK="$TMP_CLAUDE_HOME/.local/bin/claude"; \
-    test -x "$CLAUDE_LINK"; \
-    CLAUDE_REAL="$(readlink -f "$CLAUDE_LINK")"; \
-    test -x "$CLAUDE_REAL"; \
-    CLAUDE_VER="$(basename "$CLAUDE_REAL")"; \
-    if [ "$CLAUDE_VER" = "claude" ]; then \
-      CLAUDE_VER="$("$CLAUDE_REAL" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-')"; \
-    fi; \
-    CLAUDE_VER="${CLAUDE_VER:-bundled}"; \
-    mkdir -p /usr/local/share/cac-claude-seed/versions; \
-    cp "$CLAUDE_REAL" "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
-    chmod 0755 "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
-    printf '%s\n' "$CLAUDE_VER" > /usr/local/share/cac-claude-seed/version; \
-    chmod -R a+rX /usr/local/share/cac-claude-seed; \
-    rm -rf "$TMP_CLAUDE_HOME" /root/.local/bin/claude /root/.local/share/claude /usr/local/bin/claude
-
-# Playwright CLI + Chromium browser in shared path outside /home so host volume mounts never shadow it
+# Playwright CLI + Chromium browser in shared path outside /home (pinned version — kept above agent layers for cache reuse)
 ARG PLAYWRIGHT_VERSION=1.65.2
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     NODE_PATH=/usr/local/lib/node_modules \
@@ -175,6 +171,35 @@ RUN set -eu; \
       chown root:root /usr/local/libexec/chrome-sandbox; \
       chmod 4755 /usr/local/libexec/chrome-sandbox; \
     fi
+
+# Cache-bust knob used by `cac docker rebuild` to refresh latest coding agents without rebuilding base/Playwright layers.
+ARG CAC_AGENT_CACHE_BUST=0
+
+# Claude Code CLI — stage seed outside PATH so runtime keeps a single canonical ~/.local/bin/claude (always latest agent)
+RUN set -eu; \
+    : "${CAC_AGENT_CACHE_BUST}"; \
+    if [ -n "${BUILD_PROXY:-}" ]; then \
+      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
+             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
+             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
+    fi; \
+    TMP_CLAUDE_HOME="$(mktemp -d /tmp/claude-install.XXXXXX)"; \
+    HOME="$TMP_CLAUDE_HOME" curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://claude.ai/install.sh | HOME="$TMP_CLAUDE_HOME" bash; \
+    CLAUDE_LINK="$TMP_CLAUDE_HOME/.local/bin/claude"; \
+    test -x "$CLAUDE_LINK"; \
+    CLAUDE_REAL="$(readlink -f "$CLAUDE_LINK")"; \
+    test -x "$CLAUDE_REAL"; \
+    CLAUDE_VER="$(basename "$CLAUDE_REAL")"; \
+    if [ "$CLAUDE_VER" = "claude" ]; then \
+      CLAUDE_VER="$("$CLAUDE_REAL" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-')"; \
+    fi; \
+    CLAUDE_VER="${CLAUDE_VER:-bundled}"; \
+    mkdir -p /usr/local/share/cac-claude-seed/versions; \
+    cp "$CLAUDE_REAL" "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
+    chmod 0755 "/usr/local/share/cac-claude-seed/versions/${CLAUDE_VER}"; \
+    printf '%s\n' "$CLAUDE_VER" > /usr/local/share/cac-claude-seed/version; \
+    chmod -R a+rX /usr/local/share/cac-claude-seed; \
+    rm -rf "$TMP_CLAUDE_HOME" /root/.local/bin/claude /root/.local/share/claude /usr/local/bin/claude
 
 # OpenAI Codex CLI (always latest agent)
 RUN set -eu; \
@@ -237,9 +262,6 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     LC_ALL=ja_JP.UTF-8 \
     LANGUAGE=ja_JP:ja \
     TERM="xterm-256color"
-
-RUN printf 'export PATH="%s/.local/bin:$PATH"\n' "/home/${CAC_FAKE_USER}" >> /home/"${CAC_FAKE_USER}"/.bashrc \
-    && chown "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /home/"${CAC_FAKE_USER}"/.bashrc
 
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

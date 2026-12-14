@@ -16,7 +16,10 @@ import (
 )
 
 func TestTriggerSocketPushAndPushPNG(t *testing.T) {
-	var received []byte
+	var (
+		received         []byte
+		receivedSkipComp bool
+	)
 	nextClipReply := "SKIP no-image"
 	runExchange := func(clientFn func(net.Conn) (string, bool, error)) (string, bool, error) {
 		cConn, sConn := newBufferedConnPair(65536)
@@ -26,8 +29,9 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 			func() string {
 				return nextClipReply
 			},
-			func(data []byte) string {
+			func(data []byte, skipCompress bool) string {
 				received = append([]byte(nil), data...)
+				receivedSkipComp = skipCompress
 				return "OK target=ssh:cherny@10.0.0.2:2222 display=:99 bytes=128"
 			},
 		)
@@ -60,6 +64,19 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 	}
 	if !bytes.Equal(received, sample) {
 		t.Fatalf("daemon received mismatched PNG bytes (%d vs %d)", len(received), len(sample))
+	}
+	if receivedSkipComp {
+		t.Fatalf("expected legacy push-png to leave skipCompress=false")
+	}
+
+	reply, used, err = runExchange(func(c net.Conn) (string, bool, error) {
+		return sendPushPNGExactOnConn(c, sample)
+	})
+	if !used || err != nil || !strings.HasPrefix(reply, "OK target=ssh:") {
+		t.Fatalf("sendPushPNGExactOnConn failed: used=%v reply=%q err=%v", used, reply, err)
+	}
+	if !bytes.Equal(received, sample) || !receivedSkipComp {
+		t.Fatalf("expected push-png-exact to preserve bytes and set skipCompress=true, got skip=%v", receivedSkipComp)
 	}
 
 	oversize := bytes.Repeat([]byte("x"), 5000)
@@ -162,7 +179,7 @@ func TestIPCZeroByteProbeTruncatedPayloadAndNonSocketGuard(t *testing.T) {
 
 	// 2. Truncated push-png returns structured error without hanging.
 	cConn2, sConn2 := newBufferedConnPair(65536)
-	go handleTriggerConn(sConn2, 25*1024*1024, func() string { return "OK" }, func(b []byte) string {
+	go handleTriggerConn(sConn2, 25*1024*1024, func() string { return "OK" }, func(b []byte, _ bool) string {
 		return "OK"
 	})
 	_, _ = cConn2.Write([]byte("push-png 20000000\nabcd"))
@@ -215,6 +232,18 @@ func TestDaemonPushDataCompressesNormalizedPNG(t *testing.T) {
 	}
 	if len(sender.pushed) == 0 || len(sender.pushed) >= len(normOrig) {
 		t.Fatalf("expected pushed PNG to be compressed below %d bytes, got %d bytes", len(normOrig), len(sender.pushed))
+	}
+
+	// Client-side --compress-threshold 0 (push-png-exact) must NOT be re-compressed by the daemon.
+	exactSender := &captureSender{}
+	exactOpts := opts
+	exactOpts.compressThreshold = 0
+	exactReply := daemonCompressAndPushPNG(context.Background(), exactSender, exactOpts, normOrig, true, time.Now())
+	if !strings.HasPrefix(exactReply, "OK ") {
+		t.Fatalf("expected OK reply for exact push, got %q", exactReply)
+	}
+	if !bytes.Equal(exactSender.pushed, normOrig) {
+		t.Fatalf("expected push-png-exact to keep exact %d bytes without daemon re-compression, got %d bytes", len(normOrig), len(exactSender.pushed))
 	}
 	_ = padded
 }

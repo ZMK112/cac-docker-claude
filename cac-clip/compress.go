@@ -162,20 +162,40 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 			candidateImg = maskNRGBABits(base, st.bitMask, hasAlpha)
 		}
 
-		encoded, encErr := encodePNGBounded(candidateImg, st.level, effLimit)
-		if encErr != nil {
-			continue
+		// Probe with fast zlib (BestSpeed) first: it is ~4x faster than DefaultCompression.
+		// - If BestSpeed already fits <= thresholdBytes, return immediately.
+		// - On Stage 0 (2048px 24-bit), if BestSpeed is > 2x threshold, skip DefaultCompression
+		//   and 24-bit bit-masking and jump straight to 8-bit indexed PNG8 stages.
+		// - Otherwise (when BestSpeed is close to threshold or on the final stage), encode with
+		//   DefaultCompression to squeeze out the remaining ~10-20%.
+		encoded, encErr := encodePNGBounded(candidateImg, png.BestSpeed, effLimit)
+		if encErr == nil {
+			if len(encoded) < len(best) {
+				best = encoded
+			}
+			if len(best) <= thresholdBytes {
+				return best, len(best) < len(pngBytes), nil
+			}
+			if i == 0 && len(encoded) > thresholdBytes*2 {
+				skip24BitSub = true
+				continue
+			}
 		}
-		if len(encoded) < len(best) {
-			best = encoded
-		}
-		if len(best) <= thresholdBytes {
-			return best, len(best) < len(pngBytes), nil
-		}
-		// If 2048px 24-bit PNG is still > 2x threshold (high-entropy photo/noise),
-		// jump directly to 8-bit indexed PNG8 stages instead of spending time on 24-bit bit-masking.
-		if i == 0 && len(encoded) > thresholdBytes*2 {
-			skip24BitSub = true
+
+		isLastStage := i == len(stages)-1
+		if encErr != nil || len(encoded) <= (thresholdBytes*3)/2 || isLastStage {
+			defEncoded, defErr := encodePNGBounded(candidateImg, st.level, effLimit)
+			if defErr == nil {
+				if len(defEncoded) < len(best) {
+					best = defEncoded
+				}
+				if len(best) <= thresholdBytes {
+					return best, len(best) < len(pngBytes), nil
+				}
+				if i == 0 && len(defEncoded) > thresholdBytes*2 {
+					skip24BitSub = true
+				}
+			}
 		}
 	}
 

@@ -161,9 +161,33 @@ func TestRelaySimultaneousBidirectionalBulk(t *testing.T) {
 				copy(gotS2C[:], h.Sum(nil))
 			}()
 
-			wg.Wait()
-			if err := <-relayDone; err != nil {
-				t.Fatalf("Relay returned error: %v", err)
+			wgDone := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(wgDone)
+			}()
+
+			var relayErr error
+			select {
+			case relayErr = <-relayDone:
+				if relayErr != nil {
+					_ = pCli.Close()
+					_ = pUp.Close()
+					<-wgDone
+					t.Fatalf("Relay returned error: %v", relayErr)
+				}
+				select {
+				case <-wgDone:
+				case <-ctx.Done():
+					_ = pCli.Close()
+					_ = pUp.Close()
+					<-wgDone
+					t.Fatalf("endpoints hung after Relay returned nil (c2s=%d/%d s2c=%d/%d snap=%+v)", nC2S, len(c2s), nS2C, len(s2c), col.Snapshot())
+				}
+			case <-wgDone:
+				if err := <-relayDone; err != nil {
+					t.Fatalf("Relay returned error: %v", err)
+				}
 			}
 			if errS != nil || errC != nil {
 				t.Fatalf("endpoint read error: server=%v client=%v", errS, errC)

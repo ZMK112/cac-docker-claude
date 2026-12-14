@@ -22,7 +22,7 @@ func TestIPCCommandBoundsAndPayloadQuota(t *testing.T) {
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
-		handleTriggerConn(s1, 1024, func() string { return "OK" }, func(b []byte) string { return "OK" })
+		handleTriggerConn(s1, 1024, func() string { return "OK" }, func(b []byte, _ bool) string { return "OK" })
 	}()
 
 	hugeCmd := strings.Repeat("A", MaxIPCLineBytes+128)
@@ -39,7 +39,7 @@ func TestIPCCommandBoundsAndPayloadQuota(t *testing.T) {
 	done2 := make(chan struct{})
 	go func() {
 		defer close(done2)
-		handleTriggerConn(s2, 1024, func() string { return "OK" }, func(b []byte) string { return "OK" })
+		handleTriggerConn(s2, 1024, func() string { return "OK" }, func(b []byte, _ bool) string { return "OK" })
 	}()
 	_, _ = c2.Write([]byte("push-png 50\nabc"))
 	// Close write direction via Close on client side? Read reply requires separate write EOF, so test bufio EOF via short write + deadline or close.
@@ -49,7 +49,7 @@ func TestIPCCommandBoundsAndPayloadQuota(t *testing.T) {
 	done2b := make(chan struct{})
 	go func() {
 		defer close(done2b)
-		handleTriggerConn(s2b, 1024, func() string { return "OK" }, func(b []byte) string {
+		handleTriggerConn(s2b, 1024, func() string { return "OK" }, func(b []byte, _ bool) string {
 			called = true
 			return "OK"
 		})
@@ -76,7 +76,7 @@ func TestIPCCommandBoundsAndPayloadQuota(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		handleTriggerConnWithQuota(sa, 4096, quota, func() string { return "OK" }, func(b []byte) string {
+		handleTriggerConnWithQuota(sa, 4096, quota, func() string { return "OK" }, func(b []byte, _ bool) string {
 			close(inPush)
 			<-releasePush
 			return "OK first"
@@ -93,7 +93,7 @@ func TestIPCCommandBoundsAndPayloadQuota(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		handleTriggerConnWithQuota(sb, 4096, quota, func() string { return "OK" }, func(b []byte) string {
+		handleTriggerConnWithQuota(sb, 4096, quota, func() string { return "OK" }, func(b []byte, _ bool) string {
 			return "OK unexpected-second"
 		})
 	}()

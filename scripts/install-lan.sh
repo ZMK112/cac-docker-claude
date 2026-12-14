@@ -136,11 +136,12 @@ PY
   }
 
   _secure_https_download() {
-    local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-}" same_origin_only="${5:-1}"
-    python3 - "$url" "$output" "$token_header" "$ca_bundle" "$same_origin_only" <<'PY'
+    local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-${CAC_HTTPS_CA_BUNDLE:-}}" same_origin_only="${5:-1}"
+    CAC_HTTPS_AUTH_HEADER="${token_header:-${CAC_HTTPS_AUTH_HEADER:-}}" python3 - "$url" "$output" "$ca_bundle" "$same_origin_only" <<'PY'
 import os, shutil, ssl, sys, urllib.error, urllib.parse, urllib.request
 
-url, out_path, token_header, ca_bundle, same_origin_flag = sys.argv[1:6]
+url, out_path, ca_bundle, same_origin_flag = sys.argv[1:5]
+token_header = os.environ.get("CAC_HTTPS_AUTH_HEADER", "")
 same_origin_only = same_origin_flag == "1"
 parsed = urllib.parse.urlsplit(url)
 if parsed.scheme.lower() != "https" or not parsed.netloc:

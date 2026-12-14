@@ -331,11 +331,50 @@ patch_gateway_singbox_config '{cfg_path}'
             subprocess.run(["bash", "-c", script], env=env, check=True)
             patched2 = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(patched2["route"]["rules"].count({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "internal-direct"}), 1)
+            # Compose default sentinel __CAC_UNSET__ must behave identically to unset (preserving safe baked-in CIDRs like 127.0.0.0/8).
+            cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
+            env_sentinel = dict(env, CAC_ALLOW_LAN_CIDRS="__CAC_UNSET__")
+            subprocess.run(["bash", "-c", script], env=env_sentinel, check=True)
+            patched_sentinel = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertTrue(any("127.0.0.0/8" in (r.get("ip_cidr") or []) for r in patched_sentinel["route"]["rules"]))
+            self.assertFalse(any("169.254.0.0/16" in (r.get("ip_cidr") or []) for r in patched_sentinel["route"]["rules"]))
+            self.assertIn(
+                {"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "internal-direct"},
+                patched_sentinel["route"]["rules"],
+            )
+
             # Explicit empty CAC_ALLOW_LAN_CIDRS="" must revoke previously baked-in direct ip_cidr rules.
             env_empty = dict(env, CAC_ALLOW_LAN_CIDRS="")
             subprocess.run(["bash", "-c", script], env=env_empty, check=True)
             patched_empty = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertFalse(any("ip_cidr" in r and r.get("outbound") == "internal-direct" for r in patched_empty["route"]["rules"]))
+
+    def test_mihomo_hysteria2_fingerprint_maps_to_pin_sha256_not_utls(self) -> None:
+        import os
+
+        hy2_proxy = {
+            "name": "hy2-pinned",
+            "type": "hysteria2",
+            "server": "198.51.100.77",
+            "port": 443,
+            "password": "secret",
+            "sni": "hy2.example.com",
+            "fingerprint": "AA:BB:CC:DD:EE:FF",
+        }
+        old_opt_out = os.environ.pop("CAC_ALLOW_UNVERIFIED_HY2_PIN", None)
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                mcs.proxy_to_outbound(hy2_proxy)
+            self.assertIn("pinSHA256", str(ctx.exception))
+
+            os.environ["CAC_ALLOW_UNVERIFIED_HY2_PIN"] = "1"
+            out = mcs.proxy_to_outbound(hy2_proxy)
+            self.assertNotIn("utls", out.get("tls", {}))
+        finally:
+            if old_opt_out is None:
+                os.environ.pop("CAC_ALLOW_UNVERIFIED_HY2_PIN", None)
+            else:
+                os.environ["CAC_ALLOW_UNVERIFIED_HY2_PIN"] = old_opt_out
 
 
 if __name__ == "__main__":

@@ -40,16 +40,26 @@ class PinnedDependencyTests(unittest.TestCase):
 
         for arg in (
             r"^ARG UV_VERSION=\d+\.\d+\.\d+$",
+            r"^ARG UV_SHA256_AMD64=[0-9a-f]{64}$",
+            r"^ARG UV_SHA256_ARM64=[0-9a-f]{64}$",
             r"^ARG GH_CLI_VERSION=\d+\.\d+\.\d+$",
             r"^ARG OHMYZSH_COMMIT=[0-9a-f]{40}$",
+            r"^ARG OHMYZSH_SHA256=[0-9a-f]{64}$",
             r"^ARG ZSH_AUTOSUGGESTIONS_VERSION=v?\d+\.\d+\.\d+$",
+            r"^ARG ZSH_AUTOSUGGESTIONS_SHA256=[0-9a-f]{64}$",
             r"^ARG ZSH_SYNTAX_HIGHLIGHTING_VERSION=v?\d+\.\d+\.\d+$",
+            r"^ARG ZSH_SYNTAX_HIGHLIGHTING_SHA256=[0-9a-f]{64}$",
             r"^ARG PLAYWRIGHT_VERSION=\d+\.\d+\.\d+$",
+            r"^ARG CAC_AGENT_CACHE_BUST=0$",
         ):
             self.assertRegex(df, re.compile(arg, re.MULTILINE), f"missing pinned arg: {arg}")
 
-        self.assertIn('https://astral.sh/uv/${UV_VERSION}/install.sh', df)
+        self.assertIn('https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${uv_tgz}', df)
+        self.assertGreaterEqual(df.count("sha256sum -c -"), 5)
         self.assertIn('npm install -g playwright@"${PLAYWRIGHT_VERSION}"', df)
+        # Pinned Playwright layer should precede cache-busted coding agent layers.
+        self.assertLess(df.index("ARG PLAYWRIGHT_VERSION="), df.index("ARG CAC_AGENT_CACHE_BUST="))
+        self.assertLess(df.index("ARG CAC_AGENT_CACHE_BUST="), df.index("https://claude.ai/install.sh"))
 
         # Coding agents (Claude Code, Codex, agy) intentionally install latest.
         self.assertNotIn("ARG CLAUDE_CODE_VERSION=", df)

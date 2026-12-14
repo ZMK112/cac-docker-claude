@@ -551,11 +551,12 @@ func (s *PersistentSSHSender) dialOnce(ctx context.Context, hkCallback ssh.HostK
 		return nil, fmt.Errorf("SSH dial %s: %w", addr, err)
 	}
 
-	deadline := time.Now().Add(handshakeDur)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	if err := rawConn.SetDeadline(deadline); err != nil {
+	// Keep rawConn's socket deadline at handshakeDur rather than shrinking it to ctxDeadline:
+	// the ctx.Done() watcher below already unblocks rawConn immediately when ctx expires or
+	// is canceled, avoiding a race where netpoller fires "i/o timeout" microseconds before
+	// ctx.Err() transitions to context.DeadlineExceeded.
+	ctxDeadline, hasCtxDeadline := ctx.Deadline()
+	if err := rawConn.SetDeadline(time.Now().Add(handshakeDur)); err != nil {
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("set SSH handshake deadline: %w", err)
 	}
@@ -590,6 +591,12 @@ func (s *PersistentSSHSender) dialOnce(ctx context.Context, hkCallback ssh.HostK
 		_ = rawConn.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
+		}
+		if hasCtxDeadline && !time.Now().Before(ctxDeadline) {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return nil, context.DeadlineExceeded
+			}
 		}
 		return nil, fmt.Errorf("SSH handshake %s@%s: %w", s.resolved.User, addr, err)
 	}

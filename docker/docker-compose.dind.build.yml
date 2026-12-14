@@ -12,4 +12,4 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.cac-dind
       args:
-        CAC_BASE_IMAGE: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.17}
+        CAC_BASE_IMAGE: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.18}

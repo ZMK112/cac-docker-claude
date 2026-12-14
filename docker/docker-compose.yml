@@ -3,7 +3,7 @@
 # - `cac` attaches ONLY to the internal LAN network (no direct internet, no tun0, no sing-box, no proxy env).
 services:
   net:
-    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.17}
+    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.18}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_NET_CONTAINER_NAME:-boris-net}
     mem_limit: ${CAC_NET_MEM_LIMIT:-512m}
@@ -24,7 +24,7 @@ services:
       DNS_SERVER: ${DNS_SERVER:-https://1.1.1.1/dns-query}
       CAC_DIRECT_DOMAIN_KEYWORDS: ${CAC_DIRECT_DOMAIN_KEYWORDS-akamai-access.com,timeresearch,rockbund}
       CAC_DIRECT_DNS_SERVER: ${CAC_DIRECT_DNS_SERVER:-}
-      CAC_ALLOW_LAN_CIDRS: ${CAC_ALLOW_LAN_CIDRS-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10}
+      CAC_ALLOW_LAN_CIDRS: ${CAC_ALLOW_LAN_CIDRS-__CAC_UNSET__}
       TUN_ADDRESS: ${TUN_ADDRESS:-172.19.0.1/30}
       TUN_MTU: ${TUN_MTU:-9000}
       DISABLE_IPV6: ${DISABLE_IPV6:-1}
@@ -70,7 +70,7 @@ services:
       start_period: 5s
 
   cac:
-    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.17}
+    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.18}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_CONTAINER_NAME:-boris-main}
     hostname: ${CAC_CONTAINER_RUNTIME_HOSTNAME:-boris-main}
@@ -91,6 +91,7 @@ services:
     security_opt:
       - seccomp:unconfined
       - apparmor:unconfined
+      - systempaths=unconfined # unmask /proc submounts so unprivileged user+pid+mount-proc sandboxes (e.g. agy auto mode) pass kernel fs_fully_visible()
     environment:
       CAC_GATEWAY_IP: ${CAC_GATEWAY_IP:-192.168.188.2}
       CAC_LAN_SUBNET: ${CAC_LAN_SUBNET:-192.168.188.0/24}

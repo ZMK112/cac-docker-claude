@@ -81,10 +81,10 @@ git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scri
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.17
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.18
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.17 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.18 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -192,7 +192,7 @@ IPv6 is disabled on `all`/`default`/`lo` in both containers, on both Compose net
 - **Password-protected `root` / `sudo` & isolated root shell environment**: Passwordless `sudo` (`NOPASSWD:ALL`) is disabled so in-container agents cannot escalate privileges. Interactive `sudo` / `sudo -i` prompts for the container `root` password (`Defaults rootpw`, `Defaults timestamp_timeout=0`, never cached and never exposed in container env). Root login shells load only root-owned `/etc/cac/root.env` (never user dotfiles or `~/.cac-env`), user home initialization executes with dropped runtime-user privileges, and Compose healthchecks run non-login `--noprofile --norc` checks.
 - **Private X11 `XAUTHORITY`**: `Xvfb` enforces cookie authentication (`-auth /run/user/<uid>/Xauthority`, `-nolisten tcp`, no `-ac`) so other local UIDs cannot snoop or overwrite the X11 clipboard.
 - **Minimal SUID/SGID surface**: Unnecessary SUID/SGID bits (`su`, `mount`, `umount`, `passwd`, etc.) are stripped at build time; only `bwrap`, `chrome-sandbox`, and `sudo` retain SUID root.
-- **Capability & PID limits**: Workstation drops `MKNOD`, `NET_RAW`, and `SETFCAP`, and sets `pids_limit: 2048` (`CAC_PIDS_LIMIT`).
+- **Capability & PID limits**: Workstation drops `MKNOD`, `NET_RAW`, and `SETFCAP`, and sets `pids_limit: 2048` (`CAC_PIDS_LIMIT`). It sets `security_opt: systempaths=unconfined` so Linux kernel `fs_fully_visible()` allows non-root unprivileged `user+pid+mount-proc` sandboxes (such as `agy` auto mode), while the runtime user remains non-root (`CapEff=0`) with root-only kernel `/proc/sys*` and `/proc/sysrq-trigger` protections intact.
 - **Host mount guardrails**: `cac docker start`, `restart`, and `mount add` refuse to mount `/` or `$HOME` (or sensitive paths like `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.cac`, `/etc`) into the container unless explicitly overridden with `CAC_ALLOW_UNSAFE_WORKSPACE=1` / `CAC_ALLOW_UNSAFE_MOUNT=1`.
 
 ## SSH Access
@@ -246,7 +246,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.17 bash scripts/package-source.sh
+PKG_VERSION=v0.2.18 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.17.zip`, `dist/cac-docker-claude-source-v0.2.17.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.18.zip`, `dist/cac-docker-claude-source-v0.2.18.sha256`, and `scripts/install-stable.sh` to the GitHub release.

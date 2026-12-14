@@ -35,6 +35,7 @@ jobs:
             scripts/build-go-common.sh \
             scripts/validate.sh \
             scripts/integration-docker.sh \
+            scripts/setup-agy-permissions.sh \
             tests/test_shell_modules.sh \
             src/utils.sh \
             src/cmd_self.sh \

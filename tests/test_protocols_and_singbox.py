@@ -327,6 +327,30 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         cli_empty = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env_empty, text=True))
         self.assertFalse(any("ip_cidr" in r and r.get("outbound") == "direct" for r in cli_empty["route"]["rules"]))
 
+        env_sentinel = dict(env_default, CAC_ALLOW_LAN_CIDRS="__CAC_UNSET__")
+        cli_sentinel = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env_sentinel, text=True))
+        self.assertIn({"ip_cidr": expected_defaults, "outbound": "direct"}, cli_sentinel["route"]["rules"])
+
+    def test_port_bounds_and_redacted_parse_errors(self) -> None:
+        for bad_uri in (
+            "198.51.100.1:0",
+            "198.51.100.1:70000",
+            "socks5://198.51.100.1:0",
+            "http://198.51.100.1:0",
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:0",
+            "trojan://pass@198.51.100.1:0",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected port error for {bad_uri}"):
+                parse(bad_uri)
+
+        with self.assertRaises(ValueError) as compact_err:
+            parse("198.51.100.1:1080:secretpass")
+        self.assertNotIn("secretpass", str(compact_err.exception))
+
+        with self.assertRaises(ValueError) as hy2_err:
+            parse("hysteria2://supersecretpw@:443")
+        self.assertNotIn("supersecretpw", str(hy2_err.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

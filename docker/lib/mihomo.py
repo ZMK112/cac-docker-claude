@@ -361,7 +361,12 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
             extra["up_mbps"] = up_mbps
         if down_mbps > 0:
             extra["down_mbps"] = down_mbps
-    fp = proxy.get("client-fingerprint") or proxy.get("fingerprint")
+        raw_pin = proxy.get("fingerprint") or proxy.get("pin-sha256") or proxy.get("pin_sha256")
+        if raw_pin:
+            pin_val = str(raw_pin).replace(":", "").replace("-", "").strip().lower()
+            if pin_val:
+                extra["pin_sha256"] = pin_val
+    fp = proxy.get("client-fingerprint")
     if fp:
         extra["fp"] = str(fp)
     reality_opts = proxy.get("reality-opts")

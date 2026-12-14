@@ -171,6 +171,10 @@ ssh_probe() {
       codex --version >/dev/null
       test "$(type -aP agy | awk '\''!seen[$0]++'\'')" = "/home/cherny/.local/bin/agy"
       agy --version >/dev/null
+      # Unprivileged user+pid+mount-proc sandbox (required by agy auto mode; depends on security_opt: systempaths=unconfined).
+      timeout 5 unshare --user --map-root-user --pid --fork --mount-proc true
+      ! sh -c '\''echo h > /proc/sysrq-trigger'\'' 2>/dev/null
+      ! sh -c '\''echo pwn > /proc/sys/kernel/hostname'\'' 2>/dev/null
       # Root/sudo hardening: passwordless sudo must fail fast without DNS errors; only configured root password works with zero caching.
       test -z "${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}"
       ! cat /proc/1/environ >/dev/null 2>&1
