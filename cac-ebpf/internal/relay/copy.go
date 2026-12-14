@@ -6,7 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
-	"time"
+	"sync/atomic"
 
 	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/metrics"
 )
@@ -35,41 +35,11 @@ func (e *CopyEngine) Mode() Mode { return ModeCopy }
 func (e *CopyEngine) Close() error { return nil }
 
 func (e *CopyEngine) Relay(ctx context.Context, client, upstream *net.TCPConn, trailingFromUpstream []byte) error {
-	stopCancel := context.AfterFunc(ctx, func() {
-		past := time.Now().Add(-time.Second)
-		_ = client.SetDeadline(past)
-		_ = upstream.SetDeadline(past)
-	})
-	defer stopCancel()
-
-	if len(trailingFromUpstream) > 0 {
-		n, err := writeAllTCP(client, trailingFromUpstream)
-		if e.collector != nil && n > 0 {
-			e.collector.BytesCopy.Add(uint64(n))
-		}
-		if err != nil {
-			return err
-		}
+	var counter *atomic.Uint64
+	if e.collector != nil {
+		counter = &e.collector.BytesCopy
 	}
-
-	errCh := make(chan error, 2)
-	go func() {
-		errCh <- copyOneWayOnly(upstream, client, e.collector)
-	}()
-	go func() {
-		errCh <- copyOneWayOnly(client, upstream, e.collector)
-	}()
-
-	err1 := <-errCh
-	if err1 != nil {
-		// Unblock the reverse goroutine promptly on one-sided RST or write failure
-		// so a wedged peer cannot leak goroutines and session slots.
-		past := time.Now().Add(-time.Second)
-		_ = client.SetDeadline(past)
-		_ = upstream.SetDeadline(past)
-	}
-	err2 := <-errCh
-	return errors.Join(err1, err2)
+	return relayBidirectional(ctx, client, upstream, trailingFromUpstream, e.collector, counter, copyOneWayOnly)
 }
 
 func copyOneWayOnly(dst, src *net.TCPConn, collector *metrics.Collector) error {

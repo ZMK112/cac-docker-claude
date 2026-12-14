@@ -2,10 +2,13 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/metrics"
 )
@@ -66,6 +69,56 @@ func NewEngine(mode Mode, collector *metrics.Collector, allowFallbackToSplice bo
 	default:
 		return nil, "", fmt.Errorf("unsupported relay mode %q", mode)
 	}
+}
+
+type oneWayRelayFunc func(dst, src *net.TCPConn, collector *metrics.Collector) error
+
+// relayBidirectional manages context cancellation, coalesced handshake tail flush,
+// bidirectional goroutine coordination, one-sided error wakeup, and error aggregation
+// while preserving bare *net.TCPConn passing for both buffered copy and splice(2).
+func relayBidirectional(
+	ctx context.Context,
+	client, upstream *net.TCPConn,
+	trailingFromUpstream []byte,
+	collector *metrics.Collector,
+	trailingCounter *atomic.Uint64,
+	oneWay oneWayRelayFunc,
+) error {
+	stopCancel := context.AfterFunc(ctx, func() {
+		past := time.Now().Add(-time.Second)
+		_ = client.SetDeadline(past)
+		_ = upstream.SetDeadline(past)
+	})
+	defer stopCancel()
+
+	if len(trailingFromUpstream) > 0 {
+		n, err := writeAllTCP(client, trailingFromUpstream)
+		if trailingCounter != nil && n > 0 {
+			trailingCounter.Add(uint64(n))
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- oneWay(upstream, client, collector)
+	}()
+	go func() {
+		errCh <- oneWay(client, upstream, collector)
+	}()
+
+	err1 := <-errCh
+	if err1 != nil {
+		// Unblock the reverse goroutine promptly on one-sided RST or write failure
+		// so a wedged peer cannot leak goroutines and session slots.
+		past := time.Now().Add(-time.Second)
+		_ = client.SetDeadline(past)
+		_ = upstream.SetDeadline(past)
+	}
+	err2 := <-errCh
+	return errors.Join(err1, err2)
 }
 
 func writeAllTCP(conn *net.TCPConn, data []byte) (int64, error) {

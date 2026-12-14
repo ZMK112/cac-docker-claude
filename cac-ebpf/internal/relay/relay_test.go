@@ -553,3 +553,74 @@ func TestRelayRSTAndRapidFDReuse(t *testing.T) {
 		})
 	}
 }
+
+func benchmarkRelayEngine(b *testing.B, eng Engine) {
+	const chunkBytes = 256 * 1024
+	payload := make([]byte, chunkBytes)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	b.SetBytes(chunkBytes * 2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ln1, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			b.Fatal(err)
+		}
+		ln2, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			_ = ln1.Close()
+			b.Fatal(err)
+		}
+		var (
+			pCli, pUp *net.TCPConn
+			err1, err2 error
+			wgAccept  sync.WaitGroup
+		)
+		wgAccept.Add(2)
+		go func() { defer wgAccept.Done(); pCli, err1 = ln1.AcceptTCP() }()
+		go func() { defer wgAccept.Done(); pUp, err2 = ln2.AcceptTCP() }()
+		cApp, errC := net.DialTCP("tcp4", nil, ln1.Addr().(*net.TCPAddr))
+		sApp, errS := net.DialTCP("tcp4", nil, ln2.Addr().(*net.TCPAddr))
+		wgAccept.Wait()
+		_ = ln1.Close()
+		_ = ln2.Close()
+		if errC != nil || errS != nil || err1 != nil || err2 != nil {
+			b.Fatalf("pair setup failed: %v %v %v %v", errC, errS, err1, err2)
+		}
+
+		ctx := context.Background()
+		relayDone := make(chan error, 1)
+		go func() { relayDone <- eng.Relay(ctx, pCli, pUp, nil) }()
+
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() { defer wg.Done(); _, _ = io.Copy(cApp, bytes.NewReader(payload)); _ = cApp.CloseWrite() }()
+		go func() { defer wg.Done(); _, _ = io.Copy(sApp, bytes.NewReader(payload)); _ = sApp.CloseWrite() }()
+		go func() { defer wg.Done(); _, _ = io.Copy(io.Discard, sApp) }()
+		go func() { defer wg.Done(); _, _ = io.Copy(io.Discard, cApp) }()
+		wg.Wait()
+		if rErr := <-relayDone; rErr != nil {
+			b.Fatal(rErr)
+		}
+		_ = cApp.Close()
+		_ = pCli.Close()
+		_ = pUp.Close()
+		_ = sApp.Close()
+	}
+}
+
+func BenchmarkRelayCopy(b *testing.B) {
+	col := metrics.NewCollector("copy", "copy", "", 64)
+	eng := NewCopyEngine(col)
+	defer eng.Close()
+	benchmarkRelayEngine(b, eng)
+}
+
+func BenchmarkRelaySplice(b *testing.B) {
+	col := metrics.NewCollector("splice", "splice", "", 64)
+	eng := NewSpliceEngine(col)
+	defer eng.Close()
+	benchmarkRelayEngine(b, eng)
+}

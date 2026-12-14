@@ -4,9 +4,9 @@ package relay
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/ZMK112/cac-docker-claude/cac-ebpf/internal/metrics"
@@ -27,41 +27,11 @@ func (e *SpliceEngine) Mode() Mode   { return ModeSplice }
 func (e *SpliceEngine) Close() error { return nil }
 
 func (e *SpliceEngine) Relay(ctx context.Context, client, upstream *net.TCPConn, trailingFromUpstream []byte) error {
-	stopCancel := context.AfterFunc(ctx, func() {
-		past := time.Now().Add(-time.Second)
-		_ = client.SetDeadline(past)
-		_ = upstream.SetDeadline(past)
-	})
-	defer stopCancel()
-
-	// Drain any coalesced bytes buffered during SOCKS5 handshake BEFORE splice.
-	if len(trailingFromUpstream) > 0 {
-		n, err := writeAllTCP(client, trailingFromUpstream)
-		if e.collector != nil && n > 0 {
-			e.collector.BytesSplice.Add(uint64(n))
-		}
-		if err != nil {
-			return err
-		}
+	var counter *atomic.Uint64
+	if e.collector != nil {
+		counter = &e.collector.BytesSplice
 	}
-
-	errCh := make(chan error, 2)
-	go func() {
-		errCh <- spliceOneWay(upstream, client, e.collector)
-	}()
-	go func() {
-		errCh <- spliceOneWay(client, upstream, e.collector)
-	}()
-
-	err1 := <-errCh
-	if err1 != nil {
-		// Unblock the reverse direction immediately on one-sided RST/write errors.
-		past := time.Now().Add(-time.Second)
-		_ = client.SetDeadline(past)
-		_ = upstream.SetDeadline(past)
-	}
-	err2 := <-errCh
-	return errors.Join(err1, err2)
+	return relayBidirectional(ctx, client, upstream, trailingFromUpstream, e.collector, counter, spliceOneWay)
 }
 
 func spliceOneWay(dst, src *net.TCPConn, collector *metrics.Collector) error {
