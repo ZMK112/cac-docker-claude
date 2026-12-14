@@ -5,9 +5,13 @@ suite="fast"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --suite)
-      shift
-      suite="${1:-fast}"
-      shift
+      if [[ $# -lt 2 ]]; then
+        printf 'error: --suite requires a value (fast|full)\n' >&2
+        printf 'Usage: bash scripts/validate.sh [--suite fast|full]\n' >&2
+        exit 1
+      fi
+      suite="$2"
+      shift 2
       ;;
     --suite=*)
       suite="${1#--suite=}"
@@ -27,12 +31,58 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$suite" in
+  fast|full) ;;
+  *)
+    printf 'error: invalid --suite value: %s (expected fast or full)\n' "$suite" >&2
+    printf 'Usage: bash scripts/validate.sh [--suite fast|full]\n' >&2
+    exit 1
+    ;;
+esac
+
 pass() { printf '[PASS] %s\n' "$1"; }
 
-bash -n cac install.sh scripts/install-stable.sh scripts/install-lan.sh scripts/package-source.sh scripts/integration-docker.sh scripts/setup-agy-permissions.sh cac-clip/scripts/build.sh
-bash -n src/utils.sh src/cmd_self.sh src/cmd_docker_common.sh src/cmd_docker_env.sh src/cmd_docker_runtime.sh src/cmd_docker_ports.sh src/cmd_docker_clip.sh src/cmd_docker_dind.sh src/cmd_docker_migrate.sh src/cmd_docker.sh src/cmd_version.sh src/cmd_help.sh src/main.sh
-bash -n docker/entrypoint.sh docker/net-entrypoint.sh docker/cac-check tests/test_shell_modules.sh
-sh -n docker/dind-entrypoint.sh
+bash_syntax_files=(
+  cac
+  install.sh
+  scripts/install-stable.sh
+  scripts/install-lan.sh
+  scripts/package-source.sh
+  scripts/build-go-common.sh
+  scripts/validate.sh
+  scripts/integration-docker.sh
+  scripts/setup-agy-permissions.sh
+  cac-clip/scripts/build.sh
+  cac-ebpf/scripts/build.sh
+  cac-ebpf/scripts/gen-bpf.sh
+  src/utils.sh
+  src/cmd_self.sh
+  src/cmd_docker_common.sh
+  src/cmd_docker_env.sh
+  src/cmd_docker_runtime.sh
+  src/cmd_docker_ports.sh
+  src/cmd_docker_clip.sh
+  src/cmd_docker_dind.sh
+  src/cmd_docker_migrate.sh
+  src/cmd_docker.sh
+  src/cmd_version.sh
+  src/cmd_help.sh
+  src/main.sh
+  docker/entrypoint.sh
+  docker/net-entrypoint.sh
+  docker/cac-check
+  tests/test_shell_modules.sh
+)
+for syntax_file in "${bash_syntax_files[@]}"; do
+  if ! bash -n "$syntax_file"; then
+    printf 'shell syntax check failed: %s\n' "$syntax_file" >&2
+    exit 1
+  fi
+done
+if ! sh -n docker/dind-entrypoint.sh; then
+  printf 'shell syntax check failed: %s\n' "docker/dind-entrypoint.sh" >&2
+  exit 1
+fi
 pass "shell-syntax"
 
 python3 -m unittest discover -s tests -p 'test_*.py'

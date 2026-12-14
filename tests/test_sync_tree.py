@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "docker" / "lib"))
+
+import sync_tree  # noqa: E402
+
+
+class SyncTreeTests(unittest.TestCase):
+    def test_missing_src_root_raises_without_creating_dst(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_src = Path(tmp) / "does-not-exist"
+            dst = Path(tmp) / "dst"
+            with self.assertRaises(FileNotFoundError):
+                sync_tree.sync_tree(
+                    str(missing_src),
+                    str(dst),
+                    exclude_paths=set(),
+                    exclude_names=(),
+                    delete=True,
+                )
+            self.assertFalse(dst.exists())
+
+    def test_src_file_instead_of_dir_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_file = Path(tmp) / "file.txt"
+            src_file.write_text("hello\n", encoding="utf-8")
+            dst = Path(tmp) / "dst"
+            with self.assertRaises(NotADirectoryError):
+                sync_tree.sync_tree(
+                    str(src_file),
+                    str(dst),
+                    exclude_paths=set(),
+                    exclude_names=(),
+                    delete=True,
+                )
+            self.assertFalse(dst.exists())
+
+    def test_unreadable_src_subdir_aborts_before_delete_via_scandir_mock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            (src / "part").mkdir(parents=True)
+            (src / "part" / "keep.txt").write_text("src\n", encoding="utf-8")
+            (src / "other.txt").write_text("new\n", encoding="utf-8")
+            (dst / "part").mkdir(parents=True)
+            (dst / "part" / "keep.txt").write_text("dst\n", encoding="utf-8")
+            (dst / "stale.txt").write_text("stale\n", encoding="utf-8")
+
+            blocked = os.path.abspath(str(src / "part"))
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if os.path.abspath(os.fspath(path)) == blocked:
+                    raise PermissionError(13, "Permission denied", blocked)
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=flaky_scandir):
+                with self.assertRaises(PermissionError):
+                    sync_tree.sync_tree(
+                        str(src),
+                        str(dst),
+                        exclude_paths=set(),
+                        exclude_names=(),
+                        delete=True,
+                    )
+
+            # Neither deletion nor partial copy should have touched dst.
+            self.assertEqual((dst / "part" / "keep.txt").read_text(encoding="utf-8"), "dst\n")
+            self.assertTrue((dst / "stale.txt").exists())
+            self.assertFalse((dst / "other.txt").exists())
+
+    def test_unreadable_src_subdir_real_permissions_when_non_root(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 does not restrict root; covered by scandir mock test")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            (src / "part").mkdir(parents=True)
+            (src / "part" / "file").write_text("orig\n", encoding="utf-8")
+            (dst / "part").mkdir(parents=True)
+            (dst / "part" / "file").write_text("dest\n", encoding="utf-8")
+            os.chmod(src / "part", 0o000)
+            try:
+                with self.assertRaises(PermissionError):
+                    sync_tree.sync_tree(
+                        str(src),
+                        str(dst),
+                        exclude_paths=set(),
+                        exclude_names=(),
+                        delete=True,
+                    )
+            finally:
+                os.chmod(src / "part", 0o755)
+            self.assertEqual((dst / "part" / "file").read_text(encoding="utf-8"), "dest\n")
+
+    def test_unreadable_dst_dir_reports_error_during_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            (src / "sub").mkdir(parents=True)
+            (src / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
+            (dst / "sub").mkdir(parents=True)
+            (dst / "sub" / "old.txt").write_text("old\n", encoding="utf-8")
+
+            blocked = os.path.abspath(str(dst / "sub"))
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if os.path.abspath(os.fspath(path)) == blocked:
+                    raise PermissionError(13, "Permission denied", blocked)
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=flaky_scandir):
+                with self.assertRaises(PermissionError):
+                    sync_tree.sync_tree(
+                        str(src),
+                        str(dst),
+                        exclude_paths=set(),
+                        exclude_names=(),
+                        delete=True,
+                    )
+
+    def test_normal_sync_deletes_stale_and_preserves_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            (src / "a").mkdir(parents=True)
+            (src / "a" / "keep.txt").write_text("fresh\n", encoding="utf-8")
+            (src / "docker").mkdir(parents=True)
+            (src / "docker" / "compose.yml").write_text("v1\n", encoding="utf-8")
+
+            (dst / "a").mkdir(parents=True)
+            (dst / "a" / "keep.txt").write_text("old\n", encoding="utf-8")
+            (dst / "a" / "stale.txt").write_text("remove-me\n", encoding="utf-8")
+            (dst / "stale_dir").mkdir(parents=True)
+            (dst / "stale_dir" / "x.txt").write_text("remove-me\n", encoding="utf-8")
+            (dst / "docker" / "data").mkdir(parents=True)
+            (dst / "docker" / "data" / "secret.txt").write_text("preserve\n", encoding="utf-8")
+
+            sync_tree.sync_tree(
+                str(src),
+                str(dst),
+                exclude_paths={"docker/data"},
+                exclude_names=(".DS_Store",),
+                delete=True,
+            )
+
+            self.assertEqual((dst / "a" / "keep.txt").read_text(encoding="utf-8"), "fresh\n")
+            self.assertFalse((dst / "a" / "stale.txt").exists())
+            self.assertFalse((dst / "stale_dir").exists())
+            self.assertEqual((dst / "docker" / "data" / "secret.txt").read_text(encoding="utf-8"), "preserve\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

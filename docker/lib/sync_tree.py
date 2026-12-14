@@ -64,6 +64,10 @@ def _copy_file_safe(src: str, dst: str) -> None:
     shutil.copy2(src, dst)
 
 
+def _walk_onerror(err: OSError) -> None:
+    raise err
+
+
 def sync_tree(
     src_root: str,
     dst_root: str,
@@ -74,6 +78,11 @@ def sync_tree(
 ) -> None:
     src_root = os.path.abspath(src_root)
     dst_root = os.path.abspath(dst_root)
+
+    if not os.path.exists(src_root):
+        raise FileNotFoundError(f"source directory does not exist: {src_root}")
+    if not os.path.isdir(src_root):
+        raise NotADirectoryError(f"source path is not a directory: {src_root}")
 
     exclude_ancestors: set[str] = set()
     for ep in exclude_paths:
@@ -93,12 +102,15 @@ def sync_tree(
                 return True
         return False
 
-    os.makedirs(dst_root, exist_ok=True)
     expected_dirs: set[str] = {""}
     expected_files: set[str] = set()
-    dir_stats: list[tuple[str, str]] = []
+    dirs_to_sync: list[tuple[str, str]] = []
+    links_to_sync: list[tuple[str, str]] = []
+    files_to_sync: list[tuple[str, str]] = []
 
-    for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False):
+    # Phase 1: Scan the entire source tree before modifying dst_root so any unreadable
+    # source directory aborts cleanly without mutating or deleting destination files.
+    for root, dirs, files in os.walk(src_root, topdown=True, followlinks=False, onerror=_walk_onerror):
         rel_dir = os.path.relpath(root, src_root).replace(os.sep, "/")
         if rel_dir == ".":
             rel_dir = ""
@@ -111,14 +123,10 @@ def sync_tree(
             dst_d = os.path.join(dst_root, r)
             if os.path.islink(src_d):
                 expected_files.add(r)
-                _replace_symlink(os.readlink(src_d), dst_d)
+                links_to_sync.append((os.readlink(src_d), dst_d))
             else:
                 expected_dirs.add(r)
-                if os.path.islink(dst_d) or (os.path.exists(dst_d) and not os.path.isdir(dst_d)):
-                    _safe_unlink(dst_d)
-                os.makedirs(dst_d, exist_ok=True)
-                _make_writable(dst_d)
-                dir_stats.append((src_d, dst_d))
+                dirs_to_sync.append((src_d, dst_d))
                 kept_dirs.append(d)
         dirs[:] = kept_dirs
 
@@ -129,14 +137,30 @@ def sync_tree(
             expected_files.add(r)
             src_f = os.path.join(root, f)
             dst_f = os.path.join(dst_root, r)
-            os.makedirs(os.path.dirname(dst_f), exist_ok=True)
             if os.path.islink(src_f):
-                _replace_symlink(os.readlink(src_f), dst_f)
+                links_to_sync.append((os.readlink(src_f), dst_f))
             else:
-                _copy_file_safe(src_f, dst_f)
+                files_to_sync.append((src_f, dst_f))
 
+    # Phase 2: Create directories, symlinks, and copy files. Any failure aborts before --delete.
+    os.makedirs(dst_root, exist_ok=True)
+    for _src_d, dst_d in dirs_to_sync:
+        if os.path.islink(dst_d) or (os.path.exists(dst_d) and not os.path.isdir(dst_d)):
+            _safe_unlink(dst_d)
+        os.makedirs(dst_d, exist_ok=True)
+        _make_writable(dst_d)
+
+    for link_target, dst_l in links_to_sync:
+        os.makedirs(os.path.dirname(dst_l), exist_ok=True)
+        _replace_symlink(link_target, dst_l)
+
+    for src_f, dst_f in files_to_sync:
+        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+        _copy_file_safe(src_f, dst_f)
+
+    # Phase 3: Delete stale entries only after source scan and copies all succeeded.
     if delete:
-        for root, dirs, files in os.walk(dst_root, topdown=True, followlinks=False):
+        for root, dirs, files in os.walk(dst_root, topdown=True, followlinks=False, onerror=_walk_onerror):
             rel_dir = os.path.relpath(root, dst_root).replace(os.sep, "/")
             if rel_dir == ".":
                 rel_dir = ""
@@ -163,8 +187,8 @@ def sync_tree(
                 if r not in expected_files:
                     _safe_unlink(os.path.join(root, f))
 
-    # Apply directory metadata bottom-up so read-only source directories do not block child writes.
-    for src_d, dst_d in reversed(dir_stats):
+    # Phase 4: Apply directory metadata bottom-up so read-only source dirs do not block child writes.
+    for src_d, dst_d in reversed(dirs_to_sync):
         try:
             shutil.copystat(src_d, dst_d, follow_symlinks=False)
         except OSError:

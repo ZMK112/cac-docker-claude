@@ -79,10 +79,28 @@ verify_source_tree() {
     red "hint: for remote installation, use scripts/install-stable.sh from a GitHub release"
     exit 1
   }
-  bash -n "${SCRIPT_DIR}/cac" "${SCRIPT_DIR}/src/main.sh" || {
-    red "error: source tree failed shell syntax check before install"
+  local syntax_file=""
+  for syntax_file in "${SCRIPT_DIR}/cac" "${SCRIPT_DIR}/src"/*.sh; do
+    [[ -f "$syntax_file" ]] || continue
+    if ! bash -n "$syntax_file"; then
+      red "error: source tree failed shell syntax check before install: ${syntax_file}"
+      exit 1
+    fi
+  done
+  for syntax_file in \
+    "${SCRIPT_DIR}/docker/entrypoint.sh" \
+    "${SCRIPT_DIR}/docker/net-entrypoint.sh" \
+    "${SCRIPT_DIR}/docker/cac-check"; do
+    [[ -f "$syntax_file" ]] || continue
+    if ! bash -n "$syntax_file"; then
+      red "error: source tree failed shell syntax check before install: ${syntax_file}"
+      exit 1
+    fi
+  done
+  if [[ -f "${SCRIPT_DIR}/docker/dind-entrypoint.sh" ]] && ! sh -n "${SCRIPT_DIR}/docker/dind-entrypoint.sh"; then
+    red "error: source tree failed shell syntax check before install: ${SCRIPT_DIR}/docker/dind-entrypoint.sh"
     exit 1
-  }
+  fi
   bash "${SCRIPT_DIR}/cac" --help >/dev/null || {
     red "error: staged cac entrypoint failed self-check before install"
     exit 1
@@ -256,7 +274,7 @@ install_source_tree() {
     echo "error: rsync or python3 with docker/lib/sync_tree.py is required to install source tree" >&2
     return 1
   fi
-  wait_with_progress "Installing full source tree" "$!"
+  wait_with_progress "Installing full source tree" "$!" || return 1
   chmod +x "${SOURCE_DIR}/cac"
 }
 

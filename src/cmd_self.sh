@@ -53,10 +53,23 @@ _self_harden_docker_state_perms() {
 }
 
 _self_validate_staged_source() {
-  local stage_dir="$1"
+  local stage_dir="$1" syntax_file=""
   [[ -d "$stage_dir" ]] || return 1
   [[ -f "${stage_dir}/install.sh" && -f "${stage_dir}/cac" && -f "${stage_dir}/src/main.sh" && -f "${stage_dir}/docker/docker-compose.yml" ]] || return 1
-  bash -n "${stage_dir}/install.sh" "${stage_dir}/cac" "${stage_dir}/src/main.sh" >/dev/null 2>&1 || return 1
+  for syntax_file in "${stage_dir}/install.sh" "${stage_dir}/cac" "${stage_dir}/src"/*.sh; do
+    [[ -f "$syntax_file" ]] || continue
+    bash -n "$syntax_file" >/dev/null 2>&1 || return 1
+  done
+  for syntax_file in \
+    "${stage_dir}/docker/entrypoint.sh" \
+    "${stage_dir}/docker/net-entrypoint.sh" \
+    "${stage_dir}/docker/cac-check"; do
+    [[ -f "$syntax_file" ]] || continue
+    bash -n "$syntax_file" >/dev/null 2>&1 || return 1
+  done
+  if [[ -f "${stage_dir}/docker/dind-entrypoint.sh" ]]; then
+    sh -n "${stage_dir}/docker/dind-entrypoint.sh" >/dev/null 2>&1 || return 1
+  fi
   bash "${stage_dir}/cac" --help >/dev/null 2>&1 || return 1
 }
 
