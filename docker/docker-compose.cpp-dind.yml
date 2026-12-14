@@ -1,4 +1,4 @@
 # Combined C++ + DinD workstation client overlay (loaded when both CAC_ENABLE_CPP=1 and CAC_ENABLE_DIND=1).
 services:
   cac:
-    image: ${CAC_CPP_DIND_CLIENT_IMAGE:-ghcr.io/zmk112/cac-docker-claude-cpp-dind-client:v0.2.24}
+    image: ${CAC_CPP_DIND_CLIENT_IMAGE:-ghcr.io/zmk112/cac-docker-claude-cpp-dind-client:v0.2.25}
