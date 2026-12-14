@@ -514,7 +514,9 @@ HOME="$lan_home" SHELL="/bin/bash" bash "$repo_root/scripts/install-lan.sh" --re
 [[ ! -e "$lan_home/bin" && ! -e "$lan_home/.cac-dist" ]]
 HOME="$lan_home" "$lan_home/.cac/bin/cac" --version >/dev/null
 # Verify git archive | tar -xO works cleanly across macOS bsdtar and Linux GNU tar.
-lan_pipe_head="$(git -C "$lan_repo" archive HEAD scripts/install-lan.sh | tar -xO | head -n 1)"
+# Drain tar output fully before taking the first line to avoid pipefail SIGPIPE flakes.
+lan_pipe_body="$(git -C "$lan_repo" archive HEAD scripts/install-lan.sh | tar -xO)"
+lan_pipe_head="${lan_pipe_body%%$'\n'*}"
 [[ "$lan_pipe_head" == "#!/usr/bin/env bash" ]]
 
 # Plaintext HTTP must be refused by both install-lan.sh and cac update --lan (with or without GITEA_TOKEN).
