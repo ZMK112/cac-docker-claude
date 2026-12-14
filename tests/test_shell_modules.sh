@@ -1774,6 +1774,31 @@ JSON
     _dk_migrate_cleanup_conflicting_networks "192.168.188.0/24" "192.168.189.0/24" "/tmp/src/docker" >/dev/null
     [[ "$(cat "$rm_log")" == "claude-docker_cac_lan" ]]
   )
+
+  # 31e. Ubuntu 24.04+ AppArmor userns restriction detection in install.sh & cac migrate --dry-run.
+  (
+    aa_one="$tmp_dir/aa_userns_1"
+    aa_zero="$tmp_dir/aa_userns_0"
+    printf '1\n' > "$aa_one"
+    printf '0\n' > "$aa_zero"
+
+    aa_home="$tmp_dir/aa-install-home"
+    mkdir -p "$aa_home"
+    inst_warn="$(HOME="$aa_home" SHELL="/bin/bash" CAC_INSTALL_HOST_OS=Linux CAC_APPARMOR_USERNS_SYSCTL_PATH="$aa_one" bash "$repo_root/install.sh" --yes 2>&1)"
+    grep -q 'kernel.apparmor_restrict_unprivileged_userns = 1' <<<"$inst_warn"
+    grep -q '/etc/sysctl.d/99-cac-userns.conf' <<<"$inst_warn"
+    grep -q 'sudo sysctl -p' <<<"$inst_warn"
+
+    inst_clean="$(HOME="$aa_home" SHELL="/bin/bash" CAC_INSTALL_HOST_OS=Linux CAC_APPARMOR_USERNS_SYSCTL_PATH="$aa_zero" bash "$repo_root/install.sh" --yes 2>&1)"
+    ! grep -q 'kernel.apparmor_restrict_unprivileged_userns = 1' <<<"$inst_clean"
+
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      mig_aa="$(HOME="$m_home" SHELL="/bin/zsh" CAC_APPARMOR_USERNS_SYSCTL_PATH="$aa_one" "$m_home/.cac/bin/cac" migrate --dry-run --no-restart 2>&1)"
+      grep -q 'rootless DinD' <<<"$mig_aa"
+      grep -q 'agy auto mode' <<<"$mig_aa"
+      grep -q '99-cac-userns.conf' <<<"$mig_aa"
+    fi
+  )
 )
 
 

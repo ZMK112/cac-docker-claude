@@ -1292,12 +1292,13 @@ _dk_cmd_migrate() {
     fi
   fi
 
-  # Native Linux Ubuntu 24.04 AppArmor unprivileged userns advisory
-  if [[ "$host_os" == "linux" && -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+  # Native Linux Ubuntu 24.04+ AppArmor unprivileged userns advisory
+  local aa_userns_path="${CAC_APPARMOR_USERNS_SYSCTL_PATH:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
+  if [[ "$host_os" == "linux" && -r "$aa_userns_path" ]]; then
     local aa_userns=""
-    aa_userns="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)"
+    aa_userns="$(tr -d '[:space:]' < "$aa_userns_path" 2>/dev/null || true)"
     if [[ "$aa_userns" == "1" ]]; then
-      warnings+=("Host kernel has kernel.apparmor_restrict_unprivileged_userns=1; for agy auto mode inside the container, run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
+      warnings+=("Host kernel has kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 24.04+ default), which blocks rootless DinD and in-container agy auto mode; persist fix with: echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-cac-userns.conf && sudo sysctl -p /etc/sysctl.d/99-cac-userns.conf")
     fi
   fi
 
@@ -1548,6 +1549,10 @@ _dk_cmd_migrate() {
     fi
 
     if [[ "$need_recreate" -eq 1 ]]; then
+      if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled \
+        && declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
+        CAC_NONINTERACTIVE="$yes_all" _dk_dind_preflight_rootless_host "$(_dk_dind_mode 2>/dev/null || echo "")" || return 1
+      fi
       _dk_port_stop_all
       _dk_clip_stop --quiet || true
       _info "Stopping existing containers (preserving ${data_dir_abs})..."

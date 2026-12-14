@@ -790,6 +790,13 @@ PY
   fi
   _info "Workspace mount: mounted dynamically from whichever directory you run \033[1mcac docker start\033[0m in (→ /workspace)"
   _dk_warn_ssh_exposure
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled \
+    && [[ "$(_dk_dind_mode 2>/dev/null || echo "")" == "rootless" ]] \
+    && declare -F _dk_linux_apparmor_userns_restricted >/dev/null 2>&1 \
+    && _dk_linux_apparmor_userns_restricted; then
+    _warn "Host kernel has kernel.apparmor_restrict_unprivileged_userns = 1 (Ubuntu 24.04+ default), which blocks rootless DinD and agy auto mode."
+    _info "Before 'cac docker start', run: \033[1mecho 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-cac-userns.conf && sudo sysctl -p /etc/sysctl.d/99-cac-userns.conf\033[0m"
+  fi
   echo ""
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
     proxy_probe_ok=1

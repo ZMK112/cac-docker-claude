@@ -746,6 +746,9 @@ _dk_compose() {
       _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
       if [[ "${_dk_suppress_dind_compose:-0}" != "1" ]] && declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
         _dk_dind_assert_mode_allowed "$dind_mode" || return 1
+        if [[ "${_dk_skip_dind_host_preflight:-0}" != "1" ]] && declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
+          _dk_dind_preflight_rootless_host "$dind_mode" || return 1
+        fi
         _dk_dind_warn_sensitive_workspace "$workspace_host"
       fi
       mkdir -p "${data_dir_abs}/root" "${data_dir_abs}/home" 2>/dev/null || true
@@ -853,7 +856,7 @@ _dk_restart_net_only() {
   main_state="$(_dk_container_state)"
   workspace_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
   _info "Restarting network gateway only (workstation container stays running)..."
-  CAC_WORKSPACE_HOST="$workspace_host" _dk_compose up -d --no-deps --force-recreate "$_dk_net_service" || return 1
+  _dk_skip_dind_host_preflight=1 CAC_WORKSPACE_HOST="$workspace_host" _dk_compose up -d --no-deps --force-recreate "$_dk_net_service" || return 1
   if _dk_wait_net_ready; then
     if [[ "$main_state" == "running" ]]; then
       _ok "Network gateway restarted; workstation container stayed running and reconnected automatically"

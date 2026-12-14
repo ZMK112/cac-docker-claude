@@ -399,6 +399,9 @@ fi
         self.assertNotIn("chmod 2770", dind_ep)
         self.assertNotIn("chown -R 1000:1000 /home/rootless/.config /home/rootless/.local", dind_ep)
         self.assertNotIn('chown -R 1000:"${CAC_DIND_SOCK_GID}" /home/rootless/.config /home/rootless/.local', dind_ep)
+        self.assertIn("apparmor_restrict_unprivileged_userns", dind_ep)
+        self.assertIn("su-exec rootless unshare -U true", dind_ep)
+        self.assertIn("/etc/sysctl.d/99-cac-userns.conf", dind_ep)
 
         # 3) Gateway kill-switch forward chain must drop all non-tun0 WAN forwarding and strictly guard SSH input.
         net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")
@@ -483,6 +486,116 @@ install_killswitch
             self.assertIn('iifname "eth0" tcp dport 22 drop', rules_on)
             self.assertIn('iifname "eth2" tcp dport 22 drop', rules_on)
             self.assertNotIn("eth1", rules_on)
+
+    def test_linux_apparmor_userns_preflight_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sysctl_one = td_path / "sysctl_1"
+            sysctl_one.write_text("1\n", encoding="utf-8")
+            sysctl_zero = td_path / "sysctl_0"
+            sysctl_zero.write_text("0\n", encoding="utf-8")
+            sysctl_mut = td_path / "sysctl_mut"
+            sysctl_mut.write_text("1\n", encoding="utf-8")
+            conf_file = td_path / "99-cac-userns.conf"
+            mock_bin = td_path / "bin"
+            mock_bin.mkdir()
+
+            # Stub sudo/sysctl so _dk_linux_apparmor_userns_apply_sysctl can be exercised safely without root.
+            sudo_bin = mock_bin / "sudo"
+            sudo_bin.write_text("#!/usr/bin/env bash\nexec \"$@\"\n", encoding="utf-8")
+            sudo_bin.chmod(0o755)
+            sysctl_bin = mock_bin / "sysctl"
+            sysctl_bin.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"if [[ \"$1\" == \"-p\" && \"$2\" == '{conf_file}' ]] && grep -q 'kernel.apparmor_restrict_unprivileged_userns = 0' '{conf_file}'; then\n"
+                f"  printf '0\\n' > '{sysctl_mut}'\n"
+                f"  exit 0\n"
+                f"fi\n"
+                f"exit 1\n",
+                encoding="utf-8",
+            )
+            sysctl_bin.chmod(0o755)
+            docker_bin = mock_bin / "docker"
+            docker_bin.write_text("#!/usr/bin/env bash\nprintf 'DOCKER_CALLED:%s\\n' \"$*\"\n", encoding="utf-8")
+            docker_bin.chmod(0o755)
+
+            docker_dir = td_path / "docker"
+            docker_dir.mkdir()
+            for fname in (
+                "docker-compose.yml",
+                "docker-compose.build.yml",
+                "docker-compose.dind.yml",
+                "docker-compose.dind-privileged.yml",
+                "docker-compose.dind-rootless.yml",
+                "docker-compose.dind.build.yml",
+            ):
+                (docker_dir / fname).write_text("# test\n", encoding="utf-8")
+            ws_dir = td_path / "project"
+            ws_dir.mkdir()
+            data_dir = td_path / "data"
+            data_dir.mkdir()
+
+            script = f"""
+set -euo pipefail
+export PATH='{mock_bin}':"$PATH"
+source '{ROOT}/src/utils.sh'
+source '{ROOT}/src/cmd_docker_common.sh'
+source '{ROOT}/src/cmd_docker_env.sh'
+source '{ROOT}/src/cmd_docker_runtime.sh'
+source '{ROOT}/src/cmd_docker_dind.sh'
+_docker_dir() {{ printf '%s\\n' '{docker_dir}'; }}
+_dk_env_file='{docker_dir}/.env'
+_dk_compose_base=(-f '{docker_dir}/docker-compose.yml')
+_dk_build_file='docker-compose.build.yml'
+_dk_mounts_refresh_compose() {{ return 0; }}
+_dk_sync_secret_files() {{ return 0; }}
+_dk_mounts_compose_file() {{ printf '%s\\n' '{td_path}/missing-mounts.yml'; }}
+_dk_should_build_local() {{ return 1; }}
+_dk_workspace_host_abs() {{ printf '%s\\n' '{ws_dir}'; }}
+_dk_data_dir_abs() {{ printf '%s\\n' '{data_dir}'; }}
+_dk_docker_platform() {{ printf 'linux/amd64\\n'; }}
+_dk_assert_safe_data_dir_path() {{ return 0; }}
+_dk_assert_safe_host_mount_path() {{ return 0; }}
+
+# 1) Restricted Linux rootless -> fail-fast with remediation hints.
+_cac_host_os() {{ printf 'linux\\n'; }}
+if out="$(CAC_NONINTERACTIVE=1 CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_one}' _dk_dind_preflight_rootless_host rootless 2>&1)"; then
+  echo "FAIL: expected rootless preflight failure when sysctl=1" >&2
+  exit 1
+fi
+grep -q '99-cac-userns.conf' <<<"$out"
+grep -q 'sudo sysctl -p' <<<"$out"
+grep -q -- '--mode privileged --allow-linux-privileged' <<<"$out"
+grep -q 'cac docker dind off' <<<"$out"
+
+# 2) Escape hatch, privileged mode, sysctl=0, missing sysctl, and macOS all pass.
+CAC_SKIP_USERNS_PREFLIGHT=1 CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_one}' _dk_dind_preflight_rootless_host rootless
+CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_one}' _dk_dind_preflight_rootless_host privileged
+CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_zero}' _dk_dind_preflight_rootless_host rootless
+CAC_APPARMOR_USERNS_SYSCTL_PATH='{td_path}/missing-sysctl' _dk_dind_preflight_rootless_host rootless
+_cac_host_os() {{ printf 'macos\\n'; }}
+CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_one}' _dk_dind_preflight_rootless_host rootless
+
+# 3) _dk_compose up fails fast before invoking docker; net-only skip bypasses preflight.
+_cac_host_os() {{ printf 'linux\\n'; }}
+if comp_out="$(CAC_NONINTERACTIVE=1 CAC_ENABLE_DIND=1 CAC_DIND_MODE=rootless CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_one}' _dk_compose up -d 2>&1)"; then
+  echo "FAIL: expected _dk_compose up to fail fast when sysctl=1" >&2
+  exit 1
+fi
+if grep -q 'DOCKER_CALLED:' <<<"$comp_out"; then
+  echo "FAIL: docker compose should not be invoked after preflight failure" >&2
+  exit 1
+fi
+skip_out="$(CAC_NONINTERACTIVE=1 CAC_ENABLE_DIND=1 CAC_DIND_MODE=rootless CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_one}' _dk_skip_dind_host_preflight=1 _dk_compose up -d --no-deps net 2>&1)"
+grep -q 'DOCKER_CALLED:compose' <<<"$skip_out"
+
+# 4) Apply helper writes conf, runs sysctl -p, and confirms restriction cleared.
+CAC_APPARMOR_USERNS_CONF_PATH='{conf_file}' CAC_APPARMOR_USERNS_SYSCTL_PATH='{sysctl_mut}' _dk_linux_apparmor_userns_apply_sysctl
+grep -q '^kernel.apparmor_restrict_unprivileged_userns = 0$' '{conf_file}'
+[[ "$(cat '{sysctl_mut}')" == "0" ]]
+"""
+            res = subprocess.run(["bash", "-c", script], text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

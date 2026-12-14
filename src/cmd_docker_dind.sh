@@ -110,6 +110,58 @@ _dk_dind_allow_linux_privileged() {
   [[ "$allow" == "1" || "$allow" == "true" ]]
 }
 
+_dk_linux_apparmor_userns_restricted() {
+  local host_os="" sysctl_path="" val=""
+  host_os="$(_cac_host_os 2>/dev/null || echo macos)"
+  [[ "$host_os" == "linux" ]] || return 1
+  sysctl_path="${CAC_APPARMOR_USERNS_SYSCTL_PATH:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
+  [[ -r "$sysctl_path" ]] || return 1
+  val="$(tr -d '[:space:]' < "$sysctl_path" 2>/dev/null || true)"
+  [[ "$val" == "1" ]]
+}
+
+_dk_linux_apparmor_userns_apply_sysctl() {
+  local conf_path="${CAC_APPARMOR_USERNS_CONF_PATH:-/etc/sysctl.d/99-cac-userns.conf}"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' > "$conf_path" || return 1
+    sysctl -p "$conf_path" >/dev/null 2>&1 || sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || return 1
+  else
+    command -v sudo >/dev/null 2>&1 || return 1
+    printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' | sudo tee "$conf_path" >/dev/null || return 1
+    sudo sysctl -p "$conf_path" >/dev/null 2>&1 || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || return 1
+  fi
+  ! _dk_linux_apparmor_userns_restricted
+}
+
+_dk_dind_preflight_rootless_host() {
+  local mode="${1:-}" conf_path="${CAC_APPARMOR_USERNS_CONF_PATH:-/etc/sysctl.d/99-cac-userns.conf}"
+  [[ "${CAC_SKIP_USERNS_PREFLIGHT:-0}" == "1" ]] && return 0
+  [[ -n "$mode" ]] || mode="$(_dk_dind_mode)" || return 1
+  [[ "$mode" == "rootless" ]] || return 0
+  _dk_linux_apparmor_userns_restricted || return 0
+
+  _err "Host Linux kernel restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1, Ubuntu 24.04+ default)."
+  _info "This blocks rootless DinD (rootlesskit fails with 'operation not permitted') and in-container agy auto mode."
+  _info "Recommended fix (persists across reboots):"
+  _info "  \033[1mecho 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee ${conf_path}\033[0m"
+  _info "  \033[1msudo sysctl -p ${conf_path}\033[0m"
+  _info "Or keep host sysctl unchanged and switch DinD mode:"
+  _info "  \033[1mcac docker dind on --mode privileged --allow-linux-privileged\033[0m   (or: \033[1mcac docker dind off\033[0m)"
+
+  if [[ "${CAC_NONINTERACTIVE:-0}" != "1" && -t 0 && -t 1 ]] && declare -F _dk_prompt_yes_no >/dev/null 2>&1; then
+    if [[ "$(id -u)" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
+      if _dk_prompt_yes_no "Configure ${conf_path} (kernel.apparmor_restrict_unprivileged_userns = 0) now and continue?" "N"; then
+        if _dk_linux_apparmor_userns_apply_sysctl; then
+          _ok "Enabled unprivileged user namespaces via ${conf_path}"
+          return 0
+        fi
+        _err "Failed to apply ${conf_path} (or kernel.apparmor_restrict_unprivileged_userns is still 1)."
+      fi
+    fi
+  fi
+  return 1
+}
+
 _dk_dind_assert_mode_allowed() {
   local mode="${1:-}" host_os=""
   [[ -n "$mode" ]] || mode="$(_dk_dind_mode)" || return 1
@@ -345,6 +397,7 @@ _dk_cmd_dind() {
       esac
 
       CAC_DIND_ALLOW_LINUX_PRIVILEGED="$allow_linux_priv" _dk_dind_assert_mode_allowed "$mode" || return 1
+      _dk_dind_preflight_rootless_host "$mode" || return 1
 
       if [[ "$(_cac_host_os)" == "macos" && "$mode" == "privileged" ]]; then
         _info "Using DinD mode \033[1mprivileged\033[0m (isolated inside Docker's Linux VM on macOS; shares VM kernel, zero host docker.sock)."
@@ -465,6 +518,11 @@ _dk_cmd_dind() {
       printf "  DinD image:   %s\n" "$dind_img"
       printf "  Client image: %s\n" "$client_img"
       printf "  Socket:       unix:///run/cac-dind/docker.sock (isolated volume)\n"
+      if [[ "$enabled" == "enabled" && "$mode" == "rootless" ]] && _dk_linux_apparmor_userns_restricted; then
+        echo ""
+        _warn "Host kernel has kernel.apparmor_restrict_unprivileged_userns = 1 (blocks rootless DinD)."
+        _info "Fix: echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-cac-userns.conf && sudo sysctl -p /etc/sysctl.d/99-cac-userns.conf"
+      fi
       echo ""
       ;;
 

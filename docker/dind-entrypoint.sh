@@ -132,6 +132,17 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
   chown 1000:"${CAC_DIND_SOCK_GID}" /run/user/1000
   chmod 0700 /run/user/1000
   umask 007
+  aa_userns_path="${CAC_APPARMOR_USERNS_SYSCTL_PATH:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
+  if [ -r "$aa_userns_path" ] && [ "$(tr -d ' \t\r\n' < "$aa_userns_path" 2>/dev/null || true)" = "1" ]; then
+    if ! command -v unshare >/dev/null 2>&1 || ! su-exec rootless unshare -U true >/dev/null 2>&1; then
+      echo "error: host kernel restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1, Ubuntu 24.04+ default), which blocks rootlesskit." >&2
+      echo "hint: on the Linux host, persist the sysctl override:" >&2
+      echo "  echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-cac-userns.conf" >&2
+      echo "  sudo sysctl -p /etc/sysctl.d/99-cac-userns.conf" >&2
+      echo "hint: or switch DinD mode on the host: cac docker dind on --mode privileged --allow-linux-privileged (or: cac docker dind off)" >&2
+      exit 1
+    fi
+  fi
   # Pass explicit `dockerd` as $1 so upstream dockerd-entrypoint.sh does NOT inject tcp://0.0.0.0:2375.
   # Pass `--group=""` so dockerd skips chowning the socket to Alpine's `docker` group (2375), which fails
   # or mismatches CAC_DIND_SOCK_GID inside rootlesskit's user namespace.

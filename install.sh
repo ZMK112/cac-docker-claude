@@ -9,6 +9,8 @@ LEGACY_BIN="${HOME}/bin/cac"
 LEGACY_DIST_DIR="${HOME}/.cac-dist"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P || pwd -P)"
 
+NONINTERACTIVE=0
+
 green()  { printf '\033[32m%s\033[0m\n' "$*"; }
 yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
 red()    { printf '\033[31m%s\033[0m\n' "$*" >&2; }
@@ -55,7 +57,8 @@ EOF
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --local|--yes|--skip-identity|--force-identity|--no-build) shift ;;
+      --yes) NONINTERACTIVE=1; shift ;;
+      --local|--skip-identity|--force-identity|--no-build) shift ;;
       -h|--help) usage; exit 0 ;;
       *)
         red "error: unknown argument: $1"
@@ -500,6 +503,59 @@ print_docker_data_preserve_notice() {
   yellow "Install/update leave existing containers running by default; explicit rebuilds do not delete this data directory."
 }
 
+linux_apparmor_userns_restricted() {
+  local sysctl_path="${CAC_APPARMOR_USERNS_SYSCTL_PATH:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}" val=""
+  [[ "${CAC_INSTALL_HOST_OS:-$(uname -s)}" == "Linux" ]] || return 1
+  [[ -r "$sysctl_path" ]] || return 1
+  val="$(tr -d '[:space:]' < "$sysctl_path" 2>/dev/null || true)"
+  [[ "$val" == "1" ]]
+}
+
+check_linux_apparmor_userns() {
+  linux_apparmor_userns_restricted || return 0
+
+  local conf_path="${CAC_APPARMOR_USERNS_CONF_PATH:-/etc/sysctl.d/99-cac-userns.conf}"
+  local reply="" applied=0
+
+  echo
+  yellow "⚠ Detected Linux host restriction: kernel.apparmor_restrict_unprivileged_userns = 1 (Ubuntu 24.04+ default)."
+  yellow "  This blocks both rootless DinD (boris-dind) and in-container agy auto mode sandboxes."
+
+  if [[ "$NONINTERACTIVE" -eq 0 && "${CAC_NONINTERACTIVE:-0}" != "1" && -t 0 && -t 1 ]]; then
+    if [[ "$(id -u)" -eq 0 ]] || command -v sudo >/dev/null 2>&1; then
+      printf '  Configure %s (kernel.apparmor_restrict_unprivileged_userns = 0) now? [y/N]: ' "$conf_path"
+      if read -r reply; then
+        case "$reply" in
+          y|Y|yes|YES)
+            if [[ "$(id -u)" -eq 0 ]]; then
+              if printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' > "$conf_path" \
+                && { sysctl -p "$conf_path" >/dev/null 2>&1 || sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1; }; then
+                applied=1
+              fi
+            else
+              if printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' | sudo tee "$conf_path" >/dev/null \
+                && { sudo sysctl -p "$conf_path" >/dev/null 2>&1 || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1; }; then
+                applied=1
+              fi
+            fi
+            if [[ "$applied" -eq 1 ]] && ! linux_apparmor_userns_restricted; then
+              green "✓ Enabled unprivileged user namespaces via ${conf_path}"
+              return 0
+            fi
+            yellow "  Could not verify kernel.apparmor_restrict_unprivileged_userns = 0; apply manually below."
+            ;;
+        esac
+      fi
+    fi
+  fi
+
+  echo "  Recommended fix (persists across reboots; enables rootless DinD + agy auto mode):"
+  echo "    echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee ${conf_path}"
+  echo "    sudo sysctl -p ${conf_path}"
+  echo "  Or, if you prefer not to change host sysctl:"
+  echo "    cac docker dind on --mode privileged --allow-linux-privileged   # or: cac docker dind off"
+}
+
 main() {
   parse_args "$@"
   echo "=== cac-docker-claude installer ==="
@@ -542,6 +598,7 @@ main() {
   echo "Next (Remote SSH clipboard-only client — no local Docker needed):"
   echo "  cac clip start --ssh cherny@<host-ip>:2222"
   echo "  cac clip push"
+  check_linux_apparmor_userns
 }
 
 main "$@"
