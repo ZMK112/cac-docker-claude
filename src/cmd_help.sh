@@ -23,7 +23,8 @@ cmd_help() {
     echo "    $(_green "cac clip [status|stop|check|help]")   Inspect or control clipboard sync"
     echo
 
-    echo "  $(_bold "Update")"
+    echo "  $(_bold "Update & Migrate")"
     echo "    $(_green "cac update [--lan]")      Update cac & cac-clip from GitHub Release or Gitea (--lan)"
+    echo "    $(_green "cac migrate [--dry-run]") Migrate older cac/claude-docker config, layout, and containers"
     echo
 }

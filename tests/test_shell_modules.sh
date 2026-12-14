@@ -11,6 +11,7 @@ source "$repo_root/src/cmd_docker_env.sh"
 source "$repo_root/src/cmd_docker_runtime.sh"
 source "$repo_root/src/cmd_docker_clip.sh"
 source "$repo_root/src/cmd_docker_dind.sh"
+source "$repo_root/src/cmd_docker_migrate.sh"
 source "$repo_root/src/cmd_docker.sh"
 
 _dk_is_legacy_default_image_ref ghcr.io/zmk112/claude-docker:v0.1.28
@@ -1530,6 +1531,228 @@ CT_STUB
   grep -q 'CAC_AGENT_CACHE_BUST' "$repo_root/src/cmd_docker_runtime.sh"
   grep -q 'helper_listen_port=18080' "$repo_root/src/cmd_docker_ports.sh"
   grep -q 'systempaths=unconfined' "$repo_root/docker/docker-compose.yml"
+)
+
+# 31. cac migrate — legacy v0.1.x / v0.2.x audit, dry-run immutability, backup, migration, idempotency, safety & stack inspect.
+(
+  unset CAC_DATA CAC_SSH_PASSWORD CAC_DOCKER_BUILD_LOCAL CAC_SINGBOX_CONFIG_B64 CAC_DIND_MODE CAC_ENABLE_DIND CAC_DOCKER_DIR
+  _dk_is_legacy_default_dind_image_ref "ghcr.io/zmk112/cac-docker-claude-dind:v0.2.15" "privileged"
+  ! _dk_is_legacy_default_dind_image_ref "${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" "privileged"
+  _dk_is_legacy_default_dind_image_ref "ghcr.io/ZMK112/cac-docker-claude-dind-rootless:v0.2.15" "rootless"
+  ! _dk_is_legacy_default_dind_image_ref "${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" "rootless"
+  _dk_is_legacy_default_dind_client_image_ref "ghcr.io/zmk112/cac-docker-claude-dind-client:v0.2.15"
+  ! _dk_is_legacy_default_dind_client_image_ref "${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+
+  # 31a. Full v0.1.x legacy host layout + .env + mounts + /root/.cac-env migration (dry-run -> apply -> idempotent re-run).
+  m_home="$tmp_dir/migrate-home"
+  m_extra="$tmp_dir/migrate-extra-mount"
+  mkdir -p "$m_home/bin" "$m_extra"
+  cat > "$m_home/.zshrc" <<'EOF'
+export USER_LINE=1
+# >>> cac — Claude Code Cloak >>>
+export PATH="$HOME/bin:$HOME/.cac/bin:$PATH"
+alias claude="$HOME/.cac/bin/claude"
+# <<< cac — Claude Code Cloak <<<
+export USER_TAIL=1
+EOF
+  HOME="$m_home" SHELL="/bin/zsh" bash "$repo_root/install.sh" --yes >/dev/null
+  # Re-inject legacy artifacts to simulate an old v0.1.x machine upgraded in-place.
+  cat > "$m_home/.zshrc" <<'EOF'
+export USER_LINE=1
+# >>> cac — Claude Code Cloak >>>
+export PATH="$HOME/bin:$HOME/.cac/bin:$PATH"
+alias claude="$HOME/.cac/bin/claude"
+# <<< cac — Claude Code Cloak <<<
+export USER_TAIL=1
+EOF
+  mkdir -p "$m_home/.cac-dist/docker/data/home/cherny/.claude" "$m_home/.cac-dist/docker/data/root/.claude"
+  printf 'preserve-me\n' > "$m_home/.cac-dist/docker/data/home/cherny/.claude/session.txt"
+  printf 'legacy-root-claude\n' > "$m_home/.cac-dist/docker/data/root/.claude/old.txt"
+  printf 'export STALE=1\n' > "$m_home/.cac-dist/docker/data/root/.cac-env"
+  ln -s /home/cherny/.claude "$m_home/.cac-dist/docker/data/root/.cac"
+  cat > "$m_home/.cac-dist/docker/.env" <<EOF
+PROXY_URI=socks5h://host.docker.internal:7890
+CAC_DOCKER_IMAGE=ghcr.io/zmk112/claude-docker:v0.1.28
+CAC_NET_IMAGE=ghcr.io/zmk112/claude-docker-net:v0.1.30
+CAC_DIND_IMAGE=ghcr.io/zmk112/cac-docker-claude-dind:v0.2.15
+CAC_DIND_CLIENT_IMAGE=ghcr.io/zmk112/cac-docker-claude-dind-client:v0.2.15
+CAC_SSH_PASSWORD=cherny
+CAC_DIND_MODE=privileged
+DEPLOY_MODE=macvlan
+MACVLAN_SUBNET=10.0.0.0/24
+CAC_DOCKER_PROXY_NAME=boris-docker-proxy
+CAC_WORKSPACE_HOST=/old/workspace
+EOF
+  chmod 0644 "$m_home/.cac-dist/docker/.env"
+  printf '[{"host_path":"%s","container_path":"/mnt/extra","mode":"rw"}]\n' "$m_extra" > "$m_home/.cac/source/docker/mounts.json"
+  ln -s "$m_home/.cac-dist/cac" "$m_home/bin/cac"
+
+  # Dry-run must list planned actions and make ZERO changes.
+  env_hash_before="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$m_home/.cac-dist/docker/.env")"
+  rc_hash_before="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$m_home/.zshrc")"
+  dry_out="$(HOME="$m_home" SHELL="/bin/zsh" "$m_home/.cac/bin/cac" migrate --dry-run --no-restart --lan 2>&1)"
+  grep -q '\[update\]' <<<"$dry_out"
+  grep -q '\[layout\]' <<<"$dry_out"
+  grep -q '\[shell\]' <<<"$dry_out"
+  grep -q '\[env\]' <<<"$dry_out"
+  grep -q '\[security\]' <<<"$dry_out"
+  grep -q '\[secrets\]' <<<"$dry_out"
+  grep -q '\[mounts\]' <<<"$dry_out"
+  grep -q 'Dry run complete' <<<"$dry_out"
+  [[ "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$m_home/.cac-dist/docker/.env")" == "$env_hash_before" ]]
+  [[ "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$m_home/.zshrc")" == "$rc_hash_before" ]]
+  [[ -d "$m_home/.cac-dist" ]]
+  [[ -L "$m_home/bin/cac" ]]
+  [[ ! -e "$m_home/.cac/source/docker/.env" ]]
+  [[ ! -e "$m_home/.cac/source/docker/.secrets" ]]
+  [[ ! -e "$m_home/.cac/source/docker/docker-compose.mounts.yml" ]]
+  [[ ! -e "$m_home/.cac/backups" ]]
+
+  # Real migration (--no-restart --yes) applies all host/config/secrets/mounts/data migrations with backup.
+  mig_out="$(HOME="$m_home" SHELL="/bin/zsh" "$m_home/.cac/bin/cac" migrate --yes --no-restart --no-cleanup 2>&1)"
+  grep -q 'Migration complete' <<<"$mig_out"
+  [[ ! -e "$m_home/.cac-dist" ]]
+  [[ ! -e "$m_home/bin/cac" ]]
+  [[ -f "$m_home/.cac/docker/.env" ]]
+  [[ "$(python3 -c 'import os,stat,sys; print(f"{stat.S_IMODE(os.stat(sys.argv[1]).st_mode):04o}")' "$m_home/.cac/docker/.env")" == "0600" ]]
+  [[ -f "$m_home/.cac/docker/data/home/cherny/.claude/session.txt" ]]
+  [[ "$(cat "$m_home/.cac/docker/data/home/cherny/.claude/session.txt")" == "preserve-me" ]]
+  [[ -f "$m_home/.cac/docker/data/root/.claude/old.txt" ]]
+  [[ ! -e "$m_home/.cac/docker/data/root/.cac-env" ]]
+  [[ ! -L "$m_home/.cac/docker/data/root/.cac" ]]
+  grep -q '# >>> cac-docker-claude >>>' "$m_home/.zshrc"
+  ! grep -q 'alias claude=' "$m_home/.zshrc"
+  grep -q 'USER_LINE=1' "$m_home/.zshrc"
+  grep -q 'USER_TAIL=1' "$m_home/.zshrc"
+
+  dotenv_py="$m_home/.cac/docker/lib/dotenv.py"
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DOCKER_IMAGE)" == "${CAC_DOCKER_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_NET_IMAGE)" == "${CAC_NET_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIND_IMAGE)" == "${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIND_CLIENT_IMAGE)" == "${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_NET_CONTAINER_NAME)" == "boris-net" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_LAN_SUBNET)" == "192.168.188.0/24" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_PROXY_CONFIG_KIND)" == "uri" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIRECT_DOMAIN_KEYWORDS)" == "akamai-access.com,timeresearch,rockbund" ]]
+  ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has DEPLOY_MODE
+  ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has MACVLAN_SUBNET
+  ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has CAC_DOCKER_PROXY_NAME
+  ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has CAC_WORKSPACE_HOST
+  migrated_pw="$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_SSH_PASSWORD)"
+  [[ -n "$migrated_pw" && "$migrated_pw" != "cherny" ]]
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIND_MODE)" == "rootless" ]]
+  fi
+  [[ -f "$m_home/.cac/docker/.secrets/net.env" && -f "$m_home/.cac/docker/.secrets/cac.env" ]]
+  [[ "$(python3 -c 'import os,stat,sys; print(f"{stat.S_IMODE(os.stat(sys.argv[1]).st_mode):04o}")' "$m_home/.cac/docker/.secrets/cac.env")" == "0600" ]]
+  [[ -f "$m_home/.cac/docker/docker-compose.mounts.yml" ]]
+  grep -q '/mnt/extra' "$m_home/.cac/docker/docker-compose.mounts.yml"
+
+  # Backup directory exists with 0700 and preserves original pre-migration .env.
+  backup_dirs=("$m_home/.cac/backups"/migrate-*)
+  [[ "${#backup_dirs[@]}" -eq 1 && -d "${backup_dirs[0]}" ]]
+  [[ "$(python3 -c 'import os,stat,sys; print(f"{stat.S_IMODE(os.stat(sys.argv[1]).st_mode):04o}")' "${backup_dirs[0]}")" == "0700" ]]
+  grep -q 'claude-docker:v0.1.28' "${backup_dirs[0]}/.env"
+
+  # Re-running migrate is strictly idempotent and creates no extra backup.
+  second_out="$(HOME="$m_home" SHELL="/bin/zsh" "$m_home/.cac/bin/cac" migrate --yes --no-restart --no-cleanup 2>&1)"
+  grep -q 'Everything is already up to date' <<<"$second_out"
+  backup_dirs_after=("$m_home/.cac/backups"/migrate-*)
+  [[ "${#backup_dirs_after[@]}" -eq 1 ]]
+
+  # 31b. Custom pinned image preserved, ~/.cac-dist data collision preserved, non-symlink ~/bin/cac untouched.
+  c_home="$tmp_dir/migrate-safety"
+  mkdir -p "$c_home/bin"
+  HOME="$c_home" SHELL="/bin/zsh" bash "$repo_root/install.sh" --yes >/dev/null
+  mkdir -p "$c_home/.cac/docker/data" "$c_home/.cac-dist/docker/data"
+  printf 'custom-script\n' > "$c_home/bin/cac"
+  cat > "$c_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5h://host.docker.internal:7890
+CAC_DOCKER_IMAGE=registry.corp.internal/my-cac:2026.01
+CAC_SSH_PASSWORD=already-strong-secret
+EOF
+  chmod 0600 "$c_home/.cac/docker/.env"
+  safe_out="$(HOME="$c_home" SHELL="/bin/zsh" "$c_home/.cac/bin/cac" migrate --yes --no-restart --no-cleanup 2>&1)"
+  [[ "$(python3 "$c_home/.cac/docker/lib/dotenv.py" "$c_home/.cac/docker/.env" get CAC_DOCKER_IMAGE)" == "registry.corp.internal/my-cac:2026.01" ]]
+  [[ -d "$c_home/.cac-dist/docker/data" ]]
+  [[ -f "$c_home/bin/cac" ]]
+  grep -q 'preserved to prevent data loss' <<<"$safe_out"
+  grep -q 'non-symlink ~/bin/cac' <<<"$safe_out"
+
+  # 31c. _dk_migrate_inspect_stack detects legacy single-container, old v0.2.17 container, and clean modern stack.
+  (
+    _dk_host_docker() {
+      if [[ "$1" == "inspect" && "$2" == "boris-main" ]]; then
+        cat <<'JSON'
+[{"Image":"sha256:oldmain","State":{"Status":"running"},"HostConfig":{"Devices":[{"PathOnHost":"/dev/net/tun"}],"SecurityOpt":["seccomp:unconfined"],"CapAdd":["NET_ADMIN"]},"Config":{"Env":[]},"Mounts":[{"Destination":"/workspace","Source":"/tmp/ws1"}],"NetworkSettings":{"Networks":{"bridge":{}}}}]
+JSON
+      elif [[ "$1" == "image" && "$2" == "inspect" ]]; then
+        printf 'sha256:newimg\n'
+      else
+        return 1
+      fi
+    }
+    _dk_image_platform() { printf 'linux/arm64\n'; }
+    ins_legacy="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 privileged main:v2 net:v2 dind:v2 linux/arm64)"
+    grep -q '^EXISTS=1$' <<<"$ins_legacy"
+    grep -q '^MAIN_WORKSPACE=/tmp/ws1$' <<<"$ins_legacy"
+    grep -q 'legacy single-container v0.1.x' <<<"$ins_legacy"
+    grep -q 'systempaths=unconfined' <<<"$ins_legacy"
+    grep -q 'SYS_PTRACE' <<<"$ins_legacy"
+    grep -q 'gateway container missing' <<<"$ins_legacy"
+    grep -q 'isolated DinD sidecar' <<<"$ins_legacy"
+
+    _dk_host_docker() {
+      if [[ "$1" == "inspect" && "$2" == "boris-main" ]]; then
+        cat <<'JSON'
+[{"Image":"sha256:maincur","State":{"Status":"running"},"HostConfig":{"Devices":[],"SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"],"CapAdd":["NET_ADMIN","SYS_ADMIN","SYS_PTRACE"]},"Config":{"Env":["DOCKER_HOST=unix:///run/cac-dind/docker.sock"]},"Mounts":[{"Destination":"/workspace","Source":"/tmp/ws1"},{"Destination":"/root/.cac-auth.secret","Source":"/s/cac.env"},{"Destination":"/run/cac-dind","Source":"v"}],"NetworkSettings":{"Networks":{"docker_cac_lan":{}}}}]
+JSON
+      elif [[ "$1" == "inspect" && "$2" == "boris-net" ]]; then
+        cat <<'JSON'
+[{"Image":"sha256:netcur","State":{"Status":"running"},"Config":{"Env":["CAC_ENABLE_DIND=1"]},"Mounts":[{"Destination":"/run/cac-secrets/net.env","Source":"/s/net.env"}],"NetworkSettings":{"Networks":{"docker_cac_lan":{},"docker_cac_wan":{},"docker_cac_dind_lan":{}}}}]
+JSON
+      elif [[ "$1" == "inspect" && "$2" == "boris-dind" ]]; then
+        cat <<'JSON'
+[{"Image":"sha256:dindcur","State":{"Status":"running"},"HostConfig":{"Privileged":false,"SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"],"Devices":[{"PathOnHost":"/dev/fuse"},{"PathOnHost":"/dev/net/tun"}]}}]
+JSON
+      elif [[ "$1" == "image" && "$2" == "inspect" ]]; then
+        case "$5" in
+          main:v2) printf 'sha256:maincur\n' ;;
+          net:v2)  printf 'sha256:netcur\n' ;;
+          dind:v2) printf 'sha256:dindcur\n' ;;
+        esac
+      else
+        return 1
+      fi
+    }
+    ins_clean="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 rootless main:v2 net:v2 dind:v2 linux/arm64)"
+    grep -q '^EXISTS=1$' <<<"$ins_clean"
+    ! grep -q '^REASON=' <<<"$ins_clean"
+  )
+
+  # 31d. _dk_migrate_cleanup_conflicting_networks removes only orphaned foreign subnet-colliding networks.
+  (
+    rm_log="$tmp_dir/net-rm.log"
+    : > "$rm_log"
+    _dk_host_docker() {
+      if [[ "$1" == "network" && "$2" == "ls" ]]; then
+        printf 'claude-docker_cac_lan\ndocker_cac_lan\nbusy_cac_lan\nother_bridge\n'
+      elif [[ "$1" == "network" && "$2" == "inspect" ]]; then
+        case "$3" in
+          claude-docker_cac_lan)
+            printf '[{"Labels":{"com.docker.compose.project":"claude-docker"},"Containers":{},"IPAM":{"Config":[{"Subnet":"192.168.188.0/24"}]}}]\n' ;;
+          docker_cac_lan)
+            printf '[{"Labels":{"com.docker.compose.project":"docker"},"Containers":{},"IPAM":{"Config":[{"Subnet":"192.168.188.0/24"}]}}]\n' ;;
+          busy_cac_lan)
+            printf '[{"Labels":{"com.docker.compose.project":"old"},"Containers":{"cid1":{}},"IPAM":{"Config":[{"Subnet":"192.168.188.0/24"}]}}]\n' ;;
+        esac
+      elif [[ "$1" == "network" && "$2" == "rm" ]]; then
+        printf '%s\n' "$3" >> "$rm_log"
+      fi
+    }
+    _dk_migrate_cleanup_conflicting_networks "192.168.188.0/24" "192.168.189.0/24" "/tmp/src/docker" >/dev/null
+    [[ "$(cat "$rm_log")" == "claude-docker_cac_lan" ]]
+  )
 )
 
 

@@ -119,12 +119,14 @@ cac docker enter
 cac docker check
 ```
 
-Update to the latest stable release (GitHub Release) or from internal Gitea (`--lan`):
+Update to the latest stable release (GitHub Release) or from internal Gitea (`--lan`), and migrate older installations:
 
 ```bash
 cac update             # GitHub Releases (latest stable, verified .sha256)
 cac update --lan       # Internal Gitea over verified SSH (2222) or HTTPS
-cac docker rebuild
+cac migrate --dry-run  # Preview legacy layout / .env / container upgrades
+cac migrate            # Back up config, migrate legacy .env/secrets/layout, recreate stack & verify
+cac migrate --lan      # Update CLI from internal Gitea first, then run full migration
 ```
 
 ## Common Commands
@@ -151,6 +153,7 @@ cac docker rebuild
 | `cac docker direct` | Manage domain keywords using direct DNS and direct route (`add` / `ls` / `rm`). | 管理直连 DNS 与直连路由的域名关键词。 |
 | `cac docker port` | Forward a localhost port to the workstation container (`<port>` / `list` / `stop`). | 把本机端口转发到主容器。 |
 | `cac update [--lan]` / `cac docker update` | Update from GitHub Release or internal Gitea (`--lan`) with rollback on failure. | 从 GitHub Release 或内网 Gitea（`--lan`）原子更新，失败自动回滚。 |
+| `cac migrate [--dry-run] [--update\|--lan]` | Audit and migrate older `v0.1.x` / `v0.2.x` layouts, `.env`, `.secrets`, and containers with automatic config backup while preserving `data/`. | 一键检测并迁移旧版（`v0.1.x` / 旧 `v0.2.x`）安装目录、`.env`、`.secrets` 与容器栈（自动备份配置并保留 `data/` 登录态，支持 `--dry-run` 预览与 `--lan` 联更迁移）。 |
 | `cac docker destroy` | Remove containers, networks, and local images. | 删除容器、网络和本地镜像。 |
 
 ## Proxy Modes

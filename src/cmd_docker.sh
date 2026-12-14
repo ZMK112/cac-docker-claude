@@ -753,15 +753,7 @@ PY
     caller_workspace_host="$CAC_WORKSPACE_HOST"
     caller_workspace_set=1
   fi
-  _dk_delete_env_keys \
-    DEPLOY_MODE HOST_INTERFACE MACVLAN_SUBNET MACVLAN_GATEWAY MACVLAN_IP SHIM_IP \
-    CAC_DOCKER_PROXY_NAME CAC_DOCKER_PROXY_IP CAC_DOCKER_CLIENT_IP CAC_DOCKER_CONTROL_SUBNET \
-    CAC_CONTAINER_DOCKER_HOST CAC_CHILD_CONTAINER_NETWORK_MODE \
-    CAC_CHILD_CONTAINER_PROXY_URL CAC_CHILD_CONTAINER_ALL_PROXY_URL CAC_CHILD_CONTAINER_HTTP_PROXY_URL \
-    CAC_CHILD_CONTAINER_NO_PROXY CAC_CHILD_CONTAINER_ADD_HOST_GATEWAY \
-    CAC_CHILD_PROXY_BRIDGE_NAME CAC_CHILD_PROXY_BRIDGE_IP CAC_CHILD_PROXY_BRIDGE_BIND \
-    CAC_CHILD_PROXY_BRIDGE_PORT CAC_CHILD_PROXY_BRIDGE_USER CAC_CHILD_PROXY_BRIDGE_PASSWORD \
-    CAC_PROXY_BRIDGE_CONFIG_B64 DOCKER_HOST CAC_WORKSPACE_HOST
+  _dk_delete_env_keys "${_DK_LEGACY_ENV_KEYS[@]}"
   if [[ "$caller_workspace_set" -eq 1 ]]; then
     export CAC_WORKSPACE_HOST="$caller_workspace_host"
   fi
@@ -1170,6 +1162,9 @@ _dk_project_image_cleanup_candidates() {
   for repo in \
     "ghcr.io/zmk112/cac-docker-claude" \
     "ghcr.io/zmk112/cac-docker-claude-net" \
+    "ghcr.io/zmk112/cac-docker-claude-dind" \
+    "ghcr.io/zmk112/cac-docker-claude-dind-rootless" \
+    "ghcr.io/zmk112/cac-docker-claude-dind-client" \
     "ghcr.io/zmk112/claude-docker" \
     "ghcr.io/zmk112/claude-docker-net" \
     "ghcr.io/zmk112/cac-docker" \
@@ -1193,22 +1188,10 @@ _dk_project_image_cleanup_candidates() {
   rm -f "$protected_file" "$images_file"
 }
 
-_dk_prompt_cleanup_project_images() {
-  local candidates ref _repo _tag size created removed=0 failed=0
+_dk_cleanup_project_images_now() {
+  local candidates ref _repo _tag _size _created removed=0 failed=0
   candidates="$(_dk_project_image_cleanup_candidates)"
   [[ -n "$candidates" ]] || return 0
-
-  echo ""
-  _warn "Found old cac-docker-claude images that are not used by current containers."
-  while IFS=$'\t' read -r ref _repo _tag size created; do
-    [[ -n "$ref" ]] || continue
-    printf '  %s  %s  %s\n' "$ref" "${size:-unknown-size}" "${created:-unknown-age}"
-  done <<< "$candidates"
-
-  if ! _dk_prompt_yes_no "Remove these old project images now?" "N"; then
-    _info "Skipped old image cleanup."
-    return 0
-  fi
 
   while IFS=$'\t' read -r ref _repo _tag _size _created; do
     [[ -n "$ref" ]] || continue
@@ -1224,6 +1207,26 @@ _dk_prompt_cleanup_project_images() {
   else
     _warn "Removed ${removed} old project image(s); ${failed} image(s) could not be removed"
   fi
+}
+
+_dk_prompt_cleanup_project_images() {
+  local candidates ref _repo _tag size created
+  candidates="$(_dk_project_image_cleanup_candidates)"
+  [[ -n "$candidates" ]] || return 0
+
+  echo ""
+  _warn "Found old cac-docker-claude images that are not used by current containers."
+  while IFS=$'\t' read -r ref _repo _tag size created; do
+    [[ -n "$ref" ]] || continue
+    printf '  %s  %s  %s\n' "$ref" "${size:-unknown-size}" "${created:-unknown-age}"
+  done <<< "$candidates"
+
+  if ! _dk_prompt_yes_no "Remove these old project images now?" "N"; then
+    _info "Skipped old image cleanup."
+    return 0
+  fi
+
+  _dk_cleanup_project_images_now
 }
 
 _dk_cmd_rebuild() {
@@ -1709,6 +1712,7 @@ cmd_docker() {
     status)   _dk_cmd_status ;;
     logs)     _dk_cmd_logs "${1:-}" ;;
     update)   _dk_cmd_update "$@" ;;
+    migrate)  _dk_cmd_migrate "$@" ;;
     destroy)  _dk_cmd_destroy ;;
     ""|help|-h|--help)
       cat <<'EOF'
@@ -1733,6 +1737,7 @@ Usage: cac docker <subcommand>
   status     Show current status
   logs       Follow container logs
   update     Update from GitHub Release or internal Gitea (--lan) with rollback
+  migrate    Migrate legacy/older config, layout, secrets, and containers to the current architecture
   destroy    Remove container/network/images
 EOF
       ;;

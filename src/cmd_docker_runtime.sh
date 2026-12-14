@@ -31,7 +31,7 @@ _dk_is_legacy_default_image_ref() {
   default_ref="$(_dk_default_image_ref)"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
   case "$image" in
-    ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker-claude:v0.*|ghcr.io/ZMK112/claude-docker:v0.*|ghcr.io/zmk112/claude-docker:v0.*)
+    ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker-claude:v0.*|ghcr.io/zmk112/cac-docker-claude:v0.*|ghcr.io/ZMK112/claude-docker:v0.*|ghcr.io/zmk112/claude-docker:v0.*)
       return 0
       ;;
   esac
@@ -44,6 +44,40 @@ _dk_is_legacy_default_net_image_ref() {
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
   case "$image" in
     ghcr.io/ZMK112/claude-docker-net:v0.*|ghcr.io/zmk112/claude-docker-net:v0.*|ghcr.io/ZMK112/cac-docker-claude-net:v0.*|ghcr.io/zmk112/cac-docker-claude-net:v0.*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_dk_is_legacy_default_dind_image_ref() {
+  local image="$1" mode="${2:-privileged}" default_ref=""
+  if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
+    default_ref="$(_dk_default_dind_image_ref "$mode" 2>/dev/null || true)"
+  elif [[ "$mode" == "rootless" ]]; then
+    default_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  else
+    default_ref="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  fi
+  [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
+  case "$mode:$image" in
+    privileged:ghcr.io/ZMK112/cac-docker-claude-dind:v0.*|privileged:ghcr.io/zmk112/cac-docker-claude-dind:v0.*|rootless:ghcr.io/ZMK112/cac-docker-claude-dind-rootless:v0.*|rootless:ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_dk_is_legacy_default_dind_client_image_ref() {
+  local image="$1" default_ref=""
+  if declare -F _dk_default_dind_client_image_ref >/dev/null 2>&1; then
+    default_ref="$(_dk_default_dind_client_image_ref 2>/dev/null || true)"
+  else
+    default_ref="${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  fi
+  [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
+  case "$image" in
+    ghcr.io/ZMK112/cac-docker-claude-dind-client:v0.*|ghcr.io/zmk112/cac-docker-claude-dind-client:v0.*)
       return 0
       ;;
   esac
@@ -76,7 +110,7 @@ _dk_resolve_image_ref() {
 }
 
 _dk_refresh_image_ref() {
-  local raw_image raw_net_image
+  local raw_image raw_net_image raw_dind_image raw_dind_rootless_image raw_dind_client_image target_ref=""
   raw_image="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
   _dk_image="$(_dk_resolve_image_ref)"
   if [[ -z "${CAC_DOCKER_IMAGE:-}" && -n "$raw_image" && "$raw_image" != "$_dk_image" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
@@ -90,6 +124,24 @@ _dk_refresh_image_ref() {
     _dk_write_env CAC_NET_IMAGE "$_dk_net_image"
   else
     _dk_net_image="${raw_net_image:-$(_dk_default_net_image_ref)}"
+  fi
+  raw_dind_image="${CAC_DIND_IMAGE:-$(_dk_read_env CAC_DIND_IMAGE)}"
+  if [[ -z "${CAC_DIND_IMAGE:-}" && -n "$raw_dind_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged"; then
+    target_ref="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    _warn "Migrating old default DinD image ref '$raw_dind_image' to '$target_ref'"
+    _dk_write_env CAC_DIND_IMAGE "$target_ref"
+  fi
+  raw_dind_rootless_image="${CAC_DIND_ROOTLESS_IMAGE:-$(_dk_read_env CAC_DIND_ROOTLESS_IMAGE)}"
+  if [[ -z "${CAC_DIND_ROOTLESS_IMAGE:-}" && -n "$raw_dind_rootless_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless"; then
+    target_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    _warn "Migrating old default rootless DinD image ref '$raw_dind_rootless_image' to '$target_ref'"
+    _dk_write_env CAC_DIND_ROOTLESS_IMAGE "$target_ref"
+  fi
+  raw_dind_client_image="${CAC_DIND_CLIENT_IMAGE:-$(_dk_read_env CAC_DIND_CLIENT_IMAGE)}"
+  if [[ -z "${CAC_DIND_CLIENT_IMAGE:-}" && -n "$raw_dind_client_image" ]] && _dk_is_legacy_default_dind_client_image_ref "$raw_dind_client_image"; then
+    target_ref="${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    _warn "Migrating old default DinD client image ref '$raw_dind_client_image' to '$target_ref'"
+    _dk_write_env CAC_DIND_CLIENT_IMAGE "$target_ref"
   fi
 }
 

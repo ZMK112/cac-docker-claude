@@ -564,7 +564,7 @@ PY
       echo "$(_dim "Removed installer package: $source")"
     fi
     echo "$(_dim "Source is installed under ~/.cac/source and Docker resources are available via ~/.cac/docker.")"
-    echo "$(_yellow "Next:") if a container is running, run $(_cyan "cac docker restart") from your workspace directory to recreate it with the new image and Compose config."
+    echo "$(_yellow "Next:") run $(_cyan "cac migrate") to migrate config & recreate containers (or $(_cyan "cac docker restart") from your workspace directory)."
     return 0
   fi
 

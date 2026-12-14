@@ -4,12 +4,19 @@
 _dk_loaded_env_keys=" "
 
 _dk_env_tool() {
-  local tool="${_dk_env_file%/*}/lib/dotenv.py"
-  [[ -f "$tool" ]] || {
-    _err "Cannot find Docker environment parser: $tool"
-    return 1
-  }
-  printf '%s\n' "$tool"
+  local candidate=""
+  for candidate in \
+    "${_dk_env_file%/*}/lib/dotenv.py" \
+    "$(declare -F _docker_dir >/dev/null 2>&1 && printf '%s/lib/dotenv.py' "$(_docker_dir)" || true)" \
+    "${CAC_ROOT:+${CAC_ROOT}/docker/lib/dotenv.py}"
+  do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  _err "Cannot find Docker environment parser: ${_dk_env_file%/*}/lib/dotenv.py"
+  return 1
 }
 
 _dk_env_mark_loaded() {

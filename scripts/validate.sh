@@ -30,7 +30,7 @@ done
 pass() { printf '[PASS] %s\n' "$1"; }
 
 bash -n cac install.sh scripts/install-stable.sh scripts/install-lan.sh scripts/package-source.sh scripts/integration-docker.sh scripts/setup-agy-permissions.sh cac-clip/scripts/build.sh
-bash -n src/utils.sh src/cmd_self.sh src/cmd_docker_common.sh src/cmd_docker_env.sh src/cmd_docker_runtime.sh src/cmd_docker_ports.sh src/cmd_docker_clip.sh src/cmd_docker_dind.sh src/cmd_docker.sh src/cmd_version.sh src/cmd_help.sh src/main.sh
+bash -n src/utils.sh src/cmd_self.sh src/cmd_docker_common.sh src/cmd_docker_env.sh src/cmd_docker_runtime.sh src/cmd_docker_ports.sh src/cmd_docker_clip.sh src/cmd_docker_dind.sh src/cmd_docker_migrate.sh src/cmd_docker.sh src/cmd_version.sh src/cmd_help.sh src/main.sh
 bash -n docker/entrypoint.sh docker/net-entrypoint.sh docker/cac-check tests/test_shell_modules.sh
 sh -n docker/dind-entrypoint.sh
 pass "shell-syntax"
@@ -72,7 +72,10 @@ pass "dockerfile-desktop"
 ./cac docker help | grep -q "direct     Manage domain keywords that use direct DNS and direct route"
 ./cac docker help | grep -q "clip       Manage host/remote image clipboard sync"
 ./cac docker help | grep -q "update     Update from GitHub Release or internal Gitea (--lan) with rollback"
+./cac docker help | grep -q "migrate    Migrate legacy/older config, layout, secrets, and containers"
 ./cac update --help >/dev/null
+./cac migrate --help >/dev/null
+./cac docker migrate --help >/dev/null
 ./cac clip help >/dev/null
 ./cac docker clip help >/dev/null
 ./cac docker direct help >/dev/null

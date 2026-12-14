@@ -45,6 +45,7 @@ jobs:
             src/cmd_docker_ports.sh \
             src/cmd_docker_clip.sh \
             src/cmd_docker_dind.sh \
+            src/cmd_docker_migrate.sh \
             src/cmd_docker.sh \
             cac-clip/scripts/build.sh \
             cac-ebpf/scripts/build.sh \
