@@ -8,8 +8,10 @@ services:
     security_opt:
       - seccomp:unconfined
       - apparmor:unconfined
+      - systempaths=unconfined
     devices:
       - /dev/fuse:/dev/fuse
+      - /dev/net/tun:/dev/net/tun
     volumes:
       - cac_dind_rootless_data:/home/rootless/.local/share/docker
 

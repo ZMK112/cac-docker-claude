@@ -54,7 +54,7 @@ if [ "$DISABLE_IPV6" = "1" ]; then
     /proc/sys/net/ipv6/conf/default/disable_ipv6 \
     /proc/sys/net/ipv6/conf/lo/disable_ipv6
   do
-    [ -w "$p" ] && printf '1\n' > "$p" 2>/dev/null || true
+    { [ -w "$p" ] && printf '1\n' > "$p"; } 2>/dev/null || true
   done
 fi
 
@@ -113,18 +113,28 @@ mkdir -p "$CAC_DIND_SOCK_DIR"
 rm -f "${CAC_DIND_SOCK_DIR}/docker.sock"
 
 if [ "$CAC_DIND_MODE" = "rootless" ]; then
+  # Align rootless primary GID with CAC_DIND_SOCK_GID so newuidmap pw_gid matches
+  # and dockerd (--group="") creates /run/cac-dind/docker.sock owned by 1000:CAC_DIND_SOCK_GID (0660).
+  if [ "$CAC_DIND_SOCK_GID" != "1000" ]; then
+    sed -i "s|^rootless:x:1000:[0-9]*:|rootless:x:1000:${CAC_DIND_SOCK_GID}:|" /etc/passwd
+    if ! grep -qE "^[^:]+:x:${CAC_DIND_SOCK_GID}:" /etc/group; then
+      sed -i "s|^rootless:x:[0-9]*:|rootless:x:${CAC_DIND_SOCK_GID}:|" /etc/group
+    fi
+  fi
   chown 1000:"${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
   chmod 2750 "$CAC_DIND_SOCK_DIR"
   write_daemon_json /home/rootless/.config/docker/daemon.json
   mkdir -p /home/rootless/.local/share/docker /run/user/1000
   # Only chown .config recursively; never recursively chown /home/rootless/.local/share/docker
   # because rootless image layers and container volumes use mapped subordinate UIDs (100000+).
-  chown -R 1000:1000 /home/rootless/.config 2>/dev/null || true
-  chown 1000:1000 /home/rootless /home/rootless/.local /home/rootless/.local/share /home/rootless/.local/share/docker 2>/dev/null || true
-  chown 1000:1000 /run/user/1000
+  chown -R 1000:"${CAC_DIND_SOCK_GID}" /home/rootless/.config 2>/dev/null || true
+  chown 1000:"${CAC_DIND_SOCK_GID}" /home/rootless /home/rootless/.local /home/rootless/.local/share /home/rootless/.local/share/docker 2>/dev/null || true
+  chown 1000:"${CAC_DIND_SOCK_GID}" /run/user/1000
   chmod 0700 /run/user/1000
   umask 007
   # Pass explicit `dockerd` as $1 so upstream dockerd-entrypoint.sh does NOT inject tcp://0.0.0.0:2375.
+  # Pass `--group=""` so dockerd skips chowning the socket to Alpine's `docker` group (2375), which fails
+  # or mismatches CAC_DIND_SOCK_GID inside rootlesskit's user namespace.
   # Explicitly reset HOME/USER/XDG_RUNTIME_DIR because `su-exec` preserves root's environment.
   exec env \
     HOME=/home/rootless \
@@ -133,6 +143,7 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
     su-exec rootless dockerd-entrypoint.sh \
     dockerd \
     --host="unix://${CAC_DIND_SOCK_DIR}/docker.sock" \
+    --group="" \
     "$@"
 else
   chown 0:"${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"

@@ -6,15 +6,18 @@ run_id="${PPID}-$$"
 main_image="cac-docker-claude:integration-${run_id}"
 net_image="cac-docker-claude-net:integration-${run_id}"
 dind_image="cac-docker-claude-dind:integration-${run_id}"
+dind_rootless_image="cac-docker-claude-dind-rootless:integration-${run_id}"
 dind_client_image="cac-docker-claude-dind-client:integration-${run_id}"
 net_container="cac-int-net-${run_id}"
 main_container="cac-int-main-${run_id}"
 dind_container="cac-int-dind-${run_id}"
+dind_rootless_container="cac-int-dind-rootless-${run_id}"
 dind_main_container="cac-int-dind-main-${run_id}"
 lan_net="cac-int-lan-${run_id}"
 dind_lan_net="cac-int-dind-lan-${run_id}"
 wan_net="cac-int-wan-${run_id}"
 dind_sock_vol="cac-int-dind-sock-${run_id}"
+dind_rootless_sock_vol="cac-int-dind-rl-sock-${run_id}"
 lan_subnet="192.168.199.0/24"
 dind_lan_subnet="192.168.200.0/24"
 gw_ip="192.168.199.2"
@@ -35,17 +38,17 @@ cleanup() {
   if [[ "$rc" -ne 0 ]]; then
     printf '=== integration-docker.sh failed (rc=%s) ===\n' "$rc" >&2
     local _c
-    for _c in "$main_container" "$net_container" "$dind_container" "$dind_main_container"; do
+    for _c in "$main_container" "$net_container" "$dind_container" "$dind_rootless_container" "$dind_main_container"; do
       if docker inspect "$_c" >/dev/null 2>&1; then
         printf -- '--- logs: %s ---\n' "$_c" >&2
         docker logs --tail 60 "$_c" >&2 || true
       fi
     done
   fi
-  docker rm -f "$main_container" "$dind_main_container" "$dind_container" "$net_container" "${net_container}-sb1" >/dev/null 2>&1 || true
+  docker rm -f "$main_container" "$dind_main_container" "$dind_container" "$dind_rootless_container" "$net_container" "${net_container}-sb1" >/dev/null 2>&1 || true
   docker network rm "$lan_net" "$dind_lan_net" "$wan_net" >/dev/null 2>&1 || true
-  docker volume rm "$dind_sock_vol" >/dev/null 2>&1 || true
-  docker image rm "$dind_client_image" "$dind_image" "$main_image" "$net_image" >/dev/null 2>&1 || true
+  docker volume rm "$dind_sock_vol" "$dind_rootless_sock_vol" >/dev/null 2>&1 || true
+  docker image rm "$dind_client_image" "$dind_image" "$dind_rootless_image" "$main_image" "$net_image" >/dev/null 2>&1 || true
   if [[ -d "$key_dir/rcli/.cac" && -x "$key_dir/rcli/.cac/bin/cac" ]]; then
     env HOME="$key_dir/rcli" CAC_DIR="$key_dir/rcli/.cac" "$key_dir/rcli/.cac/bin/cac" clip disconnect >/dev/null 2>&1 || true
   fi
@@ -861,5 +864,44 @@ if docker exec "$dind_container" sh -c 'nc -z -w 3 1.1.1.1 443' >/dev/null 2>&1;
 fi
 fail_closed_assert_blocked "$dind_main_container" cherny
 docker start "$net_container" >/dev/null
+
+# Rootless DinD probe (default mode on native Linux hosts): verify non-privileged rootlesskit startup,
+# Unix socket ownership 1000:1001 (0660), and client access as non-root GID 1001 (cherny).
+docker build -f "$repo_root/docker/Dockerfile.dind" --target rootless -t "$dind_rootless_image" "$repo_root" >/dev/null
+docker volume create "$dind_rootless_sock_vol" >/dev/null
+docker run -d \
+  --name "$dind_rootless_container" \
+  --cap-add NET_ADMIN \
+  --cap-add SYS_ADMIN \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  --device /dev/fuse:/dev/fuse \
+  --device /dev/net/tun:/dev/net/tun \
+  --memory 2g \
+  --pids-limit 1024 \
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.default.disable_ipv6=1 \
+  --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
+  --network "$dind_lan_net" \
+  --ip "192.168.200.21" \
+  -v "${dind_rootless_sock_vol}:/run/cac-dind" \
+  -e CAC_DIND_MODE=rootless \
+  -e CAC_DIND_GATEWAY_IP="$dind_gw_ip" \
+  -e CAC_DIND_SOCK_DIR=/run/cac-dind \
+  -e CAC_DIND_SOCK_GID=1001 \
+  "$dind_rootless_image" >/dev/null
+
+for _ in $(seq 1 60); do
+  if docker exec "$dind_rootless_container" sh -c 'test -S /run/cac-dind/docker.sock && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1' >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+docker exec "$dind_rootless_container" sh -c 'test -S /run/cac-dind/docker.sock && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1'
+[[ "$(docker exec "$dind_rootless_container" stat -c '%u:%g:%a' /run/cac-dind/docker.sock)" == "1000:1001:660" ]]
+docker exec "$dind_rootless_container" su-exec 1001:1001 env DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info --format '{{.SecurityOptions}}' | grep -q 'name=rootless'
+docker exec "$dind_rootless_container" test ! -e /var/run/docker.sock
+! docker exec "$dind_rootless_container" ss -tln 2>/dev/null | grep -qE ':(2375|2376)([[:space:]]|$)'
 
 printf '[PASS] docker-runtime-integration\n'

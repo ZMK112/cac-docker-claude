@@ -356,6 +356,8 @@ fi
 
         rootless_compose = (ROOT / "docker/docker-compose.dind-rootless.yml").read_text(encoding="utf-8")
         self.assertNotIn("privileged: true", rootless_compose)
+        self.assertIn("systempaths=unconfined", rootless_compose)
+        self.assertIn("/dev/net/tun:/dev/net/tun", rootless_compose)
         self.assertIn("cac_dind_rootless_data:/home/rootless/.local/share/docker", rootless_compose)
 
         priv_compose = (ROOT / "docker/docker-compose.dind-privileged.yml").read_text(encoding="utf-8")
@@ -378,11 +380,15 @@ fi
         self.assertIn('ip -4 route replace unreachable "${bridge_ip}/32"', dind_ep)
         self.assertIn('"ipv6": false', dind_ep)
         self.assertIn("dockerd-entrypoint.sh \\\n    dockerd \\", dind_ep)
-        # Rootless DinD must reset HOME/USER/XDG_RUNTIME_DIR, use 2750 socket dir, and never chown -R .local.
+        # Rootless DinD must reset HOME/USER/XDG_RUNTIME_DIR, align primary GID with CAC_DIND_SOCK_GID,
+        # pass --group="" to dockerd, use 2750 socket dir, and never chown -R .local.
         self.assertIn("HOME=/home/rootless", dind_ep)
+        self.assertIn('rootless:x:1000:${CAC_DIND_SOCK_GID}:', dind_ep)
+        self.assertIn('--group=""', dind_ep)
         self.assertIn("chmod 2750 \"$CAC_DIND_SOCK_DIR\"", dind_ep)
         self.assertNotIn("chmod 2770", dind_ep)
         self.assertNotIn("chown -R 1000:1000 /home/rootless/.config /home/rootless/.local", dind_ep)
+        self.assertNotIn('chown -R 1000:"${CAC_DIND_SOCK_GID}" /home/rootless/.config /home/rootless/.local', dind_ep)
 
         # 3) Gateway kill-switch forward chain must drop all non-tun0 WAN forwarding and strictly guard SSH input.
         net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")
