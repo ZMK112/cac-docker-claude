@@ -853,6 +853,10 @@ if [[ "\${1:-}" == "version" && "\${2:-}" == "--short" ]]; then
   printf '%s\n' "${CAC_VERSION}"
   exit 0
 fi
+if [[ "\${1:-}" == "validate" ]]; then
+  echo 'error: unknown subcommand "validate"' >&2
+  exit 2
+fi
 sock=""
 while [[ \$# -gt 0 ]]; do
   if [[ "\$1" == "--socket" ]]; then
@@ -899,6 +903,9 @@ STUB
     _dk_env_file="$clip_home/docker/.env"
     _dk_load_env
     return 0
+  }
+  _dk_init_readonly() {
+    _dk_init
   }
   _dk_container_state() { printf 'running\n'; }
 
@@ -1070,6 +1077,10 @@ if [[ "$sub" == "version" ]]; then
     echo "0.2.5"
   fi
   exit 0
+fi
+if [[ "$sub" == "validate" ]]; then
+  echo 'error: unknown subcommand "validate"' >&2
+  exit 2
 fi
 
 log_calls="${CAC_TEST_CLIP_CALL_LOG:-}"
@@ -1381,6 +1392,10 @@ if [[ "$sub" == "version" ]]; then
   ver_file="$(dirname "$0")/../source/src/utils.sh"
   sed -n 's/^CAC_VERSION="\([^"]*\)".*/\1/p' "$ver_file" | head -n1
   exit 0
+fi
+if [[ "$sub" == "validate" ]]; then
+  echo 'error: unknown subcommand "validate"' >&2
+  exit 2
 fi
 [[ -n "${CAC_TEST_CT_LOG:-}" ]] && printf 'SUB=%s ARGS=%s\n' "$sub" "$*" >> "$CAC_TEST_CT_LOG"
 if [[ "$sub" == "check" ]]; then
@@ -1916,7 +1931,454 @@ MOCK
   )
 )
 
+# 33. Code review v0.2.22 regression suite (#02, #03, #04, #05, #06, #07, #08, #09).
+(
+  cr_dir="$tmp_dir/code-review-v0222"
+  mkdir -p "$cr_dir"
 
+  # 33a (#09). validate.sh rejects invalid/missing --suite; staged & install syntax checks catch errors in non-first files.
+  ! bash "$repo_root/scripts/validate.sh" --suite ful >/dev/null 2>&1
+  ! bash "$repo_root/scripts/validate.sh" --suite >/dev/null 2>&1
+  ! bash "$repo_root/scripts/validate.sh" --suite= >/dev/null 2>&1
 
+  # Put syntax error in 2nd checked file (cac) and last checked file (src/utils.sh) in a staged tree.
+  (
+    source "$repo_root/src/cmd_self.sh"
+    stage_bad="$cr_dir/stage-bad"
+    mkdir -p "$stage_bad/src" "$stage_bad/docker"
+    cp "$repo_root/install.sh" "$stage_bad/install.sh"
+    cp "$repo_root/cac" "$stage_bad/cac"
+    cp "$repo_root/src/"*.sh "$stage_bad/src/"
+    cp "$repo_root/docker/docker-compose.yml" "$stage_bad/docker/docker-compose.yml"
+    _self_validate_staged_source "$stage_bad"
+    printf 'if then\n' > "$stage_bad/cac"
+    ! _self_validate_staged_source "$stage_bad"
+    cp "$repo_root/cac" "$stage_bad/cac"
+    printf 'if then\n' >> "$stage_bad/src/utils.sh"
+    ! _self_validate_staged_source "$stage_bad"
+    ! HOME="$cr_dir/bad-inst-home" bash "$stage_bad/install.sh" --yes >/dev/null 2>&1
+  )
 
+  # 33b (#02). Restart validates workspace before stop, propagates down failure without printing Stopped or starting, and keeps `restart net` isolated.
+  (
+    ws_valid="$cr_dir/ws-valid"
+    mkdir -p "$ws_valid"
+    stop_calls=0
+    start_calls=0
+    start_ws_seen=""
+    net_restart_calls=0
+    _dk_cmd_stop() { stop_calls=$((stop_calls + 1)); return 0; }
+    _dk_cmd_start() { start_calls=$((start_calls + 1)); start_ws_seen="${1:-}"; return 0; }
+    _dk_restart_net_only() { net_restart_calls=$((net_restart_calls + 1)); return 0; }
+
+    # Non-existent CAC_WORKSPACE_HOST must abort before stopping or starting.
+    if CAC_WORKSPACE_HOST="$cr_dir/does-not-exist" _dk_cmd_restart >/dev/null 2>&1; then
+      echo "expected restart with missing workspace to fail" >&2
+      exit 1
+    fi
+    [[ "$stop_calls" -eq 0 && "$start_calls" -eq 0 ]]
+
+    # Normal restart passes validated absolute workspace path to _dk_cmd_start.
+    CAC_WORKSPACE_HOST="$ws_valid" _dk_cmd_restart >/dev/null 2>&1
+    [[ "$stop_calls" -eq 1 && "$start_calls" -eq 1 && "$start_ws_seen" == "$(cd "$ws_valid" && pwd -P)" ]]
+
+    # `restart net` does not stop main workstation.
+    _dk_cmd_restart net >/dev/null 2>&1
+    [[ "$stop_calls" -eq 1 && "$net_restart_calls" -eq 1 ]]
+  )
+  (
+    # Simulate `_dk_compose down` returning 42 under real `_dk_cmd_stop` called from `_dk_cmd_restart`.
+    ws_valid="$cr_dir/ws-valid-down"
+    mkdir -p "$ws_valid"
+    start_calls=0
+    _dk_init() { return 0; }
+    _dk_port_stop_all() { return 0; }
+    _dk_clip_stop() { return 0; }
+    _dk_compose() { [[ "${1:-}" == "down" ]] && return 42; return 0; }
+    _dk_cmd_start() { start_calls=$((start_calls + 1)); return 0; }
+    rc=0
+    out="$(CAC_WORKSPACE_HOST="$ws_valid" _dk_cmd_restart 2>&1)" || rc=$?
+    [[ "$rc" -eq 42 ]]
+    [[ "$start_calls" -eq 0 ]]
+    ! grep -q 'Stopped' <<<"$out"
+  )
+
+  # 33c (#03 + #04). Atomic batch writes, failure immutability, URI<->YAML switching, and >150KB CAC_SINGBOX_CONFIG_B64 unexported.
+  (
+    b_dir="$cr_dir/batch-env/docker"
+    mkdir -p "$b_dir/lib"
+    cp "$repo_root/docker/lib/dotenv.py" "$b_dir/lib/dotenv.py"
+    cp "$repo_root/docker/lib/mihomo.py" "$b_dir/lib/mihomo.py"
+    cp "$repo_root/docker/lib/protocols.py" "$b_dir/lib/protocols.py"
+    cp "$repo_root/docker/docker-compose.yml" "$b_dir/docker-compose.yml"
+    cat > "$b_dir/.env" <<'EOF'
+# keep this comment
+PROXY_URI='socks5h://host.docker.internal:17890'
+CAC_PROXY_CONFIG_KIND='uri'
+CAC_DIRECT_DOMAIN_KEYWORDS='alpha'
+EOF
+    chmod 0644 "$b_dir/.env"
+    cp "$b_dir/.env" "$cr_dir/batch-env/orig.env"
+
+    _docker_dir() { printf '%s\n' "$b_dir"; }
+    _dk_env_file="$b_dir/.env"
+    CAC_DOCKER_DIR="$b_dir"
+    _dk_loaded_env_keys=" "
+    unset PROXY_URI CAC_PROXY_CONFIG_KIND CAC_SINGBOX_CONFIG_B64 CAC_PROXY_CHAIN_POLICY CAC_PROXY_CHAIN_SOURCE CAC_DIRECT_DOMAIN_KEYWORDS
+
+    # Failed batch write (invalid key) leaves .env byte-for-byte unchanged and does not mutate shell vars.
+    if _dk_write_env_batch set PROXY_URI "http://bad:1" set "INVALID-KEY" "x" >/dev/null 2>&1; then
+      echo "expected invalid batch key to fail" >&2
+      exit 1
+    fi
+    cmp -s "$cr_dir/batch-env/orig.env" "$b_dir/.env"
+    [[ -z "${PROXY_URI:-}" ]]
+
+    # Large >150KB CAC_SINGBOX_CONFIG_B64 written via batch, loaded via _dk_load_env, stays unexported so external commands succeed.
+    big_b64="$(python3 -c 'import base64; print(base64.b64encode(b"{" + b" "*120000 + b"}").decode("ascii"))')"
+    [[ "${#big_b64}" -gt 150000 ]]
+    _dk_write_env_batch \
+      set PROXY_URI "mihomo-chain://generated" \
+      set CAC_PROXY_CONFIG_KIND "mihomo-chain" \
+      set CAC_SINGBOX_CONFIG_B64 "$big_b64" \
+      set CAC_PROXY_CHAIN_POLICY "auto" \
+      set CAC_DIRECT_DOMAIN_KEYWORDS ""
+    [[ "$(stat -c '%a' "$b_dir/.env" 2>/dev/null || stat -f '%Lp' "$b_dir/.env")" == "600" ]]
+    grep -q '^# keep this comment$' "$b_dir/.env"
+
+    # External commands (`rm`, `python3`) must NOT fail with E2BIG (exit 126), and CAC_SINGBOX_CONFIG_B64 must NOT be in environ.
+    tmp_probe="$cr_dir/batch-env/probe.tmp"
+    touch "$tmp_probe"
+    rm -f "$tmp_probe"
+    python3 -c 'import os; assert "CAC_SINGBOX_CONFIG_B64" not in os.environ'
+
+    # Reload from .env in a fresh subshell and verify _dk_sync_secret_files writes exact 150KB+ payload to .secrets/net.env.
+    (
+      _dk_loaded_env_keys=" "
+      unset CAC_SINGBOX_CONFIG_B64 PROXY_URI CAC_PROXY_CONFIG_KIND
+      _dk_load_env
+      [[ "${#CAC_SINGBOX_CONFIG_B64}" -eq "${#big_b64}" ]]
+      python3 -c 'import os; assert "CAC_SINGBOX_CONFIG_B64" not in os.environ'
+      _dk_sync_secret_files
+      python3 - "$b_dir/.secrets/net.env" "$b_dir/.env" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[2]).parent / "lib"))
+import dotenv
+net_env = dict(dotenv.parse(Path(sys.argv[1])))
+src_env = dict(dotenv.parse(Path(sys.argv[2])))
+assert net_env["CAC_SINGBOX_CONFIG_B64"] == src_env["CAC_SINGBOX_CONFIG_B64"]
+assert len(net_env["CAC_SINGBOX_CONFIG_B64"]) > 150000
+PY
+    )
+
+    # Caller small exported override is preserved by _dk_load_env.
+    (
+      _dk_loaded_env_keys=" "
+      export CAC_SINGBOX_CONFIG_B64="small-override"
+      _dk_load_env
+      [[ "$CAC_SINGBOX_CONFIG_B64" == "small-override" ]]
+      python3 -c 'import os; assert os.environ["CAC_SINGBOX_CONFIG_B64"] == "small-override"'
+    )
+
+    # _dk_refresh_mihomo_chain_configs fails cleanly when batch write fails (no silent success).
+    (
+      _dk_load_env
+      _dk_render_mihomo_chain_b64() { printf 'YWJj\tauto\n'; }
+      _dk_write_env_batch() { return 1; }
+      if _dk_refresh_mihomo_chain_configs "/tmp/fake.yaml"; then
+        echo "expected _dk_refresh_mihomo_chain_configs to fail when batch write fails" >&2
+        exit 1
+      fi
+    )
+
+    # Switching Mihomo -> URI via _dk_net_set_proxy clears chain keys atomically; render failure leaves .env untouched.
+    (
+      restart_net_calls=0
+      _dk_init() { _dk_env_file="$b_dir/.env"; return 0; }
+      _dk_restart_net_only() { restart_net_calls=$((restart_net_calls + 1)); return 0; }
+      _dk_net_set_proxy "socks5h://192.168.1.2:7890" >/dev/null
+      [[ "$restart_net_calls" -eq 1 ]]
+      [[ "$(_dk_read_env CAC_PROXY_CONFIG_KIND)" == "uri" ]]
+      ! _dk_has_env CAC_SINGBOX_CONFIG_B64
+      ! _dk_has_env CAC_PROXY_CHAIN_POLICY
+      ! _dk_has_env CAC_PROXY_CHAIN_SOURCE
+      cp "$b_dir/.env" "$cr_dir/batch-env/before-bad-yaml.env"
+      bad_yaml="$cr_dir/batch-env/bad.yaml"
+      printf 'proxies: []\n' > "$bad_yaml"
+      if _dk_net_set_proxy "$bad_yaml" >/dev/null 2>&1; then
+        echo "expected invalid mihomo yaml to fail" >&2
+        exit 1
+      fi
+      [[ "$restart_net_calls" -eq 1 ]]
+      cmp -s "$cr_dir/batch-env/before-bad-yaml.env" "$b_dir/.env"
+    )
+  )
+
+  # 33d (#05). Read-only queries (`direct ls/help`, `mount ls`, `status`) never mutate `.env` or generate files.
+  (
+    ro_dir="$cr_dir/ro-query/docker"
+    mkdir -p "$ro_dir/lib"
+    cp "$repo_root/docker/docker-compose.yml" "$ro_dir/docker-compose.yml"
+    cp "$repo_root/docker/lib/dotenv.py" "$ro_dir/lib/dotenv.py"
+    cp "$repo_root/docker/lib/mounts.py" "$ro_dir/lib/mounts.py"
+
+    # Case 1: Missing .env — `direct ls`, `direct help`, `mount ls`, `status` create zero files.
+    before_files="$(ls -A "$ro_dir" | sort)"
+    CAC_DOCKER_DIR="$ro_dir" "$repo_root/cac" docker direct help >/dev/null
+    CAC_DOCKER_DIR="$ro_dir" "$repo_root/cac" docker direct ls >/dev/null
+    CAC_DOCKER_DIR="$ro_dir" "$repo_root/cac" docker mount ls >/dev/null
+    CAC_DOCKER_DIR="$ro_dir" "$repo_root/cac" docker status >/dev/null
+    after_files="$(ls -A "$ro_dir" | sort)"
+    [[ "$before_files" == "$after_files" ]]
+    [[ ! -e "$ro_dir/.env" && ! -e "$ro_dir/.secrets" && ! -e "$ro_dir/docker-compose.mounts.yml" ]]
+
+    # Case 2: Legacy default image tag v0.2.21 + mounts.json — read-only queries preserve .env content & mtime and don't create mounts/secrets.
+    cat > "$ro_dir/.env" <<'EOF'
+CAC_DOCKER_IMAGE='ghcr.io/zmk112/cac-docker-claude:v0.2.21'
+CAC_NET_IMAGE='ghcr.io/zmk112/cac-docker-claude-net:v0.2.21'
+CAC_DIRECT_DOMAIN_KEYWORDS='example.test'
+EOF
+    printf '[]\n' > "$ro_dir/mounts.json"
+    touch -t 202501010101 "$ro_dir/.env"
+    cp "$ro_dir/.env" "$cr_dir/ro-query/orig-legacy.env"
+    mtime_before="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$ro_dir/.env")"
+
+    CAC_DOCKER_DIR="$ro_dir" "$repo_root/cac" docker direct ls >/dev/null
+    status_out="$(CAC_DOCKER_DIR="$ro_dir" "$repo_root/cac" docker status)"
+    mtime_after="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$ro_dir/.env")"
+    cmp -s "$cr_dir/ro-query/orig-legacy.env" "$ro_dir/.env"
+    [[ "$mtime_before" == "$mtime_after" ]]
+    [[ ! -e "$ro_dir/.secrets" && ! -e "$ro_dir/docker-compose.mounts.yml" ]]
+    grep -q 'pending update:' <<<"$status_out"
+
+    # Case 3: Custom image ref stays untouched even on full `_dk_init`; legacy default migrates on `_dk_init`.
+    (
+      _docker_dir() { printf '%s\n' "$ro_dir"; }
+      CAC_DOCKER_DIR="$ro_dir"
+      unset CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_DOCKER_BUILD_LOCAL
+      _dk_init >/dev/null 2>&1
+      [[ "$(_dk_read_env CAC_DOCKER_IMAGE)" == "${CAC_DOCKER_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
+      [[ "$(_dk_read_env CAC_NET_IMAGE)" == "${CAC_NET_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
+      _dk_write_env CAC_DOCKER_IMAGE "myreg.local/custom-cac:v9"
+      unset CAC_DOCKER_IMAGE
+      _dk_init >/dev/null 2>&1
+      [[ "$(_dk_read_env CAC_DOCKER_IMAGE)" == "myreg.local/custom-cac:v9" ]]
+    )
+  )
+
+  # 33e (#06). `_dk_wait_runtime_ready` issues at most 1 `compose ps` + 1 `compose exec` on round 1 and 0 dotenv/mounts calls inside the loop.
+  (
+    poll_dir="$cr_dir/poll-opt/docker"
+    poll_bin="$cr_dir/poll-opt/bin"
+    poll_log="$cr_dir/poll-opt/calls.log"
+    mkdir -p "$poll_dir/lib" "$poll_bin"
+    cp "$repo_root/docker/docker-compose.yml" "$poll_dir/docker-compose.yml"
+    cp "$repo_root/docker/docker-compose.dind.yml" "$poll_dir/docker-compose.dind.yml"
+    cp "$repo_root/docker/docker-compose.dind-rootless.yml" "$poll_dir/docker-compose.dind-rootless.yml"
+    cp "$repo_root/docker/lib/dotenv.py" "$poll_dir/lib/dotenv.py"
+    cp "$repo_root/docker/lib/mounts.py" "$poll_dir/lib/mounts.py"
+    cat > "$poll_dir/.env" <<'EOF'
+CAC_DOCKER_BUILD_LOCAL=0
+CAC_ENABLE_DIND=1
+CAC_DIND_MODE=rootless
+EOF
+    printf '[]\n' > "$poll_dir/mounts.json"
+
+    cat > "$poll_bin/docker" <<'MOCK_DOCKER'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" == "compose" ]] || exit 0
+shift
+while [[ $# -gt 0 && "$1" == "-f" ]]; do shift 2; done
+sub="${1:-}"
+shift 2>/dev/null || true
+printf 'COMPOSE %s\n' "$sub" >> "${CAC_POLL_LOG}"
+case "$sub" in
+  ps)
+    case "${CAC_POLL_MODE:-all_running}" in
+      all_running)
+        printf 'net running\ncac running\ndind running\n'
+        ;;
+      dind_off_running)
+        printf 'net running\ncac running\n'
+        ;;
+      exited_main)
+        printf 'net running\ncac exited\ndind running\n'
+        ;;
+      missing_dind)
+        printf 'net running\ncac running\n'
+        ;;
+    esac
+    ;;
+  exec)
+    if [[ "${CAC_POLL_EXEC_READY:-1}" == "1" ]]; then
+      printf '0'
+    else
+      printf '1'
+    fi
+    ;;
+esac
+MOCK_DOCKER
+    chmod +x "$poll_bin/docker"
+
+    cat > "$poll_bin/python3" <<MOCK_PY
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    *dotenv.py) printf 'DOTENV\n' >> "\${CAC_POLL_LOG}" ;;
+    *mounts.py) printf 'MOUNTS\n' >> "\${CAC_POLL_LOG}" ;;
+  esac
+done
+exec "$(command -v python3)" "\$@"
+MOCK_PY
+    chmod +x "$poll_bin/python3"
+
+    export PATH="${poll_bin}:${PATH}"
+    export CAC_POLL_LOG="$poll_log"
+    _docker_dir() { printf '%s\n' "$poll_dir"; }
+    CAC_DOCKER_DIR="$poll_dir"
+    _dk_loaded_env_keys=" "
+    unset CAC_ENABLE_DIND CAC_DIND_MODE CAC_DOCKER_BUILD_LOCAL CAC_FAKE_UID CAC_FAKE_GID CAC_FAKE_HOME CAC_FAKE_USER
+    _dk_init >/dev/null 2>&1
+    _dk_load_env
+
+    # Round-1 ready with DinD enabled: <=1 ps, <=1 exec, and bounded setup dotenv calls (none per loop iteration).
+    : > "$poll_log"
+    CAC_POLL_MODE=all_running CAC_POLL_EXEC_READY=1 _dk_wait_runtime_ready >/dev/null 2>&1
+    [[ "$(grep -c '^COMPOSE ps$' "$poll_log")" -eq 1 ]]
+    [[ "$(grep -c '^COMPOSE exec$' "$poll_log")" -eq 1 ]]
+    [[ "$(grep -c '^MOUNTS$' "$poll_log" || true)" -eq 0 ]]
+    dotenv_round1="$(grep -c '^DOTENV$' "$poll_log" || true)"
+
+    # Multi-round wait (timeout after 2s): dotenv count MUST NOT grow with loop iterations (zero inside loop).
+    : > "$poll_log"
+    ! CAC_RUNTIME_READY_TIMEOUT=2 CAC_POLL_MODE=exited_main _dk_wait_runtime_ready >/dev/null 2>&1
+    ps_count_exited="$(grep -c '^COMPOSE ps$' "$poll_log")"
+    exec_count_exited="$(grep -c '^COMPOSE exec$' "$poll_log" || true)"
+    dotenv_multi="$(grep -c '^DOTENV$' "$poll_log" || true)"
+    [[ "$ps_count_exited" -ge 2 && "$exec_count_exited" -eq 0 ]]
+    [[ "$dotenv_multi" -eq "$dotenv_round1" ]]
+
+    # DinD missing service times out without running exec.
+    : > "$poll_log"
+    ! CAC_RUNTIME_READY_TIMEOUT=1 CAC_POLL_MODE=missing_dind _dk_wait_runtime_ready >/dev/null 2>&1
+    [[ "$(grep -c '^COMPOSE exec$' "$poll_log" || true)" -eq 0 ]]
+
+    # DinD disabled succeeds with only net + cac running.
+    : > "$poll_log"
+    CAC_ENABLE_DIND=0 CAC_POLL_MODE=dind_off_running CAC_POLL_EXEC_READY=1 _dk_wait_runtime_ready >/dev/null 2>&1
+    [[ "$(grep -c '^COMPOSE ps$' "$poll_log")" -eq 1 ]]
+    [[ "$(grep -c '^COMPOSE exec$' "$poll_log")" -eq 1 ]]
+  )
+
+  # 33f (#07). Empty mounts.json `[]` converges to no-change after 1 sync; invalid JSON errors without touching existing compose.
+  (
+    m7_dir="$cr_dir/mounts-empty/docker"
+    mkdir -p "$m7_dir/lib"
+    cp "$repo_root/docker/lib/mounts.py" "$m7_dir/lib/mounts.py"
+    _docker_dir() { printf '%s\n' "$m7_dir"; }
+    _dk_mounts_compose_file() { printf '%s/docker-compose.mounts.yml\n' "$m7_dir"; }
+    CAC_DOCKER_DIR="$m7_dir"
+    printf '[]\n' > "$m7_dir/mounts.json"
+    printf 'stale: 1\n' > "$m7_dir/docker-compose.mounts.yml"
+    _dk_migrate_mounts_need_refresh "$m7_dir/mounts.json" "$m7_dir/docker-compose.mounts.yml"
+    _dk_mounts_refresh_compose
+    [[ ! -e "$m7_dir/docker-compose.mounts.yml" ]]
+    # Second round MUST report up-to-date (exit 1).
+    rc=0
+    _dk_migrate_mounts_need_refresh "$m7_dir/mounts.json" "$m7_dir/docker-compose.mounts.yml" || rc=$?
+    [[ "$rc" -eq 1 ]]
+    # Invalid JSON exits 2 and preserves existing compose file.
+    printf '{broken\n' > "$m7_dir/mounts.json"
+    printf '# keep-me\n' > "$m7_dir/docker-compose.mounts.yml"
+    rc=0
+    _dk_migrate_mounts_need_refresh "$m7_dir/mounts.json" "$m7_dir/docker-compose.mounts.yml" 2>/dev/null || rc=$?
+    [[ "$rc" -eq 2 ]]
+    ! _dk_mounts_refresh_compose 2>/dev/null
+    [[ "$(cat "$m7_dir/docker-compose.mounts.yml")" == "# keep-me" ]]
+  )
+
+  # 33g (#08). Unified clipboard compress-threshold validation rejects 129MB and "1 2MB" before saving config or stopping running daemon.
+  (
+    for valid_ct in "0" "off" "1.5MB" "128MiB"; do
+      _dk_clip_validate_compress_threshold "$valid_ct"
+    done
+    for bad_ct in "129MB" "1 2MB" "128.1MB" "-1MB" "99GB" ""; do
+      ! _dk_clip_validate_compress_threshold "$bad_ct"
+    done
+
+    c8_home="$cr_dir/clip-val-home"
+    mkdir -p "$c8_home/.cac/bin"
+    HOME="$c8_home" SHELL="/bin/bash" bash "$repo_root/install.sh" --yes >/dev/null
+    cat > "$c8_home/.cac/bin/cac-clip" <<'C8_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+sub="daemon"
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  sub="$1"; shift
+fi
+case "$sub" in
+  version)
+    ver_file="$(dirname "$0")/../source/src/utils.sh"
+    sed -n 's/^CAC_VERSION="\([^"]*\)".*/\1/p' "$ver_file" | head -n1
+    exit 0
+    ;;
+  validate)
+    echo 'error: unknown subcommand "validate"' >&2
+    exit 2
+    ;;
+  check)
+    echo "READY target=ssh display=:99"
+    exit 0
+    ;;
+esac
+sock=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--socket" ]]; then shift; sock="${1:-}"; fi
+  shift 2>/dev/null || true
+done
+python3 - "$sock" <<'PY' &
+import os, signal, socket, sys, time
+sp = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try: os.unlink(sp)
+except FileNotFoundError: pass
+s.bind(sp); s.listen(1)
+print("[00:00:00] connected target=ssh:cherny@10.20.0.1:2222 display=:99 hotkey=disabled (socket-only mode)", flush=True)
+def stop(_a, _b):
+    try: os.unlink(sp)
+    except FileNotFoundError: pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
+while True: time.sleep(1)
+PY
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM INT
+wait "$child"
+C8_STUB
+    chmod 0755 "$c8_home/.cac/bin/cac-clip"
+    c8_env=(HOME="$c8_home" CAC_DIR="$c8_home/.cac")
+    env "${c8_env[@]}" "$c8_home/.cac/bin/cac" clip start --ssh cherny@10.20.0.1:2222 --no-hotkey --compress-threshold 1.5MB >/dev/null
+    orig_pid="$(cat "$c8_home/.cac/clip.pid")"
+    cp "$c8_home/.cac/clip.env" "$cr_dir/clip-val-before.env"
+
+    # Invalid CLI flag, invalid env var, and invalid saved value must all fail BEFORE stopping daemon or mutating clip.env.
+    ! env "${c8_env[@]}" "$c8_home/.cac/bin/cac" clip start --ssh cherny@10.20.0.1:2222 --compress-threshold 129MB >/dev/null 2>&1
+    ! env "${c8_env[@]}" "$c8_home/.cac/bin/cac" clip start --ssh cherny@10.20.0.1:2222 --compress-threshold "1 2MB" >/dev/null 2>&1
+    ! env "${c8_env[@]}" CAC_CLIP_COMPRESS_THRESHOLD="129MB" "$c8_home/.cac/bin/cac" clip start >/dev/null 2>&1
+    ! env "${c8_env[@]}" CAC_CLIP_COMPRESS_THRESHOLD="1 2MB" "$c8_home/.cac/bin/cac" clip start >/dev/null 2>&1
+    kill -0 "$orig_pid" 2>/dev/null
+    [[ "$(cat "$c8_home/.cac/clip.pid")" == "$orig_pid" ]]
+    cmp -s "$cr_dir/clip-val-before.env" "$c8_home/.cac/clip.env"
+
+    # Invalid saved value in clip.env also fails BEFORE stopping the running daemon.
+    printf 'CAC_CLIP_MODE=ssh\nCAC_CLIP_SSH=cherny@10.20.0.1:2222\nCAC_CLIP_COMPRESS_THRESHOLD=129MB\n' > "$c8_home/.cac/clip.env"
+    ! env "${c8_env[@]}" "$c8_home/.cac/bin/cac" clip start >/dev/null 2>&1
+    kill -0 "$orig_pid" 2>/dev/null
+    [[ "$(cat "$c8_home/.cac/clip.pid")" == "$orig_pid" ]]
+
+    env "${c8_env[@]}" "$c8_home/.cac/bin/cac" clip stop >/dev/null
+  )
+)
 
