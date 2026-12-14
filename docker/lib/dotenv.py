@@ -150,6 +150,7 @@ def main() -> None:
     set_parser.add_argument("value", nargs="?")
     batch_parser = subparsers.add_parser("set-batch")
     batch_parser.add_argument("--mode", default="")
+    batch_parser.add_argument("--nul", action="store_true")
     delete_parser = subparsers.add_parser("delete")
     delete_parser.add_argument("--mode", default="")
     delete_parser.add_argument("keys", nargs="+")
@@ -169,7 +170,8 @@ def main() -> None:
         output = bytearray()
         for key, value in parse(args.path):
             output.extend(key.encode("utf-8") + b"\0" + value.encode("utf-8") + b"\0")
-        os.write(1, output)
+        sys.stdout.buffer.write(output)
+        sys.stdout.buffer.flush()
     elif args.command == "set":
         if not KEY_RE.fullmatch(args.key):
             raise SystemExit(f"invalid key: {args.key}")
@@ -181,18 +183,49 @@ def main() -> None:
             raise SystemExit("set requires a value or --value-stdin")
         _replace(args.path, {args.key: val}, set(), force_mode=force_mode)
     elif args.command == "set-batch":
-        raw = json.load(sys.stdin)
-        if not isinstance(raw, dict):
-            raise SystemExit("set-batch expects a JSON object on stdin")
         updates: dict[str, str] = {}
         deletes: set[str] = set()
-        for key, val in raw.items():
-            if not isinstance(key, str) or not KEY_RE.fullmatch(key):
-                raise SystemExit(f"invalid key: {key!r}")
-            if val is None:
-                deletes.add(key)
-            else:
-                updates[key] = str(val)
+        if args.nul:
+            raw_bytes = sys.stdin.buffer.read()
+            parts = raw_bytes.split(b"\0")
+            if parts and parts[-1] == b"":
+                parts.pop()
+            idx = 0
+            while idx < len(parts):
+                op = parts[idx].decode("utf-8")
+                idx += 1
+                if op == "S":
+                    if idx + 1 >= len(parts):
+                        raise SystemExit("truncated set-batch --nul S record")
+                    key = parts[idx].decode("utf-8")
+                    val = parts[idx + 1].decode("utf-8")
+                    idx += 2
+                    if not KEY_RE.fullmatch(key):
+                        raise SystemExit(f"invalid key: {key!r}")
+                    deletes.discard(key)
+                    updates[key] = val
+                elif op == "D":
+                    if idx >= len(parts):
+                        raise SystemExit("truncated set-batch --nul D record")
+                    key = parts[idx].decode("utf-8")
+                    idx += 1
+                    if not KEY_RE.fullmatch(key):
+                        raise SystemExit(f"invalid key: {key!r}")
+                    updates.pop(key, None)
+                    deletes.add(key)
+                else:
+                    raise SystemExit(f"unknown set-batch --nul op: {op!r}")
+        else:
+            raw = json.load(sys.stdin)
+            if not isinstance(raw, dict):
+                raise SystemExit("set-batch expects a JSON object on stdin")
+            for key, val in raw.items():
+                if not isinstance(key, str) or not KEY_RE.fullmatch(key):
+                    raise SystemExit(f"invalid key: {key!r}")
+                if val is None:
+                    deletes.add(key)
+                else:
+                    updates[key] = str(val)
         _replace(args.path, updates, deletes, force_mode=force_mode)
     elif args.command == "delete":
         invalid = [key for key in args.keys if not KEY_RE.fullmatch(key)]

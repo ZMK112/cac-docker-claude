@@ -337,10 +337,15 @@ _dk_cmd_dind() {
       _dk_cmd_dind_usage
       return 0
       ;;
+    status|logs)
+      _dk_init_readonly || return 1
+      _dk_load_env
+      ;;
+    *)
+      _dk_init || return 1
+      _dk_load_env
+      ;;
   esac
-
-  _dk_init || return 1
-  _dk_load_env
 
   case "$subcmd" in
     on|enable)
@@ -411,10 +416,13 @@ _dk_cmd_dind() {
         _dk_dind_compose_with_files "$prev_mode" rm -f dind >/dev/null 2>&1 || true
       fi
 
-      _dk_write_env CAC_ENABLE_DIND "1"
-      _dk_write_env CAC_DIND_MODE "$mode"
-      _dk_write_env CAC_DIND_WORKSPACE_RO "$ws_ro"
-      [[ "$allow_linux_priv" == "1" ]] && _dk_write_env CAC_DIND_ALLOW_LINUX_PRIVILEGED "1"
+      local -a dind_env_ops=(
+        set CAC_ENABLE_DIND "1"
+        set CAC_DIND_MODE "$mode"
+        set CAC_DIND_WORKSPACE_RO "$ws_ro"
+      )
+      [[ "$allow_linux_priv" == "1" ]] && dind_env_ops+=(set CAC_DIND_ALLOW_LINUX_PRIVILEGED "1")
+      _dk_write_env_batch "${dind_env_ops[@]}" || return 1
 
       ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
       _dk_dind_warn_sensitive_workspace "$ws_host"

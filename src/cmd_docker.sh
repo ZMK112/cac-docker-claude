@@ -208,31 +208,37 @@ _dk_render_mihomo_chain_b64() {
 
 # shellcheck disable=SC2120
 _dk_refresh_mihomo_chain_configs() {
-  local proxy_chain_yaml="${1:-}" proxy_kind direct_keywords rendered="" main_b64="" chain_policy=""
+  local proxy_chain_yaml="${1:-}" direct_keywords_override="${2:-}"
+  local proxy_kind direct_keywords rendered="" main_b64="" chain_policy=""
 
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
   [[ "$proxy_kind" == "mihomo-chain" ]] || return 0
 
   proxy_chain_yaml="${proxy_chain_yaml:-${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}}"
 
-  direct_keywords="$(_dk_effective_direct_keywords)"
+  if [[ -n "${2+x}" ]]; then
+    direct_keywords="$direct_keywords_override"
+  else
+    direct_keywords="$(_dk_effective_direct_keywords)"
+  fi
 
   rendered="$(_dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$direct_keywords")" || return 1
   IFS=$'\t' read -r main_b64 chain_policy <<<"$rendered"
   [[ -n "$main_b64" ]] || return 1
 
-  _dk_write_env CAC_SINGBOX_CONFIG_B64 "$main_b64"
-  _dk_write_env CAC_PROXY_CHAIN_POLICY "$chain_policy"
-  _dk_write_env CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
+  _dk_write_env_batch \
+    set CAC_SINGBOX_CONFIG_B64 "$main_b64" \
+    set CAC_PROXY_CHAIN_POLICY "$chain_policy" \
+    set CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml" || return 1
 }
 
 _dk_cmd_mount() {
-  _dk_init || return 1
   local action="${1:-}"
   shift 2>/dev/null || true
 
   case "$action" in
     add)
+      _dk_init || return 1
       local host_input="${1:-}" target_input="${2:-}" host_path="" target_path="" current_state existing_host recreate_workspace=""
       if [[ -z "$host_input" ]]; then
         _err "Usage: cac docker mount add <host_dir> [container_path]"
@@ -305,13 +311,15 @@ _dk_cmd_mount() {
         _info "Saved only. The mount will apply on the next create/start/restart."
       fi
       ;;
-    ls)
+    ls|list)
+      _dk_init_readonly || return 1
       echo ""
       printf "\033[1mcac docker mount ls\033[0m\n"
       echo ""
       _dk_print_mounts
       ;;
     rm)
+      _dk_init || return 1
       local target_input="${1:-}" target_path="" host_path="" current_state recreate_workspace=""
       if [[ -z "$target_input" ]]; then
         _err "Usage: cac docker mount rm <container_path>"
@@ -387,13 +395,13 @@ EOF
 }
 
 _dk_cmd_direct() {
-  _dk_init || return 1
   local action="${1:-}" current="" updated="" dns_server="" state="" changed=0 had_key=0
   shift 2>/dev/null || true
-  _dk_load_env
 
   case "$action" in
     add|rm|remove|del|delete)
+      _dk_init || return 1
+      _dk_load_env
       local op="add" verb="saved"
       [[ "$action" != "add" ]] && { op="rm"; verb="removed"; }
       if [[ "$#" -lt 1 ]]; then
@@ -406,20 +414,28 @@ _dk_cmd_direct() {
       if [[ "$had_key" -eq 1 && "$updated" == "$current" ]]; then
         _ok "Direct domain keywords unchanged"
       else
-        _dk_write_env CAC_DIRECT_DOMAIN_KEYWORDS "$updated"
-        if ! _dk_refresh_mihomo_chain_configs; then
-          if [[ "$had_key" -eq 1 ]]; then
-            _dk_write_env CAC_DIRECT_DOMAIN_KEYWORDS "$current"
-          else
-            _dk_delete_env_keys CAC_DIRECT_DOMAIN_KEYWORDS
-          fi
-          return 1
+        local -a direct_env_ops=(set CAC_DIRECT_DOMAIN_KEYWORDS "$updated")
+        local direct_proxy_kind="" direct_chain_source="" direct_rendered="" direct_main_b64="" direct_chain_policy=""
+        direct_proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
+        if [[ "$direct_proxy_kind" == "mihomo-chain" ]]; then
+          direct_chain_source="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+          direct_rendered="$(_dk_render_mihomo_chain_b64 "$direct_chain_source" "$updated")" || return 1
+          IFS=$'\t' read -r direct_main_b64 direct_chain_policy <<<"$direct_rendered"
+          [[ -n "$direct_main_b64" ]] || return 1
+          direct_env_ops+=(
+            set CAC_SINGBOX_CONFIG_B64 "$direct_main_b64"
+            set CAC_PROXY_CHAIN_POLICY "$direct_chain_policy"
+            set CAC_PROXY_CHAIN_SOURCE "$direct_chain_source"
+          )
         fi
+        _dk_write_env_batch "${direct_env_ops[@]}" || return 1
         _ok "Direct domain keyword(s) ${verb}"
         changed=1
       fi
       ;;
     ls|list)
+      _dk_init_readonly || return 1
+      _dk_load_env
       current="$(_dk_effective_direct_keywords)"
       dns_server="$(_dk_read_env CAC_DIRECT_DNS_SERVER)"
       dns_server="${dns_server:-127.0.0.11}"
@@ -708,52 +724,66 @@ PY
     build_local="$(_dk_default_build_local)"
   fi
 
+  local -a setup_env_ops=()
   if [[ "$proxy_kind" == "mihomo-chain" ]]; then
-    _dk_write_env PROXY_URI "mihomo-chain://generated"
-    _dk_write_env CAC_SINGBOX_CONFIG_B64 "$chain_main_b64"
-    _dk_write_env CAC_PROXY_CHAIN_POLICY "$chain_policy"
-    _dk_write_env CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
+    setup_env_ops+=(
+      set PROXY_URI "mihomo-chain://generated"
+      set CAC_SINGBOX_CONFIG_B64 "$chain_main_b64"
+      set CAC_PROXY_CHAIN_POLICY "$chain_policy"
+      set CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
+    )
   else
-    _dk_write_env PROXY_URI "$proxy"
-    _dk_delete_env_keys CAC_SINGBOX_CONFIG_B64 CAC_PROXY_CHAIN_SOURCE CAC_PROXY_CHAIN_POLICY
+    setup_env_ops+=(
+      set PROXY_URI "$proxy"
+      del CAC_SINGBOX_CONFIG_B64
+      del CAC_PROXY_CHAIN_SOURCE
+      del CAC_PROXY_CHAIN_POLICY
+    )
   fi
-  _dk_write_env CAC_PROXY_CONFIG_KIND "$proxy_kind"
-  _dk_write_env CAC_DATA "$data_dir"
-  _dk_write_env CAC_CONTAINER_NAME "$container_name"
-  _dk_write_env CAC_NET_CONTAINER_NAME "$net_container_name"
-  _dk_write_env CAC_CONTAINER_RUNTIME_HOSTNAME "$runtime_hostname"
-  _dk_write_env CAC_LAN_SUBNET "$lan_subnet"
-  _dk_write_env CAC_GATEWAY_IP "$gateway_ip"
-  _dk_write_env CAC_MAIN_IP "$main_ip"
-  _dk_write_env CAC_DOCKER_IMAGE "$image_ref"
-  _dk_write_env CAC_NET_IMAGE "$net_image_ref"
-  _dk_write_env CAC_DOCKER_BUILD_LOCAL "$build_local"
-  _dk_write_env CAC_ENABLE_SSH "$ssh_enabled"
-  _dk_write_env CAC_HOST_SSH_BIND "$ssh_bind"
-  _dk_write_env CAC_HOST_SSH_PORT "$ssh_port"
-  _dk_write_env CAC_SSH_PASSWORD "$ssh_password"
+  setup_env_ops+=(
+    set CAC_PROXY_CONFIG_KIND "$proxy_kind"
+    set CAC_DATA "$data_dir"
+    set CAC_CONTAINER_NAME "$container_name"
+    set CAC_NET_CONTAINER_NAME "$net_container_name"
+    set CAC_CONTAINER_RUNTIME_HOSTNAME "$runtime_hostname"
+    set CAC_LAN_SUBNET "$lan_subnet"
+    set CAC_GATEWAY_IP "$gateway_ip"
+    set CAC_MAIN_IP "$main_ip"
+    set CAC_DOCKER_IMAGE "$image_ref"
+    set CAC_NET_IMAGE "$net_image_ref"
+    set CAC_DOCKER_BUILD_LOCAL "$build_local"
+    set CAC_ENABLE_SSH "$ssh_enabled"
+    set CAC_HOST_SSH_BIND "$ssh_bind"
+    set CAC_HOST_SSH_PORT "$ssh_port"
+    set CAC_SSH_PASSWORD "$ssh_password"
+  )
   if [[ "$root_password_locked" -eq 1 ]]; then
-    _dk_delete_env_keys CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH
+    setup_env_ops+=(del CAC_ROOT_PASSWORD del CAC_ROOT_PASSWORD_HASH)
   elif [[ -n "$root_password_hash" ]]; then
-    _dk_write_env CAC_ROOT_PASSWORD_HASH "$root_password_hash"
-    _dk_delete_env_keys CAC_ROOT_PASSWORD
+    setup_env_ops+=(set CAC_ROOT_PASSWORD_HASH "$root_password_hash" del CAC_ROOT_PASSWORD)
   elif [[ -n "$root_password" ]]; then
-    _dk_write_env CAC_ROOT_PASSWORD "$root_password"
-    _dk_delete_env_keys CAC_ROOT_PASSWORD_HASH
+    setup_env_ops+=(set CAC_ROOT_PASSWORD "$root_password" del CAC_ROOT_PASSWORD_HASH)
   else
-    _dk_delete_env_keys CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH
+    setup_env_ops+=(del CAC_ROOT_PASSWORD del CAC_ROOT_PASSWORD_HASH)
   fi
-  _dk_write_env CAC_FAKE_SHELL "$preferred_shell"
-  _dk_write_env CAC_DIRECT_DOMAIN_KEYWORDS "$direct_keywords"
-  [[ -n "$direct_dns" ]] && _dk_write_env CAC_DIRECT_DNS_SERVER "$direct_dns"
+  setup_env_ops+=(
+    set CAC_FAKE_SHELL "$preferred_shell"
+    set CAC_DIRECT_DOMAIN_KEYWORDS "$direct_keywords"
+  )
+  if [[ -n "$direct_dns" ]]; then
+    setup_env_ops+=(set CAC_DIRECT_DNS_SERVER "$direct_dns")
+  fi
 
   # Remove obsolete keys from legacy macvlan / multi-sidecar deployments.
-  local caller_workspace_host="" caller_workspace_set=0
+  local legacy_key="" caller_workspace_host="" caller_workspace_set=0
+  for legacy_key in "${_DK_LEGACY_ENV_KEYS[@]}"; do
+    setup_env_ops+=(del "$legacy_key")
+  done
   if [[ -n "${CAC_WORKSPACE_HOST+x}" ]]; then
     caller_workspace_host="$CAC_WORKSPACE_HOST"
     caller_workspace_set=1
   fi
-  _dk_delete_env_keys "${_DK_LEGACY_ENV_KEYS[@]}"
+  _dk_write_env_batch "${setup_env_ops[@]}" || return 1
   if [[ "$caller_workspace_set" -eq 1 ]]; then
     export CAC_WORKSPACE_HOST="$caller_workspace_host"
   fi
@@ -878,7 +908,13 @@ _dk_cmd_create() {
   _info "Start with: \033[1mcac docker start\033[0m"
 }
 
+# shellcheck disable=SC2120
 _dk_cmd_start() {
+  local override_workspace="${1:-}"
+  if [[ -n "$override_workspace" ]]; then
+    # shellcheck disable=SC2034
+    local CAC_WORKSPACE_HOST="$override_workspace"
+  fi
   _dk_init || return 1
   local ssh_enabled ssh_port current_state net_state running_workspace requested_workspace runtime_user
   if [[ ! -f "$_dk_env_file" || -z "$(_dk_read_env PROXY_URI)" ]]; then
@@ -886,6 +922,9 @@ _dk_cmd_start() {
     _dk_cmd_setup || return 1
   fi
   _dk_load_env
+  if [[ -n "$override_workspace" ]]; then
+    CAC_WORKSPACE_HOST="$override_workspace"
+  fi
   _dk_prepare_ssh_password_env
   current_state="$(_dk_container_state)"
   net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
@@ -982,7 +1021,7 @@ _dk_cmd_stop() {
   _dk_port_stop_all
   _dk_clip_stop --quiet || true
   _info "Stopping container..."
-  _dk_compose down
+  _dk_compose down || return $?
   _ok "Stopped"
 }
 
@@ -1003,12 +1042,15 @@ _dk_cmd_restart() {
       return 1
       ;;
   esac
-  local workspace_host
-  workspace_host="$(_dk_workspace_host_abs 2>/dev/null || echo "")"
-  [[ -n "$workspace_host" ]] && { _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1; }
-  [[ -n "$workspace_host" ]] && _info "Restarting with workspace: \033[1m${workspace_host}\033[0m → /workspace"
-  _dk_cmd_stop || return 1
-  _dk_cmd_start
+  local workspace_host=""
+  workspace_host="$(_dk_workspace_host_abs)" || {
+    _err "Workspace directory does not exist: ${CAC_WORKSPACE_HOST:-$(pwd 2>/dev/null || echo unknown)}"
+    return 1
+  }
+  _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+  _info "Restarting with workspace: \033[1m${workspace_host}\033[0m → /workspace"
+  _dk_cmd_stop || return $?
+  _dk_cmd_start "$workspace_host"
 }
 
 _dk_net_set_proxy() {
@@ -1029,11 +1071,12 @@ _dk_net_set_proxy() {
     rendered_chain="$(_dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$direct_keywords")" || return 1
     IFS=$'\t' read -r chain_main_b64 chain_policy <<<"$rendered_chain"
     [[ -n "$chain_main_b64" ]] || return 1
-    _dk_write_env PROXY_URI "mihomo-chain://generated"
-    _dk_write_env CAC_PROXY_CONFIG_KIND "mihomo-chain"
-    _dk_write_env CAC_SINGBOX_CONFIG_B64 "$chain_main_b64"
-    _dk_write_env CAC_PROXY_CHAIN_POLICY "$chain_policy"
-    _dk_write_env CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
+    _dk_write_env_batch \
+      set PROXY_URI "mihomo-chain://generated" \
+      set CAC_PROXY_CONFIG_KIND "mihomo-chain" \
+      set CAC_SINGBOX_CONFIG_B64 "$chain_main_b64" \
+      set CAC_PROXY_CHAIN_POLICY "$chain_policy" \
+      set CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml" || return 1
     _ok "Saved Mihomo chain proxy (policy: ${chain_policy})"
   else
     proxy="$(_dk_normalize_proxy_uri "$raw_proxy")"
@@ -1049,9 +1092,12 @@ _dk_net_set_proxy() {
         fi
         ;;
     esac
-    _dk_write_env PROXY_URI "$proxy"
-    _dk_write_env CAC_PROXY_CONFIG_KIND "uri"
-    _dk_delete_env_keys CAC_SINGBOX_CONFIG_B64 CAC_PROXY_CHAIN_SOURCE CAC_PROXY_CHAIN_POLICY
+    _dk_write_env_batch \
+      set PROXY_URI "$proxy" \
+      set CAC_PROXY_CONFIG_KIND "uri" \
+      del CAC_SINGBOX_CONFIG_B64 \
+      del CAC_PROXY_CHAIN_SOURCE \
+      del CAC_PROXY_CHAIN_POLICY || return 1
     _ok "Saved proxy: $(_dk_mask_proxy_display "$proxy")"
   fi
 
@@ -1059,7 +1105,7 @@ _dk_net_set_proxy() {
 }
 
 _dk_cmd_net_status() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   _dk_load_env
   local net_state net_health net_platform main_state proxy_kind proxy _h _p _rest
   local ssh_bind ssh_port tun_status="inactive" ks_status="inactive" v6_status="unknown"
@@ -1120,7 +1166,7 @@ _dk_cmd_net() {
       _dk_cmd_net_status
       ;;
     logs)
-      _dk_init || return 1
+      _dk_init_readonly || return 1
       _dk_compose logs --tail=50 -f "$_dk_net_service"
       ;;
     ""|help|-h|--help)
@@ -1284,7 +1330,7 @@ _dk_cmd_root() {
 }
 
 _dk_cmd_check() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   local rc=0 ssh_enabled ssh_port runtime_user target_platform actual_platform net_actual_platform net_state singbox_enabled
   runtime_user="$(_dk_runtime_user_name)"
   target_platform="$(_dk_docker_platform)" || return 1
@@ -1405,11 +1451,14 @@ _dk_cmd_check() {
 }
 
 _dk_cmd_port() {
-  _dk_init || return 1
   local subcmd="${1:-}" port="${2:-}"
   case "$subcmd" in
-    ""|ls|list) _dk_port_list ;;
+    ""|ls|list)
+      _dk_init_readonly || return 1
+      _dk_port_list
+      ;;
     stop)
+      _dk_init || return 1
       if [[ -z "$port" ]]; then
         _dk_port_stop_all; _ok "All port forwarders stopped"
       else
@@ -1417,6 +1466,7 @@ _dk_cmd_port() {
       fi ;;
     *)
       if _dk_validate_port "$subcmd"; then
+        _dk_init || return 1
         _dk_port_forward "$subcmd"
       else
         echo "Usage:"
@@ -1430,7 +1480,7 @@ _dk_cmd_port() {
 }
 
 _dk_cmd_logs() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   local svc="${1:-$_dk_service}"
   [[ "$svc" == "main" ]] && svc="$_dk_service"
   [[ "$svc" == "gateway" ]] && svc="$_dk_net_service"
@@ -1444,22 +1494,24 @@ _dk_cmd_logs() {
 }
 
 _dk_cmd_status() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   _dk_load_env
   echo ""
   printf "\033[1mcac docker status\033[0m\n"
   echo ""
 
-  local host_os host_arch target_platform local_platform net_local_platform net_state
+  local host_os host_arch target_platform local_platform net_local_platform net_state main_img_note="" net_img_note=""
   host_os="$(_cac_host_os)" || return 1
   host_arch="$(_cac_host_arch)" || return 1
   target_platform="$(_dk_docker_platform)" || return 1
   local_platform="$(_dk_image_platform "$_dk_image")"
   net_local_platform="$(_dk_image_platform "$_dk_net_image")"
   net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  [[ -n "${_dk_pending_main_image:-}" ]] && main_img_note="; pending update: ${_dk_pending_main_image}"
+  [[ -n "${_dk_pending_net_image:-}" ]] && net_img_note="; pending update: ${_dk_pending_net_image}"
   printf "  Platform:   %s/%s (target: %s)\n" "$host_os" "$host_arch" "$target_platform"
-  printf "  Main image: %s (%s)\n" "$_dk_image" "${local_platform:-not built}"
-  printf "  Net image:  %s (%s, gateway: %s)\n" "$_dk_net_image" "${net_local_platform:-not built}" "${net_state:-not created}"
+  printf "  Main image: %s (%s%s)\n" "$_dk_image" "${local_platform:-not built}" "$main_img_note"
+  printf "  Net image:  %s (%s, gateway: %s%s)\n" "$_dk_net_image" "${net_local_platform:-not built}" "${net_state:-not created}" "$net_img_note"
 
   local proxy
   proxy=$(_dk_read_env PROXY_URI)
@@ -1682,7 +1734,7 @@ EOF
 }
 
 _dk_cmd_ssh_password() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   _dk_load_env
   local pw=""
   pw="${CAC_SSH_PASSWORD:-$(_dk_read_env CAC_SSH_PASSWORD)}"

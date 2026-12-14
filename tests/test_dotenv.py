@@ -152,6 +152,46 @@ class DotenvTests(unittest.TestCase):
             self.assertEqual(parsed["KEEP"], "yes")
             self.assertEqual(parsed["NEW_KEY"], "val123")
 
+    def test_set_batch_nul_preserves_comments_empty_large_values_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text("# user comment\nKEEP=yes\nREMOVE_ME=old\n", encoding="utf-8")
+            env_path.chmod(0o644)
+            script = Path(__file__).resolve().parents[1] / "docker/lib/dotenv.py"
+            big_val = "A" * 160_000
+            payload = (
+                b"S\0EMPTY_VAL\0\0"
+                b"S\0SPECIAL\0p'ass$FOO\nline2\\end\0"
+                b"S\0CAC_SINGBOX_CONFIG_B64\0" + big_val.encode("ascii") + b"\0"
+                b"D\0REMOVE_ME\0"
+            )
+            subprocess.run(
+                [sys.executable, str(script), str(env_path), "set-batch", "--mode", "0600", "--nul"],
+                input=payload,
+                check=True,
+            )
+            self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+            raw_text = env_path.read_text(encoding="utf-8")
+            self.assertIn("# user comment\n", raw_text)
+            parsed = dict(dotenv.parse(env_path))
+            self.assertNotIn("REMOVE_ME", parsed)
+            self.assertEqual(parsed["KEEP"], "yes")
+            self.assertEqual(parsed["EMPTY_VAL"], "")
+            self.assertEqual(parsed["SPECIAL"], "p'ass$FOO\nline2\\end")
+            self.assertEqual(parsed["CAC_SINGBOX_CONFIG_B64"], big_val)
+
+            # export0 handles >150 KB payloads cleanly without truncation.
+            proc = subprocess.run(
+                [sys.executable, str(script), str(env_path), "export0"],
+                capture_output=True,
+                check=True,
+            )
+            tokens = proc.stdout.split(b"\0")
+            if tokens and tokens[-1] == b"":
+                tokens.pop()
+            exported = {tokens[i].decode("utf-8"): tokens[i + 1].decode("utf-8") for i in range(0, len(tokens), 2)}
+            self.assertEqual(exported["CAC_SINGBOX_CONFIG_B64"], big_val)
+
 
 if __name__ == "__main__":
     unittest.main()

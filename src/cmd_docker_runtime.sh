@@ -109,19 +109,54 @@ _dk_resolve_image_ref() {
   fi
 }
 
+_dk_pending_main_image=""
+_dk_pending_net_image=""
+
+_dk_resolve_effective_images_readonly() {
+  local raw_image raw_net_image default_main default_net
+  default_main="$(_dk_default_image_ref)"
+  default_net="$(_dk_default_net_image_ref)"
+  _dk_pending_main_image=""
+  _dk_pending_net_image=""
+
+  raw_image="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
+  if [[ -n "$raw_image" ]]; then
+    _dk_image="$raw_image"
+    if [[ -z "${CAC_DOCKER_IMAGE:-}" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
+      _dk_pending_main_image="$default_main"
+    fi
+  else
+    _dk_image="$default_main"
+  fi
+
+  raw_net_image="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
+  if [[ -n "$raw_net_image" ]]; then
+    _dk_net_image="$raw_net_image"
+    if [[ -z "${CAC_NET_IMAGE:-}" ]] && _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
+      _dk_pending_net_image="$default_net"
+    fi
+  else
+    _dk_net_image="$default_net"
+  fi
+}
+
 _dk_refresh_image_ref() {
   local raw_image raw_net_image raw_dind_image raw_dind_rootless_image raw_dind_client_image target_ref=""
+  local -a migrate_ops=()
+  _dk_pending_main_image=""
+  _dk_pending_net_image=""
+
   raw_image="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
   _dk_image="$(_dk_resolve_image_ref)"
   if [[ -z "${CAC_DOCKER_IMAGE:-}" && -n "$raw_image" && "$raw_image" != "$_dk_image" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
     _warn "Migrating old default Docker image ref '$raw_image' to '$(_dk_default_image_ref)'"
-    _dk_write_env CAC_DOCKER_IMAGE "$_dk_image"
+    migrate_ops+=(set CAC_DOCKER_IMAGE "$_dk_image")
   fi
   raw_net_image="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
   if [[ -z "${CAC_NET_IMAGE:-}" && -n "$raw_net_image" ]] && _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
     _dk_net_image="$(_dk_default_net_image_ref)"
     _warn "Migrating old default gateway image ref '$raw_net_image' to '$_dk_net_image'"
-    _dk_write_env CAC_NET_IMAGE "$_dk_net_image"
+    migrate_ops+=(set CAC_NET_IMAGE "$_dk_net_image")
   else
     _dk_net_image="${raw_net_image:-$(_dk_default_net_image_ref)}"
   fi
@@ -129,19 +164,22 @@ _dk_refresh_image_ref() {
   if [[ -z "${CAC_DIND_IMAGE:-}" && -n "$raw_dind_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged"; then
     target_ref="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
     _warn "Migrating old default DinD image ref '$raw_dind_image' to '$target_ref'"
-    _dk_write_env CAC_DIND_IMAGE "$target_ref"
+    migrate_ops+=(set CAC_DIND_IMAGE "$target_ref")
   fi
   raw_dind_rootless_image="${CAC_DIND_ROOTLESS_IMAGE:-$(_dk_read_env CAC_DIND_ROOTLESS_IMAGE)}"
   if [[ -z "${CAC_DIND_ROOTLESS_IMAGE:-}" && -n "$raw_dind_rootless_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless"; then
     target_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
     _warn "Migrating old default rootless DinD image ref '$raw_dind_rootless_image' to '$target_ref'"
-    _dk_write_env CAC_DIND_ROOTLESS_IMAGE "$target_ref"
+    migrate_ops+=(set CAC_DIND_ROOTLESS_IMAGE "$target_ref")
   fi
   raw_dind_client_image="${CAC_DIND_CLIENT_IMAGE:-$(_dk_read_env CAC_DIND_CLIENT_IMAGE)}"
   if [[ -z "${CAC_DIND_CLIENT_IMAGE:-}" && -n "$raw_dind_client_image" ]] && _dk_is_legacy_default_dind_client_image_ref "$raw_dind_client_image"; then
     target_ref="${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
     _warn "Migrating old default DinD client image ref '$raw_dind_client_image' to '$target_ref'"
-    _dk_write_env CAC_DIND_CLIENT_IMAGE "$target_ref"
+    migrate_ops+=(set CAC_DIND_CLIENT_IMAGE "$target_ref")
+  fi
+  if [[ "${#migrate_ops[@]}" -gt 0 ]]; then
+    _dk_write_env_batch "${migrate_ops[@]}" || return 1
   fi
 }
 
@@ -166,7 +204,10 @@ print(path)
 PY
     return
   fi
-  pwd -P
+  local cwd=""
+  cwd="$(pwd -P 2>/dev/null)" || return 1
+  [[ -n "$cwd" && -d "$cwd" ]] || return 1
+  printf '%s\n' "$cwd"
 }
 
 _dk_workspace_host_current() {
@@ -203,7 +244,7 @@ _dk_local_image_matches_platform() {
   [[ -n "$actual" && "$actual" == "$expected" ]]
 }
 
-_dk_init() {
+_dk_init_readonly() {
   local docker_dir
   _dk_assert_supported_platform || return 1
   docker_dir=$(_docker_dir)
@@ -213,7 +254,12 @@ _dk_init() {
   fi
   _dk_env_file="${docker_dir}/.env"
   _dk_compose_base=(-f "${docker_dir}/docker-compose.yml")
-  _dk_refresh_image_ref
+  _dk_resolve_effective_images_readonly
+}
+
+_dk_init() {
+  _dk_init_readonly || return 1
+  _dk_refresh_image_ref || return 1
   _dk_refresh_build_mode
   _dk_mounts_refresh_compose || return 1
   _dk_sync_secret_files || return 1
@@ -680,11 +726,12 @@ _dk_net_tuning_bbr_enabled() {
 }
 
 _dk_compose_files() {
-  local docker_dir mounts_file dind_on=0 dind_mode=""
+  local docker_dir mounts_file build_local=0 dind_on=0 dind_mode=""
   _dk_compose_files_result=()
   docker_dir=$(_docker_dir)
   _dk_compose_files_result+=("${_dk_compose_base[@]}")
   if _dk_should_build_local; then
+    build_local=1
     _dk_compose_files_result+=("-f" "${docker_dir}/${_dk_build_file}")
   fi
   if _dk_net_tuning_enabled && [[ -f "${docker_dir}/docker-compose.net-tuning.yml" ]]; then
@@ -710,7 +757,7 @@ _dk_compose_files() {
     if [[ -f "${docker_dir}/docker-compose.dind-${dind_mode}.yml" ]]; then
       _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind-${dind_mode}.yml")
     fi
-    if _dk_should_build_local && [[ -f "${docker_dir}/docker-compose.dind.build.yml" ]]; then
+    if [[ "$build_local" -eq 1 && -f "${docker_dir}/docker-compose.dind.build.yml" ]]; then
       _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind.build.yml")
     fi
   fi
@@ -720,27 +767,57 @@ _dk_compose_files() {
   fi
 }
 
+# Resolve static Compose invocation arguments once for a bounded polling loop.
+# Callers declare local _dk_compose_prepared=1 and the _dk_prepared_* variables so
+# cached state is strictly scoped to that wait call and never leaks to later commands.
+_dk_compose_prepare_context() {
+  _dk_compose_files || return 1
+  _dk_prepared_compose_files=("${_dk_compose_files_result[@]}")
+  _dk_prepared_workspace_host="$(_dk_workspace_host_abs)" || return 1
+  _dk_prepared_platform="$(_dk_docker_platform)" || return 1
+  _dk_prepared_uid="$(_dk_runtime_uid)"
+  _dk_prepared_gid="$(_dk_runtime_gid)"
+  _dk_prepared_dind_mode="privileged"
+  _dk_prepared_dind_ws_mode="rw"
+  if declare -F _dk_dind_mode >/dev/null 2>&1; then
+    _dk_prepared_dind_mode="${_dk_force_dind_mode:-$(_dk_dind_mode 2>/dev/null || echo privileged)}"
+  fi
+  if declare -F _dk_dind_workspace_mode >/dev/null 2>&1; then
+    _dk_prepared_dind_ws_mode="$(_dk_dind_workspace_mode)"
+  fi
+}
+
 _dk_compose() {
   local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
   local runtime_uid runtime_gid
   local -a files=()
-  _dk_mounts_refresh_compose || return 1
-  case "$subcmd" in
-    up|create|run|restart)
-      _dk_sync_secret_files || return 1
-      ;;
-  esac
-  _dk_compose_files || return 1
-  files=("${_dk_compose_files_result[@]}")
-  workspace_host=$(_dk_workspace_host_abs) || return 1
-  platform="$(_dk_docker_platform)" || return 1
-  runtime_uid="$(_dk_runtime_uid)"
-  runtime_gid="$(_dk_runtime_gid)"
-  if declare -F _dk_dind_mode >/dev/null 2>&1; then
-    dind_mode="${_dk_force_dind_mode:-$(_dk_dind_mode 2>/dev/null || echo privileged)}"
-  fi
-  if declare -F _dk_dind_workspace_mode >/dev/null 2>&1; then
-    dind_ws_mode="$(_dk_dind_workspace_mode)"
+  if [[ "${_dk_compose_prepared:-0}" == "1" ]]; then
+    files=("${_dk_prepared_compose_files[@]}")
+    workspace_host="$_dk_prepared_workspace_host"
+    platform="$_dk_prepared_platform"
+    runtime_uid="$_dk_prepared_uid"
+    runtime_gid="$_dk_prepared_gid"
+    dind_mode="$_dk_prepared_dind_mode"
+    dind_ws_mode="$_dk_prepared_dind_ws_mode"
+  else
+    case "$subcmd" in
+      up|create|run|restart)
+        _dk_mounts_refresh_compose || return 1
+        _dk_sync_secret_files || return 1
+        ;;
+    esac
+    _dk_compose_files || return 1
+    files=("${_dk_compose_files_result[@]}")
+    workspace_host=$(_dk_workspace_host_abs) || return 1
+    platform="$(_dk_docker_platform)" || return 1
+    runtime_uid="$(_dk_runtime_uid)"
+    runtime_gid="$(_dk_runtime_gid)"
+    if declare -F _dk_dind_mode >/dev/null 2>&1; then
+      dind_mode="${_dk_force_dind_mode:-$(_dk_dind_mode 2>/dev/null || echo privileged)}"
+    fi
+    if declare -F _dk_dind_workspace_mode >/dev/null 2>&1; then
+      dind_ws_mode="$(_dk_dind_workspace_mode)"
+    fi
   fi
   case "$subcmd" in
     up|create|run)
@@ -775,19 +852,37 @@ _dk_compose() {
 
 _dk_wait_runtime_ready() {
   local net_state="" dind_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail="" dind_on=0
+  local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
+  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform=""
+  local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
+  local -a _dk_prepared_compose_files=()
+
   runtime_user="$(_dk_runtime_user_name)"
   runtime_home="${CAC_FAKE_HOME:-$(_dk_read_env CAC_FAKE_HOME)}"
   runtime_home="${runtime_home:-/home/${runtime_user}}"
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     dind_on=1
   fi
+  _dk_compose_prepare_context || return 1
 
-  for _ in $(seq 1 90); do
-    net_state=$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null || echo "")
-    state=$(_dk_compose ps --format '{{.State}}' "$_dk_service" 2>/dev/null || echo "")
-    if [[ "$dind_on" -eq 1 ]]; then
-      dind_state=$(_dk_compose ps --format '{{.State}}' dind 2>/dev/null || echo "")
-    fi
+  timeout_sec="${CAC_RUNTIME_READY_TIMEOUT:-90}"
+  [[ "$timeout_sec" =~ ^[0-9]+$ && "$timeout_sec" -gt 0 ]] || timeout_sec=90
+  deadline=$((SECONDS + timeout_sec))
+
+  while true; do
+    net_state=""
+    state=""
+    dind_state=""
+    ps_out="$(_dk_compose ps --all --format '{{.Service}} {{.State}}' 2>/dev/null || true)"
+    while read -r ps_svc ps_state _; do
+      ps_state="${ps_state%$'\r'}"
+      case "$ps_svc" in
+        "$_dk_net_service") [[ "$net_state" != "running" ]] && net_state="$ps_state" ;;
+        "$_dk_service")     [[ "$state" != "running" ]] && state="$ps_state" ;;
+        dind)               [[ "$dind_state" != "running" ]] && dind_state="$ps_state" ;;
+      esac
+    done <<<"$ps_out"
+
     if [[ "$net_state" != "running" ]]; then
       phase="gateway"
       detail="${net_state:-starting}"
@@ -819,21 +914,39 @@ _dk_wait_runtime_ready() {
       esac
       last_detail="$detail"
     fi
+    (( SECONDS >= deadline )) && break
     sleep 1
   done
   return 1
 }
 
 _dk_wait_net_ready() {
-  local net_state="" ready_rc="" singbox_enabled=""
+  local net_state="" ready_rc="" singbox_enabled="" ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
+  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform=""
+  local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
+  local -a _dk_prepared_compose_files=()
+
   singbox_enabled="${SINGBOX_ENABLE:-$(_dk_read_env SINGBOX_ENABLE)}"
   singbox_enabled="${singbox_enabled:-1}"
   [[ "$singbox_enabled" == "0" || "$singbox_enabled" == "1" ]] || {
     _err "Invalid SINGBOX_ENABLE value: ${singbox_enabled} (expected 0 or 1)"
     return 1
   }
-  for _ in $(seq 1 60); do
-    net_state=$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null || echo "")
+  _dk_compose_prepare_context || return 1
+
+  timeout_sec="${CAC_NET_READY_TIMEOUT:-60}"
+  [[ "$timeout_sec" =~ ^[0-9]+$ && "$timeout_sec" -gt 0 ]] || timeout_sec=60
+  deadline=$((SECONDS + timeout_sec))
+
+  while true; do
+    net_state=""
+    ps_out="$(_dk_compose ps --all --format '{{.Service}} {{.State}}' 2>/dev/null || true)"
+    while read -r ps_svc ps_state _; do
+      ps_state="${ps_state%$'\r'}"
+      if [[ "$ps_svc" == "$_dk_net_service" && "$net_state" != "running" ]]; then
+        net_state="$ps_state"
+      fi
+    done <<<"$ps_out"
     if [[ "$net_state" == "running" ]]; then
       ready_rc="$(
         _dk_compose exec -T -e SINGBOX_ENABLE="$singbox_enabled" "$_dk_net_service" sh -lc \
@@ -842,6 +955,7 @@ _dk_wait_net_ready() {
       )"
       [[ "$ready_rc" == "0" ]] && return 0
     fi
+    (( SECONDS >= deadline )) && break
     sleep 1
   done
   return 1
