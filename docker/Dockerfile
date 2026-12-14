@@ -1,5 +1,15 @@
+ARG UBUNTU_TAG=24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ARG NODE_TAG=22.24.0-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
-FROM node:${NODE_TAG}
+FROM node:${NODE_TAG} AS node-dist
+
+FROM ubuntu:${UBUNTU_TAG}
+
+COPY --from=node-dist /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-dist /usr/local/include/node /usr/local/include/node
+COPY --from=node-dist /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -sf ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -39,6 +49,8 @@ RUN set -eu; \
     && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
     && locale-gen \
     && corepack enable \
+    && node --version \
+    && npm --version \
     && arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && case "$arch" in \
          amd64) uv_arch="x86_64"; uv_sha256="$UV_SHA256_AMD64" ;; \

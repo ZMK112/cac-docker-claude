@@ -90,7 +90,8 @@ verify_source_tree() {
   for syntax_file in \
     "${SCRIPT_DIR}/docker/entrypoint.sh" \
     "${SCRIPT_DIR}/docker/net-entrypoint.sh" \
-    "${SCRIPT_DIR}/docker/cac-check"; do
+    "${SCRIPT_DIR}/docker/cac-check" \
+    "${SCRIPT_DIR}/docker/cac-cpp-check"; do
     [[ -f "$syntax_file" ]] || continue
     if ! bash -n "$syntax_file"; then
       red "error: source tree failed shell syntax check before install: ${syntax_file}"

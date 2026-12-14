@@ -505,6 +505,7 @@ _dk_cmd_setup() {
   local prior_root_password prior_root_password_hash root_password="" root_password_hash="" root_password_input="" root_password_changed=0 root_password_locked=0
   local current_state prior_proxy prior_proxy_kind proxy_kind="uri" proxy_chain_yaml="" proxy_changed=0 proxy_probe_ok=0
   local running_workspace new_workspace preferred_shell shell_choice shell_changed=0 data_dir_changed=0
+  local prior_cpp_enabled="0" cpp_enabled="0" cpp_changed=0 cpp_default_prompt="N"
   local restart_reason="saved settings" direct_keywords direct_dns runtime_user build_local
   local chain_main_b64="" chain_policy="" host_os="" host_arch="" docker_platform=""
   host_os="$(_cac_host_os)" || return 1
@@ -676,6 +677,22 @@ PY
   esac
   [[ "$preferred_shell" != "$(_dk_read_env CAC_FAKE_SHELL)" ]] && shell_changed=1
 
+  if declare -F _dk_cpp_enabled >/dev/null 2>&1; then
+    case "$(_dk_read_env CAC_ENABLE_CPP)" in
+      1|true|True|TRUE|on|ON|yes|YES) prior_cpp_enabled="1" ;;
+      *) prior_cpp_enabled="0" ;;
+    esac
+    if _dk_cpp_enabled; then
+      cpp_default_prompt="Y"
+    fi
+    if _dk_prompt_yes_no "Enable optional C++ development toolchain (GCC 13.3, Clang 19, CMake 4.3.5, Conan 2.32, gdb/perf/Valgrind/nvim)?" "$cpp_default_prompt"; then
+      cpp_enabled="1"
+    else
+      cpp_enabled="0"
+    fi
+    [[ "$cpp_enabled" != "$prior_cpp_enabled" ]] && cpp_changed=1
+  fi
+
   image_ref="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
   if [[ -z "$image_ref" ]]; then
     image_ref="$(_dk_default_image_ref)"
@@ -768,6 +785,7 @@ PY
   fi
   setup_env_ops+=(
     set CAC_FAKE_SHELL "$preferred_shell"
+    set CAC_ENABLE_CPP "$cpp_enabled"
     set CAC_DIRECT_DOMAIN_KEYWORDS "$direct_keywords"
   )
   if [[ -n "$direct_dns" ]]; then
@@ -800,6 +818,11 @@ PY
   _info "Claude state: \033[1m${data_state_summary}\033[0m"
   _info "Platform: \033[1m${host_os}/${host_arch}\033[0m (Docker image: \033[1m${docker_platform}\033[0m)"
   _info "Image: \033[1m${image_ref}\033[0m"
+  if [[ "$cpp_enabled" == "1" ]]; then
+    _info "C++ dev: \033[1menabled\033[0m (active workstation image: \033[1m$(_dk_effective_workstation_image_ref)\033[0m)"
+  else
+    _info "C++ dev: \033[1mdisabled\033[0m (enable anytime with: \033[1mcac docker cpp on\033[0m)"
+  fi
   if _dk_wants_local_build; then
     _info "Build mode: \033[1mlocal source build\033[0m"
   else
@@ -838,7 +861,7 @@ PY
     _info "The final runtime validation is still \033[1mcac docker check\033[0m."
   fi
 
-  if [[ "$current_state" == "running" && ( "$proxy_changed" -eq 1 || "$shell_changed" -eq 1 || "$data_dir_changed" -eq 1 || "$ssh_changed" -eq 1 || "$root_password_changed" -eq 1 ) ]]; then
+  if [[ "$current_state" == "running" && ( "$proxy_changed" -eq 1 || "$shell_changed" -eq 1 || "$data_dir_changed" -eq 1 || "$ssh_changed" -eq 1 || "$root_password_changed" -eq 1 || "$cpp_changed" -eq 1 ) ]]; then
     echo ""
     if [[ "$proxy_changed" -eq 1 && "$proxy_probe_ok" -eq 0 ]]; then
       _warn "Skipping automatic restart because the new proxy did not pass the quick check."
@@ -848,7 +871,7 @@ PY
 
     # If only gateway-side settings changed (proxy or SSH host port/bind), restart ONLY `net`
     # so the workstation container and active Claude/tmux sessions stay running uninterrupted.
-    if [[ "$shell_changed" -eq 0 && "$data_dir_changed" -eq 0 && "$ssh_password_changed" -eq 0 && "$root_password_changed" -eq 0 ]]; then
+    if [[ "$shell_changed" -eq 0 && "$data_dir_changed" -eq 0 && "$ssh_password_changed" -eq 0 && "$root_password_changed" -eq 0 && "$cpp_changed" -eq 0 ]]; then
       _info "Only network gateway settings changed; the main container does not need to restart."
       if _dk_prompt_yes_no "Restart ONLY the network gateway now (keeps main container running)?" "Y"; then
         _dk_restart_net_only || return 1
@@ -865,7 +888,9 @@ PY
     _warn "Workstation settings changed; restarting both containers is required to apply them."
     [[ -n "$running_workspace" ]] && _info "Current running workspace: \033[1m${running_workspace}\033[0m"
     _info "If you restart now from this shell, /workspace will mount: \033[1m${new_workspace}\033[0m"
-    if [[ "$root_password_changed" -eq 1 ]]; then
+    if [[ "$cpp_changed" -eq 1 ]]; then
+      restart_reason="updated C++ toolchain setting"
+    elif [[ "$root_password_changed" -eq 1 ]]; then
       restart_reason="saved root/sudo password"
     elif [[ "$ssh_password_changed" -eq 1 ]]; then
       restart_reason="saved SSH password"
@@ -961,14 +986,26 @@ _dk_cmd_start() {
   }
   _dk_assert_safe_host_mount_path "$start_workspace" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
   target_platform="$(_dk_docker_platform)" || return 1
-  local need_prepare=0 dind_img="" dind_client_img=""
-  if ! _dk_local_image_matches_platform "$_dk_image" "$target_platform" \
+  local need_prepare=0 dind_img="" dind_client_img="" cpp_on=0 ws_img=""
+  if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
+    cpp_on=1
+  fi
+  if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
+    ws_img="$(_dk_effective_workstation_image_ref)"
+  else
+    ws_img="$_dk_image"
+  fi
+  if ! _dk_local_image_matches_platform "$ws_img" "$target_platform" \
     || ! _dk_local_image_matches_platform "$_dk_net_image" "$target_platform"; then
     need_prepare=1
   fi
   if [[ "$dind_on" -eq 1 ]]; then
     dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
-    dind_client_img="$(_dk_dind_client_image_ref 2>/dev/null || true)"
+    if [[ "$cpp_on" -eq 1 ]] && declare -F _dk_cpp_dind_client_image_ref >/dev/null 2>&1; then
+      dind_client_img="$(_dk_cpp_dind_client_image_ref 2>/dev/null || true)"
+    else
+      dind_client_img="$(_dk_dind_client_image_ref 2>/dev/null || true)"
+    fi
     if [[ -n "$dind_img" ]] && ! _dk_local_image_matches_platform "$dind_img" "$target_platform"; then
       need_prepare=1
     fi
@@ -976,9 +1013,10 @@ _dk_cmd_start() {
       need_prepare=1
     fi
   fi
-  local dind_label=""
-  [[ "$dind_on" -eq 1 ]] && dind_label=" + dind"
-  _info "Starting isolated stack (gateway + workstation${dind_label}, ${target_platform})..."
+  local stack_extras=""
+  [[ "$cpp_on" -eq 1 ]] && stack_extras="${stack_extras} + cpp"
+  [[ "$dind_on" -eq 1 ]] && stack_extras="${stack_extras} + dind"
+  _info "Starting isolated stack (gateway + workstation${stack_extras}, ${target_platform})..."
   if _dk_should_build_local; then
     if _dk_force_local_rebuild || [[ "$need_prepare" -eq 1 ]]; then
       _dk_build_runtime_image_locally || return 1
@@ -1196,6 +1234,14 @@ _dk_project_image_cleanup_candidates() {
   [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
   current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_dk_net_image" 2>/dev/null || true)"
   [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
+  if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
+    local cpp_ref=""
+    for cpp_ref in "$(_dk_cpp_image_ref 2>/dev/null || true)" "$(_dk_cpp_dind_client_image_ref 2>/dev/null || true)"; do
+      [[ -n "$cpp_ref" ]] || continue
+      current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$cpp_ref" 2>/dev/null || true)"
+      [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
+    done
+  fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     local dind_ref=""
     for dind_ref in "$(_dk_dind_image_ref 2>/dev/null || true)" "$(_dk_dind_client_image_ref 2>/dev/null || true)"; do
@@ -1214,6 +1260,8 @@ _dk_project_image_cleanup_candidates() {
     --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null >> "$images_file" || true
   for repo in \
     "ghcr.io/zmk112/cac-docker-claude" \
+    "ghcr.io/zmk112/cac-docker-claude-cpp" \
+    "ghcr.io/zmk112/cac-docker-claude-cpp-dind-client" \
     "ghcr.io/zmk112/cac-docker-claude-net" \
     "ghcr.io/zmk112/cac-docker-claude-dind" \
     "ghcr.io/zmk112/cac-docker-claude-dind-rootless" \
@@ -1371,9 +1419,36 @@ _dk_cmd_check() {
     _err "Gateway image platform mismatch: local image is ${net_actual_platform}, expected ${target_platform}"
     rc=1
   fi
+  if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
+    local cpp_active_img="" cpp_plat=""
+    cpp_active_img="$(_dk_effective_workstation_image_ref)"
+    cpp_plat="$(_dk_image_platform "$cpp_active_img")"
+    if [[ -n "$cpp_plat" && "$cpp_plat" != "$target_platform" ]]; then
+      _err "C++ image platform mismatch (${cpp_active_img}): local image is ${cpp_plat}, expected ${target_platform}"
+      rc=1
+    fi
+    printf "\033[1mC++ Toolchain\033[0m\n"
+    if _dk_compose exec -T "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
+      if _dk_compose exec -T "$_dk_service" /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
+        _ok "All 20 pinned C++ development tools verified (details: cac docker cpp status)"
+      else
+        _err "C++ toolchain version check failed (run: cac docker cpp status)"
+        rc=1
+      fi
+    else
+      _err "C++ toolchain enabled in .env, but running container lacks /usr/local/bin/cac-cpp-check (apply: cac docker cpp on)"
+      rc=1
+    fi
+    echo ""
+  fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     local dind_img="" dind_client_img="" dind_plat=""
-    for dind_img in "$(_dk_dind_image_ref 2>/dev/null || true)" "$(_dk_dind_client_image_ref 2>/dev/null || true)"; do
+    if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
+      dind_client_img="$(_dk_cpp_dind_client_image_ref 2>/dev/null || true)"
+    else
+      dind_client_img="$(_dk_dind_client_image_ref 2>/dev/null || true)"
+    fi
+    for dind_img in "$(_dk_dind_image_ref 2>/dev/null || true)" "$dind_client_img"; do
       [[ -n "$dind_img" ]] || continue
       dind_plat="$(_dk_image_platform "$dind_img")"
       if [[ -n "$dind_plat" && "$dind_plat" != "$target_platform" ]]; then
@@ -1563,6 +1638,15 @@ _dk_cmd_status() {
     printf "  DinD:       enabled (mode=%s, state=%s%s, /workspace=%s)\n" "$dind_mode" "$dind_state" "${dind_health:+, $dind_health}" "$dind_ws_mode"
   else
     printf "  DinD:       disabled (enable: cac docker dind on)\n"
+  fi
+
+  if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
+    local cpp_active_img="" cpp_active_plat=""
+    cpp_active_img="$(_dk_effective_workstation_image_ref)"
+    cpp_active_plat="$(_dk_image_platform "$cpp_active_img")"
+    printf "  C++ dev:    enabled (%s, %s)\n" "$cpp_active_img" "${cpp_active_plat:-not built}"
+  else
+    printf "  C++ dev:    disabled (enable: cac docker cpp on)\n"
   fi
 
   local clip_mode clip_hotkey clip_pid=""
@@ -1760,6 +1844,7 @@ cmd_docker() {
     restart)  _dk_cmd_restart "$@" ;;
     net|network) _dk_cmd_net "$@" ;;
     dind)     _dk_cmd_dind "$@" ;;
+    cpp)      _dk_cmd_cpp "$@" ;;
     enter)    _dk_cmd_enter ;;
     root)     _dk_cmd_root "$@" ;;
     ssh-password) _dk_cmd_ssh_password ;;
@@ -1785,6 +1870,7 @@ Usage: cac docker <subcommand>
   restart    Restart and remount the current directory as /workspace (or 'restart net' for gateway only)
   net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only
   dind       Manage optional isolated Docker-in-Docker sidecar (on/off/status/logs/prune)
+  cpp        Manage optional C++ development toolchain workstation image (on/off/status)
   enter      Shell into the container
   root       Run an admin shell or command as root inside the container (from host)
   ssh-password Print the configured SSH password from host .env

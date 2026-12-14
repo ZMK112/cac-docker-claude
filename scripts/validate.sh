@@ -63,6 +63,7 @@ bash_syntax_files=(
   src/cmd_docker_ports.sh
   src/cmd_docker_clip.sh
   src/cmd_docker_dind.sh
+  src/cmd_docker_cpp.sh
   src/cmd_docker_migrate.sh
   src/cmd_docker.sh
   src/cmd_version.sh
@@ -71,6 +72,7 @@ bash_syntax_files=(
   docker/entrypoint.sh
   docker/net-entrypoint.sh
   docker/cac-check
+  docker/cac-cpp-check
   tests/test_shell_modules.sh
 )
 for syntax_file in "${bash_syntax_files[@]}"; do
@@ -119,6 +121,7 @@ pass "dockerfile-desktop"
 ./cac docker help | grep -q "restart    Restart and remount the current directory as /workspace"
 ./cac docker help | grep -q "net        Hot-restart, switch proxy, inspect, or view logs for the network gateway only"
 ./cac docker help | grep -q "dind       Manage optional isolated Docker-in-Docker sidecar"
+./cac docker help | grep -q "cpp        Manage optional C++ development toolchain workstation image"
 ./cac docker help | grep -q "direct     Manage domain keywords that use direct DNS and direct route"
 ./cac docker help | grep -q "clip       Manage host/remote image clipboard sync"
 ./cac docker help | grep -q "update     Update from GitHub Release or internal Gitea (--lan) with rollback"
@@ -132,6 +135,7 @@ pass "dockerfile-desktop"
 ./cac docker net help >/dev/null
 ./cac docker network help >/dev/null
 ./cac docker dind help >/dev/null
+./cac docker cpp help >/dev/null
 if ./cac env ls >/dev/null 2>&1; then
   printf 'local env command unexpectedly succeeded\n' >&2
   exit 1

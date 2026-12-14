@@ -63,7 +63,8 @@ _self_validate_staged_source() {
   for syntax_file in \
     "${stage_dir}/docker/entrypoint.sh" \
     "${stage_dir}/docker/net-entrypoint.sh" \
-    "${stage_dir}/docker/cac-check"; do
+    "${stage_dir}/docker/cac-check" \
+    "${stage_dir}/docker/cac-cpp-check"; do
     [[ -f "$syntax_file" ]] || continue
     bash -n "$syntax_file" >/dev/null 2>&1 || return 1
   done

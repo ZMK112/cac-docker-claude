@@ -3,7 +3,7 @@
 # - `cac` attaches ONLY to the internal LAN network (no direct internet, no tun0, no sing-box, no proxy env).
 services:
   net:
-    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.23}
+    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.24}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_NET_CONTAINER_NAME:-boris-net}
     mem_limit: ${CAC_NET_MEM_LIMIT:-512m}
@@ -70,7 +70,7 @@ services:
       start_period: 5s
 
   cac:
-    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.23}
+    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.24}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_CONTAINER_NAME:-boris-main}
     hostname: ${CAC_CONTAINER_RUNTIME_HOSTNAME:-boris-main}

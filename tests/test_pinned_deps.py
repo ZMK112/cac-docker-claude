@@ -21,6 +21,12 @@ class PinnedDependencyTests(unittest.TestCase):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertRegex(text, re.compile(pattern, re.MULTILINE), f"unpinned base image in {rel}")
 
+        main_df = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
+        self.assertRegex(
+            main_df,
+            re.compile(r"^ARG UBUNTU_TAG=24\.04@sha256:[0-9a-f]{64}$", re.MULTILINE),
+        )
+
         dind_df = (ROOT / "docker/Dockerfile.dind").read_text(encoding="utf-8")
         self.assertRegex(
             dind_df,
@@ -92,6 +98,23 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertRegex(df, re.compile(r"^ARG SINGBOX_SHA256_AMD64=[0-9a-f]{64}$", re.MULTILINE))
         self.assertRegex(df, re.compile(r"^ARG SINGBOX_SHA256_ARM64=[0-9a-f]{64}$", re.MULTILINE))
         self.assertIn("sha256sum -c -", df)
+
+    def test_cpp_dockerfile_pins_and_verifies_official_archives(self) -> None:
+        df = (ROOT / "docker/Dockerfile.cpp").read_text(encoding="utf-8")
+        for arg in (
+            r"^ARG CMAKE_VERSION=4\.3\.5$",
+            r"^ARG CMAKE_SHA256_AMD64=[0-9a-f]{64}$",
+            r"^ARG CMAKE_SHA256_ARM64=[0-9a-f]{64}$",
+            r"^ARG CONAN_VERSION=2\.32\.0$",
+            r"^ARG CONAN_SHA256_AMD64=[0-9a-f]{64}$",
+            r"^ARG CONAN_SHA256_ARM64=[0-9a-f]{64}$",
+            r"^ARG NVIM_VERSION=0\.12\.7$",
+            r"^ARG NVIM_SHA256_AMD64=[0-9a-f]{64}$",
+            r"^ARG NVIM_SHA256_ARM64=[0-9a-f]{64}$",
+        ):
+            self.assertRegex(df, re.compile(arg, re.MULTILINE), f"missing pinned C++ arg: {arg}")
+        self.assertGreaterEqual(df.count("sha256sum -c -"), 3)
+        self.assertIn("/usr/local/bin/cac-cpp-check", df)
 
 
 if __name__ == "__main__":

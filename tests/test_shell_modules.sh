@@ -18,6 +18,7 @@ source "$repo_root/src/cmd_docker_env.sh"
 source "$repo_root/src/cmd_docker_runtime.sh"
 source "$repo_root/src/cmd_docker_clip.sh"
 source "$repo_root/src/cmd_docker_dind.sh"
+source "$repo_root/src/cmd_docker_cpp.sh"
 source "$repo_root/src/cmd_docker_migrate.sh"
 source "$repo_root/src/cmd_docker.sh"
 
@@ -2380,5 +2381,87 @@ C8_STUB
 
     env "${c8_env[@]}" "$c8_home/.cac/bin/cac" clip stop >/dev/null
   )
+)
+
+# 34. Optional C++ development toolchain variant (cac docker cpp + compose overlays + image refs).
+(
+  cpp_dir="$tmp_dir/cpp-variant/docker"
+  mkdir -p "$cpp_dir/lib"
+  cp "$repo_root/docker/lib/dotenv.py" "$cpp_dir/lib/dotenv.py"
+  cp "$repo_root/docker/lib/mounts.py" "$cpp_dir/lib/mounts.py"
+  for yml in \
+    docker-compose.yml \
+    docker-compose.build.yml \
+    docker-compose.cpp.yml \
+    docker-compose.cpp.build.yml \
+    docker-compose.cpp-dind.yml \
+    docker-compose.cpp-dind.build.yml \
+    docker-compose.dind.yml \
+    docker-compose.dind-privileged.yml \
+    docker-compose.dind-rootless.yml \
+    docker-compose.dind.build.yml \
+    Dockerfile \
+    Dockerfile.net \
+    Dockerfile.cpp \
+    Dockerfile.cac-dind; do
+    cp "$repo_root/docker/$yml" "$cpp_dir/$yml"
+  done
+  mkdir -p "$tmp_dir/cpp-variant/src"
+  cp "$repo_root/src/fingerprint-hook.js" "$tmp_dir/cpp-variant/src/fingerprint-hook.js"
+
+  _docker_dir() { printf '%s\n' "$cpp_dir"; }
+  _dk_mounts_compose_file() { printf '%s/docker-compose.mounts.yml\n' "$cpp_dir"; }
+  _dk_env_file="$cpp_dir/.env"
+  _dk_compose_base=(-f "$cpp_dir/docker-compose.yml")
+  _dk_image="$(_dk_default_image_ref)"
+  _dk_net_image="$(_dk_default_net_image_ref)"
+
+  # Defaults: disabled when CAC_ENABLE_CPP is unset.
+  unset CAC_ENABLE_CPP CAC_ENABLE_DIND CAC_CPP_IMAGE CAC_CPP_DIND_CLIENT_IMAGE CAC_DOCKER_BUILD_LOCAL
+  if _dk_cpp_enabled; then exit 1; fi
+  [[ "$(CAC_ENABLE_DIND=0 _dk_effective_workstation_image_ref)" == "$(_dk_default_image_ref)" ]]
+  [[ "$(CAC_ENABLE_DIND=1 _dk_effective_workstation_image_ref)" == "$(_dk_default_dind_client_image_ref)" ]]
+
+  # Legacy image ref detection for C++ variants.
+  _dk_is_legacy_default_cpp_image_ref "ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.19"
+  if _dk_is_legacy_default_cpp_image_ref "$(_dk_default_cpp_image_ref)"; then exit 1; fi
+  _dk_is_legacy_default_cpp_dind_client_image_ref "ghcr.io/zmk112/cac-docker-claude-cpp-dind-client:v0.2.19"
+  if _dk_is_legacy_default_cpp_dind_client_image_ref "$(_dk_default_cpp_dind_client_image_ref)"; then exit 1; fi
+
+  # Compose overlay matrix across (cpp=0/1) x (dind=0/1) with local build enabled.
+  CAC_ENABLE_CPP=0 CAC_ENABLE_DIND=0 CAC_DOCKER_BUILD_LOCAL=1 _dk_compose_files
+  if printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp'; then exit 1; fi
+
+  CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=0 CAC_DOCKER_BUILD_LOCAL=1 _dk_compose_files
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp\.yml$'
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp\.build\.yml$'
+  if printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp-dind'; then exit 1; fi
+  [[ "$(CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=0 _dk_effective_workstation_image_ref)" == "$(_dk_default_cpp_image_ref)" ]]
+
+  CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=1 CAC_DIND_MODE=rootless CAC_DOCKER_BUILD_LOCAL=1 _dk_compose_files
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp\.yml$'
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.dind\.yml$'
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp-dind\.yml$'
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp-dind\.build\.yml$'
+  [[ "$(CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=1 _dk_effective_workstation_image_ref)" == "$(_dk_default_cpp_dind_client_image_ref)" ]]
+
+  # Suppressing C++ compose yields lean base + build only (used by Layer 1 local build).
+  CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=1 CAC_DOCKER_BUILD_LOCAL=1 _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose_files
+  if printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp'; then exit 1; fi
+  if printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.dind'; then exit 1; fi
+
+  # End-to-end CLI toggle with --no-apply and read-only status (must not mutate .env).
+  printf 'PROXY_URI=socks5h://host.docker.internal:17890\nCAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.20\nCAC_CPP_IMAGE=ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.20\n' > "$cpp_dir/.env"
+  cp "$cpp_dir/.env" "$tmp_dir/cpp-before-status.env"
+  CAC_DOCKER_DIR="$cpp_dir" "$repo_root/cac" docker cpp status > "$tmp_dir/cpp-status.out"
+  grep -q 'Enabled:        disabled' "$tmp_dir/cpp-status.out"
+  cmp -s "$tmp_dir/cpp-before-status.env" "$cpp_dir/.env"
+
+  CAC_DOCKER_DIR="$cpp_dir" "$repo_root/cac" docker cpp on --no-apply >/dev/null
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$cpp_dir/.env" get CAC_ENABLE_CPP)" == "1" ]]
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$cpp_dir/.env" get CAC_CPP_IMAGE)" == "$(_dk_default_cpp_image_ref)" ]]
+
+  CAC_DOCKER_DIR="$cpp_dir" "$repo_root/cac" docker cpp off --no-apply >/dev/null
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$cpp_dir/.env" get CAC_ENABLE_CPP)" == "0" ]]
 )
 

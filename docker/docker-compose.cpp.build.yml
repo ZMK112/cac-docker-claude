@@ -1,0 +1,9 @@
+# Local source build override for optional C++ workstation image (loaded when CAC_ENABLE_CPP=1 and local build is active).
+services:
+  cac:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.cpp
+      args:
+        CAC_BASE_IMAGE: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.24}
+        BUILD_PROXY: ${BUILD_PROXY:-}

@@ -26,6 +26,7 @@ for _cac_mod in \
   cmd_docker_ports.sh \
   cmd_docker_clip.sh \
   cmd_docker_dind.sh \
+  cmd_docker_cpp.sh \
   cmd_docker_migrate.sh \
   cmd_docker.sh \
   cmd_version.sh \

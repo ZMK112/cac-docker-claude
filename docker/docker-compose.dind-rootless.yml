@@ -1,7 +1,7 @@
 # Rootless DinD mode override (non-privileged user-namespace dockerd with separate data volume).
 services:
   dind:
-    image: ${CAC_DIND_ROOTLESS_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.2.23}
+    image: ${CAC_DIND_ROOTLESS_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.2.24}
     cap_add:
       - NET_ADMIN
       - SYS_ADMIN

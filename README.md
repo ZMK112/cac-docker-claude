@@ -81,10 +81,10 @@ git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scri
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.23
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.24
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.23 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.24 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -143,6 +143,7 @@ cac migrate --lan      # Update CLI from internal Gitea first, then run full mig
 | `cac docker restart [net]` | Restart stack & remount `/workspace`, or pass `net` to restart ONLY the gateway without stopping the workstation. | 重启栈并重挂 `/workspace`；加 `net` 只重启网关容器，主容器不断会话自动重连。 |
 | `cac docker net <restart\|proxy\|status\|logs>` | Hot-restart ONLY the network gateway (auto-reloading Mihomo YAML), switch proxy URI/YAML on the fly, or inspect gateway TUN/kill-switch/logs without stopping the main container. | 独立管理/热重启网络网关容器（支持直接 `net restart`、`net proxy <代理\|YAML>` 热切换代理、`net status` 与 `net logs`），主容器不断会话。 |
 | `cac docker dind <on\|off\|status\|logs\|prune>` | Manage isolated Docker-in-Docker sidecar (enabled by default: `privileged` on macOS VM, `rootless` on native Linux; dedicated `cac_dind_lan` + Unix socket volume, `/workspace`-only mount, zero host `docker.sock`). | 管理隔离 Docker-in-Docker 侧车容器（默认开启：macOS 为 `privileged`，原生 Linux 为 `rootless`；独立 `cac_dind_lan` 内网与专用 Unix socket 卷、仅挂 `/workspace`，不暴露宿主机 `docker.sock`）。 |
+| `cac docker cpp <on\|off\|status>` | Toggle the optional pinned C++ development toolchain image (`GCC 13.3.0`, `CMake 4.3.5`, `Ninja 1.11.1`, `Conan 2.32.0`, `clangd`/`clang-format`/`clang-tidy 19.1.1`, `gdb 15.1`, `perf 6.8.0`, `Valgrind 3.22.0`, `hyperfine 1.18.0`, `heaptrack 1.5.0`, `strace 6.8`, `nvim 0.12.7`, etc.; off by default). | 按需开启/关闭可选 C++ 开发工具链镜像（含固定版本 `GCC 13.3.0`、`CMake 4.3.5`、`Ninja 1.11.1`、`Conan 2.32.0`、`clangd`/`clang-format`/`clang-tidy 19.1.1`、`gdb 15.1`、`perf 6.8.0`、`Valgrind 3.22.0`、`hyperfine 1.18.0`、`heaptrack 1.5.0`、`strace 6.8`、`nvim 0.12.7` 等，默认关闭）。 |
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, `[YTP]` YouTube Premium region availability, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、`[YTP]` YouTube Premium 地区可用性、单路径 `claude` 与 SSH。 |
@@ -250,7 +251,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.23 bash scripts/package-source.sh
+PKG_VERSION=v0.2.24 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.23.zip`, `dist/cac-docker-claude-source-v0.2.23.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.24.zip`, `dist/cac-docker-claude-source-v0.2.24.sha256`, and `scripts/install-stable.sh` to the GitHub release.
