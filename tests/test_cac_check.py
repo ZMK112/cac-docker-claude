@@ -121,6 +121,7 @@ class YouTubePremiumCheckTests(unittest.TestCase):
 
         sbox_fn = extract_function(text, "check_unpriv_sandbox")
         self.assertIn("unshare --user --map-root-user --pid --fork --mount-proc true", sbox_fn)
+        self.assertIn("apparmor_restrict_unprivileged_userns", sbox_fn)
         self.assertIn('run_check "SBOX"', text)
 
 

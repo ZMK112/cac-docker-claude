@@ -67,6 +67,15 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertIn("npm install -g @openai/codex;", df)
         self.assertIn("https://claude.ai/install.sh | HOME=\"$TMP_CLAUDE_HOME\" bash;", df)
 
+        # Locale & font hygiene: keep zh_TW and fonts-noto-cjk, omit zh_CN and purge Playwright's fonts-wqy-zenhei.
+        self.assertNotIn("zh_CN", df)
+        self.assertIn("zh_TW", df)
+        self.assertIn("apt-get purge -y fonts-wqy-zenhei;", df)
+        self.assertIn("fc-cache -f;", df)
+        ep = (ROOT / "docker/entrypoint.sh").read_text(encoding="utf-8")
+        self.assertNotIn('"CN": "zh_CN.UTF-8"', ep)
+        self.assertIn('"TW": "zh_TW.UTF-8"', ep)
+
     def test_gateway_dockerfile_pins_and_verifies_singbox_checksums(self) -> None:
         df = (ROOT / "docker/Dockerfile.net").read_text(encoding="utf-8")
         self.assertRegex(df, re.compile(r"^ARG SINGBOX_VERSION=\d+\.\d+\.\d+$", re.MULTILINE))

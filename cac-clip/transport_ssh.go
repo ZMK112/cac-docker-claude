@@ -171,6 +171,18 @@ func (s *PersistentSSHSender) Check(ctx context.Context) (string, error) {
 	return parseRemoteReadyLine(out)
 }
 
+func (s *PersistentSSHSender) HasPNG(ctx context.Context, expectedSHA256 string) (string, bool, error) {
+	script, err := BuildRemoteHasPNGScript(s.cfg.Display, expectedSHA256)
+	if err != nil {
+		return "", false, err
+	}
+	out, _, err := s.runRemoteScript(ctx, script, nil, true)
+	if err != nil {
+		return "", false, err
+	}
+	return parseRemoteHasPNGLine(out, expectedSHA256)
+}
+
 func (s *PersistentSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
 	if len(pngData) == 0 {
 		return PushResult{}, ErrNoImage
@@ -1113,6 +1125,10 @@ func (s *SystemSSHSender) runScript(ctx context.Context, script string, stdinDat
 
 func (s *SystemSSHSender) Check(ctx context.Context) (string, error) {
 	return checkWithRunner(ctx, s.cfg.Display, s.runScript)
+}
+
+func (s *SystemSSHSender) HasPNG(ctx context.Context, expectedSHA256 string) (string, bool, error) {
+	return hasPNGWithRunner(ctx, s.cfg.Display, expectedSHA256, s.runScript)
 }
 
 func (s *SystemSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {

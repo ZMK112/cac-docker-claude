@@ -32,8 +32,8 @@ func sanitizeSocketReply(s string) string {
 func handleTriggerConn(
 	c net.Conn,
 	maxBytes int,
-	onTrigger func() string,
-	onPushPNG func([]byte, bool) string,
+	onTrigger func(bool) string,
+	onPushPNG func([]byte, bool, bool) string,
 ) {
 	handleTriggerConnWithQuota(c, maxBytes, nil, onTrigger, onPushPNG)
 }
@@ -42,8 +42,8 @@ func handleTriggerConnWithQuota(
 	c net.Conn,
 	maxBytes int,
 	payloadQuota chan struct{},
-	onTrigger func() string,
-	onPushPNG func([]byte, bool) string,
+	onTrigger func(bool) string,
+	onPushPNG func([]byte, bool, bool) string,
 ) {
 	defer c.Close()
 	if err := verifyUnixPeerUID(c); err != nil {
@@ -68,8 +68,9 @@ func handleTriggerConnWithQuota(
 	}
 	cmd := strings.TrimSpace(line)
 	switch {
-	case cmd == "", cmd == "push":
-		reply := sanitizeSocketReply(onTrigger())
+	case cmd == "", cmd == "push", cmd == "push force":
+		force := cmd == "push force"
+		reply := sanitizeSocketReply(onTrigger(force))
 		_, _ = fmt.Fprintln(c, reply)
 	case cmd == "ping":
 		_, _ = fmt.Fprintln(c, "OK pong")
@@ -78,14 +79,21 @@ func handleTriggerConnWithQuota(
 			_, _ = fmt.Fprintln(c, "ERR raw PNG socket push unsupported")
 			return
 		}
-		skipCompress := strings.HasPrefix(cmd, "push-png-exact ")
-		var rawLen string
-		if skipCompress {
-			rawLen = strings.TrimSpace(strings.TrimPrefix(cmd, "push-png-exact "))
-		} else {
-			rawLen = strings.TrimSpace(strings.TrimPrefix(cmd, "push-png "))
+		fields := strings.Fields(cmd)
+		if len(fields) < 2 || len(fields) > 3 {
+			_, _ = fmt.Fprintln(c, "ERR invalid PNG command")
+			return
 		}
-		n, err := strconv.Atoi(rawLen)
+		skipCompress := fields[0] == "push-png-exact"
+		force := false
+		if len(fields) == 3 {
+			if fields[2] != "force" {
+				_, _ = fmt.Fprintln(c, "ERR unknown push-png option")
+				return
+			}
+			force = true
+		}
+		n, err := strconv.Atoi(fields[1])
 		if err != nil || n <= 0 {
 			_, _ = fmt.Fprintln(c, "ERR invalid PNG byte length")
 			return
@@ -114,7 +122,7 @@ func handleTriggerConnWithQuota(
 			_, _ = fmt.Fprintf(c, "ERR truncated PNG payload: got %d of %d bytes\n", payloadBuf.Len(), n)
 			return
 		}
-		reply := sanitizeSocketReply(onPushPNG(payloadBuf.Bytes(), skipCompress))
+		reply := sanitizeSocketReply(onPushPNG(payloadBuf.Bytes(), skipCompress, force))
 		_, _ = fmt.Fprintln(c, reply)
 	default:
 		_, _ = fmt.Fprintln(c, "ERR unknown command")
@@ -125,8 +133,8 @@ func startTriggerSocket(
 	ctx context.Context,
 	sockPath string,
 	maxBytes int,
-	onTrigger func() string,
-	onPushPNG func([]byte, bool) string,
+	onTrigger func(bool) string,
+	onPushPNG func([]byte, bool, bool) string,
 ) (func(), error) {
 	if sockPath == "" || runtime.GOOS == "windows" {
 		return func() {}, nil
@@ -194,26 +202,44 @@ func startTriggerSocket(
 }
 
 func sendTriggerOnConn(conn net.Conn) (string, bool, error) {
+	return sendTriggerWithForceOnConn(conn, false)
+}
+
+func sendTriggerWithForceOnConn(conn net.Conn, force bool) (string, bool, error) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(ipcSocketTimeout))
-	if _, err := fmt.Fprintln(conn, "push"); err != nil {
+	cmd := "push"
+	if force {
+		cmd = "push force"
+	}
+	if _, err := fmt.Fprintln(conn, cmd); err != nil {
 		return "", true, err
 	}
 	return readSocketReply(conn)
 }
 
 func sendPushPNGOnConn(conn net.Conn, pngData []byte) (string, bool, error) {
-	return sendPushPNGWithHeaderOnConn(conn, "push-png", pngData)
+	return sendPushPNGWithHeaderOnConn(conn, "push-png", pngData, false)
 }
 
 func sendPushPNGExactOnConn(conn net.Conn, pngData []byte) (string, bool, error) {
-	return sendPushPNGWithHeaderOnConn(conn, "push-png-exact", pngData)
+	return sendPushPNGWithHeaderOnConn(conn, "push-png-exact", pngData, false)
 }
 
-func sendPushPNGWithHeaderOnConn(conn net.Conn, verb string, pngData []byte) (string, bool, error) {
+func sendPushPNGExactWithForceOnConn(conn net.Conn, pngData []byte, force bool) (string, bool, error) {
+	return sendPushPNGWithHeaderOnConn(conn, "push-png-exact", pngData, force)
+}
+
+func sendPushPNGWithHeaderOnConn(conn net.Conn, verb string, pngData []byte, force bool) (string, bool, error) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(ipcSocketTimeout))
-	if _, err := fmt.Fprintf(conn, "%s %d\n", verb, len(pngData)); err != nil {
+	var hdr string
+	if force {
+		hdr = fmt.Sprintf("%s %d force\n", verb, len(pngData))
+	} else {
+		hdr = fmt.Sprintf("%s %d\n", verb, len(pngData))
+	}
+	if _, err := io.WriteString(conn, hdr); err != nil {
 		return "", true, err
 	}
 	if _, err := conn.Write(pngData); err != nil {
@@ -227,7 +253,7 @@ func sendPushPNGWithHeaderOnConn(conn net.Conn, verb string, pngData []byte) (st
 	return readSocketReply(conn)
 }
 
-func tryTriggerViaSocket(sockPath string) (string, bool, error) {
+func tryTriggerViaSocket(sockPath string, force bool) (string, bool, error) {
 	if sockPath == "" || runtime.GOOS == "windows" {
 		return "", false, nil
 	}
@@ -235,7 +261,7 @@ func tryTriggerViaSocket(sockPath string) (string, bool, error) {
 	if err != nil {
 		return "", false, nil
 	}
-	return sendTriggerOnConn(conn)
+	return sendTriggerWithForceOnConn(conn, force)
 }
 
 func tryPushPNGViaSocket(sockPath string, pngData []byte) (string, bool, error) {
@@ -249,7 +275,7 @@ func tryPushPNGViaSocket(sockPath string, pngData []byte) (string, bool, error) 
 	return sendPushPNGOnConn(conn, pngData)
 }
 
-func tryPushPNGExactViaSocket(sockPath string, pngData []byte) (string, bool, error) {
+func tryPushPNGExactViaSocket(sockPath string, pngData []byte, force bool) (string, bool, error) {
 	if sockPath == "" || runtime.GOOS == "windows" {
 		return "", false, nil
 	}
@@ -257,7 +283,7 @@ func tryPushPNGExactViaSocket(sockPath string, pngData []byte) (string, bool, er
 	if err != nil {
 		return "", false, nil
 	}
-	return sendPushPNGExactOnConn(conn, pngData)
+	return sendPushPNGExactWithForceOnConn(conn, pngData, force)
 }
 
 func readSocketReply(conn net.Conn) (string, bool, error) {

@@ -223,3 +223,42 @@ fi
 printf 'READY %s\n' "$disp"
 `, nil
 }
+
+// BuildRemoteHasPNGScript returns a POSIX sh script that checks whether the
+// remote X11 CLIPBOARD selection currently holds an image/png whose SHA-256
+// digest matches expectedSHA256, transferring zero image bytes over the wire.
+func BuildRemoteHasPNGScript(displayOverride string, expectedSHA256 string) (string, error) {
+	d, err := validateDisplayOverride(displayOverride)
+	if err != nil {
+		return "", err
+	}
+	shaLower := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if !validSHA256Re.MatchString(shaLower) {
+		return "", fmt.Errorf("invalid expected SHA-256 digest %q", expectedSHA256)
+	}
+	return resolveRemoteDisplaySnippet(d) + fmt.Sprintf(`
+command -v xclip >/dev/null 2>&1 || { echo "remote error: xclip is not installed on target" >&2; exit 127; }
+exp_sha=%s
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print tolower($NF)}'
+  else
+    printf ''
+  fi
+}
+
+if xclip -display "$disp" -selection clipboard -t TARGETS -o 2>/dev/null | grep -Fxq "image/png"; then
+  got_sha="$(xclip -display "$disp" -selection clipboard -t image/png -o 2>/dev/null | sha256_stdin)"
+  if [ -n "$got_sha" ] && [ "$got_sha" = "$exp_sha" ]; then
+    printf 'HIT %%s %%s\n' "$disp" "$got_sha"
+    exit 0
+  fi
+fi
+printf 'MISS %%s\n' "$disp"
+`, shellSingleQuote(shaLower)), nil
+}

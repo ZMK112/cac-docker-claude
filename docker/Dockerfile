@@ -36,7 +36,7 @@ RUN set -eu; \
       openssh-server openssl ripgrep sqlite3 sudo tree unzip util-linux uuid-runtime zip tzdata \
       vim tmux less bat zsh fonts-powerline \
     && rm -rf /var/lib/apt/lists/* \
-    && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_CN\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
+    && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
     && locale-gen \
     && corepack enable \
     && arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
@@ -161,6 +161,10 @@ RUN set -eu; \
     npm install -g playwright@"${PLAYWRIGHT_VERSION}"; \
     playwright install chromium; \
     playwright install-deps chromium; \
+    if dpkg-query -W -f='${Status}' fonts-wqy-zenhei 2>/dev/null | grep -q 'install ok installed'; then \
+      apt-get purge -y fonts-wqy-zenhei; \
+      fc-cache -f; \
+    fi; \
     rm -rf /var/lib/apt/lists/* /root/.npm; \
     chown -R "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /ms-playwright; \
     chmod -R a+rX /ms-playwright; \

@@ -165,6 +165,9 @@ ssh_probe() {
       test "$(xclip -o -selection clipboard)" = "hello-desktop-日本語"
       xsel -b -c
       test "$(fc-list :lang=ja | wc -l)" -gt 0
+      ! locale -a | grep -qi "^zh_CN\."
+      locale -a | grep -qi "^zh_TW\."
+      ! fc-list | grep -Eqi "wqy-zenhei|WenQuanYi"
       test "${PLAYWRIGHT_BROWSERS_PATH:-}" = "/ms-playwright"
       command -v playwright >/dev/null
       command -v codex >/dev/null
@@ -172,7 +175,12 @@ ssh_probe() {
       test "$(type -aP agy | awk '\''!seen[$0]++'\'')" = "/home/cherny/.local/bin/agy"
       agy --version >/dev/null
       # Unprivileged user+pid+mount-proc sandbox (required by agy auto mode; depends on security_opt: systempaths=unconfined).
-      timeout 5 unshare --user --map-root-user --pid --fork --mount-proc true
+      ! grep -Eq " /proc/(keys|asound|timer_list|interrupts) " /proc/self/mountinfo
+      if [ "$(/bin/cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+        echo "[SKIP] unshare --user blocked by host Ubuntu kernel.apparmor_restrict_unprivileged_userns=1" >&2
+      else
+        timeout 5 unshare --user --map-root-user --pid --fork --mount-proc true
+      fi
       ! sh -c '\''echo h > /proc/sysrq-trigger'\'' 2>/dev/null
       ! sh -c '\''echo pwn > /proc/sys/kernel/hostname'\'' 2>/dev/null
       # Root/sudo hardening: passwordless sudo must fail fast without DNS errors; only configured root password works with zero caching.
@@ -432,6 +440,25 @@ PY
     ' | tr -d '[:space:]')"
     test "$clip_bytes" = "$pushed_bytes"
 
+    # 8b. Pushing the exact same image again deduplicates (cached=true), --force re-uploads,
+    # and clearing remote clipboard causes automatic MISS -> re-upload recovery.
+    dedup_out="$(env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
+      PATH="$remote_client_home/.cac/bin:$no_docker_bin" SSH_AUTH_SOCK="" \
+      "$remote_client_home/.cac/bin/cac" clip push --file "$key_dir/large.png")"
+    grep -q '^OK .*cached=true' <<<"$dedup_out"
+    force_out="$(env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
+      PATH="$remote_client_home/.cac/bin:$no_docker_bin" SSH_AUTH_SOCK="" \
+      "$remote_client_home/.cac/bin/cac" clip push --force --file "$key_dir/large.png")"
+    grep -q '^OK ' <<<"$force_out"
+    ! grep -q 'cached=true' <<<"$force_out"
+    docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xsel -b -c'
+    recover_out="$(env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
+      PATH="$remote_client_home/.cac/bin:$no_docker_bin" SSH_AUTH_SOCK="" \
+      "$remote_client_home/.cac/bin/cac" clip push --file "$key_dir/large.png")"
+    grep -q '^OK ' <<<"$recover_out"
+    ! grep -q 'cached=true' <<<"$recover_out"
+    test "$(docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xclip -selection clipboard -t image/png -o | wc -c' | tr -d '[:space:]')" = "$pushed_bytes"
+
     env HOME="$remote_client_home" CAC_DIR="$remote_client_home/.cac" \
       PATH="$remote_client_home/.cac/bin:$no_docker_bin" \
       "$remote_client_home/.cac/bin/cac" clip disconnect >/dev/null
@@ -489,6 +516,7 @@ for secret_key in ("CAC_SSH_PASSWORD", "CAC_ROOT_PASSWORD", "CAC_ROOT_PASSWORD_H
     assert secret_key not in (cac.get("environment") or {}), f"{secret_key} leaked in cac compose environment"
 assert net.get("mem_limit") and cac.get("mem_limit"), "mem_limit must be configured on both services"
 assert net.get("pids_limit") and cac.get("pids_limit"), "pids_limit must be configured on both services"
+assert "systempaths=unconfined" in (cac.get("security_opt") or []), "cac must set security_opt: systempaths=unconfined"
 PY
 
 build_args=()
@@ -592,6 +620,7 @@ docker run -d \
   --cap-add SYS_PTRACE \
   --security-opt seccomp=unconfined \
   --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   --sysctl net.ipv6.conf.default.disable_ipv6=1 \
   --sysctl net.ipv6.conf.lo.disable_ipv6=1 \

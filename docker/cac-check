@@ -554,6 +554,10 @@ check_unpriv_sandbox() {
     echo "unprivileged user+pid+mount-proc sandbox available (agy auto mode ready)"
     return 0
   fi
+  if [[ "$(/bin/cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
+    echo "unshare --user blocked by host Ubuntu AppArmor (${err:-EPERM}); set kernel.apparmor_restrict_unprivileged_userns=0 on host"
+    return 1
+  fi
   echo "unshare --mount-proc blocked (${err:-EPERM}); recreate container with security_opt: systempaths=unconfined"
   return 1
 }

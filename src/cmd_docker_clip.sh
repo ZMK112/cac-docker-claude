@@ -557,6 +557,7 @@ _dk_clip_reset_parsed_opts() {
   _clip_opt_file=""
   _clip_opt_stdin=0
   _clip_opt_quiet_no_image=0
+  _clip_opt_force=0
 }
 
 # Parse shared clip flags for connect / start / restart / push / check.
@@ -798,6 +799,14 @@ _dk_clip_parse_opts() {
           return 1
         fi
         _clip_opt_quiet_no_image=1
+        shift
+        ;;
+      -f|--force)
+        if [[ "$subcmd" != "push" ]]; then
+          _err "Unknown option for cac clip ${subcmd}: $1"
+          return 1
+        fi
+        _clip_opt_force=1
         shift
         ;;
       -*)
@@ -1431,6 +1440,7 @@ _dk_clip_cmd_push() {
   [[ -n "$_clip_opt_file" ]] && push_extra+=(--file "$_clip_opt_file")
   [[ "$_clip_opt_stdin" -eq 1 ]] && push_extra+=(--stdin)
   [[ "$_clip_opt_quiet_no_image" -eq 1 ]] && push_extra+=(--quiet-no-image)
+  [[ "$_clip_opt_force" -eq 1 ]] && push_extra+=(--force)
 
   if [[ "$_clip_opt_password_stdin" -eq 0 && -S "$sock_file" ]] && _dk_clip_read_pid >/dev/null 2>&1; then
     active_target="$(_dk_clip_running_target)"
@@ -1559,7 +1569,7 @@ Subcommands:
   start [--ssh <target>]         Start background hotkey sync (prompts once for SSH password if needed)
   stop                           Stop background clipboard sync daemon
   restart [options]              Restart background clipboard sync daemon
-  push [--ssh <t>] [--file <p>]  Push current clipboard image (or image file) once to container
+  push [--ssh <t>] [--file <p>]  Push current clipboard image (or image file) once (--force skips dedup)
   build [--all]                  Build cac-clip from local Go source (or all platforms with --all)
   logs                           Show ~/.cac/clip.log
 

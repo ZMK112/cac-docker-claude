@@ -106,6 +106,10 @@ func (d *DockerSender) Check(ctx context.Context) (string, error) {
 	return checkWithRunner(ctx, d.cfg.Display, d.execCommand)
 }
 
+func (d *DockerSender) HasPNG(ctx context.Context, expectedSHA256 string) (string, bool, error) {
+	return hasPNGWithRunner(ctx, d.cfg.Display, expectedSHA256, d.execCommand)
+}
+
 func (d *DockerSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
 	return pushPNGWithRunner(ctx, d.cfg.Display, d.cfg.MaxBytes, pngData, d.execCommand)
 }

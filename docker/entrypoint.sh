@@ -200,7 +200,7 @@ CC_LANG = {
     "JP": "ja_JP.UTF-8", "US": "en_US.UTF-8", "GB": "en_GB.UTF-8",
     "AU": "en_AU.UTF-8", "CA": "en_US.UTF-8", "SG": "en_US.UTF-8",
     "KR": "ko_KR.UTF-8", "TW": "zh_TW.UTF-8", "HK": "zh_TW.UTF-8",
-    "DE": "de_DE.UTF-8", "FR": "fr_FR.UTF-8", "CN": "zh_CN.UTF-8",
+    "DE": "de_DE.UTF-8", "FR": "fr_FR.UTF-8",
 }
 
 def sanitize_tz(raw: str) -> str:
@@ -247,7 +247,6 @@ accept_language_for_locale() {
     ja_JP*) printf 'ja,en-US;q=0.9,en;q=0.8\n' ;;
     ko_KR*) printf 'ko,en-US;q=0.9,en;q=0.8\n' ;;
     zh_TW*) printf 'zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7\n' ;;
-    zh_CN*) printf 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7\n' ;;
     de_DE*) printf 'de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7\n' ;;
     fr_FR*) printf 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7\n' ;;
     en_GB*) printf 'en-GB,en;q=0.9\n' ;;

@@ -19,6 +19,8 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 	var (
 		received         []byte
 		receivedSkipComp bool
+		receivedForce    bool
+		triggerForce     bool
 	)
 	nextClipReply := "SKIP no-image"
 	runExchange := func(clientFn func(net.Conn) (string, bool, error)) (string, bool, error) {
@@ -26,12 +28,14 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 		go handleTriggerConn(
 			sConn,
 			4096,
-			func() string {
+			func(force bool) string {
+				triggerForce = force
 				return nextClipReply
 			},
-			func(data []byte, skipCompress bool) string {
+			func(data []byte, skipCompress bool, force bool) string {
 				received = append([]byte(nil), data...)
 				receivedSkipComp = skipCompress
+				receivedForce = force
 				return "OK target=ssh:cherny@10.0.0.2:2222 display=:99 bytes=128"
 			},
 		)
@@ -75,8 +79,26 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 	if !used || err != nil || !strings.HasPrefix(reply, "OK target=ssh:") {
 		t.Fatalf("sendPushPNGExactOnConn failed: used=%v reply=%q err=%v", used, reply, err)
 	}
-	if !bytes.Equal(received, sample) || !receivedSkipComp {
-		t.Fatalf("expected push-png-exact to preserve bytes and set skipCompress=true, got skip=%v", receivedSkipComp)
+	if !bytes.Equal(received, sample) || !receivedSkipComp || receivedForce {
+		t.Fatalf("expected push-png-exact to preserve bytes and set skipCompress=true, force=false, got skip=%v force=%v", receivedSkipComp, receivedForce)
+	}
+
+	reply, used, err = runExchange(func(c net.Conn) (string, bool, error) {
+		return sendPushPNGExactWithForceOnConn(c, sample, true)
+	})
+	if !used || err != nil || !strings.HasPrefix(reply, "OK target=ssh:") {
+		t.Fatalf("sendPushPNGExactWithForceOnConn failed: used=%v reply=%q err=%v", used, reply, err)
+	}
+	if !bytes.Equal(received, sample) || !receivedSkipComp || !receivedForce {
+		t.Fatalf("expected push-png-exact force to set skipCompress=true, force=true, got skip=%v force=%v", receivedSkipComp, receivedForce)
+	}
+
+	nextClipReply = "OK target=ssh:cherny@10.0.0.2:2222 display=:99 bytes=64"
+	reply, used, err = runExchange(func(c net.Conn) (string, bool, error) {
+		return sendTriggerWithForceOnConn(c, true)
+	})
+	if !used || err != nil || !strings.HasPrefix(reply, "OK ") || !triggerForce {
+		t.Fatalf("expected push force to set triggerForce=true, got used=%v reply=%q force=%v err=%v", used, reply, triggerForce, err)
 	}
 
 	oversize := bytes.Repeat([]byte("x"), 5000)
@@ -100,7 +122,7 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 		defer cancel()
 
 		nextClipReply = "OK target=ssh:cherny@10.0.0.2:2222 display=:99 bytes=64"
-		stop, err := startTriggerSocket(ctx, sockPath, 4096, func() string { return nextClipReply }, nil)
+		stop, err := startTriggerSocket(ctx, sockPath, 4096, func(bool) string { return nextClipReply }, nil)
 		if err != nil {
 			if errors.Is(err, syscall.EPERM) {
 				return
@@ -119,7 +141,7 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 
 		if probe, dialErr := net.DialTimeout("unix", sockPath, 500*time.Millisecond); dialErr == nil {
 			_ = probe.Close()
-			reply, used, err := tryTriggerViaSocket(sockPath)
+			reply, used, err := tryTriggerViaSocket(sockPath, false)
 			if !used || err != nil || !strings.HasPrefix(reply, "OK ") {
 				t.Fatalf("live AF_UNIX trigger failed: used=%v reply=%q err=%v", used, reply, err)
 			}
@@ -166,7 +188,7 @@ func TestIPCZeroByteProbeTruncatedPayloadAndNonSocketGuard(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleTriggerConn(sConn, 4096, func() string {
+		handleTriggerConn(sConn, 4096, func(bool) string {
 			triggered = true
 			return "OK"
 		}, nil)
@@ -179,7 +201,7 @@ func TestIPCZeroByteProbeTruncatedPayloadAndNonSocketGuard(t *testing.T) {
 
 	// 2. Truncated push-png returns structured error without hanging.
 	cConn2, sConn2 := newBufferedConnPair(65536)
-	go handleTriggerConn(sConn2, 25*1024*1024, func() string { return "OK" }, func(b []byte, _ bool) string {
+	go handleTriggerConn(sConn2, 25*1024*1024, func(bool) string { return "OK" }, func(b []byte, _ bool, _ bool) string {
 		return "OK"
 	})
 	_, _ = cConn2.Write([]byte("push-png 20000000\nabcd"))
@@ -194,7 +216,7 @@ func TestIPCZeroByteProbeTruncatedPayloadAndNonSocketGuard(t *testing.T) {
 		if err := os.WriteFile(regPath, []byte("keep-me"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := startTriggerSocket(context.Background(), regPath, 4096, func() string { return "OK" }, nil); err == nil {
+		if _, err := startTriggerSocket(context.Background(), regPath, 4096, func(bool) string { return "OK" }, nil); err == nil {
 			t.Fatalf("expected startTriggerSocket to refuse removing non-socket file")
 		}
 		got, err := os.ReadFile(regPath)

@@ -50,6 +50,7 @@ type cliOptions struct {
 	useStdin            bool
 	shortVersion        bool
 	allowNoImage        bool
+	force               bool
 }
 
 func main() {
@@ -106,14 +107,17 @@ func run(args []string) int {
 		return 0
 	}
 
-	var preloadedPNG []byte
+	var (
+		preloadedPNG          []byte
+		preloadedIsCompressed bool
+	)
 	if subcmd == "push" && opts.socketPath != "" {
 		if opts.filePath != "" || opts.useStdin || opts.compressThresholdExplicit {
 			pngData, readErr := readImageForPush(opts)
 			if readErr != nil {
 				return reportPushReadError(readErr, opts.allowNoImage)
 			}
-			reply, used, sockErr := tryPushPNGExactViaSocket(opts.socketPath, pngData)
+			reply, used, sockErr := tryPushPNGExactViaSocket(opts.socketPath, pngData, opts.force)
 			if used {
 				if sockErr != nil {
 					fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
@@ -127,8 +131,9 @@ func run(args []string) int {
 				return 1
 			}
 			preloadedPNG = pngData
+			preloadedIsCompressed = true
 		} else {
-			reply, used, sockErr := tryTriggerViaSocket(opts.socketPath)
+			reply, used, sockErr := tryTriggerViaSocket(opts.socketPath, opts.force)
 			if used {
 				if sockErr != nil {
 					fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
@@ -161,7 +166,7 @@ func run(args []string) int {
 	case "check":
 		return runCheck(ctx, sender, opts)
 	case "push":
-		return runPushOnce(ctx, sender, opts, preloadedPNG)
+		return runPushOnce(ctx, sender, opts, preloadedPNG, preloadedIsCompressed)
 	case "daemon":
 		return runDaemon(ctx, sender, opts)
 	default:
@@ -214,6 +219,8 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 		fs.StringVar(&opts.filePath, "file", "", "Read image from file instead of local clipboard")
 		fs.BoolVar(&opts.useStdin, "stdin", false, "Read image bytes from stdin instead of local clipboard")
 		fs.BoolVar(&opts.allowNoImage, "quiet-no-image", false, "Exit 0 when local clipboard does not contain an image")
+		fs.BoolVar(&opts.force, "force", false, "Force upload even if remote clipboard already holds the same image")
+		fs.BoolVar(&opts.force, "f", false, "Force upload even if remote clipboard already holds the same image (shorthand)")
 	}
 	if subcmd == "version" {
 		fs.BoolVar(&opts.shortVersion, "short", false, "Print version string only")
@@ -313,49 +320,58 @@ func reportPushReadError(err error, allowNoImage bool) int {
 	return 1
 }
 
-func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloadedPNG []byte) int {
+func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloadedPNG []byte, preloadedIsCompressed bool) int {
 	pngData := preloadedPNG
+	compressThreshold := opts.compressThreshold
+	if preloadedIsCompressed {
+		compressThreshold = 0
+	}
 	if len(pngData) == 0 {
 		var err error
-		pngData, err = readImageForPush(opts)
+		pngData, err = readRawPNGForPush(opts)
 		if err != nil {
 			return reportPushReadError(err, opts.allowNoImage)
 		}
 	}
 
+	cache := loadDefaultDedupCache()
 	pushCtx, cancel := interactiveConnectContext(ctx, opts, 30*time.Second)
 	defer cancel()
-	res, err := sender.PushPNG(pushCtx, pngData)
+	outcome, err := syncPNGWithDedup(pushCtx, sender, pngData, false, compressThreshold, opts.maxBytes, opts.force, cache)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "push failed: %v\n", err)
 		return 1
 	}
-	fmt.Printf("OK target=%s display=%s bytes=%d\n", sender.Name(), res.Display, res.Bytes)
+	if outcome.Deduplicated {
+		fmt.Printf("OK target=%s display=%s bytes=%d cached=true\n", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
+	} else {
+		fmt.Printf("OK target=%s display=%s bytes=%d\n", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
+	}
 	return 0
 }
 
-func readImageForPush(opts cliOptions) ([]byte, error) {
+func readRawPNGForPush(opts cliOptions) ([]byte, error) {
 	rawLimit := rawInputCapBytes(opts.maxBytes)
-	var (
-		pngData []byte
-		err     error
-	)
 	switch {
 	case opts.filePath != "":
 		raw, rerr := readFileBounded(opts.filePath, rawLimit)
 		if rerr != nil {
 			return nil, rerr
 		}
-		pngData, err = NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
 	case opts.useStdin:
 		raw, rerr := readAllBounded(os.Stdin, rawLimit)
 		if rerr != nil {
 			return nil, rerr
 		}
-		pngData, err = NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
 	default:
-		pngData, err = ReadClipboardImagePNG(opts.maxBytes)
+		return ReadClipboardImagePNG(opts.maxBytes)
 	}
+}
+
+func readImageForPush(opts cliOptions) ([]byte, error) {
+	pngData, err := readRawPNGForPush(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +385,7 @@ func readImageForPush(opts cliOptions) ([]byte, error) {
 type triggerRequest struct {
 	pngData      []byte
 	skipCompress bool
+	force        bool
 	replyCh      chan string
 }
 
@@ -380,35 +397,36 @@ func daemonCompressAndPushPNG(
 	needNormalize bool,
 	start time.Time,
 ) string {
-	pngData := rawPNG
-	if needNormalize {
-		normalized, err := NormalizeToPNGWithLimit(pngData, opts.maxBytes)
-		if err != nil {
-			logLine("normalize image error: %v", err)
-			return fmt.Sprintf("ERR %v", err)
-		}
-		pngData = normalized
-	}
-	origBytes := len(pngData)
-	compressed, didCompress, err := CompressPNGIfNeeded(pngData, opts.compressThreshold, opts.maxBytes)
-	if err != nil {
-		logLine("compress image error: %v", err)
-		return fmt.Sprintf("ERR %v", err)
-	}
-	if didCompress {
-		logLine("compressed PNG (%s -> %s, threshold %s)", formatBytes(origBytes), formatBytes(len(compressed)), formatBytes(opts.compressThreshold))
-	}
+	return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, opts, rawPNG, needNormalize, false, nil, start)
+}
 
+func daemonCompressAndPushPNGWithDedup(
+	daemonCtx context.Context,
+	sender Sender,
+	opts cliOptions,
+	rawPNG []byte,
+	needNormalize bool,
+	force bool,
+	cache *dedupCache,
+	start time.Time,
+) string {
 	pushCtx, cancelPush := context.WithTimeout(daemonCtx, 30*time.Second)
 	defer cancelPush()
-	res, err := sender.PushPNG(pushCtx, compressed)
+	outcome, err := syncPNGWithDedup(pushCtx, sender, rawPNG, needNormalize, opts.compressThreshold, opts.maxBytes, force, cache)
 	if err != nil {
 		logLine("push failed: %v", err)
 		return fmt.Sprintf("ERR %v", err)
 	}
 	dur := time.Since(start).Round(time.Millisecond)
-	logLine("synced PNG (%s -> %s in %s)", formatBytes(res.Bytes), res.Display, dur)
-	return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), res.Display, res.Bytes)
+	if outcome.Deduplicated {
+		logLine("unchanged PNG (%s already in %s, skipped in %s)", formatBytes(outcome.Result.Bytes), outcome.Result.Display, dur)
+		return fmt.Sprintf("OK target=%s display=%s bytes=%d cached=true", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
+	}
+	if outcome.Compressed {
+		logLine("compressed PNG (%s -> %s, threshold %s)", formatBytes(outcome.OrigBytes), formatBytes(outcome.Result.Bytes), formatBytes(opts.compressThreshold))
+	}
+	logLine("synced PNG (%s -> %s in %s)", formatBytes(outcome.Result.Bytes), outcome.Result.Display, dur)
+	return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
 }
 
 func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
@@ -448,15 +466,17 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		sockErr      error
 	)
 
-	pushDataNow := func(pngData []byte, skipCompress bool) string {
+	dedup := loadDefaultDedupCache()
+
+	pushDataNow := func(pngData []byte, skipCompress bool, force bool) string {
 		pushOpts := opts
 		if skipCompress {
 			pushOpts.compressThreshold = 0
 		}
-		return daemonCompressAndPushPNG(daemonCtx, sender, pushOpts, pngData, true, time.Now())
+		return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, pushOpts, pngData, true, force, dedup, time.Now())
 	}
 
-	syncClipboardNow := func() string {
+	syncClipboardNow := func(force bool) string {
 		start := time.Now()
 		pngData, err := ReadClipboardImagePNG(opts.maxBytes)
 		if err != nil {
@@ -468,7 +488,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			logLine("read clipboard error: %v", err)
 			return fmt.Sprintf("ERR %v", err)
 		}
-		return daemonCompressAndPushPNG(daemonCtx, sender, opts, pngData, false, start)
+		return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, opts, pngData, false, force, dedup, start)
 	}
 
 	go func() {
@@ -480,9 +500,9 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			case req := <-triggerCh:
 				var res string
 				if len(req.pngData) > 0 {
-					res = pushDataNow(req.pngData, req.skipCompress)
+					res = pushDataNow(req.pngData, req.skipCompress, req.force)
 				} else {
-					res = syncClipboardNow()
+					res = syncClipboardNow(req.force)
 				}
 				if req.replyCh != nil {
 					req.replyCh <- res
@@ -507,10 +527,10 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 	}
 
-	enqueueSocketReq := func(pngData []byte, skipCompress bool) string {
+	enqueueSocketReq := func(pngData []byte, skipCompress bool, force bool) string {
 		replyCh := make(chan string, 1)
 		select {
-		case triggerCh <- triggerRequest{pngData: pngData, skipCompress: skipCompress, replyCh: replyCh}:
+		case triggerCh <- triggerRequest{pngData: pngData, skipCompress: skipCompress, force: force, replyCh: replyCh}:
 		default:
 			return "ERR sync already in progress"
 		}
@@ -522,11 +542,11 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 	}
 
-	onSocketTrigger := func() string {
-		return enqueueSocketReq(nil, false)
+	onSocketTrigger := func(force bool) string {
+		return enqueueSocketReq(nil, false, force)
 	}
-	onSocketPushPNG := func(pngData []byte, skipCompress bool) string {
-		return enqueueSocketReq(pngData, skipCompress)
+	onSocketPushPNG := func(pngData []byte, skipCompress bool, force bool) string {
+		return enqueueSocketReq(pngData, skipCompress, force)
 	}
 
 	initSocketAndLog := func(modeDesc string) {
@@ -657,5 +677,6 @@ Options:
   --socket <path>            Local Unix socket path for triggering running daemon (macOS/Linux)
   --compress-threshold <s>   Auto-compress PNGs above threshold (default: 1MB; 0 to disable)
   --max-bytes <n>            Max PNG size in bytes (default: 26214400)
+  --force, -f                (push) Force re-upload even if remote clipboard already has the same image
 `, Version)
 }

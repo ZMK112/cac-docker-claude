@@ -24,6 +24,12 @@ type Sender interface {
 	Close() error
 }
 
+// ClipboardChecker is an optional Sender capability that verifies whether the
+// remote X11 clipboard already holds an image/png matching expectedSHA256.
+type ClipboardChecker interface {
+	HasPNG(ctx context.Context, expectedSHA256 string) (display string, match bool, err error)
+}
+
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -141,4 +147,61 @@ func pushPNGWithRunner(ctx context.Context, display string, maxBytes int, pngDat
 		return PushResult{}, err
 	}
 	return parseRemoteOKLine(out, len(pngData), expectedSHA)
+}
+
+func parseRemoteHasPNGLine(out string, expectedSHA256 string) (string, bool, error) {
+	expSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	var lines [][]string
+	for _, rawLine := range strings.Split(strings.TrimSpace(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) > 0 && (fields[0] == "HIT" || fields[0] == "MISS") {
+			lines = append(lines, fields)
+		}
+	}
+	if len(lines) != 1 {
+		return "", false, fmt.Errorf("unexpected remote clipboard check output: %q", strings.TrimSpace(out))
+	}
+	fields := lines[0]
+	switch fields[0] {
+	case "HIT":
+		if len(fields) != 3 {
+			return "", false, fmt.Errorf("malformed remote HIT receipt: %q", strings.Join(fields, " "))
+		}
+		disp, err := validateDisplayOverride(fields[1])
+		if err != nil || disp == "" {
+			return "", false, fmt.Errorf("invalid display in remote HIT receipt: %q", fields[1])
+		}
+		gotSHA := strings.ToLower(fields[2])
+		if !validSHA256Re.MatchString(gotSHA) || (expSHA != "" && gotSHA != expSHA) {
+			return disp, false, nil
+		}
+		return disp, true, nil
+	case "MISS":
+		if len(fields) != 2 {
+			return "", false, fmt.Errorf("malformed remote MISS receipt: %q", strings.Join(fields, " "))
+		}
+		disp, err := validateDisplayOverride(fields[1])
+		if err != nil || disp == "" {
+			return "", false, fmt.Errorf("invalid display in remote MISS receipt: %q", fields[1])
+		}
+		return disp, false, nil
+	default:
+		return "", false, fmt.Errorf("unexpected remote clipboard check status: %q", fields[0])
+	}
+}
+
+func hasPNGWithRunner(ctx context.Context, display string, expectedSHA256 string, run remoteScriptRunner) (string, bool, error) {
+	script, err := BuildRemoteHasPNGScript(display, expectedSHA256)
+	if err != nil {
+		return "", false, err
+	}
+	out, err := run(ctx, script, nil)
+	if err != nil {
+		return "", false, err
+	}
+	return parseRemoteHasPNGLine(out, expectedSHA256)
 }
