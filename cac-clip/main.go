@@ -63,7 +63,7 @@ func run(args []string) int {
 
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
-		case "daemon", "push", "check", "version", "help":
+		case "daemon", "push", "check", "validate", "version", "help":
 			subcmd = args[0]
 			rest = args[1:]
 		default:
@@ -103,6 +103,13 @@ func run(args []string) int {
 			fmt.Println(Version)
 		} else {
 			fmt.Printf("cac-clip %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		}
+		return 0
+	}
+
+	if subcmd == "validate" {
+		if opts.compressThresholdExplicit {
+			fmt.Println(opts.compressThreshold)
 		}
 		return 0
 	}
@@ -646,6 +653,7 @@ Usage:
   cac-clip [daemon] --docker <container> [options]
   cac-clip push     (--ssh <target> | --docker <container> | --socket <path>) [--file <img.png>]
   cac-clip check    (--ssh <target> | --docker <container>)
+  cac-clip validate --compress-threshold <size>
   cac-clip version  [--short]
 
 Examples:

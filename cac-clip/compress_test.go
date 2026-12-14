@@ -53,15 +53,21 @@ func TestParseByteSize(t *testing.T) {
 		{"1MB", 1024 * 1024, false},
 		{"1m", 1024 * 1024, false},
 		{"1.5MB", 1572864, false},
+		{"1.5 MB", 1572864, false},
 		{"512KB", 512 * 1024, false},
 		{"512kib", 512 * 1024, false},
 		{"1048576", 1048576, false},
 		{"4096B", 4096, false},
+		{"128MiB", 128 * 1024 * 1024, false},
+		{"128MB", 128 * 1024 * 1024, false},
 		{"0", 0, false},
 		{"off", 0, false},
 		{"none", 0, false},
 		{"disabled", 0, false},
 		{"false", 0, false},
+		{"129MB", 0, true},
+		{"128.1MB", 0, true},
+		{"1 2MB", 0, true},
 		{"-5MB", 0, true},
 		{"10GB", 0, true},
 		{"abc", 0, true},
@@ -79,6 +85,19 @@ func TestParseByteSize(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Fatalf("ParseByteSize(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestValidateSubcommand(t *testing.T) {
+	for _, valid := range []string{"0", "off", "1.5MB", "128MiB"} {
+		if rc := run([]string{"validate", "--compress-threshold", valid}); rc != 0 {
+			t.Fatalf("validate %q: expected exit 0, got %d", valid, rc)
+		}
+	}
+	for _, invalid := range []string{"129MB", "1 2MB", "99GB", "-1MB", "abc"} {
+		if rc := run([]string{"validate", "--compress-threshold", invalid}); rc == 0 {
+			t.Fatalf("validate %q: expected non-zero exit, got 0", invalid)
 		}
 	}
 }

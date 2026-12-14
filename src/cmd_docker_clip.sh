@@ -156,14 +156,78 @@ _dk_clip_default_compress_threshold() {
   printf '1MB\n'
 }
 
+# Matches Go ParseByteSize in cac-clip/compress.go (including 128 MiB MaxHardRawInputBytes cap
+# and trimming only leading/trailing whitespace, never internal spaces such as "1 2MB").
 _dk_clip_validate_compress_threshold() {
-  local raw="$1" norm=""
-  norm="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  [[ -n "$norm" ]] || return 1
-  case "$norm" in
-    0|off|none|false|disabled) return 0 ;;
-  esac
-  [[ "$norm" =~ ^[0-9]+(\.[0-9]+)?(b|k|kb|kib|m|mb|mib)?$ ]]
+  local raw="${1:-}"
+  python3 - "$raw" <<'PY'
+import math, sys
+
+MAX_HARD_RAW_INPUT_BYTES = 128 * 1024 * 1024
+s = sys.argv[1].strip()
+if not s:
+    raise SystemExit(1)
+lower = s.lower()
+if lower in ("0", "off", "none", "false", "disabled"):
+    raise SystemExit(0)
+
+num_end = 0
+while num_end < len(lower) and (lower[num_end].isdigit() or lower[num_end] == "."):
+    num_end += 1
+if num_end == 0:
+    raise SystemExit(1)
+num_str = lower[:num_end]
+unit = lower[num_end:].strip()
+
+mults = {
+    "": 1.0,
+    "b": 1.0,
+    "k": 1024.0,
+    "kb": 1024.0,
+    "kib": 1024.0,
+    "m": 1024.0 * 1024.0,
+    "mb": 1024.0 * 1024.0,
+    "mib": 1024.0 * 1024.0,
+}
+if unit not in mults:
+    raise SystemExit(1)
+try:
+    val = float(num_str)
+except ValueError:
+    raise SystemExit(1)
+if math.isnan(val) or math.isinf(val) or val < 0:
+    raise SystemExit(1)
+bytes_val = int(math.floor(val * mults[unit] + 0.5))
+if bytes_val > MAX_HARD_RAW_INPUT_BYTES:
+    raise SystemExit(1)
+raise SystemExit(0)
+PY
+}
+
+# Validate the effective threshold before persisting config or stopping any running daemon.
+# Prefers `cac-clip validate` when the binary supports it, falling back to the exact local parser
+# for older prebuilt binaries (<= v0.2.22).
+_dk_clip_validate_effective_compress_threshold() {
+  local bin_path="$1" spec="$2" quiet="${3:-0}" err_out="" rc=0
+  if ! _dk_clip_validate_compress_threshold "$spec"; then
+    [[ "$quiet" != "1" ]] && _err "Invalid compress threshold '${spec}' (use e.g. 1MB, 512KB, up to 128MiB, or 0/off to disable)"
+    return 1
+  fi
+  if [[ -n "$bin_path" && -x "$bin_path" ]]; then
+    err_out="$("$bin_path" validate --compress-threshold "$spec" 2>&1 >/dev/null)" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      case "$err_out" in
+        *"unknown subcommand"*)
+          return 0
+          ;;
+        *)
+          [[ "$quiet" != "1" ]] && _err "Invalid compress threshold '${spec}': ${err_out}"
+          return 1
+          ;;
+      esac
+    fi
+  fi
+  return 0
 }
 
 _dk_clip_read_docker_env_optional() {
@@ -847,8 +911,13 @@ _dk_clip_probe_local_docker() {
     _clip_local_docker_has_env=1
   fi
 
-  declare -F _dk_init >/dev/null 2>&1 || return 1
-  _dk_init >/dev/null 2>&1 || return 1
+  if declare -F _dk_init_readonly >/dev/null 2>&1; then
+    _dk_init_readonly >/dev/null 2>&1 || return 1
+  elif declare -F _dk_init >/dev/null 2>&1; then
+    _dk_init >/dev/null 2>&1 || return 1
+  else
+    return 1
+  fi
   if [[ -n "${_dk_env_file:-}" && -f "${_dk_env_file}" ]]; then
     _clip_local_docker_has_env=1
   fi
@@ -1073,9 +1142,11 @@ _dk_clip_start() {
   _cac_host_os >/dev/null || return 1
   _cac_host_arch >/dev/null || return 1
   _dk_clip_resolve_effective_config "$quiet" 1 || return 1
+  _dk_clip_validate_effective_compress_threshold "" "$_clip_eff_compress_threshold" "$quiet" || return 1
   _dk_clip_ensure_binary "$quiet" || return 1
 
   bin_path="$(_dk_clip_bin_path)"
+  _dk_clip_validate_effective_compress_threshold "$bin_path" "$_clip_eff_compress_threshold" "$quiet" || return 1
   pid_file="$(_dk_clip_pid_file)"
   log_file="$(_dk_clip_log_file)"
   sock_file="$(_dk_clip_sock_file)"
@@ -1430,10 +1501,12 @@ _dk_clip_cmd_push() {
   _cac_host_os >/dev/null || return 1
   _cac_host_arch >/dev/null || return 1
   _dk_clip_resolve_effective_config 0 1 || return 1
+  _dk_clip_validate_effective_compress_threshold "" "$_clip_eff_compress_threshold" 0 || return 1
   _dk_clip_ensure_binary 0 || return 1
 
   local bin_path sock_file active_target="" rc=0
   bin_path="$(_dk_clip_bin_path)"
+  _dk_clip_validate_effective_compress_threshold "$bin_path" "$_clip_eff_compress_threshold" 0 || return 1
   sock_file="$(_dk_clip_sock_file)"
 
   local -a push_extra=() socket_extra=()
