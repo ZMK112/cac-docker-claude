@@ -3,7 +3,9 @@ from __future__ import annotations
 import http.server
 import os
 import re
+import stat
 import subprocess
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -123,6 +125,39 @@ class YouTubePremiumCheckTests(unittest.TestCase):
         self.assertIn("unshare --user --map-root-user --pid --fork --mount-proc true", sbox_fn)
         self.assertIn("apparmor_restrict_unprivileged_userns", sbox_fn)
         self.assertIn('run_check "SBOX"', text)
+        self.assertIn('run_info_check "IMG"', text)
+
+    def test_image_version_check(self) -> None:
+        img_fn = extract_function(CAC_CHECK.read_text(encoding="utf-8"), "check_image_version")
+
+        def run_img(version_file: Path, docker_bin: Path) -> subprocess.CompletedProcess[str]:
+            env = os.environ.copy()
+            env["CAC_IMAGE_VERSION_FILE"] = str(version_file)
+            env["CAC_IMAGE_DOCKER_BIN"] = str(docker_bin)
+            script = f"set -uo pipefail\n{img_fn}\ncheck_image_version\n"
+            return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ver_file = tmp_path / "image-version"
+            fake_docker = tmp_path / "docker"
+
+            # Missing version file returns non-zero (info fallback in cac-check).
+            res = run_img(ver_file, fake_docker)
+            self.assertNotEqual(res.returncode, 0)
+
+            # Workstation variant (no docker binary).
+            ver_file.write_text("v0.2.20\n", encoding="utf-8")
+            res = run_img(ver_file, fake_docker)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), "v0.2.20 (workstation)")
+
+            # DinD client variant (executable docker binary present).
+            fake_docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_docker.chmod(fake_docker.stat().st_mode | stat.S_IXUSR)
+            res = run_img(ver_file, fake_docker)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), "v0.2.20 (dind-client)")
 
 
 if __name__ == "__main__":

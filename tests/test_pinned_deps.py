@@ -80,6 +80,12 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertNotIn('"CN": "zh_CN.UTF-8"', ep)
         self.assertIn('"TW": "zh_TW.UTF-8"', ep)
 
+        # Explicit image version metadata should come after heavy build layers and cac-check COPY so version bumps preserve cache.
+        self.assertIn("ARG CAC_IMAGE_VERSION=dev", df)
+        self.assertIn('LABEL org.opencontainers.image.version="${CAC_IMAGE_VERSION}"', df)
+        self.assertIn("/etc/cac/image-version", df)
+        self.assertLess(df.index("COPY docker/cac-check /usr/local/bin/cac-check"), df.index("ARG CAC_IMAGE_VERSION=dev"))
+
     def test_gateway_dockerfile_pins_and_verifies_singbox_checksums(self) -> None:
         df = (ROOT / "docker/Dockerfile.net").read_text(encoding="utf-8")
         self.assertRegex(df, re.compile(r"^ARG SINGBOX_VERSION=\d+\.\d+\.\d+$", re.MULTILINE))

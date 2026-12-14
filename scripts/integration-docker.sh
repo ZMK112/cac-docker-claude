@@ -79,8 +79,11 @@ root_trust_boundary_probe() {
     set -euo pipefail
     test -f /etc/cac/root.env
     test -f /etc/cac/runtime.env
+    test -f /etc/cac/image-version
     test "$(stat -c "%u:%g:%a" /etc/cac/root.env)" = "0:0:600"
     test "$(stat -c "%u:%g:%a" /etc/cac/runtime.env)" = "0:0:644"
+    test "$(stat -c "%u:%g:%a" /etc/cac/image-version)" = "0:0:644"
+    test "$(cat /etc/cac/image-version)" = "integration-test"
     for p in /root/.cac /root/.claude /root/.claude.json /root/.cac-env; do
       ! test -L "$p"
     done
@@ -522,7 +525,7 @@ PY
 build_args=()
 [[ -n "${BUILD_PROXY:-}" ]] && build_args+=(--build-arg "BUILD_PROXY=${BUILD_PROXY}")
 docker build --progress=plain ${build_args[@]+"${build_args[@]}"} -f docker/Dockerfile.net -t "$net_image" .
-docker build --progress=plain ${build_args[@]+"${build_args[@]}"} -f docker/Dockerfile -t "$main_image" .
+docker build --progress=plain ${build_args[@]+"${build_args[@]}"} --build-arg "CAC_IMAGE_VERSION=integration-test" -f docker/Dockerfile -t "$main_image" .
 
 mkdir -p "$key_dir/secrets"
 chmod 0700 "$key_dir/secrets"

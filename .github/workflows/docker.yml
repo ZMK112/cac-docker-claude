@@ -70,6 +70,7 @@ jobs:
             fi
           fi
 
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           emit_tags main_tags "$MAIN_IMAGE" "$VERSION" "$ADD_LATEST"
           echo "main_base_ref=${MAIN_IMAGE}:${VERSION}" >> "$GITHUB_OUTPUT"
           emit_tags net_tags "$NET_IMAGE" "$VERSION" "$ADD_LATEST"
@@ -84,6 +85,8 @@ jobs:
           file: docker/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            CAC_IMAGE_VERSION=${{ steps.meta.outputs.version }}
           tags: ${{ steps.meta.outputs.main_tags }}
           cache-from: type=gha,scope=workstation
           cache-to: type=gha,mode=max,scope=workstation

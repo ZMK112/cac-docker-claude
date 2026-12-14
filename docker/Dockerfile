@@ -286,7 +286,12 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/cac-check /usr/local/bin/cac-check
+ARG CAC_IMAGE_VERSION=dev
+LABEL org.opencontainers.image.version="${CAC_IMAGE_VERSION}"
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check \
+    && mkdir -p /etc/cac \
+    && printf '%s\n' "${CAC_IMAGE_VERSION}" > /etc/cac/image-version \
+    && chmod 0644 /etc/cac/image-version \
     && chmod -R go-w /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f \
       ! -path '/usr/bin/sudo' \

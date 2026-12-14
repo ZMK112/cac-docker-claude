@@ -805,6 +805,7 @@ grep -q "Already up to date" <<<"$skip_out"
 # Updating from local git repo via --lan replaces source cleanly and preserves .env & data.
 update_out="$(HOME="$update_home" SHELL="/bin/bash" "$update_home/.cac/bin/cac" update --lan --repo "$lan_repo" --ref HEAD 2>&1)"
 grep -q "Upgraded" <<<"$update_out"
+grep -q "cac docker restart" <<<"$update_out"
 [[ -f "$update_home/.cac/docker/.env" ]]
 [[ -f "$update_home/.cac/docker/data/home/cherny/.claude.json" ]]
 [[ ! -e "$update_home/bin" && ! -e "$update_home/.cac-dist" ]]

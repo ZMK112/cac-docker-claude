@@ -706,6 +706,7 @@ _dk_compose() {
     COMPOSE_PROGRESS="${COMPOSE_PROGRESS:-plain}" \
     CAC_DOCKER_PLATFORM="$platform" \
     DOCKER_DEFAULT_PLATFORM="$platform" \
+    CAC_IMAGE_VERSION="${CAC_IMAGE_VERSION:-${CAC_DOCKER_IMAGE_TAG:-v${CAC_VERSION:-dev}}}" \
     CAC_WORKSPACE_HOST="$workspace_host" \
     CAC_DIND_MODE="$dind_mode" \
     CAC_DIND_WORKSPACE_MODE="$dind_ws_mode" \

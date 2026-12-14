@@ -12,3 +12,4 @@ services:
       args:
         BUILD_PROXY: ${BUILD_PROXY:-}
         CAC_AGENT_CACHE_BUST: ${CAC_AGENT_CACHE_BUST:-0}
+        CAC_IMAGE_VERSION: ${CAC_IMAGE_VERSION:-dev}

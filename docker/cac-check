@@ -547,6 +547,20 @@ check_dind() {
   echo "isolated ${expected_host} (mode=${CAC_DIND_MODE:-privileged}, server=${srv_ver}, compose=${compose_ver:-missing}, host socket absent)"
 }
 
+check_image_version() {
+  local version_file="${CAC_IMAGE_VERSION_FILE:-/etc/cac/image-version}"
+  local docker_bin="${CAC_IMAGE_DOCKER_BIN:-/usr/local/bin/docker}"
+  local ver="" variant="workstation"
+  if [ -r "$version_file" ]; then
+    ver="$(head -n 1 "$version_file" 2>/dev/null | tr -d '\r\n')"
+  fi
+  [ -n "$ver" ] || return 1
+  if [ -x "$docker_bin" ]; then
+    variant="dind-client"
+  fi
+  echo "${ver} (${variant})"
+}
+
 check_unpriv_sandbox() {
   command -v unshare >/dev/null 2>&1 || { echo "unshare binary missing"; return 1; }
   local err=""
@@ -595,6 +609,7 @@ run_check "WS"    "Workspace is not writable by runtime user" check_workspace_wr
 
 echo ""
 printf "\033[1mIdentity\033[0m\n"
+run_info_check "IMG" "image version metadata unavailable (older or custom image)" check_image_version
 run_check "CAC"   "cac profile/runtime missing — restart the Docker stack" check_cac
 run_check "ARCH"  "Container architecture or claude binary failed" check_arch
 run_check "CLD"   "claude binary missing or duplicated in PATH" check_claude_binary
