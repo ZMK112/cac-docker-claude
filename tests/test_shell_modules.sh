@@ -1565,8 +1565,6 @@ CT_STUB
   ! _dk_is_legacy_default_dind_image_ref "${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" "privileged"
   _dk_is_legacy_default_dind_image_ref "ghcr.io/ZMK112/cac-docker-claude-dind-rootless:v0.2.15" "rootless"
   ! _dk_is_legacy_default_dind_image_ref "${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" "rootless"
-  _dk_is_legacy_default_dind_client_image_ref "ghcr.io/zmk112/cac-docker-claude-dind-client:v0.2.15"
-  ! _dk_is_legacy_default_dind_client_image_ref "${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
 
   # 31a. Full v0.1.x legacy host layout + .env + mounts + /root/.cac-env migration (dry-run -> apply -> idempotent re-run).
   m_home="$tmp_dir/migrate-home"
@@ -1654,7 +1652,8 @@ EOF
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DOCKER_IMAGE)" == "${CAC_DOCKER_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_NET_IMAGE)" == "${CAC_NET_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIND_IMAGE)" == "${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
-  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIND_CLIENT_IMAGE)" == "${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}" ]]
+  ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has CAC_DIND_CLIENT_IMAGE
+  ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has CAC_CPP_DIND_CLIENT_IMAGE
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_NET_CONTAINER_NAME)" == "boris-net" ]]
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_LAN_SUBNET)" == "192.168.188.0/24" ]]
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_PROXY_CONFIG_KIND)" == "uri" ]]
@@ -2396,16 +2395,13 @@ C8_STUB
     docker-compose.build.yml \
     docker-compose.cpp.yml \
     docker-compose.cpp.build.yml \
-    docker-compose.cpp-dind.yml \
-    docker-compose.cpp-dind.build.yml \
     docker-compose.dind.yml \
     docker-compose.dind-privileged.yml \
     docker-compose.dind-rootless.yml \
     docker-compose.dind.build.yml \
     Dockerfile \
     Dockerfile.net \
-    Dockerfile.cpp \
-    Dockerfile.cac-dind; do
+    Dockerfile.cpp; do
     cp "$repo_root/docker/$yml" "$cpp_dir/$yml"
   done
   mkdir -p "$tmp_dir/cpp-variant/src"
@@ -2418,34 +2414,32 @@ C8_STUB
   _dk_image="$(_dk_default_image_ref)"
   _dk_net_image="$(_dk_default_net_image_ref)"
 
-  # Defaults: disabled when CAC_ENABLE_CPP is unset.
-  unset CAC_ENABLE_CPP CAC_ENABLE_DIND CAC_CPP_IMAGE CAC_CPP_DIND_CLIENT_IMAGE CAC_DOCKER_BUILD_LOCAL
+  # Defaults: disabled when CAC_ENABLE_CPP is unset; DinD uses the same base/cpp workstation image.
+  unset CAC_ENABLE_CPP CAC_ENABLE_DIND CAC_CPP_IMAGE CAC_DOCKER_BUILD_LOCAL
   if _dk_cpp_enabled; then exit 1; fi
   [[ "$(CAC_ENABLE_DIND=0 _dk_effective_workstation_image_ref)" == "$(_dk_default_image_ref)" ]]
-  [[ "$(CAC_ENABLE_DIND=1 _dk_effective_workstation_image_ref)" == "$(_dk_default_dind_client_image_ref)" ]]
+  [[ "$(CAC_ENABLE_DIND=1 _dk_effective_workstation_image_ref)" == "$(_dk_default_image_ref)" ]]
 
-  # Legacy image ref detection for C++ variants.
+  # Legacy image ref detection for C++ variant.
   _dk_is_legacy_default_cpp_image_ref "ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.19"
   if _dk_is_legacy_default_cpp_image_ref "$(_dk_default_cpp_image_ref)"; then exit 1; fi
-  _dk_is_legacy_default_cpp_dind_client_image_ref "ghcr.io/zmk112/cac-docker-claude-cpp-dind-client:v0.2.19"
-  if _dk_is_legacy_default_cpp_dind_client_image_ref "$(_dk_default_cpp_dind_client_image_ref)"; then exit 1; fi
 
-  # Compose overlay matrix across (cpp=0/1) x (dind=0/1) with local build enabled.
+  # Compose overlay matrix across (cpp=0/1) x (dind=0/1) with local build enabled (no separate dind-client/cpp-dind files).
   CAC_ENABLE_CPP=0 CAC_ENABLE_DIND=0 CAC_DOCKER_BUILD_LOCAL=1 _dk_compose_files
   if printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp'; then exit 1; fi
 
   CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=0 CAC_DOCKER_BUILD_LOCAL=1 _dk_compose_files
   printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp\.yml$'
   printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp\.build\.yml$'
-  if printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp-dind'; then exit 1; fi
   [[ "$(CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=0 _dk_effective_workstation_image_ref)" == "$(_dk_default_cpp_image_ref)" ]]
 
   CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=1 CAC_DIND_MODE=rootless CAC_DOCKER_BUILD_LOCAL=1 _dk_compose_files
   printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp\.yml$'
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp\.build\.yml$'
   printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.dind\.yml$'
-  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp-dind\.yml$'
-  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.cpp-dind\.build\.yml$'
-  [[ "$(CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=1 _dk_effective_workstation_image_ref)" == "$(_dk_default_cpp_dind_client_image_ref)" ]]
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.dind-rootless\.yml$'
+  printf '%s\n' "${_dk_compose_files_result[@]}" | grep -q 'docker-compose\.dind\.build\.yml$'
+  [[ "$(CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=1 _dk_effective_workstation_image_ref)" == "$(_dk_default_cpp_image_ref)" ]]
 
   # Suppressing C++ compose yields lean base + build only (used by Layer 1 local build).
   CAC_ENABLE_CPP=1 CAC_ENABLE_DIND=1 CAC_DOCKER_BUILD_LOCAL=1 _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose_files

@@ -7,7 +7,6 @@ main_image="cac-docker-claude:integration-${run_id}"
 net_image="cac-docker-claude-net:integration-${run_id}"
 dind_image="cac-docker-claude-dind:integration-${run_id}"
 dind_rootless_image="cac-docker-claude-dind-rootless:integration-${run_id}"
-dind_client_image="cac-docker-claude-dind-client:integration-${run_id}"
 net_container="cac-int-net-${run_id}"
 main_container="cac-int-main-${run_id}"
 dind_container="cac-int-dind-${run_id}"
@@ -48,7 +47,7 @@ cleanup() {
   docker rm -f "$main_container" "$dind_main_container" "$dind_container" "$dind_rootless_container" "$net_container" "${net_container}-sb1" >/dev/null 2>&1 || true
   docker network rm "$lan_net" "$dind_lan_net" "$wan_net" >/dev/null 2>&1 || true
   docker volume rm "$dind_sock_vol" "$dind_rootless_sock_vol" >/dev/null 2>&1 || true
-  docker image rm "$dind_client_image" "$dind_image" "$dind_rootless_image" "$main_image" "$net_image" >/dev/null 2>&1 || true
+  docker image rm "$dind_image" "$dind_rootless_image" "$main_image" "$net_image" >/dev/null 2>&1 || true
   if [[ -d "$key_dir/rcli/.cac" && -x "$key_dir/rcli/.cac/bin/cac" ]]; then
     env HOME="$key_dir/rcli" CAC_DIR="$key_dir/rcli/.cac" "$key_dir/rcli/.cac/bin/cac" clip disconnect >/dev/null 2>&1 || true
   fi
@@ -775,7 +774,6 @@ ssh_probe
 # Isolated DinD sidecar probe: verify separate cac_dind_lan, Unix socket control plane, zero host visibility,
 # bridge .1 unreachable, and strict fail-closed egress when `net` is down (both DinD itself and child containers).
 docker build -f "$repo_root/docker/Dockerfile.dind" --target privileged -t "$dind_image" "$repo_root" >/dev/null
-docker build -f "$repo_root/docker/Dockerfile.cac-dind" --build-arg "CAC_BASE_IMAGE=${main_image}" -t "$dind_client_image" "$repo_root" >/dev/null
 docker network create --internal --subnet "$dind_lan_subnet" "$dind_lan_net" >/dev/null
 docker volume create "$dind_sock_vol" >/dev/null
 docker network connect --ip "$dind_gw_ip" "$dind_lan_net" "$net_container"
@@ -840,7 +838,7 @@ docker run -d \
   -e CAC_DIND_CONTAINER_NAME="$dind_container" \
   -e DOCKER_HOST=unix:///run/cac-dind/docker.sock \
   -e TESTCONTAINERS_HOST_OVERRIDE=dind \
-  "$dind_client_image" >/dev/null
+  "$main_image" >/dev/null
 
 for _ in $(seq 1 60); do
   if docker exec "$dind_main_container" test -f /run/cac/runtime-ready >/dev/null 2>&1; then

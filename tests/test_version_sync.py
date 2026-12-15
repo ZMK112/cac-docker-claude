@@ -20,30 +20,25 @@ class VersionSyncTests(unittest.TestCase):
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", compose)
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-net:v{version}", compose)
         dind_compose = (ROOT / "docker/docker-compose.dind.yml").read_text(encoding="utf-8")
-        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind-client:v{version}", dind_compose)
+        self.assertNotIn("cac-docker-claude-dind-client", dind_compose)
         dind_priv = (ROOT / "docker/docker-compose.dind-privileged.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind:v{version}", dind_priv)
         dind_rootless = (ROOT / "docker/docker-compose.dind-rootless.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind-rootless:v{version}", dind_rootless)
-        dind_client_df = (ROOT / "docker/Dockerfile.cac-dind").read_text(encoding="utf-8")
-        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", dind_client_df)
         cpp_df = (ROOT / "docker/Dockerfile.cpp").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", cpp_df)
         cpp_compose = (ROOT / "docker/docker-compose.cpp.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-cpp:v{version}", cpp_compose)
-        cpp_dind_compose = (ROOT / "docker/docker-compose.cpp-dind.yml").read_text(encoding="utf-8")
-        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-cpp-dind-client:v{version}", cpp_dind_compose)
         cpp_build = (ROOT / "docker/docker-compose.cpp.build.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", cpp_build)
-        cpp_dind_build = (ROOT / "docker/docker-compose.cpp-dind.build.yml").read_text(encoding="utf-8")
-        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-cpp:v{version}", cpp_dind_build)
         self.assertIn("platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}", compose)
         self.assertIn("internal: true", compose)
         workflow = (ROOT / ".github/workflows/docker.yml").read_text(encoding="utf-8")
         self.assertIn("MAIN_IMAGE: ghcr.io/zmk112/cac-docker-claude", workflow)
         self.assertIn("CPP_IMAGE: ghcr.io/zmk112/cac-docker-claude-cpp", workflow)
-        self.assertIn("CPP_DIND_CLIENT_IMAGE: ghcr.io/zmk112/cac-docker-claude-cpp-dind-client", workflow)
         self.assertIn("NET_IMAGE: ghcr.io/zmk112/cac-docker-claude-net", workflow)
+        self.assertNotIn("cac-docker-claude-dind-client", workflow)
+        self.assertNotIn("cac-docker-claude-cpp-dind-client", workflow)
         self.assertIn("platforms: linux/amd64,linux/arm64", workflow)
         stable_installer = (ROOT / "scripts/install-stable.sh").read_text(encoding="utf-8")
         self.assertIn('DEFAULT_REPO="ZMK112/cac-docker-claude"', stable_installer)
@@ -59,7 +54,6 @@ class VersionSyncTests(unittest.TestCase):
             "docker/Dockerfile.cpp",
             "docker/Dockerfile.net",
             "docker/Dockerfile.dind",
-            "docker/Dockerfile.cac-dind",
             "docker/entrypoint.sh",
             "docker/net-entrypoint.sh",
             "docker/dind-entrypoint.sh",
@@ -67,8 +61,6 @@ class VersionSyncTests(unittest.TestCase):
             "docker/cac-cpp-check",
             "docker/docker-compose.cpp.yml",
             "docker/docker-compose.cpp.build.yml",
-            "docker/docker-compose.cpp-dind.yml",
-            "docker/docker-compose.cpp-dind.build.yml",
             "docker/docker-compose.dind.yml",
             "docker/docker-compose.dind-privileged.yml",
             "docker/docker-compose.dind-rootless.yml",

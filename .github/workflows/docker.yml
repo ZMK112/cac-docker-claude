@@ -19,8 +19,6 @@ env:
   NET_IMAGE: ghcr.io/zmk112/cac-docker-claude-net
   DIND_IMAGE: ghcr.io/zmk112/cac-docker-claude-dind
   DIND_ROOTLESS_IMAGE: ghcr.io/zmk112/cac-docker-claude-dind-rootless
-  DIND_CLIENT_IMAGE: ghcr.io/zmk112/cac-docker-claude-dind-client
-  CPP_DIND_CLIENT_IMAGE: ghcr.io/zmk112/cac-docker-claude-cpp-dind-client
 
 jobs:
   build:
@@ -90,12 +88,9 @@ jobs:
           emit_tags main_tags "$MAIN_IMAGE" "$VERSION" "$ADD_LATEST"
           echo "main_base_ref=${MAIN_IMAGE}:${VERSION}" >> "$GITHUB_OUTPUT"
           emit_tags cpp_tags "$CPP_IMAGE" "$VERSION" "$ADD_LATEST"
-          echo "cpp_base_ref=${CPP_IMAGE}:${VERSION}" >> "$GITHUB_OUTPUT"
           emit_tags net_tags "$NET_IMAGE" "$VERSION" "$ADD_LATEST"
           emit_tags dind_tags "$DIND_IMAGE" "$VERSION" "$ADD_LATEST"
           emit_tags dind_rootless_tags "$DIND_ROOTLESS_IMAGE" "$VERSION" "$ADD_LATEST"
-          emit_tags dind_client_tags "$DIND_CLIENT_IMAGE" "$VERSION" "$ADD_LATEST"
-          emit_tags cpp_dind_client_tags "$CPP_DIND_CLIENT_IMAGE" "$VERSION" "$ADD_LATEST"
 
       - name: Build and push workstation image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -145,19 +140,6 @@ jobs:
           cache-from: type=gha,scope=dind-rootless
           cache-to: type=gha,mode=max,scope=dind-rootless
 
-      - name: Build and push DinD workstation client image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile.cac-dind
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            CAC_BASE_IMAGE=${{ steps.meta.outputs.main_base_ref }}
-          tags: ${{ steps.meta.outputs.dind_client_tags }}
-          cache-from: type=gha,scope=dind-client
-          cache-to: type=gha,mode=max,scope=dind-client
-
       - name: Build and push optional C++ workstation image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -170,16 +152,3 @@ jobs:
           tags: ${{ steps.meta.outputs.cpp_tags }}
           cache-from: type=gha,scope=workstation-cpp
           cache-to: type=gha,mode=max,scope=workstation-cpp
-
-      - name: Build and push optional C++ DinD workstation client image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile.cac-dind
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            CAC_BASE_IMAGE=${{ steps.meta.outputs.cpp_base_ref }}
-          tags: ${{ steps.meta.outputs.cpp_dind_client_tags }}
-          cache-from: type=gha,scope=cpp-dind-client
-          cache-to: type=gha,mode=max,scope=cpp-dind-client

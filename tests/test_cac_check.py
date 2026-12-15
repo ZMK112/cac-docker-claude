@@ -130,34 +130,34 @@ class YouTubePremiumCheckTests(unittest.TestCase):
     def test_image_version_check(self) -> None:
         img_fn = extract_function(CAC_CHECK.read_text(encoding="utf-8"), "check_image_version")
 
-        def run_img(version_file: Path, docker_bin: Path) -> subprocess.CompletedProcess[str]:
+        def run_img(version_file: Path, cpp_check: Path) -> subprocess.CompletedProcess[str]:
             env = os.environ.copy()
             env["CAC_IMAGE_VERSION_FILE"] = str(version_file)
-            env["CAC_IMAGE_DOCKER_BIN"] = str(docker_bin)
+            env["CAC_IMAGE_CPP_CHECK"] = str(cpp_check)
             script = f"set -uo pipefail\n{img_fn}\ncheck_image_version\n"
             return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             ver_file = tmp_path / "image-version"
-            fake_docker = tmp_path / "docker"
+            fake_cpp_check = tmp_path / "cac-cpp-check"
 
             # Missing version file returns non-zero (info fallback in cac-check).
-            res = run_img(ver_file, fake_docker)
+            res = run_img(ver_file, fake_cpp_check)
             self.assertNotEqual(res.returncode, 0)
 
-            # Workstation variant (no docker binary).
-            ver_file.write_text("v0.2.20\n", encoding="utf-8")
-            res = run_img(ver_file, fake_docker)
+            # Base workstation variant (no cac-cpp-check).
+            ver_file.write_text("v0.2.26\n", encoding="utf-8")
+            res = run_img(ver_file, fake_cpp_check)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertEqual(res.stdout.strip(), "v0.2.20 (workstation)")
+            self.assertEqual(res.stdout.strip(), "v0.2.26 (workstation)")
 
-            # DinD client variant (executable docker binary present).
-            fake_docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_docker.chmod(fake_docker.stat().st_mode | stat.S_IXUSR)
-            res = run_img(ver_file, fake_docker)
+            # Optional C++ workstation variant (executable cac-cpp-check present).
+            fake_cpp_check.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cpp_check.chmod(fake_cpp_check.stat().st_mode | stat.S_IXUSR)
+            res = run_img(ver_file, fake_cpp_check)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertEqual(res.stdout.strip(), "v0.2.20 (dind-client)")
+            self.assertEqual(res.stdout.strip(), "v0.2.26 (cpp)")
 
     def test_workspace_write_check(self) -> None:
         ws_fn = extract_function(CAC_CHECK.read_text(encoding="utf-8"), "check_workspace_write")

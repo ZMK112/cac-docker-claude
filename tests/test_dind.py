@@ -354,7 +354,8 @@ fi
     def test_static_security_invariants(self) -> None:
         base_df = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
         self.assertNotIn("docker.io", base_df)
-        self.assertNotIn("docker-cli", base_df)
+        self.assertNotIn("dockerd", base_df)
+        self.assertIn("COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker", base_df)
 
         dind_compose = (ROOT / "docker/docker-compose.dind.yml").read_text(encoding="utf-8")
         self.assertIn("unix:///run/cac-dind/docker.sock", dind_compose)

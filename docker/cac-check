@@ -566,14 +566,14 @@ check_dind() {
 
 check_image_version() {
   local version_file="${CAC_IMAGE_VERSION_FILE:-/etc/cac/image-version}"
-  local docker_bin="${CAC_IMAGE_DOCKER_BIN:-/usr/local/bin/docker}"
+  local cpp_check="${CAC_IMAGE_CPP_CHECK:-/usr/local/bin/cac-cpp-check}"
   local ver="" variant="workstation"
   if [ -r "$version_file" ]; then
     ver="$(head -n 1 "$version_file" 2>/dev/null | tr -d '\r\n')"
   fi
   [ -n "$ver" ] || return 1
-  if [ -x "$docker_bin" ]; then
-    variant="dind-client"
+  if [ -x "$cpp_check" ]; then
+    variant="cpp"
   fi
   echo "${ver} (${variant})"
 }

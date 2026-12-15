@@ -20,10 +20,6 @@ _dk_default_cpp_image_ref() {
   printf '%s\n' "${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
 }
 
-_dk_default_cpp_dind_client_image_ref() {
-  printf '%s\n' "${CAC_CPP_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-}
-
 _dk_cpp_image_ref() {
   local raw="${CAC_CPP_IMAGE:-}"
   if [[ -z "$raw" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
@@ -32,26 +28,9 @@ _dk_cpp_image_ref() {
   printf '%s\n' "${raw:-$(_dk_default_cpp_image_ref)}"
 }
 
-_dk_cpp_dind_client_image_ref() {
-  local raw="${CAC_CPP_DIND_CLIENT_IMAGE:-}"
-  if [[ -z "$raw" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
-    raw="$(_dk_read_env CAC_CPP_DIND_CLIENT_IMAGE 2>/dev/null || true)"
-  fi
-  printf '%s\n' "${raw:-$(_dk_default_cpp_dind_client_image_ref)}"
-}
-
 _dk_effective_workstation_image_ref() {
-  local cpp_on=0 dind_on=0
-  _dk_cpp_enabled && cpp_on=1
-  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
-    dind_on=1
-  fi
-  if [[ "$cpp_on" -eq 1 && "$dind_on" -eq 1 ]]; then
-    _dk_cpp_dind_client_image_ref
-  elif [[ "$cpp_on" -eq 1 ]]; then
+  if _dk_cpp_enabled; then
     _dk_cpp_image_ref
-  elif [[ "$dind_on" -eq 1 ]]; then
-    _dk_dind_client_image_ref
   else
     printf '%s\n' "${_dk_image:-$(_dk_default_image_ref)}"
   fi
@@ -202,15 +181,10 @@ _dk_cmd_cpp() {
       ;;
 
     status)
-      local enabled="disabled" active_img="" cpp_img="" cpp_dind_img="" active_plat="" cpp_plat="" state=""
-      local dind_on=0
+      local enabled="disabled" active_img="" cpp_img="" active_plat="" cpp_plat="" state=""
       _dk_cpp_enabled && enabled="enabled"
-      if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
-        dind_on=1
-      fi
       active_img="$(_dk_effective_workstation_image_ref)"
       cpp_img="$(_dk_cpp_image_ref)"
-      cpp_dind_img="$(_dk_cpp_dind_client_image_ref)"
       active_plat="$(_dk_image_platform "$active_img")"
       cpp_plat="$(_dk_image_platform "$cpp_img")"
       state="$(_dk_container_state)"
@@ -221,11 +195,6 @@ _dk_cmd_cpp() {
       printf "  Enabled:        %s\n" "$enabled"
       printf "  Active image:   %s (%s)\n" "$active_img" "${active_plat:-not built}"
       printf "  C++ image:      %s (%s)\n" "$cpp_img" "${cpp_plat:-not built}"
-      if [[ "$dind_on" -eq 1 ]]; then
-        local cpp_dind_plat=""
-        cpp_dind_plat="$(_dk_image_platform "$cpp_dind_img")"
-        printf "  C++ DinD image: %s (%s)\n" "$cpp_dind_img" "${cpp_dind_plat:-not built}"
-      fi
       printf "  Container:      %s (%s)\n" "${CAC_CONTAINER_NAME:-boris-main}" "$state"
 
       if [[ "$enabled" == "enabled" && "$state" == "running" ]]; then

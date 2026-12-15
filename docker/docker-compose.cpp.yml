@@ -1,6 +1,6 @@
 # Optional C++ development workstation overlay (loaded when CAC_ENABLE_CPP=1).
 services:
   cac:
-    image: ${CAC_CPP_IMAGE:-ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.25}
+    image: ${CAC_CPP_IMAGE:-ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.26}
     environment:
       CAC_ENABLE_CPP: "1"

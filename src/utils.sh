@@ -1,7 +1,7 @@
 # ── utils: shared constants, colors, checksum, progress, timers ─────────
 
 # shellcheck disable=SC2034  # referenced across sourced src/*.sh modules
-CAC_VERSION="0.2.25"
+CAC_VERSION="0.2.26"
 # shellcheck disable=SC2034
 CAC_DOCKER_IMAGE_REPO="${CAC_DOCKER_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude}"
 # shellcheck disable=SC2034
@@ -11,13 +11,9 @@ CAC_DIND_IMAGE_REPO="${CAC_DIND_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-din
 # shellcheck disable=SC2034
 CAC_DIND_ROOTLESS_IMAGE_REPO="${CAC_DIND_ROOTLESS_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-dind-rootless}"
 # shellcheck disable=SC2034
-CAC_DIND_CLIENT_IMAGE_REPO="${CAC_DIND_CLIENT_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-dind-client}"
-# shellcheck disable=SC2034
 CAC_CPP_IMAGE_REPO="${CAC_CPP_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-cpp}"
 # shellcheck disable=SC2034
-CAC_CPP_DIND_CLIENT_IMAGE_REPO="${CAC_CPP_DIND_CLIENT_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-cpp-dind-client}"
-# shellcheck disable=SC2034
-CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.25}"
+CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.26}"
 
 _die()        { printf '%s %s\n' "$(_red "error:")" "$*" >&2; exit 1; }
 _bold()       { printf '\033[1m%s\033[0m' "$*"; }

@@ -14,7 +14,6 @@ class PinnedDependencyTests(unittest.TestCase):
             "docker/Dockerfile": r"^ARG NODE_TAG=\d+\.\d+\.\d+-bookworm@sha256:[0-9a-f]{64}$",
             "docker/Dockerfile.net": r"^ARG PYTHON_TAG=\d+\.\d+\.\d+-slim-bookworm@sha256:[0-9a-f]{64}$",
             "docker/Dockerfile.dind": r"^ARG DOCKER_DIND_TAG=\d+\.\d+\.\d+-dind@sha256:[0-9a-f]{64}$",
-            "docker/Dockerfile.cac-dind": r"^ARG DOCKER_CLI_TAG=\d+\.\d+\.\d+-cli@sha256:[0-9a-f]{64}$",
             "cac-ebpf/Dockerfile": r"^ARG GO_TAG=\d+\.\d+\.\d+-bookworm@sha256:[0-9a-f]{64}$",
         }
         for rel, pattern in checks.items():
@@ -25,6 +24,10 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertRegex(
             main_df,
             re.compile(r"^ARG UBUNTU_TAG=24\.04@sha256:[0-9a-f]{64}$", re.MULTILINE),
+        )
+        self.assertRegex(
+            main_df,
+            re.compile(r"^ARG DOCKER_CLI_TAG=\d+\.\d+\.\d+-cli@sha256:[0-9a-f]{64}$", re.MULTILINE),
         )
 
         dind_df = (ROOT / "docker/Dockerfile.dind").read_text(encoding="utf-8")

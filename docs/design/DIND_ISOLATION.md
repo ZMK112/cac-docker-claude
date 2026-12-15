@@ -14,7 +14,7 @@
 
 1. **宿主机 Docker 与代理网关彻底不可见**：Agent 仅连接专属于当前工作站的独立 `dockerd`，与宿主机 `/var/run/docker.sock` 物理断开，无法看到宿主机容器或 `boris-net`。
 2. **专用 Unix socket 目录卷（替代 mTLS 证书卷）**：`cac` 与 `dind` 之间通过仅承载 `docker.sock` 的独立目录卷（`/run/cac-dind`，`0750`、`root:<CAC_FAKE_GID>`，`docker.sock` 为 `0660`）通信；消除 mTLS 卷根路径错误、CA/Server 私钥泄露风险、重启 inode 失效及主容器 `/etc/resolv.conf` 覆写导致 DNS 解析失败的问题。
-3. **受信预装 CLI 镜像变体（替代共享卷分发 CLI）**：基础工作站镜像（`docker/Dockerfile`）保持零 `docker` 二进制与零体积增长；开启 DinD 时，`cac` 切换至由基础镜像叠装官方静态 `docker:27-cli`（含 `docker-compose`、`docker-buildx` 插件）构建的只读镜像变体 `Dockerfile.cac-dind`，彻底阻断 `dind` 执行端篡改客户端二进制的反向提权路径。
+3. **受信内置只读 CLI（替代共享卷分发 CLI）**：基础工作站镜像（`docker/Dockerfile`）直接内置固定版本的官方静态 `docker:27-cli`（含 `docker-compose`、`docker-buildx` 插件，关闭 DinD 时无 daemon 也无 socket），选装 C++ 镜像（`Dockerfile.cpp`）自动继承，彻底阻断 `dind` 执行端篡改客户端二进制的反向提权路径，且避免镜像组合爆炸。
 4. **独立 `internal: true` 内网 `cac_dind_lan`（替代与 `cac` 共用 `cac_lan`）**：`dind` 接入独立隔离网段 `cac_dind_lan`（默认 `192.168.189.0/24`，仅对接 `net` 网关 `192.168.189.2`），不与 `cac` 共用二层网桥；所有 `docker pull` / `docker build` / 子容器流量经由 `net` 网关的 `sing-box` TUN 路由并受 `nftables` kill-switch 约束。
 5. **最小宿主机文件边界**：`dind` **仅挂载 `${CAC_WORKSPACE_HOST}:/workspace`**（支持可选只读模式 `CAC_DIND_WORKSPACE_RO=1`），不挂载宿主机 `/`、`$HOME`、容器 `/home`、`/root`、`.secrets` 或 `cac docker mount` 额外目录；启动时额外检查并警告工作区内可见敏感目录（如 `docker/.secrets`）。
 6. **双模式明确边界 + 宿主侧真实校验**：支持 `privileged`（macOS 默认，借助 OrbStack / Docker Desktop 外层 Linux VM 隔离）与 `rootless`（非特权 user namespace；原生 Linux 宿主机需显式确认才允许 `privileged`）；`cac docker check` 拆分「宿主侧 `docker inspect` 强校验 + 容器内 CLI 可用性检查」。
@@ -84,7 +84,7 @@ flowchart TD
 | **P1-2 mTLS 卷漏洞** | 全面替换为专用 Unix socket 目录卷 `/run/cac-dind`（`0750`，`docker.sock` `0660`，仅授权 `CAC_FAKE_GID`），无 TCP 端口与证书卷 |
 | **P1-3 同桥二层暴露** | 新增独立 `internal: true` 网络 `cac_dind_lan`，`dind` 不加入 `cac_lan`；工作站访问 `dind:<port>` 经由 `net` 网关 `cac_killswitch` 严格限定的单向有状态转发规则（`cac -> dind` 放行，回包仅 `ct state established,related`），`dind` 侧不可向工作站发起新连接，且网关 `input` 链阻断 `cac_dind_lan`/`cac_lan` 访问网关外部 SSH 转发端口（22） |
 | **P1-4/P1-5 网关规则与 DNS/ARP** | `net` 网关同时为 `cac_dind_lan` 提供 `route_exclude_address`、`dns-in-dind`、`nft` 放行与 GARP 广播；`cac` 侧由 `entrypoint.sh` 将 `192.168.189.20 dind boris-dind` 写入 `/etc/hosts`（不依赖被覆写的 `/etc/resolv.conf`） |
-| **P1-6 CLI 卷反向提权** | 移除共享 CLI 卷；改为基于基础镜像的只读构建产物 `docker/Dockerfile.cac-dind`，预装固定版本 `docker:27-cli`（含 Compose/Buildx） |
+| **P1-6 CLI 卷反向提权** | 移除共享 CLI 卷；改为在基础工作站镜像 `docker/Dockerfile` 中直接预装只读固定版本 `docker:27-cli`（含 Compose/Buildx） |
 | **P1-7 `/workspace` 敏感文件** | 启动 `dind` 前扫描工作区是否存在高敏目录（如 `docker/.secrets`）并告警；支持 `CAC_DIND_WORKSPACE_RO=1` 只读绑定模式 |
 | **P1-8 检查可信度** | 宿主机 `_dk_cmd_check` 通过 `docker inspect` 强验证 `boris-dind` 的网络（仅 `cac_dind_lan`）、挂载源（仅 `/workspace` + 声明卷）、无宿主机 `docker.sock`；容器内 `cac-check` 仅检验客户端与 daemon 连通性及隔离自检 |
 

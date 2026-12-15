@@ -72,10 +72,6 @@ _dk_default_dind_image_ref() {
   fi
 }
 
-_dk_default_dind_client_image_ref() {
-  printf '%s\n' "${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-}
-
 _dk_dind_image_ref() {
   local mode="" env_key="" raw=""
   mode="$(_dk_dind_mode)" || return 1
@@ -90,14 +86,6 @@ _dk_dind_image_ref() {
     raw="$(_dk_read_env "$env_key" 2>/dev/null || true)"
   fi
   printf '%s\n' "${raw:-$(_dk_default_dind_image_ref "$mode")}"
-}
-
-_dk_dind_client_image_ref() {
-  local raw="${CAC_DIND_CLIENT_IMAGE:-}"
-  if [[ -z "$raw" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
-    raw="$(_dk_read_env CAC_DIND_CLIENT_IMAGE 2>/dev/null || true)"
-  fi
-  printf '%s\n' "${raw:-$(_dk_default_dind_client_image_ref)}"
 }
 
 _dk_dind_allow_linux_privileged() {
@@ -481,7 +469,7 @@ _dk_cmd_dind() {
       _dk_write_env CAC_ENABLE_DIND "0"
 
       if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
-        _info "Recreating gateway and workstation without DinD (base zero-Docker image)..."
+        _info "Recreating gateway and workstation without DinD sidecar..."
         CAC_WORKSPACE_HOST="$ws_host" _dk_compose up -d --force-recreate --remove-orphans || return 1
         _dk_wait_runtime_ready || { _err "Workstation did not become ready after disabling DinD"; return 1; }
       fi
@@ -500,7 +488,7 @@ _dk_cmd_dind() {
           _dk_host_docker volume rm "${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data" >/dev/null 2>&1 || true
           _ok "Isolated DinD disabled and image cache volume(s) purged."
         else
-          _ok "Isolated DinD disabled (workstation returned to zero-Docker image; DinD image cache volume preserved — use 'cac docker dind off --purge-data' to delete it)."
+          _ok "Isolated DinD disabled (workstation detached from DinD sidecar; DinD image cache volume preserved — use 'cac docker dind off --purge-data' to delete it)."
         fi
       else
         _ok "Isolated DinD disabled."
@@ -508,14 +496,18 @@ _dk_cmd_dind() {
       ;;
 
     status)
-      local enabled="disabled" mode ws_mode state health dind_img client_img
+      local enabled="disabled" mode ws_mode state health dind_img ws_img
       _dk_dind_enabled && enabled="enabled"
       mode="$(_dk_dind_mode 2>/dev/null || echo "privileged")"
       ws_mode="$(_dk_dind_workspace_mode)"
       state="$(_dk_dind_state)"
       health="$(_dk_dind_health)"
       dind_img="$(_dk_dind_image_ref 2>/dev/null || echo "")"
-      client_img="$(_dk_dind_client_image_ref 2>/dev/null || echo "")"
+      if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
+        ws_img="$(_dk_effective_workstation_image_ref 2>/dev/null || echo "")"
+      else
+        ws_img="${_dk_image:-}"
+      fi
       echo ""
       printf "\033[1mcac docker dind status\033[0m\n"
       echo ""
@@ -524,7 +516,7 @@ _dk_cmd_dind() {
       printf "  Container:    %s (%s%s)\n" "$(_dk_dind_container_name)" "$state" "${health:+, $health}"
       printf "  Workspace:    /workspace (%s)\n" "$ws_mode"
       printf "  DinD image:   %s\n" "$dind_img"
-      printf "  Client image: %s\n" "$client_img"
+      printf "  Workstation:  %s\n" "$ws_img"
       printf "  Socket:       unix:///run/cac-dind/docker.sock (isolated volume)\n"
       if [[ "$enabled" == "enabled" && "$mode" == "rootless" ]] && _dk_linux_apparmor_userns_restricted; then
         echo ""

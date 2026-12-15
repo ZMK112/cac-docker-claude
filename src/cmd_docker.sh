@@ -986,7 +986,7 @@ _dk_cmd_start() {
   }
   _dk_assert_safe_host_mount_path "$start_workspace" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
   target_platform="$(_dk_docker_platform)" || return 1
-  local need_prepare=0 dind_img="" dind_client_img="" cpp_on=0 ws_img=""
+  local need_prepare=0 dind_img="" cpp_on=0 ws_img=""
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     cpp_on=1
   fi
@@ -1001,15 +1001,7 @@ _dk_cmd_start() {
   fi
   if [[ "$dind_on" -eq 1 ]]; then
     dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
-    if [[ "$cpp_on" -eq 1 ]] && declare -F _dk_cpp_dind_client_image_ref >/dev/null 2>&1; then
-      dind_client_img="$(_dk_cpp_dind_client_image_ref 2>/dev/null || true)"
-    else
-      dind_client_img="$(_dk_dind_client_image_ref 2>/dev/null || true)"
-    fi
     if [[ -n "$dind_img" ]] && ! _dk_local_image_matches_platform "$dind_img" "$target_platform"; then
-      need_prepare=1
-    fi
-    if [[ -n "$dind_client_img" ]] && ! _dk_local_image_matches_platform "$dind_client_img" "$target_platform"; then
       need_prepare=1
     fi
   fi
@@ -1236,19 +1228,19 @@ _dk_project_image_cleanup_candidates() {
   [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     local cpp_ref=""
-    for cpp_ref in "$(_dk_cpp_image_ref 2>/dev/null || true)" "$(_dk_cpp_dind_client_image_ref 2>/dev/null || true)"; do
-      [[ -n "$cpp_ref" ]] || continue
+    cpp_ref="$(_dk_cpp_image_ref 2>/dev/null || true)"
+    if [[ -n "$cpp_ref" ]]; then
       current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$cpp_ref" 2>/dev/null || true)"
       [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
-    done
+    fi
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     local dind_ref=""
-    for dind_ref in "$(_dk_dind_image_ref 2>/dev/null || true)" "$(_dk_dind_client_image_ref 2>/dev/null || true)"; do
-      [[ -n "$dind_ref" ]] || continue
+    dind_ref="$(_dk_dind_image_ref 2>/dev/null || true)"
+    if [[ -n "$dind_ref" ]]; then
       current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$dind_ref" 2>/dev/null || true)"
       [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
-    done
+    fi
   fi
 
   while IFS= read -r container_id; do
@@ -1442,20 +1434,15 @@ _dk_cmd_check() {
     echo ""
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
-    local dind_img="" dind_client_img="" dind_plat=""
-    if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
-      dind_client_img="$(_dk_cpp_dind_client_image_ref 2>/dev/null || true)"
-    else
-      dind_client_img="$(_dk_dind_client_image_ref 2>/dev/null || true)"
-    fi
-    for dind_img in "$(_dk_dind_image_ref 2>/dev/null || true)" "$dind_client_img"; do
-      [[ -n "$dind_img" ]] || continue
+    local dind_img="" dind_plat=""
+    dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
+    if [[ -n "$dind_img" ]]; then
       dind_plat="$(_dk_image_platform "$dind_img")"
       if [[ -n "$dind_plat" && "$dind_plat" != "$target_platform" ]]; then
         _err "DinD image platform mismatch (${dind_img}): local image is ${dind_plat}, expected ${target_platform}"
         rc=1
       fi
-    done
+    fi
   fi
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
   ssh_enabled="${ssh_enabled:-1}"

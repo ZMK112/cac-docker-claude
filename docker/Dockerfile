@@ -1,6 +1,8 @@
 ARG UBUNTU_TAG=24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ARG NODE_TAG=22.24.0-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
+ARG DOCKER_CLI_TAG=27.5.1-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
 FROM node:${NODE_TAG} AS node-dist
+FROM docker:${DOCKER_CLI_TAG} AS docker-cli
 
 FROM ubuntu:${UBUNTU_TAG}
 
@@ -294,6 +296,12 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     LC_ALL=ja_JP.UTF-8 \
     LANGUAGE=ja_JP:ja \
     TERM="xterm-256color"
+
+# Immutable official Docker CLI + Compose/Buildx plugins (client only; no daemon or socket when DinD is off)
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
+RUN chmod 0755 /usr/local/bin/docker \
+    && chmod -R a+rX,go-w /usr/local/libexec/docker/cli-plugins
 
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

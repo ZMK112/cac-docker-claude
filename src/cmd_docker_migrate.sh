@@ -891,9 +891,7 @@ _dk_cmd_migrate() {
   local raw_net_image="" target_net_image="" need_net_image_update=0
   local raw_dind_image="" target_dind_image_env="" need_dind_image_update=0
   local raw_dind_rootless_image="" target_dind_rootless_env="" need_dind_rootless_update=0
-  local raw_dind_client_image="" target_dind_client_env="" need_dind_client_update=0
   local raw_cpp_image="" target_cpp_image_env="" need_cpp_image_update=0
-  local raw_cpp_dind_client_image="" target_cpp_dind_client_env="" need_cpp_dind_client_update=0
   local need_ssh_pw_rotate=0 need_env_chmod=0 need_secrets_sync=0 need_mounts_refresh=0
   local need_mihomo_rerender=0 mihomo_rendered_b64="" mihomo_rendered_policy="" mihomo_source=""
   local need_dind_mode_fix=0
@@ -969,30 +967,12 @@ _dk_cmd_migrate() {
       fi
     fi
 
-    raw_dind_client_image="$(_dk_read_env CAC_DIND_CLIENT_IMAGE 2>/dev/null || true)"
-    if [[ -n "$raw_dind_client_image" ]]; then
-      if _dk_is_legacy_default_dind_client_image_ref "$raw_dind_client_image" || ! _dk_is_pinned_image_ref "$raw_dind_client_image"; then
-        target_dind_client_env="${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-        need_dind_client_update=1
-        actions+=("[env] Migrate CAC_DIND_CLIENT_IMAGE: ${raw_dind_client_image} -> ${target_dind_client_env}")
-      fi
-    fi
-
     raw_cpp_image="$(_dk_read_env CAC_CPP_IMAGE 2>/dev/null || true)"
     if [[ -n "$raw_cpp_image" ]]; then
       if _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image" || ! _dk_is_pinned_image_ref "$raw_cpp_image"; then
         target_cpp_image_env="${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
         need_cpp_image_update=1
         actions+=("[env] Migrate CAC_CPP_IMAGE: ${raw_cpp_image} -> ${target_cpp_image_env}")
-      fi
-    fi
-
-    raw_cpp_dind_client_image="$(_dk_read_env CAC_CPP_DIND_CLIENT_IMAGE 2>/dev/null || true)"
-    if [[ -n "$raw_cpp_dind_client_image" ]]; then
-      if _dk_is_legacy_default_cpp_dind_client_image_ref "$raw_cpp_dind_client_image" || ! _dk_is_pinned_image_ref "$raw_cpp_dind_client_image"; then
-        target_cpp_dind_client_env="${CAC_CPP_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-        need_cpp_dind_client_update=1
-        actions+=("[env] Migrate CAC_CPP_DIND_CLIENT_IMAGE: ${raw_cpp_dind_client_image} -> ${target_cpp_dind_client_env}")
       fi
     fi
 
@@ -1179,18 +1159,14 @@ _dk_cmd_migrate() {
   local target_ws_image="$_dk_image" target_dind_img=""
   local old_image_candidates="" old_image_count=0
 
-  if [[ "$has_env" -eq 1 && "$env_dind_on" -eq 1 ]]; then
-    if [[ "$env_cpp_on" -eq 1 ]]; then
-      if [[ "$need_cpp_dind_client_update" -eq 1 ]]; then
-        target_ws_image="$target_cpp_dind_client_env"
-      else
-        target_ws_image="$(_dk_cpp_dind_client_image_ref 2>/dev/null || printf '%s:%s\n' "$CAC_CPP_DIND_CLIENT_IMAGE_REPO" "$CAC_DOCKER_IMAGE_TAG")"
-      fi
-    elif [[ "$need_dind_client_update" -eq 1 ]]; then
-      target_ws_image="$target_dind_client_env"
+  if [[ "$has_env" -eq 1 && "$env_cpp_on" -eq 1 ]]; then
+    if [[ "$need_cpp_image_update" -eq 1 ]]; then
+      target_ws_image="$target_cpp_image_env"
     else
-      target_ws_image="$(_dk_dind_client_image_ref 2>/dev/null || printf '%s:%s\n' "$CAC_DIND_CLIENT_IMAGE_REPO" "$CAC_DOCKER_IMAGE_TAG")"
+      target_ws_image="$(_dk_cpp_image_ref 2>/dev/null || printf '%s:%s\n' "$CAC_CPP_IMAGE_REPO" "$CAC_DOCKER_IMAGE_TAG")"
     fi
+  fi
+  if [[ "$has_env" -eq 1 && "$env_dind_on" -eq 1 ]]; then
     if [[ "$env_dind_mode" == "rootless" ]]; then
       if [[ "$need_dind_rootless_update" -eq 1 ]]; then
         target_dind_img="$target_dind_rootless_env"
@@ -1203,12 +1179,6 @@ _dk_cmd_migrate() {
       else
         target_dind_img="$(CAC_DIND_MODE=privileged _dk_dind_image_ref 2>/dev/null || printf '%s:%s\n' "$CAC_DIND_IMAGE_REPO" "$CAC_DOCKER_IMAGE_TAG")"
       fi
-    fi
-  elif [[ "$has_env" -eq 1 && "$env_cpp_on" -eq 1 ]]; then
-    if [[ "$need_cpp_image_update" -eq 1 ]]; then
-      target_ws_image="$target_cpp_image_env"
-    else
-      target_ws_image="$(_dk_cpp_image_ref 2>/dev/null || printf '%s:%s\n' "$CAC_CPP_IMAGE_REPO" "$CAC_DOCKER_IMAGE_TAG")"
     fi
   fi
 
@@ -1460,17 +1430,9 @@ _dk_cmd_migrate() {
       _dk_write_env CAC_DIND_ROOTLESS_IMAGE "$target_dind_rootless_env" || return 1
       _ok "Updated CAC_DIND_ROOTLESS_IMAGE -> ${target_dind_rootless_env}"
     fi
-    if [[ "$need_dind_client_update" -eq 1 ]]; then
-      _dk_write_env CAC_DIND_CLIENT_IMAGE "$target_dind_client_env" || return 1
-      _ok "Updated CAC_DIND_CLIENT_IMAGE -> ${target_dind_client_env}"
-    fi
     if [[ "$need_cpp_image_update" -eq 1 ]]; then
       _dk_write_env CAC_CPP_IMAGE "$target_cpp_image_env" || return 1
       _ok "Updated CAC_CPP_IMAGE -> ${target_cpp_image_env}"
-    fi
-    if [[ "$need_cpp_dind_client_update" -eq 1 ]]; then
-      _dk_write_env CAC_CPP_DIND_CLIENT_IMAGE "$target_cpp_dind_client_env" || return 1
-      _ok "Updated CAC_CPP_DIND_CLIENT_IMAGE -> ${target_cpp_dind_client_env}"
     fi
 
     if [[ "${#env_updates[@]}" -gt 0 ]]; then

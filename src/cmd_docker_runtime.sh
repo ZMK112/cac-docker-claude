@@ -68,22 +68,6 @@ _dk_is_legacy_default_dind_image_ref() {
   return 1
 }
 
-_dk_is_legacy_default_dind_client_image_ref() {
-  local image="$1" default_ref=""
-  if declare -F _dk_default_dind_client_image_ref >/dev/null 2>&1; then
-    default_ref="$(_dk_default_dind_client_image_ref 2>/dev/null || true)"
-  else
-    default_ref="${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-  fi
-  [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
-  case "$image" in
-    ghcr.io/ZMK112/cac-docker-claude-dind-client:v0.*|ghcr.io/zmk112/cac-docker-claude-dind-client:v0.*)
-      return 0
-      ;;
-  esac
-  return 1
-}
-
 _dk_is_legacy_default_cpp_image_ref() {
   local image="$1" default_ref=""
   if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
@@ -94,22 +78,6 @@ _dk_is_legacy_default_cpp_image_ref() {
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
   case "$image" in
     ghcr.io/ZMK112/cac-docker-claude-cpp:v0.*|ghcr.io/zmk112/cac-docker-claude-cpp:v0.*)
-      return 0
-      ;;
-  esac
-  return 1
-}
-
-_dk_is_legacy_default_cpp_dind_client_image_ref() {
-  local image="$1" default_ref=""
-  if declare -F _dk_default_cpp_dind_client_image_ref >/dev/null 2>&1; then
-    default_ref="$(_dk_default_cpp_dind_client_image_ref 2>/dev/null || true)"
-  else
-    default_ref="${CAC_CPP_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-  fi
-  [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
-  case "$image" in
-    ghcr.io/ZMK112/cac-docker-claude-cpp-dind-client:v0.*|ghcr.io/zmk112/cac-docker-claude-cpp-dind-client:v0.*)
       return 0
       ;;
   esac
@@ -173,7 +141,7 @@ _dk_resolve_effective_images_readonly() {
 }
 
 _dk_refresh_image_ref() {
-  local raw_image raw_net_image raw_dind_image raw_dind_rootless_image raw_dind_client_image raw_cpp_image raw_cpp_dind_client_image target_ref=""
+  local raw_image raw_net_image raw_dind_image raw_dind_rootless_image raw_cpp_image target_ref=""
   local -a migrate_ops=()
   _dk_pending_main_image=""
   _dk_pending_net_image=""
@@ -204,23 +172,18 @@ _dk_refresh_image_ref() {
     _warn "Migrating old default rootless DinD image ref '$raw_dind_rootless_image' to '$target_ref'"
     migrate_ops+=(set CAC_DIND_ROOTLESS_IMAGE "$target_ref")
   fi
-  raw_dind_client_image="${CAC_DIND_CLIENT_IMAGE:-$(_dk_read_env CAC_DIND_CLIENT_IMAGE)}"
-  if [[ -z "${CAC_DIND_CLIENT_IMAGE:-}" && -n "$raw_dind_client_image" ]] && _dk_is_legacy_default_dind_client_image_ref "$raw_dind_client_image"; then
-    target_ref="${CAC_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-    _warn "Migrating old default DinD client image ref '$raw_dind_client_image' to '$target_ref'"
-    migrate_ops+=(set CAC_DIND_CLIENT_IMAGE "$target_ref")
-  fi
   raw_cpp_image="${CAC_CPP_IMAGE:-$(_dk_read_env CAC_CPP_IMAGE)}"
   if [[ -z "${CAC_CPP_IMAGE:-}" && -n "$raw_cpp_image" ]] && _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image"; then
     target_ref="${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
     _warn "Migrating old default C++ image ref '$raw_cpp_image' to '$target_ref'"
     migrate_ops+=(set CAC_CPP_IMAGE "$target_ref")
   fi
-  raw_cpp_dind_client_image="${CAC_CPP_DIND_CLIENT_IMAGE:-$(_dk_read_env CAC_CPP_DIND_CLIENT_IMAGE)}"
-  if [[ -z "${CAC_CPP_DIND_CLIENT_IMAGE:-}" && -n "$raw_cpp_dind_client_image" ]] && _dk_is_legacy_default_cpp_dind_client_image_ref "$raw_cpp_dind_client_image"; then
-    target_ref="${CAC_CPP_DIND_CLIENT_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
-    _warn "Migrating old default C++ DinD client image ref '$raw_cpp_dind_client_image' to '$target_ref'"
-    migrate_ops+=(set CAC_CPP_DIND_CLIENT_IMAGE "$target_ref")
+  # Remove obsolete dind-client image overrides now that Docker CLI ships inside the base workstation image.
+  if _dk_has_env CAC_DIND_CLIENT_IMAGE; then
+    migrate_ops+=(del CAC_DIND_CLIENT_IMAGE)
+  fi
+  if _dk_has_env CAC_CPP_DIND_CLIENT_IMAGE; then
+    migrate_ops+=(del CAC_CPP_DIND_CLIENT_IMAGE)
   fi
   if [[ "${#migrate_ops[@]}" -gt 0 ]]; then
     _dk_write_env_batch "${migrate_ops[@]}" || return 1
@@ -407,7 +370,7 @@ _dk_build_proxy_hint() {
 _dk_build_runtime_image_locally() {
   local proxy_uri platform main_actual="" net_actual=""
   local dind_on=0 cpp_on=0
-  local dind_img="" dind_client_img="" dind_actual="" dind_client_actual=""
+  local dind_img="" dind_actual=""
   local cpp_img="" cpp_actual=""
   platform="$(_dk_docker_platform)" || return 1
   proxy_uri="${PROXY_URI:-$(_dk_read_env PROXY_URI)}"
@@ -421,13 +384,7 @@ _dk_build_runtime_image_locally() {
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     dind_on=1
     dind_img="$(_dk_dind_image_ref)" || return 1
-    if [[ "$cpp_on" -eq 1 ]]; then
-      dind_client_img="$(_dk_cpp_dind_client_image_ref)" || return 1
-    else
-      dind_client_img="$(_dk_dind_client_image_ref)" || return 1
-    fi
     dind_actual="$(_dk_image_platform "$dind_img")"
-    dind_client_actual="$(_dk_image_platform "$dind_client_img")"
   fi
 
   if _dk_force_local_rebuild; then
@@ -447,8 +404,8 @@ _dk_build_runtime_image_locally() {
       fi
     fi
     if [[ "$dind_on" -eq 1 ]]; then
-      _info "Rebuilding DinD images (${dind_img} + ${dind_client_img}) for \033[1m${platform}\033[0m..."
-      if ! CAC_DOCKER_IMAGE="$_dk_image" CAC_CPP_IMAGE="${cpp_img:-}" CAC_AGENT_CACHE_BUST="$agent_bust" _dk_compose build dind "$_dk_service"; then
+      _info "Rebuilding DinD sidecar image (${dind_img}) for \033[1m${platform}\033[0m..."
+      if ! _dk_compose build dind; then
         _dk_build_proxy_hint "$proxy_uri"
         return 1
       fi
@@ -483,11 +440,11 @@ _dk_build_runtime_image_locally() {
       fi
     fi
     if [[ "$dind_on" -eq 1 ]]; then
-      if [[ "$dind_actual" == "$platform" && "$dind_client_actual" == "$platform" ]]; then
-        _info "Local DinD images already present: \033[1m${dind_img}\033[0m + \033[1m${dind_client_img}\033[0m (${platform})"
+      if [[ "$dind_actual" == "$platform" ]]; then
+        _info "Local DinD sidecar image already present: \033[1m${dind_img}\033[0m (${platform})"
       else
-        _info "Building local DinD images (${dind_img} + ${dind_client_img}) for \033[1m${platform}\033[0m..."
-        if ! CAC_DOCKER_IMAGE="$_dk_image" CAC_CPP_IMAGE="${cpp_img:-}" _dk_compose build dind "$_dk_service"; then
+        _info "Building local DinD sidecar image (${dind_img}) for \033[1m${platform}\033[0m..."
+        if ! _dk_compose build dind; then
           _dk_build_proxy_hint "$proxy_uri"
           return 1
         fi
@@ -497,7 +454,7 @@ _dk_build_runtime_image_locally() {
 }
 
 _dk_prepare_pinned_runtime_image() {
-  local platform img actual_platform="" dind_img="" dind_client_img="" cpp_img="" cpp_on=0 dind_on=0
+  local platform img actual_platform="" ws_img="" dind_img="" cpp_on=0 dind_on=0
   local -a targets=()
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     cpp_on=1
@@ -506,27 +463,18 @@ _dk_prepare_pinned_runtime_image() {
     dind_on=1
   fi
 
-  _dk_assert_pinned_image_ref "$_dk_net_image" || return 1
-  if [[ "$cpp_on" -eq 1 && "$dind_on" -eq 1 ]]; then
-    dind_img="$(_dk_dind_image_ref)" || return 1
-    dind_client_img="$(_dk_cpp_dind_client_image_ref)" || return 1
-    _dk_assert_pinned_image_ref "$dind_img" || return 1
-    _dk_assert_pinned_image_ref "$dind_client_img" || return 1
-    targets=("$_dk_net_image" "$dind_img" "$dind_client_img")
-  elif [[ "$cpp_on" -eq 1 ]]; then
-    cpp_img="$(_dk_cpp_image_ref)" || return 1
-    _dk_assert_pinned_image_ref "$cpp_img" || return 1
-    targets=("$cpp_img" "$_dk_net_image")
-  elif [[ "$dind_on" -eq 1 ]]; then
-    _dk_assert_pinned_image_ref "$_dk_image" || return 1
-    dind_img="$(_dk_dind_image_ref)" || return 1
-    dind_client_img="$(_dk_dind_client_image_ref)" || return 1
-    _dk_assert_pinned_image_ref "$dind_img" || return 1
-    _dk_assert_pinned_image_ref "$dind_client_img" || return 1
-    targets=("$_dk_image" "$_dk_net_image" "$dind_img" "$dind_client_img")
+  if [[ "$cpp_on" -eq 1 ]]; then
+    ws_img="$(_dk_cpp_image_ref)" || return 1
   else
-    _dk_assert_pinned_image_ref "$_dk_image" || return 1
-    targets=("$_dk_image" "$_dk_net_image")
+    ws_img="$_dk_image"
+  fi
+  _dk_assert_pinned_image_ref "$ws_img" || return 1
+  _dk_assert_pinned_image_ref "$_dk_net_image" || return 1
+  targets=("$ws_img" "$_dk_net_image")
+  if [[ "$dind_on" -eq 1 ]]; then
+    dind_img="$(_dk_dind_image_ref)" || return 1
+    _dk_assert_pinned_image_ref "$dind_img" || return 1
+    targets+=("$dind_img")
   fi
   platform="$(_dk_docker_platform)" || return 1
 
@@ -868,12 +816,6 @@ _dk_compose_files() {
     fi
     if [[ "$build_local" -eq 1 && -f "${docker_dir}/docker-compose.dind.build.yml" ]]; then
       _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind.build.yml")
-    fi
-    if [[ "$cpp_on" -eq 1 && -f "${docker_dir}/docker-compose.cpp-dind.yml" ]]; then
-      _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.cpp-dind.yml")
-      if [[ "$build_local" -eq 1 && -f "${docker_dir}/docker-compose.cpp-dind.build.yml" ]]; then
-        _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.cpp-dind.build.yml")
-      fi
     fi
   fi
   mounts_file="$(_dk_mounts_compose_file)"
