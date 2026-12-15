@@ -3686,4 +3686,184 @@ PY
   [[ "$child_out" == "cherny|unix:///tmp/custom.sock|Custom OS" ]]
 )
 
+# 49. v0.2.31 deep audit & Codex review regressions:
+#     (a) Claude/AGY placeholder version ("cached"/"bundled") upgrades & numeric-first pruning
+#     (b) Host seed cache preserves source 0700 mode & uses independent inode (no hard link)
+#     (c) Login/interactive shell env guards (/etc/profile.d/cac-env.sh, ~/.profile, ~/.zshrc) & should_initialize_zshrc
+#     (d) Portable find (no GNU -quit), cac docker cpp off atomic .env, _dk_docker_platform from .env,
+#         cac clip precedence, cac docker stop --help rejection, cac-check TCP & CAC_DISABLE_IPV6=0
+(
+  set -euo pipefail
+
+  # (a) ensure_claude_binary upgrades from versions/cached (old 0.1.0 -> 2.1.347), keeps newer (9.9.9),
+  #     keeps unprobable binary, and prunes obsolete placeholder files before real versions;
+  #     ensure_agy_binary probes version when seed version file says "cached".
+  upg_root="$tmp_dir/placeholder-upgrade"
+  mkdir -p "$upg_root/cseed/versions" "$upg_root/aseed"
+  printf '2.1.347\n' > "$upg_root/cseed/version"
+  printf '#!/bin/sh\necho "2.1.347 (Claude Code)"\n' > "$upg_root/cseed/versions/2.1.347"
+  chmod 0755 "$upg_root/cseed/versions/2.1.347"
+  printf 'cached\n' > "$upg_root/aseed/version"
+  printf '#!/bin/sh\necho "1.5.31"\n' > "$upg_root/aseed/agy"
+  chmod 0755 "$upg_root/aseed/agy"
+
+  python3 - "$repo_root/docker/entrypoint.sh" "$upg_root" <<'PY'
+import os, re, subprocess, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+vgt = re.search(r"^version_gt\(\) \{.*?^\}", text, re.M | re.S).group(0)
+fc = re.search(r"^ensure_claude_binary\(\) \{.*?^\}", text, re.M | re.S).group(0)
+fa = re.search(r"^ensure_agy_binary\(\) \{.*?^\}", text, re.M | re.S).group(0)
+fc = fc.replace("/usr/local/share/cac-claude-seed", f"{sys.argv[2]}/cseed")
+fa = fa.replace("/usr/local/share/cac-agy-seed", f"{sys.argv[2]}/aseed")
+
+def run_case(name, setup_fn):
+    h = os.path.join(sys.argv[2], name)
+    os.makedirs(os.path.join(h, ".local/share/claude/versions"), exist_ok=True)
+    os.makedirs(os.path.join(h, ".local/bin"), exist_ok=True)
+    setup_fn(h)
+    script = f"set -euo pipefail\nPROFILE_HOME='{h}'\n{vgt}\n{fc}\n{fa}\nensure_claude_binary\nensure_agy_binary\n"
+    subprocess.run(["bash", "-c", script], check=True)
+    return h
+
+# Case 1: old Claude behind versions/cached + old AGY 0.1.0 behind seed version="cached" -> both upgrade
+def setup_old(h):
+    for fname, ver in (("cached", "0.1.0 (Claude Code)"), ("2.1.346", "2.1.346 (Claude Code)")):
+        p = os.path.join(h, ".local/share/claude/versions", fname)
+        open(p, "w").write(f"#!/bin/sh\necho '{ver}'\n")
+        os.chmod(p, 0o755)
+    os.symlink(os.path.join(h, ".local/share/claude/versions/cached"), os.path.join(h, ".local/bin/claude"))
+    ap = os.path.join(h, ".local/bin/agy")
+    open(ap, "w").write("#!/bin/sh\necho '0.1.0'\n")
+    os.chmod(ap, 0o755)
+
+h1 = run_case("case_old", setup_old)
+assert os.path.basename(os.path.realpath(os.path.join(h1, ".local/bin/claude"))) == "2.1.347"
+assert not os.path.exists(os.path.join(h1, ".local/share/claude/versions/cached")), "stale placeholder should be pruned"
+assert os.path.exists(os.path.join(h1, ".local/share/claude/versions/2.1.346"))
+agy_v1 = subprocess.check_output([os.path.join(h1, ".local/bin/agy"), "--version"], text=True).strip()
+assert agy_v1 == "1.5.31", agy_v1
+
+# Case 2: newer Claude behind versions/bundled (9.9.9) & newer AGY (9.9.9) -> neither downgrades
+def setup_newer(h):
+    p = os.path.join(h, ".local/share/claude/versions/bundled")
+    open(p, "w").write("#!/bin/sh\necho '9.9.9 (Claude Code)'\n")
+    os.chmod(p, 0o755)
+    os.symlink(p, os.path.join(h, ".local/bin/claude"))
+    ap = os.path.join(h, ".local/bin/agy")
+    open(ap, "w").write("#!/bin/sh\necho '9.9.9'\n")
+    os.chmod(ap, 0o755)
+
+h2 = run_case("case_newer", setup_newer)
+assert os.path.basename(os.path.realpath(os.path.join(h2, ".local/bin/claude"))) == "bundled"
+agy_v2 = subprocess.check_output([os.path.join(h2, ".local/bin/agy"), "--version"], text=True).strip()
+assert agy_v2 == "9.9.9", agy_v2
+PY
+
+  # (b) Seed cache copy_isolated preserves source 0700 mode and never shares inode with source.
+  iso_root="$tmp_dir/seed-iso-test"
+  mkdir -p "$iso_root/data/home/cherny/.local/bin" "$iso_root/cache"
+  python3 - "$iso_root/data/home/cherny/.local/bin/agy" <<'PY'
+import os, sys
+elf_arm64 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x02\x00\xb7\x00" + b"\x00" * 44
+with open(sys.argv[1], "wb") as fh:
+    fh.write(elf_arm64)
+os.chmod(sys.argv[1], 0o700)
+PY
+  CAC_DATA="$iso_root/data" CAC_SEED_CACHE_ROOT="$iso_root/cache" CAC_FAKE_USER="cherny" \
+  bash -euo pipefail -c "
+    export CAC_ROOT=\"$repo_root\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    _dk_prepare_seed_cache linux/arm64 >/dev/null
+  "
+  python3 - "$iso_root/data/home/cherny/.local/bin/agy" "$iso_root/cache/arm64/agy/agy" <<'PY'
+import os, stat, sys
+src, dst = sys.argv[1:3]
+st_src, st_dst = os.stat(src), os.stat(dst)
+assert stat.S_IMODE(st_src.st_mode) == 0o700, oct(st_src.st_mode)
+assert stat.S_IMODE(st_dst.st_mode) == 0o755, oct(st_dst.st_mode)
+assert not os.path.samefile(src, dst), "seed cache must not hard-link source file"
+PY
+
+  # (c) /etc/profile.d/cac-env.sh guard + should_initialize_zshrc accepts guarded hook.
+  grep -q 'elif \[ -z "\\\${CAC_RUNTIME_USER:-}" \]; then' "$repo_root/docker/entrypoint.sh"
+  python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir" <<'PY'
+import os, re, subprocess, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+fn = re.search(r"^should_initialize_zshrc\(\) \{.*?^\}", text, re.M | re.S).group(0)
+z1 = os.path.join(sys.argv[2], "z_guarded")
+open(z1, "w").write('[ -z "${CAC_RUNTIME_USER:-}" ] && [ -f ~/.cac-env ] && . ~/.cac-env\n')
+subprocess.run(["bash", "-c", f"set -euo pipefail\n{fn}\nshould_initialize_zshrc '{z1}'\n"], check=True)
+PY
+
+  # (d) Portable find (no GNU -quit) & non-fatal cac docker stop --help / unknown flag rejection.
+  ! grep -n ' -quit' "$repo_root/scripts/install-lan.sh" "$repo_root/src/cmd_self.sh"
+  stop_help="$(bash "$repo_root/cac" docker stop --help)"
+  grep -q 'Usage: cac docker stop' <<<"$stop_help"
+  ! bash "$repo_root/cac" docker stop --bogus-flag >/dev/null 2>&1
+
+  # (e) _dk_docker_platform honors CAC_DOCKER_PLATFORM from docker/.env even without _dk_load_env.
+  plat_dir="$tmp_dir/plat-env"
+  mkdir -p "$plat_dir/lib"
+  cp "$repo_root/docker/lib/dotenv.py" "$plat_dir/lib/dotenv.py"
+  printf 'CAC_DOCKER_PLATFORM=linux/arm64\n' > "$plat_dir/.env"
+  got_plat="$(env -u CAC_DOCKER_PLATFORM CAC_DOCKER_DIR="$plat_dir" bash -euo pipefail -c "
+    export CAC_ROOT=\"$repo_root\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    _dk_env_file=\"$plat_dir/.env\"
+    _dk_docker_platform
+  ")"
+  [[ "$got_plat" == "linux/arm64" ]]
+
+  # (f) cac docker cpp off does NOT mutate .env when lean image prep fails on a running stack.
+  cpp_off_dir="$tmp_dir/cpp-off-env"
+  mkdir -p "$cpp_off_dir/lib"
+  cp "$repo_root/docker/lib/dotenv.py" "$cpp_off_dir/lib/dotenv.py"
+  printf 'PROXY_URI=socks5://127.0.0.1:1080\nCAC_ENABLE_CPP=1\n' > "$cpp_off_dir/.env"
+  if CAC_DOCKER_DIR="$cpp_off_dir" bash -euo pipefail -c "
+    export CAC_ROOT=\"$repo_root\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+    _dk_init() { _dk_env_file=\"$cpp_off_dir/.env\"; }
+    _dk_container_state() { echo running; }
+    _dk_compose() { echo running; }
+    _dk_local_image_matches_platform() { return 1; }
+    _dk_should_build_local() { return 1; }
+    _dk_prepare_pinned_runtime_image() { return 1; }
+    _dk_cmd_cpp off
+  " >/dev/null 2>&1; then
+    exit 1
+  fi
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$cpp_off_dir/.env" get CAC_ENABLE_CPP)" == "1" ]]
+
+  # (g) clip.env overrides docker/.env CAC_CLIP_* even after _dk_load_env runs.
+  clip_prec_dir="$tmp_dir/clip-prec"
+  mkdir -p "$clip_prec_dir/home/.cac" "$clip_prec_dir/docker/lib"
+  cp "$repo_root/docker/lib/dotenv.py" "$clip_prec_dir/docker/lib/dotenv.py"
+  printf 'CAC_CLIP_HOTKEY=ctrl+alt+v\nCAC_CLIP_COMPRESS_THRESHOLD=512KB\n' > "$clip_prec_dir/docker/.env"
+  printf 'CAC_CLIP_HOTKEY=ctrl+alt+p\nCAC_CLIP_COMPRESS_THRESHOLD=2MB\n' > "$clip_prec_dir/home/.cac/clip.env"
+  got_clip="$(env -u CAC_CLIP_HOTKEY -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_NO_HOTKEY \
+    HOME="$clip_prec_dir/home" CAC_DOCKER_DIR="$clip_prec_dir/docker" bash -euo pipefail -c "
+    export CAC_ROOT=\"$repo_root\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_clip.sh\"
+    _dk_env_file=\"$clip_prec_dir/docker/.env\"
+    _dk_load_env
+    printf '%s|%s\n' \"\$(_dk_clip_effective_hotkey)\" \"\$(_dk_clip_effective_compress_threshold)\"
+  ")"
+  [[ "$got_clip" == "ctrl+alt+p|2MB" ]]
+)
+
+
 

@@ -49,6 +49,7 @@ type Guard struct {
 	privateNetworks  []netip.Prefix
 	zeroNet          netip.Prefix
 	linkLocalNet     netip.Prefix
+	aliIMDSIP        netip.Addr
 	cgnatNet         netip.Prefix
 	broadcastIP      netip.Addr
 }
@@ -79,6 +80,7 @@ func NewGuard(cfg GuardConfig) *Guard {
 		},
 		zeroNet:      netip.MustParsePrefix("0.0.0.0/8"),
 		linkLocalNet: netip.MustParsePrefix("169.254.0.0/16"),
+		aliIMDSIP:    netip.MustParseAddr("100.100.100.200"),
 		cgnatNet:     netip.MustParsePrefix("100.64.0.0/10"),
 		broadcastIP:  netip.MustParseAddr("255.255.255.255"),
 	}
@@ -159,8 +161,8 @@ func (g *Guard) Check(dst netip.AddrPort) (RejectReason, bool) {
 		return RejectBroadcast, false
 	}
 
-	// 4. Link-local / cloud metadata 169.254.0.0/16 is NEVER allowed.
-	if g.linkLocalNet.Contains(ip) {
+	// 4. Link-local / cloud metadata (169.254.0.0/16 and Alibaba IMDS 100.100.100.200) are NEVER allowed.
+	if g.linkLocalNet.Contains(ip) || ip == g.aliIMDSIP {
 		return RejectLinkLocal, false
 	}
 

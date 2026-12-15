@@ -122,7 +122,7 @@ check_isolation() {
 }
 
 check_ipv6_disabled() {
-  if [[ "${_CALLER_DISABLE_IPV6:-}" == "0" ]]; then
+  if [[ "${_CALLER_DISABLE_IPV6:-${CAC_DISABLE_IPV6:-}}" == "0" ]]; then
     echo "IPv6 explicitly enabled (DISABLE_IPV6=0)"
     return 0
   fi
@@ -151,7 +151,32 @@ check_dns() {
 }
 
 check_tcp() {
-  timeout 5 bash -c 'echo >/dev/tcp/google.com/443' 2>/dev/null && echo "google.com:443 reachable"
+  python3 - <<'PY' 2>/dev/null && echo "google.com:443 reachable"
+import socket, time
+
+host, port = "google.com", 443
+for attempt in range(2):
+    infos = []
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        try:
+            infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+    for fam, typ, proto, _, addr in infos[:2]:
+        sock = socket.socket(fam, typ, proto)
+        sock.settimeout(8)
+        try:
+            sock.connect(addr)
+            sock.close()
+            raise SystemExit(0)
+        except OSError:
+            sock.close()
+    if attempt == 0:
+        time.sleep(0.5)
+raise SystemExit(1)
+PY
 }
 
 check_http() {

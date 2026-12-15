@@ -16,6 +16,7 @@ Index of documentation for `cac-docker-claude`.
 
 ## Audit Reports (`docs/audits/`)
 
+- [Container Verification & Design Review — v0.2.31](audits/CODE_REVIEW_v0.2.31.md) — Runtime checks, upgrade and cache bugs, and DinD and gateway design differences.
 - [SOCKS5 Gateway Design Audit (`SOCKS5_GATEWAY_DESIGN_REVIEW.md`)](audits/SOCKS5_GATEWAY_DESIGN_REVIEW.md) — Architectural, kernel (`sockmap`), and security review of the v1 SOCKS5 gateway optimization plan (findings incorporated into v2).
 - [DinD Design Security Audit (`DIND_DESIGN_REVIEW.md`)](audits/DIND_DESIGN_REVIEW.md) — Codex architectural and security review of the isolated DinD sidecar design (findings incorporated into v2).
 - [Security Code Audit — v0.2.5 (`SECURITY_REVIEW.md`)](audits/SECURITY_REVIEW.md) — Security audit covering agent boundaries, gateway/credentials, identity diagnostics, and memory/resource isolation.

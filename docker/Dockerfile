@@ -58,9 +58,18 @@ RUN --mount=type=bind,from=seed-cache,source=/,target=/seed-cache \
         [ -n "$cached_bin" ] && cached_ver="$(basename "$cached_bin")"; \
       fi; \
       if [ -n "$cached_bin" ] && check_elf_arch "$cached_bin" "$arch"; then \
-        echo "Claude Code: reusing local seed cache (${cached_ver}, ${arch}) — 0 MB downloaded"; \
         cp "$cached_bin" "/out/cac-claude-seed/versions/${cached_ver}"; \
         chmod 0755 "/out/cac-claude-seed/versions/${cached_ver}"; \
+        case "$cached_ver" in \
+          ""|cached|bundled) \
+            probed_ver="$(timeout 5 "/out/cac-claude-seed/versions/${cached_ver}" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-' || true)"; \
+            if [ -n "$probed_ver" ] && [ "$probed_ver" != "$cached_ver" ]; then \
+              mv -f "/out/cac-claude-seed/versions/${cached_ver}" "/out/cac-claude-seed/versions/${probed_ver}"; \
+              cached_ver="$probed_ver"; \
+            fi; \
+            ;; \
+        esac; \
+        echo "Claude Code: reusing local seed cache (${cached_ver}, ${arch}) — 0 MB downloaded"; \
         printf '%s\n' "$cached_ver" > /out/cac-claude-seed/version; \
         chmod -R a+rX /out/cac-claude-seed; \
         exit 0; \
@@ -119,14 +128,20 @@ RUN --mount=type=bind,from=seed-cache,source=/,target=/seed-cache \
     mkdir -p /out/cac-agy-seed; \
     if [ "${CAC_AGENT_CACHE_BUST}" = "0" ] && [ "${CAC_AGY_CACHE_BUST}" = "0" ] && [ -f /seed-cache/agy/agy ]; then \
       if check_elf_arch /seed-cache/agy/agy "$arch"; then \
-        cached_ver="bundled"; \
+        cached_ver=""; \
         if [ -f /seed-cache/agy/version ]; then \
           cached_ver="$(tr -d ' \t\r\n' < /seed-cache/agy/version 2>/dev/null || true)"; \
-          cached_ver="${cached_ver:-bundled}"; \
         fi; \
-        echo "Antigravity CLI: reusing local seed cache (${cached_ver}, ${arch}) — 0 MB downloaded"; \
         cp /seed-cache/agy/agy /out/cac-agy-seed/agy; \
         chmod 0755 /out/cac-agy-seed/agy; \
+        case "$cached_ver" in \
+          ""|cached|bundled) \
+            probed_ver="$(timeout 5 /out/cac-agy-seed/agy --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"; \
+            [ -n "$probed_ver" ] && cached_ver="$probed_ver"; \
+            ;; \
+        esac; \
+        cached_ver="${cached_ver:-bundled}"; \
+        echo "Antigravity CLI: reusing local seed cache (${cached_ver}, ${arch}) — 0 MB downloaded"; \
         printf '%s\n' "$cached_ver" > /out/cac-agy-seed/version; \
         chmod -R a+rX /out/cac-agy-seed; \
         exit 0; \
@@ -302,6 +317,14 @@ RUN --mount=type=cache,id=cac-dl-cache,target=/tmp/cac-dl-cache,sharing=locked \
     chmod -R go-w /usr/local/share/oh-my-zsh /usr/local/share/zsh-plugins
 
 RUN set -eux; \
+    existing_gid_grp="$(getent group "${CAC_FAKE_GID}" | cut -d: -f1 || true)"; \
+    if [ -n "$existing_gid_grp" ] && [ "$existing_gid_grp" != "${CAC_FAKE_USER}" ]; then \
+      groupmod -g 29999 "$existing_gid_grp" || true; \
+    fi; \
+    existing_uid_usr="$(getent passwd "${CAC_FAKE_UID}" | cut -d: -f1 || true)"; \
+    if [ -n "$existing_uid_usr" ] && [ "$existing_uid_usr" != "${CAC_FAKE_USER}" ]; then \
+      usermod -u 29999 "$existing_uid_usr" || true; \
+    fi; \
     getent group "${CAC_FAKE_GID}" >/dev/null || groupadd -g "${CAC_FAKE_GID}" "${CAC_FAKE_USER}"; \
     id -u "${CAC_FAKE_USER}" >/dev/null 2>&1 || useradd -m -u "${CAC_FAKE_UID}" -g "${CAC_FAKE_GID}" -s /bin/bash "${CAC_FAKE_USER}"; \
     usermod -aG sudo "${CAC_FAKE_USER}"; \

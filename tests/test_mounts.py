@@ -140,6 +140,19 @@ class MountsRenderTests(unittest.TestCase):
             self.assertIsNotNone(rendered)
             self.assertIn(str(real_proj.resolve()), rendered)
 
+    def test_rejects_leading_double_slash_reserved_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            host_dir = Path(tmp) / "ok"
+            host_dir.mkdir()
+            state = Path(tmp) / "mounts.json"
+            for bad_target in ("//etc", "//root", "//workspace", "//home/cherny", "//usr/bin", "//"):
+                state.write_text(
+                    json.dumps([{"host_path": str(host_dir), "container_path": bad_target}]),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=f"expected {bad_target} to be rejected"):
+                    mounts.render_mounts_compose(state, home_env=tmp)
+
 
 if __name__ == "__main__":
     unittest.main()

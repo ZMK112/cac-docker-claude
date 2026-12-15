@@ -220,19 +220,19 @@ func isPlainHostPort(s string) bool {
 }
 
 func tryB64DecodeUserinfo(s string) string {
-	if strings.ContainsAny(s, ":%") {
+	unescaped := s
+	if strings.ContainsRune(s, '%') {
 		if u, err := url.PathUnescape(s); err == nil {
-			return u
+			unescaped = u
 		}
-		return s
 	}
-	if decoded, err := b64Decode(s); err == nil && strings.ContainsRune(decoded, ':') {
+	if strings.ContainsRune(unescaped, ':') {
+		return unescaped
+	}
+	if decoded, err := b64Decode(unescaped); err == nil && strings.ContainsRune(decoded, ':') {
 		return decoded
 	}
-	if u, err := url.PathUnescape(s); err == nil {
-		return u
-	}
-	return s
+	return unescaped
 }
 
 func b64Decode(s string) (string, error) {

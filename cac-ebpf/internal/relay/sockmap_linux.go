@@ -234,7 +234,7 @@ func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn
 	// and fall back cleanly to C1 splice.
 	cHasPost, err1 := tcpHasReadableData(client)
 	uHasPost, err2 := tcpHasReadableData(upstream)
-	if err1 != nil || err2 != nil || cHasPost || uHasPost || e.hasSKPassOrRedirectErr(cCookie, uCookie) {
+	if err1 != nil || err2 != nil || cHasPost || uHasPost || e.hasSKPassOrRedirectErr(cCookie, uCookie, true, true) {
 		cEOFPost, uEOFPost, drainErr := e.drainPsockIngressAndDetach(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget)
 		if drainErr != nil {
 			return drainErr
@@ -337,10 +337,16 @@ func (e *SockmapEngine) collectAndDetach(cCookie, uCookie uint64) {
 	e.detachPair(cCookie, uCookie)
 }
 
-func (e *SockmapEngine) hasSKPassOrRedirectErr(cCookie, uCookie uint64) bool {
-	for _, cookie := range []uint64{cCookie, uCookie} {
+func (e *SockmapEngine) hasSKPassOrRedirectErr(cCookie, uCookie uint64, checkClient, checkUpstream bool) bool {
+	if checkClient {
 		var meta bpfSockMeta
-		if err := e.objs.MetaMap.Lookup(&cookie, &meta); err == nil && (meta.RedirectErrors > 0 || meta.SkPassCount > 0) {
+		if err := e.objs.MetaMap.Lookup(&cCookie, &meta); err == nil && (meta.RedirectErrors > 0 || meta.SkPassCount > 0) {
+			return true
+		}
+	}
+	if checkUpstream {
+		var meta bpfSockMeta
+		if err := e.objs.MetaMap.Lookup(&uCookie, &meta); err == nil && (meta.RedirectErrors > 0 || meta.SkPassCount > 0) {
 			return true
 		}
 	}
@@ -397,13 +403,20 @@ func (e *SockmapEngine) drainPsockIngressAndDetach(
 	// peer while the peer is still in sock_hash (with peer_map deleted) would let
 	// the peer's reply land in peer->psock->ingress_msg and get zapped by
 	// SockHash.Delete().
+	const maxDrainBytes = 4 * 1024 * 1024
 	readPending := func(src *net.TCPConn) ([]byte, bool, error) {
 		var pending []byte
 		buf := make([]byte, 32*1024)
 		for {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return pending, false, ctxErr
+			}
 			hasData, herr := tcpHasReadableData(src)
 			if herr != nil || !hasData {
 				return pending, false, nil
+			}
+			if len(pending) >= maxDrainBytes {
+				return pending, false, fmt.Errorf("psock ingress drain exceeded %d bytes", maxDrainBytes)
 			}
 			_ = src.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 			nr, rErr := src.Read(buf)
@@ -558,7 +571,7 @@ func (e *SockmapEngine) waitEpollAndFinish(
 			return err
 		}
 		if n == 0 {
-			if e.hasSKPassOrRedirectErr(cCookie, uCookie) {
+			if e.hasSKPassOrRedirectErr(cCookie, uCookie, !clientEOF, !upstreamEOF) {
 				cEOFDrain, uEOFDrain, drainErr := e.drainPsockIngressAndDetach(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget)
 				detached = true
 				if drainErr != nil {

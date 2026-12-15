@@ -3,6 +3,8 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.net
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
       args:
         HTTP_PROXY: ${BUILD_PROXY:-${HTTP_PROXY:-}}
         HTTPS_PROXY: ${BUILD_PROXY:-${HTTPS_PROXY:-}}
@@ -17,6 +19,8 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
       target: workstation
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
       args:
         HTTP_PROXY: ${BUILD_PROXY:-${HTTP_PROXY:-}}
         HTTPS_PROXY: ${BUILD_PROXY:-${HTTPS_PROXY:-}}

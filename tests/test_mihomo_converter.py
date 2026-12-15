@@ -454,6 +454,35 @@ patch_gateway_singbox_config '{cfg_path}'
             allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "direct"})
             self.assertLess(imds_idx, allow_idx)
 
+    def test_fallback_scalar_preserves_leading_zeros_underscores_and_http_headers(self) -> None:
+        from docker.lib.mihomo import parse_scalar, proxy_to_outbound
+
+        # Leading zeros and numeric underscores must remain strings (Reality short-id / passwords).
+        self.assertEqual(parse_scalar("01234567"), "01234567")
+        self.assertEqual(parse_scalar("1234_5678"), "1234_5678")
+        self.assertEqual(parse_scalar("443"), 443)
+        self.assertEqual(parse_scalar("0"), 0)
+
+        # Mihomo http-opts.headers list values must not serialize as Python "['...']" strings.
+        out = proxy_to_outbound(
+            {
+                "name": "http-node",
+                "type": "vmess",
+                "server": "198.51.100.8",
+                "port": 80,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "cipher": "auto",
+                "network": "http",
+                "http-opts": {
+                    "path": ["/stream"],
+                    "headers": {"Host": ["cdn.example.com"], "X-Multi": ["a", "b"]},
+                },
+            }
+        )
+        headers = out["transport"]["headers"]
+        self.assertEqual(headers["Host"], "cdn.example.com")
+        self.assertEqual(headers["X-Multi"], ["a", "b"])
+
 
 if __name__ == "__main__":
     unittest.main()

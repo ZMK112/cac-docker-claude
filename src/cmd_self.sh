@@ -576,6 +576,10 @@ with open(bin_path, "rb") as fh:
 raise SystemExit(0 if h.hexdigest().lower() == expected else 1)
 PY
   then
+    if [[ -n "$verify_pubkey" ]]; then
+      _self_curl_github "$sig_url" "${clip_dl}/${art}.sig" "application/octet-stream" || _die "failed to download ${art}.sig"
+      _verify_ssh_signature "$existing_clip" "${clip_dl}/${art}.sig" "$verify_pubkey" || _die "signature verification failed for existing ${art}"
+    fi
     echo "  Reusing existing $art (SHA-256 matches)" >&2
     mkdir -p "${tmp_dir}/staged-clip" || _die "failed to stage ${art}"
     cp "$existing_clip" "${tmp_dir}/staged-clip/${art}" || _die "failed to stage ${art}"
@@ -950,7 +954,7 @@ PY
             rm -rf "$unpack_dir"
             mkdir -p "$unpack_dir" || return 2
             unzip -q "$z_path" -d "$unpack_dir" || return 2
-            install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print -quit 2>/dev/null || true)"
+            install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
             [[ -n "$install_file" ]] || return 2
             (cd "$(dirname "$install_file")" && pwd -P)
             return 0
@@ -972,7 +976,7 @@ PY
       _self_lan_verify_archive "$archive_path" "$expected_sha256" "$verify_pubkey" "" "$sig_path" || return 2
       mkdir -p "$unpack_dir" || return 2
       if tar -xzf "$archive_path" -C "$unpack_dir" 2>/dev/null; then
-        install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print -quit 2>/dev/null || true)"
+        install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
         if [[ -n "$install_file" ]]; then
           (cd "$(dirname "$install_file")" && pwd -P)
           return 0
@@ -1124,12 +1128,16 @@ _self_cmd_update_lan() {
   fi
 
   local lan_rev_file="${HOME}/.cac/source/.cac-lan-rev" remote_sha="" saved_sha="" probe_repo=""
-  probe_repo="${repo:-${_SELF_LAN_SSH_REPO:-}}"
-  if [[ "$force" != "1" && -z "$expected_sha256" && -n "$probe_repo" && -f "$lan_rev_file" ]] && command -v git >/dev/null 2>&1; then
-    saved_sha="$(tr -d ' \t\r\n' < "$lan_rev_file" 2>/dev/null || true)"
-    if [[ -n "$saved_sha" ]]; then
-      remote_sha="$(_self_lan_run_git "$probe_repo" "$ca_bundle" ls-remote -- "$probe_repo" "refs/heads/${ref}" "refs/tags/${ref}^{}" "refs/tags/${ref}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
-      if [[ -n "$remote_sha" && "$remote_sha" == "$saved_sha" ]]; then
+  probe_repo="${repo:-${_SELF_LAN_HTTPS_URL:-${_SELF_LAN_SSH_REPO:-}}}"
+  if [[ -z "$expected_sha256" && -n "$probe_repo" ]] && command -v git >/dev/null 2>&1; then
+    remote_sha="$(_self_lan_run_git "$probe_repo" "$ca_bundle" ls-remote -- "$probe_repo" "refs/heads/${ref}" "refs/tags/${ref}^{}" "refs/tags/${ref}" 2>/dev/null | awk '
+      $2 ~ /\^\{\}$/ { deref = $1 }
+      first == "" { first = $1 }
+      END { print (deref != "" ? deref : first) }
+    ' || true)"
+    if [[ "$force" != "1" && -n "$remote_sha" && -f "$lan_rev_file" ]]; then
+      saved_sha="$(tr -d ' \t\r\n' < "$lan_rev_file" 2>/dev/null || true)"
+      if [[ -n "$saved_sha" && "$remote_sha" == "$saved_sha" ]]; then
         echo "  Target ref: $(_green "$ref") (${remote_sha::10})" >&2
         echo "$(_green_bold "Already up to date") $(_dim "use --force to reinstall")" >&2
         return 0

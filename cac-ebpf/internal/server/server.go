@@ -335,12 +335,30 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 
 	// Live post-dial anti-loop guard: catches upstream DNS rotation or startup DNS
 	// resolution failure by checking the actual connected upstream peer against dst
-	// and our own listener socket.
+	// and our own listener socket (including wildcard 0.0.0.0 / :: binds).
 	if upTCP, ok := upstream.RemoteAddr().(*net.TCPAddr); ok {
 		if upIP, ok := netip.AddrFromSlice(upTCP.IP); ok {
-			upAP := netip.AddrPortFrom(upIP.Unmap(), uint16(upTCP.Port))
+			upNormIP := upIP.Unmap()
+			upAP := netip.AddrPortFrom(upNormIP, uint16(upTCP.Port))
 			dstNorm := netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
-			if upAP == dstNorm || (listenerAddr.IsValid() && upAP == listenerAddr) {
+			hitsListener := false
+			if listenerAddr.IsValid() {
+				if upAP == listenerAddr {
+					hitsListener = true
+				} else if listenerAddr.Addr().IsUnspecified() && upAP.Port() == listenerAddr.Port() {
+					if upNormIP.IsLoopback() {
+						hitsListener = true
+					} else if localIPs, lerr := policy.DiscoverLocalIPv4s(); lerr == nil {
+						for _, lip := range localIPs {
+							if lip == upNormIP {
+								hitsListener = true
+								break
+							}
+						}
+					}
+				}
+			}
+			if upAP == dstNorm || hitsListener {
 				if s.opts.Collector != nil {
 					s.opts.Collector.IncRejectReason(string(policy.RejectUpstreamLoop))
 				}

@@ -92,12 +92,12 @@ flowchart TD
 
 ## 4. 状态模型与生命周期
 
-将“零痕迹”明确拆分为两个可核对状态：
-- **从未启用（`CAC_ENABLE_DIND=0`）**：使用基础工作站镜像（零 `docker` CLI、零 `DOCKER_HOST`、无 `dind` 容器、无 `cac_dind_*` 卷）。
+将“隔离状态”明确拆分为两个可核对状态（自 v0.2.26 起，只读 `docker:27-cli` / Compose / Buildx 已常驻基础工作站镜像以合并镜像矩阵，未启用或关闭 DinD 时不存在任何 Docker daemon、socket 或 `DOCKER_HOST` 执行端点）：
+- **未启用（`CAC_ENABLE_DIND=0`）**：无 `dind` 容器、无 `/run/cac-dind/docker.sock`、无 `DOCKER_HOST`、无 `cac_dind_*` 卷（仅基础镜像保留只读客户端二进制）。
 - **启用后关闭（`cac docker dind off`）**：
   1. 先使用**包含 DinD override 的 Compose 文件列表**停止并删除 `boris-dind` 容器与临时 `cac_dind_sock` 卷（防止先改 `.env` 导致 `dind` 变成孤儿容器）；
   2. 再将 `.env` 设为 `CAC_ENABLE_DIND=0`；
-  3. 重建 `cac` 切回基础镜像，撤销执行端点；保留镜像缓存卷 `cac_dind_data` / `cac_dind_rootless_data` 并明确提示占用状态（需要彻底清除时执行 `cac docker dind off --purge-data` 或 `cac docker destroy --purge-dind-data`）。
+  3. 重建 `cac` 撤销 `/run/cac-dind/docker.sock` 与 `DOCKER_HOST` 执行端点；保留镜像缓存卷 `cac_dind_data` / `cac_dind_rootless_data` 并明确提示占用状态（需要彻底清除时执行 `cac docker dind off --purge-data` 或 `cac docker destroy --purge-dind-data`）。
 
 ---
 

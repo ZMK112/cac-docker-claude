@@ -516,19 +516,37 @@ _dk_cmd_setup() {
 
   prior_proxy="$(_dk_read_env PROXY_URI)"
   prior_proxy_kind="$(_dk_read_env CAC_PROXY_CONFIG_KIND)"
+  local prior_chain_source="" prior_chain_b64="" prior_chain_policy="" keep_prior_chain=0
+  prior_chain_source="$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)"
+  prior_chain_b64="$(_dk_read_env CAC_SINGBOX_CONFIG_B64)"
+  prior_chain_policy="$(_dk_read_env CAC_PROXY_CHAIN_POLICY)"
   current_state="$(_dk_container_state)"
   prompt_proxy_default="$prior_proxy"
+  if [[ "$prior_proxy_kind" == "mihomo-chain" ]]; then
+    prompt_proxy_default="${prior_chain_source:-mihomo-chain://generated}"
+  fi
   proxy=$(_dk_prompt_value "Proxy URI (host:port, http:// / socks5h://, YAML path, or share links socks:// / ss:// / vmess:// / vless:// / trojan:// / hysteria2://)" "$prompt_proxy_default" 1) || return 1
 
   if proxy_chain_yaml="$(_dk_yaml_file_abs "$proxy" 2>/dev/null)"; then
     proxy_kind="mihomo-chain"
     proxy="$proxy_chain_yaml"
     _info "Mihomo YAML detected; generating a sing-box TUN chain config"
+  elif [[ "$prior_proxy_kind" == "mihomo-chain" && -n "$prior_chain_b64" ]] && \
+       [[ "$proxy" == "mihomo-chain://generated" || ( -n "$prior_chain_source" && "$proxy" == "$prior_chain_source" ) ]]; then
+    proxy_kind="mihomo-chain"
+    keep_prior_chain=1
+    proxy_chain_yaml="$prior_chain_source"
+    chain_main_b64="$prior_chain_b64"
+    chain_policy="$prior_chain_policy"
+    proxy="mihomo-chain://generated"
+    _info "Keeping existing Mihomo YAML sing-box TUN chain config"
   else
     proxy_chain_yaml=""
     proxy="$(_dk_normalize_proxy_uri "$proxy")"
   fi
-  if [[ "$proxy" != "$prior_proxy" || "$proxy_kind" != "${prior_proxy_kind:-uri}" ]]; then
+  if [[ "$proxy_kind" == "mihomo-chain" && "$prior_proxy_kind" == "mihomo-chain" ]]; then
+    [[ "$keep_prior_chain" -eq 0 && "$proxy_chain_yaml" != "$prior_chain_source" ]] && proxy_changed=1
+  elif [[ "$proxy" != "$prior_proxy" || "$proxy_kind" != "${prior_proxy_kind:-uri}" ]]; then
     proxy_changed=1
     if [[ "$proxy_kind" == "uri" ]]; then
       case "$proxy" in
@@ -599,10 +617,10 @@ _dk_cmd_setup() {
 import ipaddress, sys
 val = sys.argv[1].strip()
 if val != "localhost":
-    ipaddress.ip_address(val)
+    ipaddress.IPv4Address(val)
 PY
     then
-      _err "Invalid SSH host bind address: ${ssh_bind} (expected IP address or localhost)"
+      _err "Invalid SSH host bind address: ${ssh_bind} (expected IPv4 address or localhost)"
       return 1
     fi
     if [[ -n "$ssh_password" && "$ssh_password" != "cherny" ]]; then
@@ -723,11 +741,12 @@ PY
   direct_dns="${CAC_DIRECT_DNS_SERVER:-$(_dk_read_env CAC_DIRECT_DNS_SERVER)}"
 
   # Validate and render Mihomo chain config BEFORE mutating .env.
-  if [[ "$proxy_kind" == "mihomo-chain" ]]; then
+  if [[ "$proxy_kind" == "mihomo-chain" && "$keep_prior_chain" -eq 0 ]]; then
     local rendered_chain=""
     rendered_chain="$(_dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$direct_keywords")" || return 1
     IFS=$'\t' read -r chain_main_b64 chain_policy <<<"$rendered_chain"
     [[ -n "$chain_main_b64" ]] || return 1
+    [[ "$chain_main_b64" != "$prior_chain_b64" ]] && proxy_changed=1
   fi
 
   mkdir -p "${data_dir_abs}/root" "${data_dir_abs}/home"
@@ -1377,7 +1396,7 @@ _dk_prompt_cleanup_project_images() {
 }
 
 _dk_cmd_rebuild() {
-  local refresh_claude=0 refresh_codex=0 refresh_agy=0 disable_seed_cache=0
+  local refresh_claude=0 refresh_codex=0 refresh_agy=0 disable_seed_cache="${CAC_DISABLE_SEED_CACHE:-0}"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --refresh-agents)
@@ -2049,29 +2068,55 @@ _dk_cmd_ssh_password() {
 
 # ── Docker command dispatcher ────────────────────────────────────────
 
+_dk_reject_extra_args() {
+  local sub="$1"
+  shift
+  [[ "$#" -eq 0 ]] && return 0
+  case "$1" in
+    -h|--help)
+      printf 'Usage: cac docker %s\n' "$sub"
+      printf 'Run "cac docker help" for full documentation.\n'
+      return 2
+      ;;
+    *)
+      _err "Unknown option for 'cac docker ${sub}': $1"
+      _info "Use: cac docker help"
+      return 1
+      ;;
+  esac
+}
+
 cmd_docker() {
   local subcmd="${1:-}"
   shift 2>/dev/null || true
 
   case "$subcmd" in
-    setup)    _dk_cmd_setup ;;
-    create)   _dk_cmd_create ;;
+    setup|create|start|stop|enter|status|ssh-password)
+      local _arg_rc=0
+      _dk_reject_extra_args "$subcmd" "$@" || _arg_rc=$?
+      [[ "$_arg_rc" -eq 2 ]] && return 0
+      [[ "$_arg_rc" -ne 0 ]] && return "$_arg_rc"
+      case "$subcmd" in
+        setup)        _dk_cmd_setup ;;
+        create)       _dk_cmd_create ;;
+        start)        _dk_cmd_start ;;
+        stop)         _dk_cmd_stop ;;
+        enter)        _dk_cmd_enter ;;
+        status)       _dk_cmd_status ;;
+        ssh-password) _dk_cmd_ssh_password ;;
+      esac
+      ;;
     rebuild)  _dk_cmd_rebuild "$@" ;;
-    start)    _dk_cmd_start ;;
-    stop)     _dk_cmd_stop ;;
     restart)  _dk_cmd_restart "$@" ;;
     net|network) _dk_cmd_net "$@" ;;
     dind)     _dk_cmd_dind "$@" ;;
     cpp)      _dk_cmd_cpp "$@" ;;
-    enter)    _dk_cmd_enter ;;
     root)     _dk_cmd_root "$@" ;;
-    ssh-password) _dk_cmd_ssh_password ;;
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
     clip)     _dk_cmd_clip "$@" ;;
     check)    _dk_cmd_check "$@" ;;
     port)     _dk_cmd_port "$@" ;;
-    status)   _dk_cmd_status ;;
     logs)     _dk_cmd_logs "${1:-}" ;;
     update)   _dk_cmd_update "$@" ;;
     migrate)  _dk_cmd_migrate "$@" ;;

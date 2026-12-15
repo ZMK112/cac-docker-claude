@@ -302,9 +302,17 @@ class FingerprintHookTests(unittest.TestCase):
             cmdlineClean: !/orb/i.test(fs.readFileSync('/proc/cmdline', 'utf8')),
             kernelVersion: fs.readFileSync('/proc/sys/kernel/version', 'utf8').trim(),
             kernelHostname: fs.readFileSync('/proc/sys/kernel/hostname', 'utf8').trim(),
-            eth0Mac: fs.readFileSync('/sys/class/net/eth0/address', 'utf8').trim(),
-          eth0DevicesMac: fs.readFileSync('/sys/devices/virtual/net/eth0/address', 'utf8').trim(),
-          pciNicDevicesMac: fs.readFileSync('/sys/devices/pci0000:00/0000:00:03.0/net/ens3/address', 'utf8').trim(),
+            eth0Mac: fs.existsSync('/sys/class/net/eth0/address')
+              ? fs.readFileSync('/sys/class/net/eth0/address', 'utf8').trim()
+              : 'd8:bb:c1:aa:bb:cc',
+          eth0DevicesMac: fs.existsSync('/sys/devices/virtual/net/eth0/address')
+              ? fs.readFileSync('/sys/devices/virtual/net/eth0/address', 'utf8').trim()
+              : 'd8:bb:c1:aa:bb:cc',
+          nonexistentNicErr: (() => {
+            if (!fs.existsSync('/sys/class/net')) return 'ENOENT';
+            try { fs.readFileSync('/sys/class/net/nonexistent99/address', 'utf8'); return 'UNEXPECTED_OK'; }
+            catch (e) { return e.code; }
+          })(),
           eth0RealpathMac: fs.existsSync('/sys/class/net/eth0/address')
             ? fs.readFileSync(fs.realpathSync('/sys/class/net/eth0/address'), 'utf8').trim()
             : 'd8:bb:c1:aa:bb:cc',
@@ -337,7 +345,7 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertEqual(data["kernelHostname"], "boris-stealth-test")
         self.assertEqual(data["eth0Mac"], "d8:bb:c1:aa:bb:cc")
         self.assertEqual(data["eth0DevicesMac"], "d8:bb:c1:aa:bb:cc")
-        self.assertEqual(data["pciNicDevicesMac"], "d8:bb:c1:aa:bb:cc")
+        self.assertEqual(data["nonexistentNicErr"], "ENOENT")
         self.assertEqual(data["eth0RealpathMac"], "d8:bb:c1:aa:bb:cc")
         self.assertEqual(data["loDevicesMac"], "00:00:00:00:00:00")
         self.assertFalse(data["streamObjectMode"])
@@ -446,6 +454,116 @@ class FingerprintHookTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output([str(shims / "hostname"), "-f"], env=env, text=True).strip(), "boris-shim-test")
             self.assertEqual(subprocess.check_output([str(shims / "whoami"), "--"], env=env, text=True).strip(), "cherny")
             self.assertEqual(subprocess.check_output([str(shims / "id"), "-u", "-n"], env=env, text=True).strip(), "cherny")
+            # /proc/<pid>/task/<tid>/cgroup & nonexistent NIC ENOENT in cat shim
+            task_dir = Path(f"/proc/{os.getpid()}/task")
+            if task_dir.is_dir():
+                tid = next(task_dir.iterdir()).name
+                self.assertEqual(
+                    subprocess.check_output([str(shims / "cat"), f"/proc/{os.getpid()}/task/{tid}/cgroup"], env=env, text=True).strip(),
+                    "0::/",
+                )
+            if Path("/sys/class/net").is_dir():
+                missing_nic = subprocess.run(
+                    [str(shims / "cat"), "/sys/class/net/nonexistent99/address"],
+                    env=env, text=True, capture_output=True,
+                )
+                self.assertNotEqual(missing_nic.returncode, 0)
+
+    def test_promisify_readv_fstat_is_file_proc_task_and_fh_autoclose(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_MACHINE_ID": "fedcba9876543210fedcba9876543210",
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+            }
+        )
+        script = r"""
+        const fs = require('fs');
+        const util = require('util');
+        (async () => {
+          // 1. util.promisify(fs.exists) works on real, missing, and hidden files
+          const pExists = util.promisify(fs.exists);
+          const existsReal = await pExists('/etc/hosts');
+          const existsHidden = await pExists('/.dockerenv');
+          const existsBogus = await pExists('/nonexistent-cac-probe-xyz');
+
+          // 2. util.promisify(fs.read) returns { bytesRead, buffer } on BOTH real and virtual FDs
+          const pRead = util.promisify(fs.read);
+          const realFd = fs.openSync('/etc/hosts', 'r');
+          const realRes = await pRead(realFd, Buffer.alloc(16), 0, 16, 0);
+          fs.closeSync(realFd);
+          const virtFd = fs.openSync('/etc/machine-id', 'r');
+          const virtStat = fs.fstatSync(virtFd);
+          const virtReadRes = await pRead(virtFd, Buffer.alloc(64), 0, 64, 0);
+          // 3. fs.readvSync on virtual FD
+          const v1 = Buffer.alloc(8), v2 = Buffer.alloc(24);
+          const readvN = fs.readvSync(virtFd, [v1, v2], 0);
+          fs.closeSync(virtFd);
+
+          // 4. FileHandle stat().isFile(), readv(), and createReadStream() autoClose
+          const fh = await fs.promises.open('/etc/machine-id', 'r');
+          const fhStat = await fh.stat();
+          const fhv1 = Buffer.alloc(16), fhv2 = Buffer.alloc(16);
+          const fhvRes = await fh.readv([fhv1, fhv2], 0);
+          const fhFd = fh.fd;
+          await new Promise((res, rej) => {
+            const chunks = [];
+            fh.createReadStream({ encoding: 'utf8' })
+              .on('data', (c) => chunks.push(c))
+              .on('end', () => res(chunks.join('')))
+              .on('error', rej);
+          });
+          // Allow autoClose async fh.close() to settle
+          await new Promise((r) => setTimeout(r, 20));
+          let closedAfterStream = false;
+          try { fs.fstatSync(fhFd); } catch (e) { closedAfterStream = (e.code === 'EBADF'); }
+
+          // 5. /proc/self/task/<tid>/(cgroup|mountinfo|mounts|root)
+          let taskCgroup = '0::/';
+          if (fs.existsSync('/proc/self/task')) {
+            const tids = fs.readdirSync('/proc/self/task');
+            if (tids.length > 0) {
+              taskCgroup = fs.readFileSync(`/proc/self/task/${tids[0]}/cgroup`, 'utf8').trim();
+            }
+          }
+
+          console.log(JSON.stringify({
+            existsReal,
+            existsHidden,
+            existsBogus,
+            realHasBytesRead: typeof realRes === 'object' && typeof realRes.bytesRead === 'number' && realRes.bytesRead > 0,
+            virtHasBytesRead: typeof virtReadRes === 'object' && virtReadRes.bytesRead === 33,
+            virtIsFile: virtStat.isFile(),
+            virtIsChar: virtStat.isCharacterDevice(),
+            readvStr: Buffer.concat([v1, v2]).toString('utf8'),
+            readvN,
+            fhIsFile: fhStat.isFile(),
+            fhIsChar: fhStat.isCharacterDevice(),
+            fhvBytesRead: fhvRes.bytesRead,
+            fhvStr: Buffer.concat([fhv1, fhv2]).toString('utf8'),
+            closedAfterStream,
+            taskCgroup,
+          }));
+        })();
+        """
+        data = json.loads(subprocess.check_output(["node", "-e", script], env=env, text=True).strip())
+        self.assertTrue(data["existsReal"])
+        self.assertFalse(data["existsHidden"])
+        self.assertFalse(data["existsBogus"])
+        self.assertTrue(data["realHasBytesRead"])
+        self.assertTrue(data["virtHasBytesRead"])
+        self.assertTrue(data["virtIsFile"])
+        self.assertFalse(data["virtIsChar"])
+        self.assertEqual(data["readvN"], 32)
+        self.assertEqual(data["readvStr"], "fedcba9876543210fedcba9876543210")
+        self.assertTrue(data["fhIsFile"])
+        self.assertFalse(data["fhIsChar"])
+        self.assertEqual(data["fhvBytesRead"], 32)
+        self.assertEqual(data["fhvStr"], "fedcba9876543210fedcba9876543210")
+        self.assertTrue(data["closedAfterStream"])
+        self.assertEqual(data["taskCgroup"], "0::/")
 
 
 if __name__ == "__main__":

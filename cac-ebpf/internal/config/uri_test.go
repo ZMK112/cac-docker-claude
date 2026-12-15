@@ -170,3 +170,31 @@ func TestParseProxyURIFromReaderRawURIWithEquals(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, strings.TrimSpace(raw))
 	}
 }
+
+func TestParseSOCKS5URI_UrlEncodedBase64PaddingAndDotenvEscapes(t *testing.T) {
+	// %3D-encoded base64 padding in socks:// userinfo must still base64-decode cleanly.
+	b64 := strings.ReplaceAll(base64.StdEncoding.EncodeToString([]byte("alice:pw")), "=", "%3D")
+	got, err := ParseSOCKS5URI("socks://" + b64 + "@198.51.100.5:1080")
+	if err != nil {
+		t.Fatalf("unexpected error for percent-encoded base64 socks URI: %v", err)
+	}
+	if got.Username != "alice" || got.Password != "pw" {
+		t.Fatalf("got (%q,%q), want (alice,pw)", got.Username, got.Password)
+	}
+
+	// Double-quoted dotenv escapes written by docker/lib/dotenv.py and unquoted inline comments.
+	envEsc := "PROXY_URI=\"socks5://u:p'a\\$s\\\\x@198.51.100.5:1080\"\n"
+	parsed, err := ParseProxyURIFromReader(strings.NewReader(envEsc))
+	if err != nil {
+		t.Fatalf("unexpected error for escaped dotenv value: %v", err)
+	}
+	if parsed != "socks5://u:p'a$s\\x@198.51.100.5:1080" {
+		t.Fatalf("got %q, want unescaped password", parsed)
+	}
+
+	envComment := "PROXY_URI=socks5://198.51.100.5:1080 # gateway proxy\n"
+	parsed2, err := ParseProxyURIFromReader(strings.NewReader(envComment))
+	if err != nil || parsed2 != "socks5://198.51.100.5:1080" {
+		t.Fatalf("inline comment stripping failed: got %q, err=%v", parsed2, err)
+	}
+}

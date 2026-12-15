@@ -249,7 +249,11 @@ func TestSystemSSHSender_HostKeyIgnoreAndKnownHostsQuoting(t *testing.T) {
 }
 
 func TestSplitSSHConfigWords_QuotedSpaces(t *testing.T) {
-	got := splitSSHConfigWords(`"/Users/John Doe/.ssh/conf.d/*.conf"  'other path/a.conf'  plain.conf`)
+	key, val, ok := splitSSHConfigDirective(`Include "/Users/John Doe/.ssh/conf.d/*.conf"  'other path/a.conf'  plain.conf`)
+	if !ok || key != "Include" {
+		t.Fatalf("splitSSHConfigDirective failed: key=%q val=%q ok=%v", key, val, ok)
+	}
+	got := splitSSHConfigWords(val)
 	want := []string{"/Users/John Doe/.ssh/conf.d/*.conf", "other path/a.conf", "plain.conf"}
 	if len(got) != len(want) {
 		t.Fatalf("got %d words (%q), want %d (%q)", len(got), got, len(want), want)

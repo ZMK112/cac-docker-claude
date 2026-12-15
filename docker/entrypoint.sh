@@ -347,6 +347,18 @@ ensure_claude_binary() {
   [[ -n "$seed_ver" ]] || return 0
   seed_bin="${seed_dir}/versions/${seed_ver}"
   [[ -x "$seed_bin" ]] || return 0
+  local effective_seed_ver="$seed_ver"
+  case "$effective_seed_ver" in
+    cached|bundled|*[!0-9A-Za-z._-]*)
+      effective_seed_ver="$(timeout 5 "$seed_bin" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-' || true)"
+      effective_seed_ver="${effective_seed_ver:-$seed_ver}"
+      ;;
+  esac
+  if [[ ! "$effective_seed_ver" =~ [0-9] ]]; then
+    local probed_seed_ver=""
+    probed_seed_ver="$(timeout 5 "$seed_bin" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-' || true)"
+    [[ -n "$probed_seed_ver" ]] && effective_seed_ver="$probed_seed_ver"
+  fi
 
   [[ -L "$PROFILE_HOME/.local/bin" ]] && rm -f "$PROFILE_HOME/.local/bin"
   [[ -L "$PROFILE_HOME/.local/share" ]] && rm -f "$PROFILE_HOME/.local/share"
@@ -364,14 +376,19 @@ ensure_claude_binary() {
       need_seed=1
     elif [[ "$cur_target" == "${target_dir}/"* || "$cur_target" == "${target_dir_real}/"* ]]; then
       cur_ver="$(basename "$cur_target")"
-      if version_gt "$seed_ver" "$cur_ver"; then
+      if [[ ! "$cur_ver" =~ [0-9] ]]; then
+        cur_ver="$(timeout 5 "$cur_target" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-' || true)"
+      fi
+      if [[ -n "$cur_ver" ]] && version_gt "$effective_seed_ver" "$cur_ver"; then
         need_seed=1
       fi
     fi
   fi
 
   if [[ "$need_seed" == "1" ]]; then
-    local target_bin="${target_dir}/${seed_ver}"
+    local target_ver="$effective_seed_ver"
+    [[ "$target_ver" =~ [0-9] ]] || target_ver="$seed_ver"
+    local target_bin="${target_dir}/${target_ver}"
     [[ -L "$target_bin" ]] && rm -f "$target_bin"
     if [[ ! -x "$target_bin" ]]; then
       cp "$seed_bin" "${target_bin}.tmp.$$"
@@ -381,7 +398,7 @@ ensure_claude_binary() {
     ln -sfn "$target_bin" "$target_link"
   fi
 
-  # Prune stale old Claude binaries (>300 MB each) keeping the active target plus up to 2 newest versions.
+  # Prune stale old Claude binaries (>300 MB each) keeping the active target plus up to 2 newest numeric versions.
   local active_real="" keep_count=0 f=""
   active_real="$(readlink -f "$target_link" 2>/dev/null || true)"
   while IFS= read -r f; do
@@ -397,7 +414,12 @@ ensure_claude_binary() {
     else
       rm -f "$f" 2>/dev/null || true
     fi
-  done < <(find "$target_dir" -maxdepth 1 -type f ! -name '*.tmp.*' 2>/dev/null | sort -Vr)
+  done < <(
+    {
+      find "$target_dir" -maxdepth 1 -type f ! -name '*.tmp.*' -name '*[0-9]*' 2>/dev/null | sort -Vr
+      find "$target_dir" -maxdepth 1 -type f ! -name '*.tmp.*' ! -name '*[0-9]*' 2>/dev/null | sort -Vr
+    }
+  )
 }
 
 ensure_agy_binary() {
@@ -407,6 +429,11 @@ ensure_agy_binary() {
 
   [[ -x "$seed_bin" ]] || return 0
   seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version" 2>/dev/null || true)"
+  case "$seed_ver" in
+    ""|cached|bundled)
+      seed_ver="$(timeout 5 "$seed_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+      ;;
+  esac
   [[ -L "$PROFILE_HOME/.local/bin" ]] && rm -f "$PROFILE_HOME/.local/bin"
   mkdir -p "$PROFILE_HOME/.local/bin"
 
@@ -528,13 +555,20 @@ sync_shell_rc() {
     done
     bash_profile="$4"
     shift 2
+    old_cac_hook='\''[ -f ~/.cac-env ] && . ~/.cac-env'\''
+    new_cac_hook='\''[ -z "${CAC_RUNTIME_USER:-}" ] && [ -f ~/.cac-env ] && . ~/.cac-env'\''
     for rc in "$@"; do
       if [[ -L "$rc" && ! -e "$rc" ]]; then
         rm -f "$rc"
       fi
       touch "$rc"
-      grep -q "cac-env" "$rc" 2>/dev/null || \
-        printf "%s\n" "[ -f ~/.cac-env ] && . ~/.cac-env" >> "$rc"
+      if grep -Fxq "$old_cac_hook" "$rc" 2>/dev/null && ! grep -Fq "$new_cac_hook" "$rc" 2>/dev/null; then
+        tmp_rc="${rc}.tmp.$$"
+        awk -v old="$old_cac_hook" -v repl="$new_cac_hook" '\''$0 == old { print repl; next } { print }'\'' "$rc" > "$tmp_rc"
+        mv -f "$tmp_rc" "$rc"
+      elif ! grep -q "cac-env" "$rc" 2>/dev/null; then
+        printf "%s\n" "$new_cac_hook" >> "$rc"
+      fi
     done
     # Ensure Bash login shells that read ~/.bash_profile also source ~/.bashrc.
     if [[ -f "$bash_profile" ]] && ! grep -Eq "(^|[[:space:]])(\\.|source)[[:space:]]+.*\\.bashrc" "$bash_profile" 2>/dev/null; then
@@ -546,7 +580,7 @@ sync_shell_rc() {
   cat > /etc/profile.d/cac-env.sh <<EOF
 if [ "\$(/usr/bin/id -u 2>/dev/null)" = "0" ]; then
   [ -r "${CAC_ROOT_ENV_FILE}" ] && . "${CAC_ROOT_ENV_FILE}"
-else
+elif [ -z "\${CAC_RUNTIME_USER:-}" ]; then
   [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ] && . "${CAC_SYSTEM_RUNTIME_ENV_FILE}"
 fi
 EOF
@@ -745,7 +779,7 @@ plugins=(git zsh-autosuggestions zsh-syntax-highlighting)
 
 source "$ZSH/oh-my-zsh.sh"
 
-[ -f ~/.cac-env ] && . ~/.cac-env
+[ -z "${CAC_RUNTIME_USER:-}" ] && [ -f ~/.cac-env ] && . ~/.cac-env
 
 # tmux & AI CLI shortcuts
 alias tl='tmux ls'
@@ -786,7 +820,7 @@ should_initialize_zshrc() {
   local target="$1" content=""
   [[ ! -s "$target" ]] && return 0
   content="$(tr -d '\r' < "$target" 2>/dev/null || true)"
-  [[ "$content" == "[ -f ~/.cac-env ] && . ~/.cac-env" ]]
+  [[ "$content" == "[ -f ~/.cac-env ] && . ~/.cac-env" || "$content" == '[ -z "${CAC_RUNTIME_USER:-}" ] && [ -f ~/.cac-env ] && . ~/.cac-env' ]]
 }
 
 configure_zsh_defaults_if_selected() {
@@ -909,8 +943,8 @@ _canon_path() {
   if [[ -z "$abs" ]]; then
     if [[ "$p" == /* ]]; then abs="$p"; else abs="${PWD%/}/${p}"; fi
   fi
-  while [[ "$abs" =~ ^/proc/(self|thread-self|[0-9]+)/root(/.*)?$ ]]; do
-    abs="${BASH_REMATCH[2]:-/}"
+  while [[ "$abs" =~ ^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/root(/.*)?$ ]]; do
+    abs="${BASH_REMATCH[3]:-/}"
   done
   case "$abs" in
     /lib/os-release) abs="/usr/lib/os-release" ;;
@@ -1006,15 +1040,15 @@ _emit_virtual_file() {
       return 1
       ;;
   esac
-  if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)/cgroup$ ]]; then
+  if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/cgroup$ ]]; then
     printf '%s\n' "${CAC_CGROUP_TEXT:-0::/}"
     return 0
   fi
-  if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)/mountinfo$ ]]; then
+  if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/mountinfo$ ]]; then
     printf '%s\n' "${CAC_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
     return 0
   fi
-  if [[ "$canon" =~ ^/proc/((self|thread-self|[0-9]+)/)?mounts$ ]]; then
+  if [[ "$canon" =~ ^/proc/((self|thread-self|[0-9]+)(/task/[0-9]+)?/)?mounts$ ]]; then
     if [[ -n "${CAC_MOUNTS_TEXT:-}" ]]; then
       printf '%s\n' "$CAC_MOUNTS_TEXT"
     else
@@ -1029,7 +1063,7 @@ _emit_virtual_file() {
   fi
   if [[ -n "${CAC_MAC:-}" && "$canon" =~ ^/sys/(class/net|devices/.+/net)/([^/]+)/address$ ]]; then
     local iface="${BASH_REMATCH[2]}"
-    if [[ "$iface" != "lo" ]]; then
+    if [[ "$iface" != "lo" && ( ! -d /sys/class/net || -e "$canon" ) ]]; then
       printf '%s\n' "${CAC_MAC,,}"
       return 0
     fi
@@ -1564,7 +1598,7 @@ start_desktop_openbox() {
   local _i
   for _i in $(seq 1 30); do
     kill -0 "$_OPENBOX_PID" 2>/dev/null || { echo "Openbox exited unexpectedly" >&2; _OPENBOX_PID=""; return 1; }
-    if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xprop -display "$CAC_DISPLAY" -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1; then
+    if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xprop -display "$CAC_DISPLAY" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #'; then
       return 0
     fi
     sleep 0.1
@@ -2075,6 +2109,12 @@ if [[ "${CAC_ENABLE_CPP:-0}" == "1" || -x /usr/local/bin/cac-cpp-check ]]; then
   fi
 else
   append_runtime_unset CAC_ENABLE_CPP
+fi
+
+if [[ "${DISABLE_IPV6:-1}" == "0" ]]; then
+  append_runtime_export CAC_DISABLE_IPV6 "0"
+else
+  append_runtime_unset CAC_DISABLE_IPV6
 fi
 
 {

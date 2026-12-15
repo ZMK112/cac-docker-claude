@@ -6,7 +6,7 @@ import (
 )
 
 func TestGuardDenyListAndAntiLoop(t *testing.T) {
-	allowCIDRs, err := ParseCIDRList("192.168.31.0/24")
+	allowCIDRs, err := ParseCIDRList("192.168.31.0/24,100.64.0.0/10")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,12 +39,13 @@ func TestGuardDenyListAndAntiLoop(t *testing.T) {
 		{"127.0.0.1:80", false, RejectLoopback},
 		{"0.0.0.1:80", false, RejectUnspecified},
 		{"169.254.169.254:80", false, RejectLinkLocal},
+		{"100.100.100.200:80", false, RejectLinkLocal}, // Alibaba IMDS blocked even when 100.64.0.0/10 allowed
+		{"100.64.0.1:443", true, ""},                   // Tailscale/CGNAT allowed by AllowPrivateCIDRs
 		{"224.0.0.1:80", false, RejectMulticast},
 		{"255.255.255.255:80", false, RejectBroadcast},
 		{"10.0.0.5:443", false, RejectPrivateDisallowed},
 		{"172.16.0.5:443", false, RejectPrivateDisallowed},
 		{"192.168.1.5:443", false, RejectPrivateDisallowed},
-		{"100.64.0.1:443", false, RejectPrivateDisallowed},
 		{"[2001:db8::1]:443", false, RejectIPv6Unsupported},
 	}
 

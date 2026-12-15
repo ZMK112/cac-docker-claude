@@ -478,7 +478,7 @@ PY
             rm -rf "$unpack_dir"
             mkdir -p "$unpack_dir"
             unzip -q "$z_path" -d "$unpack_dir" || return 2
-            install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print -quit 2>/dev/null || true)"
+            install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
             [[ -n "$install_file" ]] || return 2
             (cd "$(dirname "$install_file")" && pwd -P)
             return 0
@@ -500,7 +500,7 @@ PY
       verify_downloaded_archive "$archive_path" "" "$sig_path" || return 2
       mkdir -p "$unpack_dir"
       if tar -xzf "$archive_path" -C "$unpack_dir" 2>/dev/null; then
-        install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print -quit 2>/dev/null || true)"
+        install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
         if [[ -n "$install_file" ]]; then
           (cd "$(dirname "$install_file")" && pwd -P)
           return 0

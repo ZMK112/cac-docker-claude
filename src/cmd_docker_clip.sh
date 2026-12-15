@@ -247,14 +247,26 @@ _dk_clip_read_docker_env_optional() {
   return 0
 }
 
+_dk_clip_caller_env() {
+  local key="$1"
+  [[ -n "${!key:-}" ]] || return 0
+  if declare -F _dk_env_is_loaded >/dev/null 2>&1 && _dk_env_is_loaded "$key"; then
+    return 0
+  fi
+  printf '%s\n' "${!key}"
+}
+
 _dk_clip_effective_hotkey() {
   local hk="" no_hk=""
-  no_hk="${CAC_CLIP_NO_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)}"
+  no_hk="$(_dk_clip_caller_env CAC_CLIP_NO_HOTKEY)"
+  [[ -n "$no_hk" ]] || no_hk="$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)"
+  [[ -n "$no_hk" ]] || no_hk="$(_dk_clip_read_docker_env_optional CAC_CLIP_NO_HOTKEY)"
   if [[ "$no_hk" == "1" || "$no_hk" == "true" ]]; then
     printf 'disabled\n'
     return 0
   fi
-  hk="${CAC_CLIP_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_HOTKEY)}"
+  hk="$(_dk_clip_caller_env CAC_CLIP_HOTKEY)"
+  [[ -n "$hk" ]] || hk="$(_dk_clip_conf_get CAC_CLIP_HOTKEY)"
   [[ -n "$hk" ]] || hk="$(_dk_clip_read_docker_env_optional CAC_CLIP_HOTKEY)"
   [[ -n "$hk" ]] && { printf '%s\n' "$hk"; return 0; }
   _dk_clip_default_hotkey
@@ -262,7 +274,8 @@ _dk_clip_effective_hotkey() {
 
 _dk_clip_effective_compress_threshold() {
   local ct=""
-  ct="${CAC_CLIP_COMPRESS_THRESHOLD:-$(_dk_clip_conf_get CAC_CLIP_COMPRESS_THRESHOLD)}"
+  ct="$(_dk_clip_caller_env CAC_CLIP_COMPRESS_THRESHOLD)"
+  [[ -n "$ct" ]] || ct="$(_dk_clip_conf_get CAC_CLIP_COMPRESS_THRESHOLD)"
   [[ -n "$ct" ]] || ct="$(_dk_clip_read_docker_env_optional CAC_CLIP_COMPRESS_THRESHOLD)"
   [[ -n "$ct" ]] && { printf '%s\n' "$ct"; return 0; }
   _dk_clip_default_compress_threshold
@@ -1027,17 +1040,21 @@ _dk_clip_resolve_effective_config() {
     fi
     _clip_eff_container="${_clip_opt_docker:-${_clip_local_container:-boris-main}}"
     _clip_eff_docker_user="${_clip_opt_docker_user:-${_clip_local_user:-cherny}}"
-    _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-}}"
-    local saved_no_hk=""
+    local caller_display="" caller_no_hk="" saved_no_hk="" env_no_hk="" caller_allow_paste="" saved_allow_paste="" env_allow_paste=""
+    caller_display="$(_dk_clip_caller_env CAC_CLIP_DISPLAY)"
+    _clip_eff_display="${_clip_opt_display:-${caller_display:-$(_dk_clip_read_docker_env_optional CAC_CLIP_DISPLAY)}}"
+    caller_no_hk="$(_dk_clip_caller_env CAC_CLIP_NO_HOTKEY)"
     saved_no_hk="$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)"
-    _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${CAC_CLIP_NO_HOTKEY:-${saved_no_hk:-0}}}"
+    env_no_hk="$(_dk_clip_read_docker_env_optional CAC_CLIP_NO_HOTKEY)"
+    _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${caller_no_hk:-${saved_no_hk:-${env_no_hk:-0}}}}"
     _clip_eff_hotkey="${_clip_opt_hotkey:-$(_dk_clip_effective_hotkey)}"
     if [[ "$_clip_eff_no_hotkey" != "1" && "$_clip_eff_hotkey" == "disabled" ]]; then
       _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
     fi
-    local saved_allow_paste=""
+    caller_allow_paste="$(_dk_clip_caller_env CAC_CLIP_ALLOW_PASTE_OVERRIDE)"
     saved_allow_paste="$(_dk_clip_conf_get CAC_CLIP_ALLOW_PASTE_OVERRIDE)"
-    _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-${saved_allow_paste:-0}}}"
+    env_allow_paste="$(_dk_clip_read_docker_env_optional CAC_CLIP_ALLOW_PASTE_OVERRIDE)"
+    _clip_eff_allow_paste="${_clip_opt_allow_paste:-${caller_allow_paste:-${saved_allow_paste:-${env_allow_paste:-0}}}}"
     _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
     _clip_eff_target_key="docker:${_clip_eff_container}|u=${_clip_eff_docker_user}|d=${_clip_eff_display}"
     return 0
@@ -1616,7 +1633,6 @@ _dk_cmd_clip() {
       _dk_clip_stop
       ;;
     restart)
-      _dk_clip_stop --quiet || true
       _dk_clip_start "$@"
       ;;
     push|sync)

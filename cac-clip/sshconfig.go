@@ -260,20 +260,20 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 			switch strings.ToLower(key) {
 			case "hostname":
 				if cur.hostName == "" {
-					cur.hostName = val
+					cur.hostName = unquoteSSHConfigValue(val)
 				}
 			case "user":
 				if cur.user == "" {
-					cur.user = val
+					cur.user = unquoteSSHConfigValue(val)
 				}
 			case "port":
 				if cur.port == 0 {
-					if pn, err := strconv.Atoi(val); err == nil && pn > 0 && pn <= 65535 {
+					if pn, err := strconv.Atoi(unquoteSSHConfigValue(val)); err == nil && pn > 0 && pn <= 65535 {
 						cur.port = pn
 					}
 				}
 			case "identityfile":
-				cur.identityFiles = append(cur.identityFiles, expandHomePath(val))
+				cur.identityFiles = append(cur.identityFiles, expandHomePath(unquoteSSHConfigValue(val)))
 			}
 		}
 	}
@@ -281,7 +281,7 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 }
 
 func splitSSHConfigDirective(line string) (string, string, bool) {
-	// Support both "Key Value" and "Key=Value"
+	// Support both "Key Value" and "Key=Value" without stripping quotes across multi-word directives.
 	idx := strings.IndexAny(line, " \t=")
 	if idx <= 0 {
 		return "", "", false
@@ -289,8 +289,15 @@ func splitSSHConfigDirective(line string) (string, string, bool) {
 	key := strings.TrimSpace(line[:idx])
 	rest := strings.TrimSpace(line[idx:])
 	rest = strings.TrimLeft(rest, "= \t")
-	rest = strings.Trim(rest, `"'`)
 	return key, rest, key != "" && rest != ""
+}
+
+func unquoteSSHConfigValue(val string) string {
+	val = strings.TrimSpace(val)
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		return val[1 : len(val)-1]
+	}
+	return val
 }
 
 func splitSSHConfigWords(val string) []string {

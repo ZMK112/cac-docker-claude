@@ -78,14 +78,20 @@ _DK_LEGACY_ENV_KEYS=(
 _dk_host_port_available() {
   local bind_addr="$1" port="$2"
   python3 - "$bind_addr" "$port" <<'PY'
-import socket, sys
+import ipaddress, socket, sys
 host = sys.argv[1] or "0.0.0.0"
 port = int(sys.argv[2])
 probes = [host]
 if host in ("0.0.0.0", ""):
     probes.append("127.0.0.1")
 for probe_host in probes:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    fam = socket.AF_INET
+    try:
+        if probe_host != "localhost" and ipaddress.ip_address(probe_host).version == 6:
+            fam = socket.AF_INET6
+    except ValueError:
+        pass
+    s = socket.socket(fam, socket.SOCK_STREAM)
     try:
         s.bind((probe_host, port))
     except OSError:

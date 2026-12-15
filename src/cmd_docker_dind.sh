@@ -313,7 +313,7 @@ Usage: cac docker dind <subcommand> [options]
   on [--mode privileged|rootless] [--ro|--rw] [--allow-linux-privileged]
                                 Enable isolated DinD sidecar (enabled by default: privileged on macOS,
                                 rootless on native Linux; privileged on Linux requires --allow-linux-privileged)
-  off [--purge-data]            Disable DinD sidecar and return workstation to base zero-Docker image
+  off [--purge-data]            Disable DinD sidecar, remove socket/DOCKER_HOST (read-only Docker CLI remains in base image)
   status                        Show DinD status, mode, socket/cache volumes, and container health
   logs                          Follow isolated DinD daemon logs
   prune [--all]                 Prune unused containers/images/cache inside isolated DinD only

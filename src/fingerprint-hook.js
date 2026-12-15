@@ -6,6 +6,21 @@
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const util = require('util');
+
+const _rawExistsSync = fs.existsSync.bind(fs);
+const _hasSysClassNet = _rawExistsSync('/sys/class/net');
+
+function copyFnSymbols(origFn, wrappedFn) {
+  if (!origFn || !wrappedFn) return wrappedFn;
+  for (const sym of Object.getOwnPropertySymbols(origFn)) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(origFn, sym);
+      if (desc) Object.defineProperty(wrappedFn, sym, desc);
+    } catch (_) { /* ignore non-configurable symbols */ }
+  }
+  return wrappedFn;
+}
 
 const fakeUsername = process.env.CAC_USERNAME;
 const fakeHome = process.env.CAC_HOME;
@@ -292,10 +307,10 @@ if (fakeMountsText) {
   ].forEach(p => setVirtualFile(p, fakeMountsText));
 }
 
-const PROC_ROOT_PREFIX_RE = /^\/proc\/(?:self|thread-self|\d+)\/root(?=\/|$)/;
-const PROC_CGROUP_RE = /^\/proc\/(?:self|thread-self|\d+)\/cgroup$/;
-const PROC_MOUNTINFO_RE = /^\/proc\/(?:self|thread-self|\d+)\/mountinfo$/;
-const PROC_MOUNTS_RE = /^\/proc\/(?:self|thread-self|\d+)\/mounts$/;
+const PROC_ROOT_PREFIX_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/root(?=\/|$)/;
+const PROC_CGROUP_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/cgroup$/;
+const PROC_MOUNTINFO_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/mountinfo$/;
+const PROC_MOUNTS_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/mounts$/;
 const SYS_NET_ADDR_RE = /^\/sys\/(?:class\/net|devices\/.+\/net)\/([^/]+)\/address$/;
 
 function safeCwd() {
@@ -367,8 +382,10 @@ function getVirtualFile(pathValue) {
   if (getDerivedMacForInterface) {
     const m = SYS_NET_ADDR_RE.exec(filePath);
     if (m) {
-      const mac = getDerivedMacForInterface(m[1]);
-      if (mac) return `${mac}\n`;
+      if (!_hasSysClassNet || _rawExistsSync(filePath)) {
+        const mac = getDerivedMacForInterface(m[1]);
+        if (mac) return `${mac}\n`;
+      }
     }
   }
   return null;
@@ -389,8 +406,35 @@ function adjustVirtualStatSize(st, byteLen) {
   if (!st) return st;
   try {
     st.size = typeof st.size === 'bigint' ? BigInt(byteLen) : byteLen;
+    if (typeof st.mode === 'bigint') {
+      st.mode = (st.mode & ~0o170000n) | 0o100000n;
+    } else if (typeof st.mode === 'number') {
+      st.mode = (st.mode & ~0o170000) | 0o100000;
+    }
+    if (typeof st.rdev === 'bigint') {
+      st.rdev = 0n;
+    } else if (typeof st.rdev === 'number') {
+      st.rdev = 0;
+    }
   } catch (_) { /* ignore readonly stat */ }
   return st;
+}
+
+function readvFromVirtualEntry(entry, buffers, position) {
+  if (!entry || !Array.isArray(buffers)) return 0;
+  let pos = (typeof position === 'number' || typeof position === 'bigint') ? Number(position) : entry.pos;
+  let total = 0;
+  for (const buf of buffers) {
+    if (!buf || !ArrayBuffer.isView(buf)) continue;
+    const n = readFromVirtualEntry(entry, buf, 0, buf.byteLength, pos);
+    total += n;
+    pos += n;
+    if (n === 0) break;
+  }
+  if (position === null || position === undefined) {
+    entry.pos = pos;
+  }
+  return total;
 }
 
 function isVirtualMissingPath(pathValue) {
@@ -611,8 +655,9 @@ function wrapVirtualDir(dirPath, dir) {
     return _origReadSync(fd, buffer, offsetOrOpts, length, position);
   };
 
+  const _rawReadFn = fs.read;
   const _origRead = fs.read.bind(fs);
-  fs.read = (fd, ...args) => {
+  fs.read = copyFnSymbols(_rawReadFn, (fd, ...args) => {
     if (typeof fd === 'number' && VIRTUAL_FDS.has(fd)) {
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (cb) {
@@ -643,7 +688,34 @@ function wrapVirtualDir(dirPath, dir) {
       }
     }
     return _origRead(fd, ...args);
-  };
+  });
+
+  if (typeof fs.readvSync === 'function') {
+    const _origReadvSync = fs.readvSync.bind(fs);
+    fs.readvSync = (fd, buffers, position) => {
+      if (typeof fd === 'number' && VIRTUAL_FDS.has(fd)) {
+        return readvFromVirtualEntry(VIRTUAL_FDS.get(fd), buffers, position);
+      }
+      return _origReadvSync(fd, buffers, position);
+    };
+  }
+
+  if (typeof fs.readv === 'function') {
+    const _rawReadvFn = fs.readv;
+    const _origReadv = fs.readv.bind(fs);
+    fs.readv = copyFnSymbols(_rawReadvFn, (fd, buffers, ...args) => {
+      if (typeof fd === 'number' && VIRTUAL_FDS.has(fd)) {
+        const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+        if (cb) {
+          const pos = args.length >= 2 ? args[0] : null;
+          const bytesRead = readvFromVirtualEntry(VIRTUAL_FDS.get(fd), buffers, pos);
+          process.nextTick(cb, null, bytesRead, buffers);
+          return;
+        }
+      }
+      return _origReadv(fd, buffers, ...args);
+    });
+  }
 
   const _origFstatSync = fs.fstatSync.bind(fs);
   fs.fstatSync = (fd, options) => {
@@ -708,13 +780,18 @@ function wrapVirtualDir(dirPath, dir) {
 
   if (typeof fs.exists === 'function') {
     const _origExists = fs.exists.bind(fs);
-    fs.exists = (pathValue, cb) => {
+    const wrappedExists = (pathValue, cb) => {
       if (isVirtualMissingPath(pathValue)) {
         if (typeof cb === 'function') process.nextTick(cb, false);
         return;
       }
       return _origExists(pathValue, cb);
     };
+    Object.defineProperty(wrappedExists, util.promisify.custom, {
+      value: (pathValue) => new Promise((resolve) => wrappedExists(pathValue, resolve)),
+      configurable: true,
+    });
+    fs.exists = wrappedExists;
   }
 
   const _origAccessSync = fs.accessSync.bind(fs);
@@ -1009,8 +1086,27 @@ function wrapVirtualDir(dirPath, dir) {
                 const bytesRead = readFromVirtualEntry(entry, buf, norm.offset, norm.length, norm.position);
                 return { bytesRead, buffer: buf };
               };
+              fh.readv = async (buffers, position) => {
+                const bytesRead = readvFromVirtualEntry(entry, buffers, position);
+                return { bytesRead, buffers };
+              };
               fh.stat = async (opts) => adjustVirtualStatSize(await _origStatFh(opts), entry.buf.length);
-              fh.createReadStream = (opts) => createVirtualReadStream(filePath, fakeData, opts);
+              fh.createReadStream = (opts) => {
+                const stream = createVirtualReadStream(filePath, fakeData, opts);
+                const autoClose = !(opts && typeof opts === 'object' && opts.autoClose === false);
+                if (autoClose) {
+                  let closed = false;
+                  const doClose = () => {
+                    if (closed) return;
+                    closed = true;
+                    fh.close().catch(() => {});
+                  };
+                  stream.once('close', doClose);
+                  stream.once('end', doClose);
+                  stream.once('error', doClose);
+                }
+                return stream;
+              };
               fh.close = async () => {
                 if (typeof fh.fd === 'number') VIRTUAL_FDS.delete(fh.fd);
                 return _origCloseFh();

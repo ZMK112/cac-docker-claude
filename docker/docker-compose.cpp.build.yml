@@ -5,6 +5,8 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
       target: workstation-cpp
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
       args:
         HTTP_PROXY: ${BUILD_PROXY:-${HTTP_PROXY:-}}
         HTTPS_PROXY: ${BUILD_PROXY:-${HTTPS_PROXY:-}}

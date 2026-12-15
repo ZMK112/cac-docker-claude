@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -167,10 +168,9 @@ def parse_scalar(raw: str) -> Any:
         return True
     if lowered == "false":
         return False
-    try:
+    if re.fullmatch(r"-?(?:0|[1-9][0-9]*)", value):
         return int(value)
-    except ValueError:
-        return value
+    return value
 
 
 def _parse_bool(raw: Any, *, default: bool = False) -> bool:

@@ -52,11 +52,12 @@ BLOCKED_SYSTEM_DIRS = (
 
 
 def is_reserved_target(dst: str) -> bool:
+    norm = "/" + dst.lstrip("/") if dst.startswith("/") else dst
     for base in RESERVED_TARGETS:
         if base == "/":
-            if dst == "/":
+            if norm == "/":
                 return True
-        elif dst == base or dst.startswith(base + "/"):
+        elif norm == base or norm.startswith(base + "/"):
             return True
     return False
 
@@ -129,7 +130,7 @@ def render_mounts_compose(
             raise ValueError("mounts.json paths must be absolute")
         resolved_src = _validate_host(raw_src, home_env=home_env, allow_unsafe=allow_unsafe)
         dst = posixpath.normpath(raw_dst)
-        if dst != raw_dst or is_reserved_target(dst):
+        if raw_dst.startswith("//") or dst != raw_dst or is_reserved_target(dst):
             raise ValueError(f"Refusing reserved or non-canonical persisted mount target in {path}: {raw_dst}")
         if dst in seen_targets:
             raise ValueError(f"duplicate mount target in mounts.json: {dst}")

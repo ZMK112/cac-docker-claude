@@ -302,7 +302,18 @@ def apply_transport(out: dict[str, Any], p: ProxyConfig) -> None:
         if path:
             outbound_transport["path"] = path
         if isinstance(headers, dict) and headers:
-            outbound_transport["headers"] = {str(k): str(v) for k, v in headers.items()}
+            norm_headers: dict[str, Any] = {}
+            for k, v in headers.items():
+                if isinstance(v, list):
+                    vals = [str(x) for x in v if x is not None]
+                    if len(vals) == 1:
+                        norm_headers[str(k)] = vals[0]
+                    elif vals:
+                        norm_headers[str(k)] = vals
+                elif v is not None:
+                    norm_headers[str(k)] = str(v)
+            if norm_headers:
+                outbound_transport["headers"] = norm_headers
         elif host:
             outbound_transport["headers"] = {"Host": host}
     elif transport == "http":
@@ -313,7 +324,18 @@ def apply_transport(out: dict[str, Any], p: ProxyConfig) -> None:
         if path:
             outbound_transport["path"] = path
         if isinstance(headers, dict) and headers:
-            outbound_transport["headers"] = {str(k): str(v) for k, v in headers.items()}
+            norm_headers: dict[str, Any] = {}
+            for k, v in headers.items():
+                if isinstance(v, list):
+                    vals = [str(x) for x in v if x is not None]
+                    if len(vals) == 1:
+                        norm_headers[str(k)] = vals[0]
+                    elif vals:
+                        norm_headers[str(k)] = vals
+                elif v is not None:
+                    norm_headers[str(k)] = str(v)
+            if norm_headers:
+                outbound_transport["headers"] = norm_headers
     elif transport == "httpupgrade":
         if host:
             outbound_transport["host"] = host

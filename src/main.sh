@@ -10,6 +10,6 @@ cac_main() {
     migrate)        cmd_docker migrate "${@:2}" ;;
     -v|--version)   cmd_version         ;;
     help|--help|-h) cmd_help            ;;
-    *)              _die "unknown command: cac $1\n  use: cac docker help" ;;
+    *)              printf '%s unknown command: cac %s\n  use: cac docker help\n' "$(_red "error:")" "$1" >&2; exit 1 ;;
   esac
 }

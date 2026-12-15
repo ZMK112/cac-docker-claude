@@ -71,7 +71,7 @@ _dk_port_forward() {
   target_ip="${CAC_MAIN_IP:-$(_dk_read_env CAC_MAIN_IP)}"
   target_ip="${target_ip:-192.168.188.10}"
   helper_name="${target_name}-port-${port}"
-  lan_net=$(_dk_host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$target_name" 2>/dev/null | head -n1)
+  lan_net="$(_dk_host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$target_name" 2>/dev/null | head -n1 || true)"
   [[ -n "$lan_net" ]] || { _err "Cannot determine container LAN network (is ${target_name} running?)"; return 1; }
   wan_net="$(_dk_port_select_wan_net "$net_name" "$lan_net" || true)"
   if [[ -z "$wan_net" ]]; then

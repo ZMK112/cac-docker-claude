@@ -18,18 +18,73 @@ _dk_container_state() {
   printf '%s\n' "${state:-not created}"
 }
 
+_dk_effective_image_registry() {
+  local reg=""
+  if [[ -n "${CAC_IMAGE_REGISTRY:-}" ]] && { ! declare -F _dk_env_is_loaded >/dev/null 2>&1 || ! _dk_env_is_loaded CAC_IMAGE_REGISTRY; }; then
+    reg="$CAC_IMAGE_REGISTRY"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    reg="$(_dk_read_env CAC_IMAGE_REGISTRY 2>/dev/null || true)"
+  fi
+  reg="${reg:-${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}}"
+  printf '%s\n' "${reg%/}"
+}
+
+_dk_effective_image_tag() {
+  local tag=""
+  if [[ -n "${CAC_DOCKER_IMAGE_TAG:-}" ]] && [[ "$CAC_DOCKER_IMAGE_TAG" != "v${CAC_VERSION}" ]]; then
+    tag="$CAC_DOCKER_IMAGE_TAG"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    tag="$(_dk_read_env CAC_DOCKER_IMAGE_TAG 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${tag:-${CAC_DOCKER_IMAGE_TAG:-v${CAC_VERSION}}}"
+}
+
+_dk_image_registry_is_ephemeral_override() {
+  [[ -n "${CAC_IMAGE_REGISTRY:-}" ]] || return 1
+  if declare -F _dk_env_is_loaded >/dev/null 2>&1 && _dk_env_is_loaded CAC_IMAGE_REGISTRY; then
+    return 1
+  fi
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    local saved_reg=""
+    saved_reg="$(_dk_read_env CAC_IMAGE_REGISTRY 2>/dev/null || true)"
+    [[ "${saved_reg%/}" == "${CAC_IMAGE_REGISTRY%/}" ]] && return 1
+  fi
+  return 0
+}
+
 _dk_default_image_ref() {
-  printf '%s\n' "${CAC_DOCKER_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  local reg="" tag=""
+  reg="$(_dk_effective_image_registry)"
+  tag="$(_dk_effective_image_tag)"
+  if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+    printf '%s/cac-docker-claude:%s\n' "$reg" "$tag"
+  else
+    printf '%s:%s\n' "${CAC_DOCKER_IMAGE_REPO}" "$tag"
+  fi
 }
 
 _dk_default_net_image_ref() {
-  printf '%s\n' "${CAC_NET_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  local reg="" tag=""
+  reg="$(_dk_effective_image_registry)"
+  tag="$(_dk_effective_image_tag)"
+  if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+    printf '%s/cac-docker-claude-net:%s\n' "$reg" "$tag"
+  else
+    printf '%s:%s\n' "${CAC_NET_IMAGE_REPO}" "$tag"
+  fi
 }
 
 _dk_is_legacy_default_image_ref() {
-  local image="$1" default_ref
+  local image="$1" default_ref default_repo
   default_ref="$(_dk_default_image_ref)"
+  default_repo="${default_ref%:*}"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
+  if [[ "$image" == "${default_repo}:v0."* ]]; then
+    return 0
+  fi
+  if _dk_image_registry_is_ephemeral_override && [[ "$image" == "ghcr.io/zmk112/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]; then
+    return 1
+  fi
   case "$image" in
     ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker-claude:v0.*|ghcr.io/zmk112/cac-docker-claude:v0.*|ghcr.io/ZMK112/claude-docker:v0.*|ghcr.io/zmk112/claude-docker:v0.*)
       return 0
@@ -39,9 +94,16 @@ _dk_is_legacy_default_image_ref() {
 }
 
 _dk_is_legacy_default_net_image_ref() {
-  local image="$1" default_ref
+  local image="$1" default_ref default_repo
   default_ref="$(_dk_default_net_image_ref)"
+  default_repo="${default_ref%:*}"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
+  if [[ "$image" == "${default_repo}:v0."* ]]; then
+    return 0
+  fi
+  if _dk_image_registry_is_ephemeral_override && [[ "$image" == "ghcr.io/zmk112/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]; then
+    return 1
+  fi
   case "$image" in
     ghcr.io/ZMK112/claude-docker-net:v0.*|ghcr.io/zmk112/claude-docker-net:v0.*|ghcr.io/ZMK112/cac-docker-claude-net:v0.*|ghcr.io/zmk112/cac-docker-claude-net:v0.*)
       return 0
@@ -51,15 +113,31 @@ _dk_is_legacy_default_net_image_ref() {
 }
 
 _dk_is_legacy_default_dind_image_ref() {
-  local image="$1" mode="${2:-privileged}" default_ref=""
+  local image="$1" mode="${2:-privileged}" default_ref="" default_repo=""
   if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
     default_ref="$(_dk_default_dind_image_ref "$mode" 2>/dev/null || true)"
-  elif [[ "$mode" == "rootless" ]]; then
-    default_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
   else
-    default_ref="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    local reg="" tag=""
+    reg="$(_dk_effective_image_registry)"
+    tag="$(_dk_effective_image_tag)"
+    if [[ "$mode" == "rootless" ]]; then
+      default_ref="${reg}/cac-docker-claude-dind-rootless:${tag}"
+    else
+      default_ref="${reg}/cac-docker-claude-dind:${tag}"
+    fi
   fi
+  default_repo="${default_ref%:*}"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
+  if [[ "$image" == "${default_repo}:v0."* ]]; then
+    return 0
+  fi
+  if _dk_image_registry_is_ephemeral_override; then
+    case "$mode:$image" in
+      "privileged:ghcr.io/zmk112/cac-docker-claude-dind:${CAC_DOCKER_IMAGE_TAG}"|"privileged:ghcr.io/ZMK112/cac-docker-claude-dind:${CAC_DOCKER_IMAGE_TAG}"|"rootless:ghcr.io/zmk112/cac-docker-claude-dind-rootless:${CAC_DOCKER_IMAGE_TAG}"|"rootless:ghcr.io/ZMK112/cac-docker-claude-dind-rootless:${CAC_DOCKER_IMAGE_TAG}")
+        return 1
+        ;;
+    esac
+  fi
   case "$mode:$image" in
     privileged:ghcr.io/ZMK112/cac-docker-claude-dind:v0.*|privileged:ghcr.io/zmk112/cac-docker-claude-dind:v0.*|rootless:ghcr.io/ZMK112/cac-docker-claude-dind-rootless:v0.*|rootless:ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.*)
       return 0
@@ -69,13 +147,23 @@ _dk_is_legacy_default_dind_image_ref() {
 }
 
 _dk_is_legacy_default_cpp_image_ref() {
-  local image="$1" default_ref=""
+  local image="$1" default_ref="" default_repo=""
   if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
     default_ref="$(_dk_default_cpp_image_ref 2>/dev/null || true)"
   else
-    default_ref="${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    local reg="" tag=""
+    reg="$(_dk_effective_image_registry)"
+    tag="$(_dk_effective_image_tag)"
+    default_ref="${reg}/cac-docker-claude-cpp:${tag}"
   fi
+  default_repo="${default_ref%:*}"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
+  if [[ "$image" == "${default_repo}:v0."* ]]; then
+    return 0
+  fi
+  if _dk_image_registry_is_ephemeral_override && [[ "$image" == "ghcr.io/zmk112/cac-docker-claude-cpp:${CAC_DOCKER_IMAGE_TAG}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude-cpp:${CAC_DOCKER_IMAGE_TAG}" ]]; then
+    return 1
+  fi
   case "$image" in
     ghcr.io/ZMK112/cac-docker-claude-cpp:v0.*|ghcr.io/zmk112/cac-docker-claude-cpp:v0.*)
       return 0
@@ -291,6 +379,14 @@ _dk_assert_supported_platform() {
 }
 
 _dk_docker_platform() {
+  if [[ -z "${CAC_DOCKER_PLATFORM:-}" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    local saved_plat=""
+    saved_plat="$(_dk_read_env CAC_DOCKER_PLATFORM 2>/dev/null || true)"
+    if [[ -n "$saved_plat" ]]; then
+      CAC_DOCKER_PLATFORM="$saved_plat" _cac_docker_platform
+      return $?
+    fi
+  fi
   _cac_docker_platform
 }
 
@@ -450,7 +546,7 @@ _dk_prepare_seed_cache() {
   runtime_user="$(_dk_runtime_user_name 2>/dev/null || echo cherny)"
 
   summary="$(python3 - "$cache_dir" "$arch" "$data_dir" "$runtime_user" <<'PY' 2>/dev/null || true
-import os, re, shutil, sys
+import os, re, shutil, subprocess, sys
 
 cache_dir, arch, data_dir, runtime_user = sys.argv[1:5]
 expected_machine = {
@@ -474,21 +570,39 @@ def ver_key(name: str):
     nums = [int(x) for x in re.findall(r"\d+", name)]
     return (tuple(nums), name)
 
-def link_or_copy(src: str, dst: str) -> None:
+def copy_isolated(src: str, dst: str) -> None:
     tmp = f"{dst}.tmp.{os.getpid()}"
     try:
         if os.path.exists(dst):
             try:
-                if os.path.samefile(src, dst):
-                    return
+                if not os.path.samefile(src, dst):
+                    st_src, st_dst = os.stat(src), os.stat(dst)
+                    if st_src.st_size == st_dst.st_size and int(st_src.st_mtime) == int(st_dst.st_mtime):
+                        return
             except OSError:
                 pass
         if os.path.exists(tmp):
             os.unlink(tmp)
+        copied = False
+        if sys.platform == "darwin":
+            try:
+                if subprocess.run(["cp", "-c", src, tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    copied = True
+            except OSError:
+                pass
+        elif sys.platform.startswith("linux"):
+            try:
+                if subprocess.run(["cp", "--reflink=auto", src, tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    copied = True
+            except OSError:
+                pass
+        if not copied:
+            shutil.copyfile(src, tmp)
         try:
-            os.link(src, tmp)
+            st = os.stat(src)
+            os.utime(tmp, (st.st_atime, st.st_mtime))
         except OSError:
-            shutil.copy2(src, tmp)
+            pass
         os.chmod(tmp, 0o755)
         os.replace(tmp, dst)
     finally:
@@ -523,7 +637,15 @@ if candidates:
     _, best_name, best_path, already_cached = candidates[-1]
     dst_bin = os.path.join(claude_cache_vers, best_name)
     if not already_cached:
-        link_or_copy(best_path, dst_bin)
+        copy_isolated(best_path, dst_bin)
+    elif data_dir:
+        # Break any pre-existing hard-linked cache entry so cache & data/home never share an inode.
+        home_same = os.path.join(data_dir, "home", runtime_user, ".local", "share", "claude", "versions", best_name)
+        try:
+            if os.path.exists(home_same) and os.path.samefile(home_same, dst_bin):
+                copy_isolated(home_same, dst_bin)
+        except OSError:
+            pass
     with open(claude_ver_file, "w", encoding="utf-8") as fh:
         fh.write(f"{best_name}\n")
     # Keep only the newest version inside seed-cache so BuildKit context stays lean.
@@ -540,12 +662,23 @@ agy_cache_bin = os.path.join(agy_cache_dir, "agy")
 agy_ver_file = os.path.join(agy_cache_dir, "version")
 os.makedirs(agy_cache_dir, exist_ok=True)
 agy_ver = ""
-if not is_matching_elf(agy_cache_bin) and data_dir:
+if data_dir:
     home_agy = os.path.join(data_dir, "home", runtime_user, ".local", "bin", "agy")
     if is_matching_elf(home_agy):
-        link_or_copy(home_agy, agy_cache_bin)
-        with open(agy_ver_file, "w", encoding="utf-8") as fh:
-            fh.write("cached\n")
+        refresh_from_home = not is_matching_elf(agy_cache_bin)
+        if not refresh_from_home:
+            try:
+                if os.path.samefile(home_agy, agy_cache_bin):
+                    # Break any pre-existing hard link between home_agy and agy_cache_bin.
+                    refresh_from_home = True
+                elif os.path.getmtime(home_agy) > os.path.getmtime(agy_cache_bin):
+                    refresh_from_home = True
+            except OSError:
+                pass
+        if refresh_from_home:
+            copy_isolated(home_agy, agy_cache_bin)
+            with open(agy_ver_file, "w", encoding="utf-8") as fh:
+                fh.write("cached\n")
 if is_matching_elf(agy_cache_bin):
     try:
         agy_ver = open(agy_ver_file, "r", encoding="utf-8").read().strip() or "cached"
@@ -561,7 +694,6 @@ PY
     _info "Local seed cache (${arch}): claude=${claude_ver:-miss}, agy=${agy_ver:-miss} (${cache_dir})"
   fi
   CAC_SEED_CACHE_DIR="$cache_dir"
-  export CAC_SEED_CACHE_DIR
   return 0
 }
 
@@ -634,8 +766,10 @@ _dk_build_runtime_image_locally() {
     dind_actual="$(_dk_image_platform "$dind_img")"
   fi
 
+  local prev_seed_cache_dir="${CAC_SEED_CACHE_DIR:-}"
   if _dk_prepare_seed_cache "$platform"; then
     seed_cache_dir="$CAC_SEED_CACHE_DIR"
+    CAC_SEED_CACHE_DIR="$prev_seed_cache_dir"
   fi
 
   local need_ws_build=0 need_net_build=0 need_dind_build=0

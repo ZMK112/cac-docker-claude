@@ -160,10 +160,10 @@ _dk_cmd_cpp() {
         esac
       done
 
-      _dk_write_env CAC_ENABLE_CPP "0" || return 1
-      active_img="$(_dk_effective_workstation_image_ref)"
+      active_img="$(CAC_ENABLE_CPP=0 _dk_effective_workstation_image_ref)"
 
       if [[ "$no_apply" -eq 1 ]]; then
+        _dk_write_env CAC_ENABLE_CPP "0" || return 1
         _ok "Optional C++ development toolchain disabled in ${_dk_env_file} (image: ${active_img})."
         _info "Apply with: \033[1mcac docker restart\033[0m"
         return 0
@@ -173,19 +173,23 @@ _dk_cmd_cpp() {
       net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
       if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
         target_platform="$(_dk_docker_platform)" || return 1
+        # Prepare lean base image BEFORE mutating .env so a failed pull/build or Ctrl-C
+        # never leaves CAC_ENABLE_CPP=0 while the running container stays on C++.
         if ! _dk_local_image_matches_platform "$active_img" "$target_platform"; then
           if _dk_should_build_local; then
-            _dk_build_runtime_image_locally || return 1
+            _dk_suppress_cpp_compose=1 CAC_ENABLE_CPP=0 _dk_build_runtime_image_locally || return 1
           else
-            _dk_prepare_pinned_runtime_image || return 1
+            _dk_suppress_cpp_compose=1 CAC_ENABLE_CPP=0 _dk_prepare_pinned_runtime_image || return 1
           fi
         fi
+        _dk_write_env CAC_ENABLE_CPP "0" || return 1
         ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)" || return 1
         _info "Returning workstation container to lean image (${active_img})..."
         CAC_WORKSPACE_HOST="$ws_host" _dk_compose up -d --force-recreate "$_dk_service" || return 1
         _dk_wait_runtime_ready || { _err "Workstation did not become ready after disabling C++ toolchain"; return 1; }
         _ok "C++ development toolchain disabled; workstation returned to ${active_img}."
       else
+        _dk_write_env CAC_ENABLE_CPP "0" || return 1
         _ok "C++ development toolchain disabled in ${_dk_env_file} (next start uses ${active_img})."
       fi
       ;;

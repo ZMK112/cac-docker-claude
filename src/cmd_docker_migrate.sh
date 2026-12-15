@@ -1298,7 +1298,7 @@ _dk_cmd_migrate() {
           if [[ "${#stack_reasons[@]}" -gt 0 || "$config_mutated" -eq 1 || "$force_rebuild" -eq 1 || "${#legacy_sidecars[@]}" -gt 0 ]]; then
             need_recreate=1
             local r=""
-            for r in "${stack_reasons[@]}"; do
+            for r in "${stack_reasons[@]+"${stack_reasons[@]}"}"; do
               actions+=("[docker] Container upgrade needed: ${r}")
             done
             if [[ "${#stack_reasons[@]}" -eq 0 && "$config_mutated" -eq 1 ]]; then
@@ -1603,7 +1603,9 @@ _dk_cmd_migrate() {
     # Run host AppArmor/rootless DinD preflight BEFORE heavy image pull/build so Linux hosts fail fast.
     if [[ "$need_recreate" -eq 1 && "$env_dind_on" -eq 1 ]] \
       && declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
-      CAC_NONINTERACTIVE="$assume_yes" _dk_dind_preflight_rootless_host "$env_dind_mode" || return 1
+      local preflight_nonint="${CAC_NONINTERACTIVE:-0}"
+      [[ "$assume_yes" -eq 1 ]] && preflight_nonint=1
+      CAC_NONINTERACTIVE="$preflight_nonint" _dk_dind_preflight_rootless_host "$env_dind_mode" || return 1
     fi
 
     if [[ "$need_recreate" -eq 1 || ( "$force_rebuild" -eq 1 && "$no_restart" -eq 0 ) ]]; then

@@ -103,9 +103,39 @@ func isEnvKey(s string) bool {
 }
 
 func unquoteEnvValue(v string) string {
-	if len(v) >= 2 {
-		if (v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'') {
-			return v[1 : len(v)-1]
+	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
+		return v[1 : len(v)-1]
+	}
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		inner := v[1 : len(v)-1]
+		var out strings.Builder
+		out.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i++
+				switch inner[i] {
+				case 'n':
+					out.WriteByte('\n')
+				case 'r':
+					out.WriteByte('\r')
+				case 't':
+					out.WriteByte('\t')
+				case '"', '$', '\\':
+					out.WriteByte(inner[i])
+				default:
+					out.WriteByte('\\')
+					out.WriteByte(inner[i])
+				}
+				continue
+			}
+			out.WriteByte(inner[i])
+		}
+		return out.String()
+	}
+	// Strip unquoted trailing inline comment (" #...").
+	for i := 1; i < len(v); i++ {
+		if v[i] == '#' && (v[i-1] == ' ' || v[i-1] == '\t') {
+			return strings.TrimSpace(v[:i])
 		}
 	}
 	return v

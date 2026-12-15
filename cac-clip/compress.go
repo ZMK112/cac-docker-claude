@@ -319,7 +319,11 @@ func maskNRGBABits(src *image.NRGBA, mask uint8, preserveAlpha bool) image.Image
 			dRow[i+0] = clampMask(sRow[i+0])
 			dRow[i+1] = clampMask(sRow[i+1])
 			dRow[i+2] = clampMask(sRow[i+2])
-			dRow[i+3] = sRow[i+3] & mask
+			if sRow[i+3] == 255 {
+				dRow[i+3] = 255
+			} else {
+				dRow[i+3] = sRow[i+3] & mask
+			}
 		}
 	}
 	return dst
