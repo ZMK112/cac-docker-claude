@@ -3312,3 +3312,133 @@ EOF
   [[ ! -e "$m45_home/.cac-dist" ]]
 )
 
+# 46. v0.2.28 live audit fixes:
+#     (a) runtime.env PATH normalization always orders /usr/local/bin before /usr/bin (incl. clean-env zsh) and drops /usr/ucb.
+#     (b) host `cac docker check` skips duplicate cac-cpp-check when container cac-check already includes check_cpp_toolchain,
+#         and still falls back for older containers or missing cac-cpp-check.
+(
+  set -euo pipefail
+
+  # (a) Extract runtime.env PATH snippet verbatim from docker/entrypoint.sh and verify in bash (and zsh if present).
+  path_snippet="$tmp_dir/test46-path-snippet.sh"
+  python3 - "$repo_root/docker/entrypoint.sh" "$path_snippet" <<'PY'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"cat <<'EOF'\n(_cac_user_path=.*?\nunset _cac_user_path _cac_local_bin _cac_shim_bin)\nEOF", text, re.S)
+assert m, "PATH normalization snippet not found in docker/entrypoint.sh"
+Path(sys.argv[2]).write_text(m.group(1) + "\n", encoding="utf-8")
+PY
+
+  for sh_bin in /bin/bash /bin/zsh; do
+    [[ -x "$sh_bin" ]] || continue
+    # Clean-env zsh default PATH has /bin:/usr/bin:/usr/ucb before /usr/local/bin.
+    got_clean="$(
+      env -i PATH="/bin:/usr/bin:/usr/ucb:/usr/local/bin" "$sh_bin" -c "
+        _cac_local_bin='/home/cherny/.local/bin'
+        _cac_shim_bin='/home/cherny/.cac/shim-bin'
+        . \"$path_snippet\"
+        printf '%s\n' \"\$PATH\"
+      "
+    )"
+    [[ "$got_clean" == "/home/cherny/.cac/shim-bin:/home/cherny/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ]]
+
+    # Custom user bin directories remain ahead of system dirs, deduplicated, while /root/.local/bin & /usr/ucb are stripped.
+    got_custom="$(
+      env -i PATH="/opt/custom/bin:/root/.local/bin:/usr/bin:/opt/custom/bin:/usr/ucb:/bin" "$sh_bin" -c "
+        _cac_local_bin='/home/cherny/.local/bin'
+        _cac_shim_bin='/home/cherny/.cac/shim-bin'
+        . \"$path_snippet\"
+        printf '%s\n' \"\$PATH\"
+      "
+    )"
+    [[ "$got_custom" == "/home/cherny/.cac/shim-bin:/home/cherny/.local/bin:/opt/custom/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ]]
+  done
+
+  # (b) Host `cac docker check` C++ deduplication vs legacy fallback vs missing cac-cpp-check.
+  unset CAC_ENABLE_SSH SINGBOX_ENABLE CAC_HOST_SSH_PORT CAC_HOST_SSH_BIND CAC_ENABLE_CPP CAC_ENABLE_DIND \
+    CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE \
+    CAC_DOCKER_PLATFORM CAC_CONTAINER_NAME
+  c46_home="$tmp_dir/test46-home"
+  mkdir -p "$c46_home"
+  HOME="$c46_home" bash "$repo_root/install.sh" --yes >/dev/null
+  cat > "$c46_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./data
+CAC_ENABLE_CPP=1
+CAC_DOCKER_PLATFORM=linux/amd64
+CAC_ENABLE_SSH=0
+SINGBOX_ENABLE=0
+EOF
+
+  run_cpp_dedup_case() {
+    local has_cpp_bin="$1" has_builtin_cpp_check="$2" cpp_exec_ok="$3" log_file="$4"
+    : > "$log_file"
+    HOME="$c46_home" CAC_DOCKER_DIR="$c46_home/.cac/docker" bash -euo pipefail -c "
+      export CAC_ROOT=\"$c46_home/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_ports.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_clip.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker.sh\"
+      _dk_init_readonly() { _dk_env_file=\"$c46_home/.cac/docker/.env\"; _dk_refresh_image_ref; }
+      _dk_docker_platform() { echo linux/amd64; }
+      _dk_container_state() { echo running; }
+      curl() { echo 198.51.100.1; }
+      _dk_host_docker() {
+        if [[ \"\${1:-}\" == \"inspect\" && \"\${3:-}\" == \"{{.Image}}\" ]]; then echo sha256:cpp46; return 0; fi
+        if [[ \"\${1:-}\" == \"inspect\" && \"\${3:-}\" == \"{{.Config.Image}}\" ]]; then echo \"ghcr.io/zmk112/cac-docker-claude-cpp:\${CAC_DOCKER_IMAGE_TAG}\"; return 0; fi
+        if [[ \"\${1:-}\" == \"image\" && \"\${2:-}\" == \"inspect\" ]]; then echo sha256:cpp46; return 0; fi
+        return 1
+      }
+      _dk_image_platform() { echo linux/amd64; }
+      _dk_compose() {
+        case \"\${1:-}\" in
+          ps) echo running; return 0 ;;
+          exec)
+            if [[ \"\$*\" == *\"test -x /usr/local/bin/cac-cpp-check\"* ]]; then
+              [[ \"$has_cpp_bin\" == \"1\" ]] && return 0 || return 1
+            fi
+            if [[ \"\$*\" == *\"grep -q check_cpp_toolchain /usr/local/bin/cac-check\"* ]]; then
+              [[ \"$has_builtin_cpp_check\" == \"1\" ]] && return 0 || return 1
+            fi
+            if [[ \"\$*\" == *\"/usr/local/bin/cac-cpp-check\"* ]]; then
+              printf 'ran-cpp-check\n' >> \"$log_file\"
+              [[ \"$cpp_exec_ok\" == \"1\" ]] && return 0 || return 1
+            fi
+            if [[ \"\$*\" == *\"curl\"* ]]; then echo 203.0.113.10; return 0; fi
+            return 0
+            ;;
+          *) return 0 ;;
+        esac
+      }
+      _dk_run_cac_check() { return 0; }
+      _dk_dind_enabled() { return 1; }
+      _dk_port_list() { echo \"(none)\"; }
+      _dk_cmd_check
+    "
+  }
+
+  # Modern container (cac-check already runs check_cpp_toolchain): no duplicate cac-cpp-check execution.
+  log_modern="$tmp_dir/test46-modern.log"
+  run_cpp_dedup_case 1 1 1 "$log_modern" >/dev/null
+  [[ ! -s "$log_modern" ]]
+
+  # Older container (cac-check lacks check_cpp_toolchain): falls back to running cac-cpp-check once.
+  log_legacy="$tmp_dir/test46-legacy.log"
+  out_legacy="$(run_cpp_dedup_case 1 0 1 "$log_legacy")"
+  [[ "$(wc -l < "$log_legacy" | tr -d '[:space:]')" == "1" ]]
+  grep -q "All 20 pinned C++ development tools verified" <<<"$out_legacy"
+
+  # Drift case (CAC_ENABLE_CPP=1 in .env, container lacks cac-cpp-check): fails with actionable error.
+  log_drift="$tmp_dir/test46-drift.log"
+  if out_drift46="$(run_cpp_dedup_case 0 1 0 "$log_drift" 2>&1)"; then
+    exit 1
+  fi
+  grep -q "running container lacks /usr/local/bin/cac-cpp-check" <<<"$out_drift46"
+)
+

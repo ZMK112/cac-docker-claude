@@ -1486,19 +1486,21 @@ _dk_cmd_check() {
     rc=1
   fi
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
-    printf "\033[1mC++ Toolchain\033[0m\n"
-    if _dk_compose exec -T "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
+    if ! _dk_compose exec -T "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
+      printf "\033[1mC++ Toolchain\033[0m\n"
+      _err "C++ toolchain enabled in .env, but running container lacks /usr/local/bin/cac-cpp-check (apply: cac docker cpp on)"
+      rc=1
+      echo ""
+    elif ! _dk_compose exec -T "$_dk_service" grep -q 'check_cpp_toolchain' /usr/local/bin/cac-check 2>/dev/null; then
+      printf "\033[1mC++ Toolchain\033[0m\n"
       if _dk_compose exec -T "$_dk_service" /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
         _ok "All 20 pinned C++ development tools verified (details: cac docker cpp status)"
       else
         _err "C++ toolchain version check failed (run: cac docker cpp status)"
         rc=1
       fi
-    else
-      _err "C++ toolchain enabled in .env, but running container lacks /usr/local/bin/cac-cpp-check (apply: cac docker cpp on)"
-      rc=1
+      echo ""
     fi
-    echo ""
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     local dind_img="" dind_plat=""

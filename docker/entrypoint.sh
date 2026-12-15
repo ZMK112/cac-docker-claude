@@ -812,10 +812,14 @@ real_cat="/bin/cat"
 if [[ "$#" -eq 1 && "$1" != -* ]]; then
   case "$1" in
     /etc/os-release|/usr/lib/os-release)
-      printf 'PRETTY_NAME="%s"\n' "${CAC_OS_PRETTY_NAME:-Ubuntu 24.04 LTS}"
-      printf 'NAME="%s"\n' "${CAC_OS_VERSION:-Ubuntu}"
-      printf 'VERSION_ID="%s"\n' "${CAC_LINUX_DISTRO_VERSION:-24.04}"
-      printf 'VERSION="%s"\n' "${CAC_OS_VERSION:-Ubuntu 24.04 LTS}"
+      pretty="${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}"
+      name="${pretty%% [0-9]*}"
+      [[ -n "$name" ]] || name="Linux"
+      ver_id="${CAC_LINUX_DISTRO_VERSION:-24.04}"
+      printf 'PRETTY_NAME="%s"\n' "$pretty"
+      printf 'NAME="%s"\n' "$name"
+      printf 'VERSION_ID="%s"\n' "$ver_id"
+      printf 'VERSION="%s"\n' "$ver_id"
       printf 'ID=%s\n' "${CAC_LINUX_DISTRO_ID:-ubuntu}"
       exit 0
       ;;
@@ -1635,6 +1639,11 @@ fi
 
 if [[ "${CAC_ENABLE_CPP:-0}" == "1" || -x /usr/local/bin/cac-cpp-check ]]; then
   append_runtime_export CAC_ENABLE_CPP "1"
+  printf 'export CMAKE_EXPORT_COMPILE_COMMANDS="${CMAKE_EXPORT_COMPILE_COMMANDS:-ON}"\n' >> "$CAC_RUNTIME_ENV_TMP"
+  if command -v ccache >/dev/null 2>&1; then
+    printf 'export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-ccache}"\n' >> "$CAC_RUNTIME_ENV_TMP"
+    printf 'export CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER:-ccache}"\n' >> "$CAC_RUNTIME_ENV_TMP"
+  fi
 else
   append_runtime_unset CAC_ENABLE_CPP
 fi
@@ -1643,9 +1652,9 @@ fi
   printf '_cac_local_bin=%s\n' "$(shell_quote "${PROFILE_HOME}/.local/bin")"
   printf '_cac_shim_bin=%s\n' "$(shell_quote "${CAC_DIR}/shim-bin")"
   cat <<'EOF'
-_cac_clean_path="$(printf '%s:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "${PATH:-}" | tr ':' '\n' | awk -v lb="$_cac_local_bin" -v sb="$_cac_shim_bin" '$0 != "" && $0 != "/root/.local/bin" && $0 != lb && $0 != sb && !seen[$0]++' | paste -sd ':' -)"
-export PATH="${_cac_shim_bin}:${_cac_local_bin}${_cac_clean_path:+:${_cac_clean_path}}"
-unset _cac_clean_path _cac_local_bin _cac_shim_bin
+_cac_user_path="$(printf '%s' "${PATH:-}" | tr ':' '\n' | awk -v lb="$_cac_local_bin" -v sb="$_cac_shim_bin" '$0 != "" && $0 != "/root/.local/bin" && $0 != lb && $0 != sb && $0 != "/usr/ucb" && $0 != "/usr/local/sbin" && $0 != "/usr/local/bin" && $0 != "/usr/sbin" && $0 != "/usr/bin" && $0 != "/sbin" && $0 != "/bin" && !seen[$0]++' | paste -sd ':' -)"
+export PATH="${_cac_shim_bin}:${_cac_local_bin}${_cac_user_path:+:${_cac_user_path}}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+unset _cac_user_path _cac_local_bin _cac_shim_bin
 EOF
 } >> "$CAC_RUNTIME_ENV_TMP"
 
@@ -1657,7 +1666,9 @@ for _u in \
   CAC_FAKE_OS_TYPE CAC_FAKE_OS_RELEASE CAC_FAKE_OS_VERSION CAC_FAKE_OS_PRETTY_NAME \
   CAC_FAKE_DISTRO_ID CAC_FAKE_DISTRO_VERSION CAC_FAKE_PROC_VERSION CAC_FAKE_TERM \
   CAC_FAKE_CGROUP_TEXT CAC_FAKE_MOUNTINFO_TEXT \
-  TERM_PROGRAM STY KONSOLE_VERSION GNOME_TERMINAL_SERVICE XTERM_VERSION VTE_VERSION \
+  TERM_PROGRAM TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION \
+  ITERM_SESSION_ID ITERM_PROFILE GHOSTTY_RESOURCES_DIR WEZTERM_EXECUTABLE WEZTERM_PANE \
+  STY KONSOLE_VERSION GNOME_TERMINAL_SERVICE XTERM_VERSION VTE_VERSION \
   TERMINATOR_UUID KITTY_WINDOW_ID ALACRITTY_LOG TILIX_ID WT_SESSION SESSIONNAME \
   MSYSTEM ConEmuANSI ConEmuPID ConEmuTask WSL_DISTRO_NAME TERMINAL_EMULATOR \
   VSCODE_GIT_ASKPASS_MAIN CURSOR_TRACE_ID VisualStudioVersion __CFBundleIdentifier

@@ -1,6 +1,6 @@
 # Optional C++ development workstation image variant layered on top of the base
 # Ubuntu 24.04 workstation image. Base `docker/Dockerfile` stays lean when C++ mode is off.
-ARG CAC_BASE_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.28
+ARG CAC_BASE_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.29
 FROM ${CAC_BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -42,6 +42,8 @@ RUN set -eu; \
     && ln -sf /usr/bin/clang-tidy-19 /usr/local/bin/clang-tidy \
     && perf_bin="$(find /usr/lib/linux-tools* -type f -name perf 2>/dev/null | sort -V | tail -n1)" \
     && test -x "$perf_bin" \
+    && dpkg-divert --local --rename --divert /usr/bin/perf.ubuntu-wrapper /usr/bin/perf \
+    && ln -sf "$perf_bin" /usr/bin/perf \
     && ln -sf "$perf_bin" /usr/local/bin/perf
 
 # Official multi-arch releases with strict SHA-256 verification: CMake, Conan, Neovim

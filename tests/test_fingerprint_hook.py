@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "src/fingerprint-hook.js"
+ENTRYPOINT = ROOT / "docker/entrypoint.sh"
 
 
 class FingerprintHookTests(unittest.TestCase):
@@ -110,6 +112,61 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertEqual(data["openCode"], "ENOENT")
         if data["firstMac"] is not None:
             self.assertEqual(data["firstMac"], "d8:bb:c1:11:22:33")
+
+    def test_cat_shim_os_release_matches_node_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cac_dir = Path(tmp) / ".cac"
+            subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    'source "$1" --source-only; CAC_DIR="$2"; write_runtime_shims',
+                    "_",
+                    str(ENTRYPOINT),
+                    str(cac_dir),
+                ],
+                check=True,
+            )
+            cat_shim = cac_dir / "shim-bin" / "cat"
+            self.assertTrue(cat_shim.is_file())
+
+            personas = [
+                {
+                    "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                    "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                    "CAC_LINUX_DISTRO_ID": "ubuntu",
+                    "CAC_LINUX_DISTRO_VERSION": "24.04",
+                    "expected_name": 'NAME="Ubuntu"',
+                },
+                {
+                    "CAC_OS_PRETTY_NAME": "Debian GNU/Linux 12 (bookworm)",
+                    "CAC_OS_VERSION": "Debian GNU/Linux 12 (bookworm)",
+                    "CAC_LINUX_DISTRO_ID": "debian",
+                    "CAC_LINUX_DISTRO_VERSION": "12",
+                    "expected_name": 'NAME="Debian GNU/Linux"',
+                },
+            ]
+            for persona in personas:
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "NODE_OPTIONS": f"--require {HOOK}",
+                        "CAC_OS_PRETTY_NAME": persona["CAC_OS_PRETTY_NAME"],
+                        "CAC_OS_VERSION": persona["CAC_OS_VERSION"],
+                        "CAC_LINUX_DISTRO_ID": persona["CAC_LINUX_DISTRO_ID"],
+                        "CAC_LINUX_DISTRO_VERSION": persona["CAC_LINUX_DISTRO_VERSION"],
+                    }
+                )
+                shim_out = subprocess.check_output([str(cat_shim), "/etc/os-release"], env=env, text=True)
+                node_out = subprocess.check_output(
+                    ["node", "-e", "process.stdout.write(require('fs').readFileSync('/etc/os-release','utf8'))"],
+                    env=env,
+                    text=True,
+                )
+                self.assertEqual(shim_out, node_out)
+                self.assertIn(persona["expected_name"], shim_out)
 
 
 if __name__ == "__main__":

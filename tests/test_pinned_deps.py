@@ -118,6 +118,10 @@ class PinnedDependencyTests(unittest.TestCase):
             self.assertRegex(df, re.compile(arg, re.MULTILINE), f"missing pinned C++ arg: {arg}")
         self.assertGreaterEqual(df.count("sha256sum -c -"), 3)
         self.assertIn("/usr/local/bin/cac-cpp-check", df)
+        # /usr/bin/perf wrapper from linux-tools-common fails inside containers (uname -r mismatch);
+        # divert it to the installed 6.8.x perf binary alongside /usr/local/bin/perf.
+        self.assertIn("dpkg-divert --local --rename --divert /usr/bin/perf.ubuntu-wrapper /usr/bin/perf", df)
+        self.assertIn('ln -sf "$perf_bin" /usr/bin/perf', df)
 
     def test_dockerfile_curl_retries_and_ubuntu_persona_defaults(self) -> None:
         # All Dockerfile download helpers must use --retry-all-errors and --http1.1
@@ -140,8 +144,23 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertIn('CAC_FAKE_DISTRO_ID="${CAC_FAKE_DISTRO_ID:-ubuntu}"', ep)
         self.assertIn('CAC_FAKE_DISTRO_VERSION="${CAC_FAKE_DISTRO_VERSION:-24.04}"', ep)
 
-        # Entrypoint must export CAC_ENABLE_CPP into runtime.env and must not inject BUN_OPTIONS.
+        # Entrypoint must export CAC_ENABLE_CPP and CMake/ccache defaults into runtime.env,
+        # unset leaking host terminal env vars, and must not inject BUN_OPTIONS.
         self.assertIn("append_runtime_export CAC_ENABLE_CPP", ep)
+        self.assertIn('export CMAKE_EXPORT_COMPILE_COMMANDS="${CMAKE_EXPORT_COMPILE_COMMANDS:-ON}"', ep)
+        self.assertIn('export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-ccache}"', ep)
+        self.assertIn('export CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER:-ccache}"', ep)
+        for leak_var in (
+            "TERM_PROGRAM_VERSION",
+            "LC_TERMINAL",
+            "LC_TERMINAL_VERSION",
+            "ITERM_SESSION_ID",
+            "ITERM_PROFILE",
+            "GHOSTTY_RESOURCES_DIR",
+            "WEZTERM_EXECUTABLE",
+            "WEZTERM_PANE",
+        ):
+            self.assertIn(leak_var, ep, f"missing terminal env unset: {leak_var}")
         self.assertNotIn("export BUN_OPTIONS=", ep)
         self.assertNotIn("append_runtime_export BUN_OPTIONS", ep)
 
