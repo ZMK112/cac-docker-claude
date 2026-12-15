@@ -74,6 +74,10 @@ _dk_port_forward() {
   lan_net=$(_dk_host_docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$target_name" 2>/dev/null | head -n1)
   [[ -n "$lan_net" ]] || { _err "Cannot determine container LAN network (is ${target_name} running?)"; return 1; }
   wan_net="$(_dk_port_select_wan_net "$net_name" "$lan_net" || true)"
+  if [[ -z "$wan_net" ]]; then
+    _err "Cannot determine gateway WAN network (is ${net_name} running? Start stack first with: cac docker start)"
+    return 1
+  fi
   # Prefer the lightweight python3-slim gateway image over the multi-GB workstation image.
   helper_image="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$net_name" 2>/dev/null || true)"
   if [[ -z "$helper_image" ]]; then
@@ -84,7 +88,7 @@ _dk_port_forward() {
   _dk_host_docker rm -f "$helper_name" >/dev/null 2>&1 || true
   if ! _dk_host_docker create --rm \
     --name "$helper_name" \
-    --network "${wan_net:-$lan_net}" \
+    --network "$wan_net" \
     --cap-drop ALL \
     --security-opt no-new-privileges:true \
     --read-only \

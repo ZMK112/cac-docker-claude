@@ -9,15 +9,14 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 PKG_VERSION="${PKG_VERSION:-$(git -C "${ROOT_DIR}" describe --tags --always)}"
 PKG_NAME="${PKG_NAME:-cac-docker-claude-source-${PKG_VERSION}}"
 TMP_DIR="$(mktemp -d)"
-PKG_ROOT="${TMP_DIR}/${PKG_NAME}"
-ZIP_PATH="${OUT_DIR}/${PKG_NAME}.zip"
-SHA_PATH="${OUT_DIR}/${PKG_NAME}.sha256"
-SIG_PATH="${ZIP_PATH}.sig"
-
 cleanup() {
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+PKG_ROOT="${TMP_DIR}/${PKG_NAME}"
+ZIP_PATH="${OUT_DIR}/${PKG_NAME}.zip"
+SHA_PATH="${OUT_DIR}/${PKG_NAME}.sha256"
+SIG_PATH="${ZIP_PATH}.sig"
 
 cd "$ROOT_DIR"
 chmod +x "${ROOT_DIR}/cac"

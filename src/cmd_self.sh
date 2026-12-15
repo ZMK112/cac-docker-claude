@@ -492,7 +492,12 @@ def safe_https_url(item):
     u = str(item.get("url") or item.get("browser_download_url") or "")
     return u if u.startswith("https://") else ""
 
-zip_asset = sorted(zip_assets, key=lambda item: str(item.get("name", "")))[-1]
+def _semver_key(item):
+    name = str(item.get("name", ""))
+    nums = [int(n) for n in re.findall(r"\d+", name)]
+    return (tuple(nums), name)
+
+zip_asset = sorted(zip_assets, key=_semver_key)[-1]
 expected_sha_name = str(zip_asset.get("name", ""))[:-4] + ".sha256"
 sha_asset = next((item for item in assets if item.get("name") == expected_sha_name), None)
 expected_sig_name = str(zip_asset.get("name", "")) + ".sig"
@@ -548,9 +553,38 @@ PY
   fi
 
   mkdir -p "$clip_dl" || _die "failed to create clip staging directory"
+  _self_curl_github "$sha_url" "${clip_dl}/${art}.sha256" "application/octet-stream" || _die "failed to download ${art}.sha256"
+
+  # Reuse existing installed cac-clip when SHA-256 already matches (avoids 8-12 MB re-download).
+  local existing_clip="${HOME}/.cac/bin/cac-clip"
+  if [[ -x "$existing_clip" ]] && python3 - "$existing_clip" "${clip_dl}/${art}.sha256" "$art" <<'PY' 2>/dev/null
+import hashlib, sys
+bin_path, sha_path, art = sys.argv[1:4]
+expected = ""
+with open(sha_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[1].lstrip("* ") == art:
+            expected = parts[0].lower()
+            break
+if not expected:
+    raise SystemExit(1)
+h = hashlib.sha256()
+with open(bin_path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+raise SystemExit(0 if h.hexdigest().lower() == expected else 1)
+PY
+  then
+    echo "  Reusing existing $art (SHA-256 matches)" >&2
+    mkdir -p "${tmp_dir}/staged-clip" || _die "failed to stage ${art}"
+    cp "$existing_clip" "${tmp_dir}/staged-clip/${art}" || _die "failed to stage ${art}"
+    chmod 0755 "${tmp_dir}/staged-clip/${art}" || _die "failed to chmod ${art}"
+    return 0
+  fi
+
   echo "  Downloading: $art" >&2
   _self_curl_github "$bin_url" "${clip_dl}/${art}" "application/octet-stream" || _die "failed to download ${art}"
-  _self_curl_github "$sha_url" "${clip_dl}/${art}.sha256" "application/octet-stream" || _die "failed to download ${art}.sha256"
   _verify_sha256_file "$clip_dl" "${art}.sha256" "$art" || _die "checksum verification failed for ${art}"
   if [[ -n "$verify_pubkey" ]]; then
     _self_curl_github "$sig_url" "${clip_dl}/${art}.sig" "application/octet-stream" || _die "failed to download ${art}.sig"
@@ -588,6 +622,19 @@ _self_download_latest_stable_release() {
   fi
 
   if [[ "$force" != "1" ]] && [[ "$(_normalize_release_version "$tag")" == "$(_normalize_release_version "$CAC_VERSION")" ]]; then
+    # Even if CLI version matches, install missing host cac-clip binary if the release now provides it.
+    local host_art=""
+    host_art="$(_self_host_clip_artifact_name 2>/dev/null || true)"
+    if [[ -n "$host_art" && ! -x "${HOME}/.cac/bin/cac-clip" ]]; then
+      _self_stage_release_clip_binary "$release_json" "$tmp_dir" "$verify_pubkey"
+      if [[ -x "${tmp_dir}/staged-clip/${host_art}" ]]; then
+        mkdir -p "${HOME}/.cac/bin" "${HOME}/.cac/source/dist/clip"
+        cp "${tmp_dir}/staged-clip/${host_art}" "${HOME}/.cac/source/dist/clip/${host_art}"
+        cp "${tmp_dir}/staged-clip/${host_art}" "${HOME}/.cac/bin/cac-clip"
+        chmod 0755 "${HOME}/.cac/bin/cac-clip" "${HOME}/.cac/source/dist/clip/${host_art}"
+        echo "  Installed missing host binary: $(_green "$host_art")" >&2
+      fi
+    fi
     echo "  Latest stable: $(_green "$tag")" >&2
     echo "  Current version: $(_green "v${CAC_VERSION}")" >&2
     echo "$(_green_bold "Already up to date") $(_dim "no installation needed")" >&2
@@ -860,7 +907,11 @@ assets = data.get("assets") or []
 zips = [a for a in assets if re.fullmatch(r"cac-docker-claude-source-[A-Za-z0-9._-]+\.zip", str(a.get("name", "")))]
 if not zips:
     raise SystemExit(1)
-z = sorted(zips, key=lambda a: str(a.get("name", "")))[-1]
+def _semver_key(a):
+    name = str(a.get("name", ""))
+    return (tuple(int(n) for n in re.findall(r"\d+", name)), name)
+
+z = sorted(zips, key=_semver_key)[-1]
 name = str(z.get("name", ""))
 sha = next((a for a in assets if a.get("name") == name[:-4] + ".sha256"), None)
 sig = next((a for a in assets if a.get("name") == name + ".sig"), None)
@@ -1072,6 +1123,20 @@ _self_cmd_update_lan() {
     fi
   fi
 
+  local lan_rev_file="${HOME}/.cac/source/.cac-lan-rev" remote_sha="" saved_sha="" probe_repo=""
+  probe_repo="${repo:-${_SELF_LAN_SSH_REPO:-}}"
+  if [[ "$force" != "1" && -z "$expected_sha256" && -n "$probe_repo" && -f "$lan_rev_file" ]] && command -v git >/dev/null 2>&1; then
+    saved_sha="$(tr -d ' \t\r\n' < "$lan_rev_file" 2>/dev/null || true)"
+    if [[ -n "$saved_sha" ]]; then
+      remote_sha="$(_self_lan_run_git "$probe_repo" "$ca_bundle" ls-remote -- "$probe_repo" "refs/heads/${ref}" "refs/tags/${ref}^{}" "refs/tags/${ref}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+      if [[ -n "$remote_sha" && "$remote_sha" == "$saved_sha" ]]; then
+        echo "  Target ref: $(_green "$ref") (${remote_sha::10})" >&2
+        echo "$(_green_bold "Already up to date") $(_dim "use --force to reinstall")" >&2
+        return 0
+      fi
+    fi
+  fi
+
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-lan-update.XXXXXX")" || return 1
   echo "Updating cac Docker install from LAN Git/Gitea ..."
   if ! src_dir="$(_self_fetch_lan_source "$repo" "$ref" "$tmp_dir" "$expected_sha256" "$verify_pubkey" "$ca_bundle")"; then
@@ -1079,8 +1144,14 @@ _self_cmd_update_lan() {
     printf '%b\n' "$(_red "error:") failed to fetch verified LAN update (${ref})" >&2
     return 1
   fi
+  if [[ -z "$remote_sha" && -d "${src_dir}/.git" ]] && command -v git >/dev/null 2>&1; then
+    remote_sha="$(git -C "$src_dir" rev-parse HEAD 2>/dev/null || true)"
+  fi
   if _self_cmd_upgrade "$src_dir"; then
     rc=0
+    if [[ -n "$remote_sha" && -d "${HOME}/.cac/source" ]]; then
+      printf '%s\n' "$remote_sha" > "$lan_rev_file" 2>/dev/null || true
+    fi
   else
     rc=$?
   fi

@@ -16,6 +16,14 @@ DISABLE_IPV6="${DISABLE_IPV6:-1}"
 # Never expose TCP 2375/2376 listeners on the sidecar; control plane is strictly Unix socket.
 export DOCKER_TLS_CERTDIR=""
 
+case "$CAC_DIND_MODE" in
+  privileged|rootless) ;;
+  *)
+    echo "error: invalid CAC_DIND_MODE: ${CAC_DIND_MODE} (expected privileged or rootless)" >&2
+    exit 1
+    ;;
+esac
+
 validate_ipv4() {
   printf '%s\n' "$1" | awk -F. 'NF==4 {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i+0<0 || $i+0>255) exit 1; exit 0} {exit 1}'
 }
@@ -31,6 +39,26 @@ validate_cidr() {
   [ "$mask_part" -ge 0 ] && [ "$mask_part" -le 32 ]
 }
 
+cidrs_overlap() {
+  awk -v a="$1" -v b="$2" '
+    function parse(cidr,   p, o, ip, m, size, net) {
+      split(cidr, p, "/")
+      split(p[1], o, ".")
+      ip = ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]
+      m = p[2] + 0
+      size = 2 ^ (32 - m)
+      net = int(ip / size) * size
+      return net " " (net + size - 1)
+    }
+    BEGIN {
+      split(parse(a), r1, " ")
+      split(parse(b), r2, " ")
+      if (r1[1] <= r2[2] && r2[1] <= r1[2]) exit 0
+      exit 1
+    }
+  '
+}
+
 if [ -n "$CAC_DIND_GATEWAY_IP" ] && ! validate_ipv4 "$CAC_DIND_GATEWAY_IP"; then
   echo "error: invalid CAC_DIND_GATEWAY_IP: ${CAC_DIND_GATEWAY_IP}" >&2
   exit 1
@@ -44,15 +72,43 @@ if [ "$CAC_DIND_POOL_SIZE" -lt 8 ] || [ "$CAC_DIND_POOL_SIZE" -gt 30 ]; then
   echo "error: invalid CAC_DIND_POOL_SIZE: ${CAC_DIND_POOL_SIZE} (expected 8-30)" >&2
   exit 1
 fi
+pool_base_prefix="${CAC_DIND_POOL_BASE#*/}"
+if [ "$CAC_DIND_POOL_SIZE" -lt "$pool_base_prefix" ]; then
+  echo "error: CAC_DIND_POOL_SIZE (${CAC_DIND_POOL_SIZE}) must be >= prefix of CAC_DIND_POOL_BASE (${CAC_DIND_POOL_BASE})" >&2
+  exit 1
+fi
+if cidrs_overlap "$CAC_DIND_BIP" "$CAC_DIND_POOL_BASE"; then
+  echo "error: CAC_DIND_BIP (${CAC_DIND_BIP}) overlaps CAC_DIND_POOL_BASE (${CAC_DIND_POOL_BASE})" >&2
+  exit 1
+fi
+if [ "$CAC_DIND_MODE" = "rootless" ]; then
+  if cidrs_overlap "$CAC_DIND_BIP" "10.0.2.0/24" || cidrs_overlap "$CAC_DIND_POOL_BASE" "10.0.2.0/24"; then
+    echo "error: DinD bridge/pool overlaps rootless slirp4netns subnet 10.0.2.0/24" >&2
+    exit 1
+  fi
+fi
+for peer_cidr in "${CAC_DIND_LAN_SUBNET:-}" "${CAC_LAN_SUBNET:-}" "${TUN_ADDRESS:-}"; do
+  [ -n "$peer_cidr" ] || continue
+  validate_cidr "$peer_cidr" || continue
+  if cidrs_overlap "$CAC_DIND_BIP" "$peer_cidr" || cidrs_overlap "$CAC_DIND_POOL_BASE" "$peer_cidr"; then
+    echo "error: DinD bridge/pool (${CAC_DIND_BIP}, ${CAC_DIND_POOL_BASE}) overlaps ${peer_cidr}" >&2
+    exit 1
+  fi
+done
 case "$CAC_DIND_SOCK_GID" in
   ''|*[!0-9]*) echo "error: invalid CAC_DIND_SOCK_GID: ${CAC_DIND_SOCK_GID}" >&2; exit 1 ;;
 esac
+if [ "$CAC_DIND_SOCK_GID" -lt 1 ] || [ "$CAC_DIND_SOCK_GID" -ge 100000 ]; then
+  echo "error: invalid CAC_DIND_SOCK_GID: ${CAC_DIND_SOCK_GID} (expected 1-99999)" >&2
+  exit 1
+fi
 
 if [ "$DISABLE_IPV6" = "1" ]; then
   for p in \
     /proc/sys/net/ipv6/conf/all/disable_ipv6 \
     /proc/sys/net/ipv6/conf/default/disable_ipv6 \
-    /proc/sys/net/ipv6/conf/lo/disable_ipv6
+    /proc/sys/net/ipv6/conf/lo/disable_ipv6 \
+    /proc/sys/net/ipv6/conf/*/disable_ipv6
   do
     { [ -w "$p" ] && printf '1\n' > "$p"; } 2>/dev/null || true
   done
@@ -90,23 +146,29 @@ fi
 write_daemon_json() {
   target_path="$1"
   mkdir -p "$(dirname "$target_path")"
-  cat > "$target_path" <<EOF
-{
-  "bip": "${CAC_DIND_BIP}",
-  "default-address-pools": [
-    {
-      "base": "${CAC_DIND_POOL_BASE}",
-      "size": ${CAC_DIND_POOL_SIZE}
-    }
-  ],
-  "dns": ["${CAC_DIND_GATEWAY_IP}"],
-  "ipv6": false,
-  "features": {
-    "buildkit": true
-  },
-  "live-restore": false
-}
-EOF
+  dns_line=""
+  if [ -n "$CAC_DIND_GATEWAY_IP" ]; then
+    dns_line="  \"dns\": [\"${CAC_DIND_GATEWAY_IP}\"],"
+  fi
+  {
+    printf '{\n'
+    printf '  "bip": "%s",\n' "${CAC_DIND_BIP}"
+    printf '  "default-address-pools": [\n'
+    printf '    {\n'
+    printf '      "base": "%s",\n' "${CAC_DIND_POOL_BASE}"
+    printf '      "size": %s\n' "${CAC_DIND_POOL_SIZE}"
+    printf '    }\n'
+    printf '  ],\n'
+    if [ -n "$dns_line" ]; then
+      printf '%s\n' "$dns_line"
+    fi
+    printf '  "ipv6": false,\n'
+    printf '  "features": {\n'
+    printf '    "buildkit": true\n'
+    printf '  },\n'
+    printf '  "live-restore": false\n'
+    printf '}\n'
+  } > "$target_path"
 }
 
 mkdir -p "$CAC_DIND_SOCK_DIR"
@@ -134,7 +196,7 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
   umask 007
   aa_userns_path="${CAC_APPARMOR_USERNS_SYSCTL_PATH:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
   if [ -r "$aa_userns_path" ] && [ "$(tr -d ' \t\r\n' < "$aa_userns_path" 2>/dev/null || true)" = "1" ]; then
-    if ! command -v unshare >/dev/null 2>&1 || ! su-exec rootless unshare -U true >/dev/null 2>&1; then
+    if ! command -v unshare >/dev/null 2>&1 || ! su-exec rootless unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       echo "error: host kernel restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1, Ubuntu 24.04+ default), which blocks rootlesskit." >&2
       echo "hint: on the Linux host, persist the sysctl override:" >&2
       echo "  echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-cac-userns.conf" >&2
@@ -156,7 +218,7 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
     --host="unix://${CAC_DIND_SOCK_DIR}/docker.sock" \
     --group="" \
     "$@"
-else
+elif [ "$CAC_DIND_MODE" = "privileged" ]; then
   chown 0:"${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
   chmod 2750 "$CAC_DIND_SOCK_DIR"
   write_daemon_json /etc/docker/daemon.json
@@ -166,4 +228,7 @@ else
     --host="unix://${CAC_DIND_SOCK_DIR}/docker.sock" \
     --group="${CAC_DIND_SOCK_GID}" \
     "$@"
+else
+  echo "error: unsupported CAC_DIND_MODE: ${CAC_DIND_MODE}" >&2
+  exit 1
 fi

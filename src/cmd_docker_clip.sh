@@ -1035,7 +1035,9 @@ _dk_clip_resolve_effective_config() {
     if [[ "$_clip_eff_no_hotkey" != "1" && "$_clip_eff_hotkey" == "disabled" ]]; then
       _clip_eff_hotkey="$(_dk_clip_default_hotkey)"
     fi
-    _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-0}}"
+    local saved_allow_paste=""
+    saved_allow_paste="$(_dk_clip_conf_get CAC_CLIP_ALLOW_PASTE_OVERRIDE)"
+    _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-${saved_allow_paste:-0}}}"
     _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
     _clip_eff_target_key="docker:${_clip_eff_container}|u=${_clip_eff_docker_user}|d=${_clip_eff_display}"
     return 0
@@ -1225,6 +1227,15 @@ _dk_clip_start() {
   elif [[ "$_clip_eff_mode" == "docker" && "$_clip_opt_no_save" -eq 0 ]]; then
     if [[ "$_clip_opt_mode" == "docker" && -n "$(_dk_clip_conf_get CAC_CLIP_MODE)" ]]; then
       _dk_clip_conf_set CAC_CLIP_MODE "docker" || true
+    fi
+    if [[ -n "$_clip_opt_hotkey" ]]; then
+      _dk_clip_conf_set CAC_CLIP_HOTKEY "$_clip_opt_hotkey" || return 1
+    fi
+    if [[ -n "$_clip_opt_no_hotkey" ]]; then
+      _dk_clip_conf_set CAC_CLIP_NO_HOTKEY "$_clip_opt_no_hotkey" || return 1
+    fi
+    if [[ -n "$_clip_opt_allow_paste" ]]; then
+      _dk_clip_conf_set CAC_CLIP_ALLOW_PASTE_OVERRIDE "$_clip_opt_allow_paste" || return 1
     fi
     if [[ -n "$_clip_opt_compress_threshold" ]]; then
       _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || return 1

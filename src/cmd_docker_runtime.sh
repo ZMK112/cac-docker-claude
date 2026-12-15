@@ -422,11 +422,196 @@ _dk_build_proxy_hint() {
   _info "Then retry with: \033[1mcac docker create\033[0m"
 }
 
+_dk_seed_cache_arch_for_platform() {
+  local platform="${1:-linux/amd64}"
+  case "$platform" in
+    *arm64*|*aarch64*) printf 'arm64\n' ;;
+    *) printf 'amd64\n' ;;
+  esac
+}
+
+_dk_seed_cache_dir_for_platform() {
+  local platform="${1:-linux/amd64}" arch="" root=""
+  arch="$(_dk_seed_cache_arch_for_platform "$platform")"
+  root="${CAC_SEED_CACHE_ROOT:-${HOME}/.cac/cache/seeds}"
+  printf '%s/%s\n' "${root%/}" "$arch"
+}
+
+# Prepare host local seed cache (~/.cac/cache/seeds/<arch>/{claude,agy}) so local
+# Docker rebuilds reuse existing 320 MB Claude Code & 317 MB Agy binaries with 0 MB
+# external download unless explicit --refresh-* flags are passed.
+_dk_prepare_seed_cache() {
+  local platform="${1:-linux/amd64}" arch="" cache_dir="" data_dir="" runtime_user="" summary=""
+  [[ "${CAC_DISABLE_SEED_CACHE:-0}" == "1" ]] && return 1
+  arch="$(_dk_seed_cache_arch_for_platform "$platform")"
+  cache_dir="$(_dk_seed_cache_dir_for_platform "$platform")"
+  mkdir -p "${cache_dir}/claude/versions" "${cache_dir}/agy" 2>/dev/null || return 1
+  data_dir="$(_dk_data_dir_abs 2>/dev/null || true)"
+  runtime_user="$(_dk_runtime_user_name 2>/dev/null || echo cherny)"
+
+  summary="$(python3 - "$cache_dir" "$arch" "$data_dir" "$runtime_user" <<'PY' 2>/dev/null || true
+import os, re, shutil, sys
+
+cache_dir, arch, data_dir, runtime_user = sys.argv[1:5]
+expected_machine = {
+    "amd64": b"\x3e\x00",
+    "arm64": b"\xb7\x00",
+}.get(arch)
+
+def is_matching_elf(path: str) -> bool:
+    if not expected_machine or not os.path.isfile(path) or os.path.islink(path):
+        return False
+    try:
+        if os.path.getsize(path) < 64:
+            return False
+        with open(path, "rb") as fh:
+            hdr = fh.read(20)
+        return len(hdr) == 20 and hdr[:4] == b"\x7fELF" and hdr[18:20] == expected_machine
+    except OSError:
+        return False
+
+def ver_key(name: str):
+    nums = [int(x) for x in re.findall(r"\d+", name)]
+    return (tuple(nums), name)
+
+def link_or_copy(src: str, dst: str) -> None:
+    tmp = f"{dst}.tmp.{os.getpid()}"
+    try:
+        if os.path.exists(dst):
+            try:
+                if os.path.samefile(src, dst):
+                    return
+            except OSError:
+                pass
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copy2(src, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+claude_cache_vers = os.path.join(cache_dir, "claude", "versions")
+claude_ver_file = os.path.join(cache_dir, "claude", "version")
+os.makedirs(claude_cache_vers, exist_ok=True)
+
+# Discover newest matching-arch Claude binary from existing persisted data/home if available.
+candidates = []
+for name in os.listdir(claude_cache_vers):
+    p = os.path.join(claude_cache_vers, name)
+    if not name.endswith(".tmp") and is_matching_elf(p):
+        candidates.append((ver_key(name), name, p, True))
+
+if data_dir:
+    home_vers = os.path.join(data_dir, "home", runtime_user, ".local", "share", "claude", "versions")
+    if os.path.isdir(home_vers):
+        for name in os.listdir(home_vers):
+            p = os.path.join(home_vers, name)
+            if ".tmp." not in name and is_matching_elf(p):
+                candidates.append((ver_key(name), name, p, False))
+
+claude_ver = ""
+if candidates:
+    candidates.sort(key=lambda item: (item[0], 1 if item[3] else 0))
+    _, best_name, best_path, already_cached = candidates[-1]
+    dst_bin = os.path.join(claude_cache_vers, best_name)
+    if not already_cached:
+        link_or_copy(best_path, dst_bin)
+    with open(claude_ver_file, "w", encoding="utf-8") as fh:
+        fh.write(f"{best_name}\n")
+    # Keep only the newest version inside seed-cache so BuildKit context stays lean.
+    for name in os.listdir(claude_cache_vers):
+        if name != best_name:
+            try:
+                os.unlink(os.path.join(claude_cache_vers, name))
+            except OSError:
+                pass
+    claude_ver = best_name
+
+agy_cache_dir = os.path.join(cache_dir, "agy")
+agy_cache_bin = os.path.join(agy_cache_dir, "agy")
+agy_ver_file = os.path.join(agy_cache_dir, "version")
+os.makedirs(agy_cache_dir, exist_ok=True)
+agy_ver = ""
+if not is_matching_elf(agy_cache_bin) and data_dir:
+    home_agy = os.path.join(data_dir, "home", runtime_user, ".local", "bin", "agy")
+    if is_matching_elf(home_agy):
+        link_or_copy(home_agy, agy_cache_bin)
+        with open(agy_ver_file, "w", encoding="utf-8") as fh:
+            fh.write("cached\n")
+if is_matching_elf(agy_cache_bin):
+    try:
+        agy_ver = open(agy_ver_file, "r", encoding="utf-8").read().strip() or "cached"
+    except OSError:
+        agy_ver = "cached"
+
+print(f"{claude_ver}|{agy_ver}")
+PY
+)"
+  local claude_ver="" agy_ver=""
+  IFS='|' read -r claude_ver agy_ver <<<"$summary"
+  if [[ -n "$claude_ver" || -n "$agy_ver" ]]; then
+    _info "Local seed cache (${arch}): claude=${claude_ver:-miss}, agy=${agy_ver:-miss} (${cache_dir})"
+  fi
+  CAC_SEED_CACHE_DIR="$cache_dir"
+  export CAC_SEED_CACHE_DIR
+  return 0
+}
+
+# Export freshly built Claude & Agy seeds from a built image back into the host
+# seed cache so subsequent rebuilds/prunes reuse them with 0 MB external traffic.
+_dk_export_image_seeds_to_cache() {
+  local image_ref="$1" platform="${2:-linux/amd64}" cache_dir="" cid="" tmp_dir="" ver=""
+  [[ "${CAC_DISABLE_SEED_CACHE:-0}" == "1" ]] && return 0
+  [[ -n "$image_ref" ]] || return 0
+  cache_dir="$(_dk_seed_cache_dir_for_platform "$platform")"
+  mkdir -p "${cache_dir}/claude/versions" "${cache_dir}/agy" 2>/dev/null || return 0
+  tmp_dir="$(mktemp -d 2>/dev/null || true)"
+  [[ -n "$tmp_dir" ]] || return 0
+  cid="$(_dk_host_docker create --platform "$platform" "$image_ref" /bin/true 2>/dev/null || true)"
+  if [[ -z "$cid" ]]; then
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  if _dk_host_docker cp "${cid}:/usr/local/share/cac-claude-seed/." "${tmp_dir}/claude" >/dev/null 2>&1; then
+    ver="$(tr -d ' \t\r\n' < "${tmp_dir}/claude/version" 2>/dev/null || true)"
+    if [[ -n "$ver" && -f "${tmp_dir}/claude/versions/${ver}" ]]; then
+      rm -f "${cache_dir}/claude/versions/"* 2>/dev/null || true
+      mv -f "${tmp_dir}/claude/versions/${ver}" "${cache_dir}/claude/versions/${ver}" 2>/dev/null || true
+      chmod 0755 "${cache_dir}/claude/versions/${ver}" 2>/dev/null || true
+      printf '%s\n' "$ver" > "${cache_dir}/claude/version"
+    fi
+  fi
+  if _dk_host_docker cp "${cid}:/usr/local/share/cac-agy-seed/." "${tmp_dir}/agy" >/dev/null 2>&1; then
+    if [[ -f "${tmp_dir}/agy/agy" ]]; then
+      mv -f "${tmp_dir}/agy/agy" "${cache_dir}/agy/agy" 2>/dev/null || true
+      chmod 0755 "${cache_dir}/agy/agy" 2>/dev/null || true
+      ver="$(tr -d ' \t\r\n' < "${tmp_dir}/agy/version" 2>/dev/null || echo cached)"
+      printf '%s\n' "${ver:-cached}" > "${cache_dir}/agy/version"
+    fi
+  fi
+  _dk_host_docker rm -f "$cid" >/dev/null 2>&1 || true
+  rm -rf "$tmp_dir"
+}
+
 _dk_build_runtime_image_locally() {
   local proxy_uri platform main_actual="" net_actual=""
   local dind_on=0 cpp_on=0
   local dind_img="" dind_actual=""
   local cpp_img="" cpp_actual=""
+  local target_ws_img="" target_ws_actual=""
+  local agent_bust="${CAC_AGENT_CACHE_BUST:-0}"
+  local claude_bust="${CAC_CLAUDE_CACHE_BUST:-0}"
+  local codex_bust="${CAC_CODEX_CACHE_BUST:-0}"
+  local agy_bust="${CAC_AGY_CACHE_BUST:-0}"
+  local seed_cache_dir=""
   platform="$(_dk_docker_platform)" || return 1
   proxy_uri="${PROXY_URI:-$(_dk_read_env PROXY_URI)}"
   _dk_image="$(_dk_resolved_base_image_ref)" || return 1
@@ -437,6 +622,11 @@ _dk_build_runtime_image_locally() {
     cpp_on=1
     cpp_img="$(_dk_resolved_cpp_image_ref)" || return 1
     cpp_actual="$(_dk_image_platform "$cpp_img")"
+    target_ws_img="$cpp_img"
+    target_ws_actual="$cpp_actual"
+  else
+    target_ws_img="$_dk_image"
+    target_ws_actual="$main_actual"
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     dind_on=1
@@ -444,68 +634,75 @@ _dk_build_runtime_image_locally() {
     dind_actual="$(_dk_image_platform "$dind_img")"
   fi
 
+  if _dk_prepare_seed_cache "$platform"; then
+    seed_cache_dir="$CAC_SEED_CACHE_DIR"
+  fi
+
+  local need_ws_build=0 need_net_build=0 need_dind_build=0
   if _dk_force_local_rebuild; then
-    local agent_bust="${CAC_AGENT_CACHE_BUST:-$(date +%s)}"
-    _info "Rebuilding local images (main + gateway) for \033[1m${platform}\033[0m..."
+    need_ws_build=1
+    need_net_build=1
+    [[ "$dind_on" -eq 1 ]] && need_dind_build=1
+  else
+    if [[ "$target_ws_actual" != "$platform" ]]; then
+      need_ws_build=1
+      if [[ -n "$target_ws_actual" ]]; then
+        _warn "Local workstation image \033[1m${target_ws_img}\033[0m is ${target_ws_actual}, expected ${platform}; rebuilding..."
+      fi
+    else
+      _info "Local workstation image already present: \033[1m${target_ws_img}\033[0m (${platform})"
+    fi
+    if [[ "$net_actual" != "$platform" ]]; then
+      need_net_build=1
+      if [[ -n "$net_actual" ]]; then
+        _warn "Local gateway image \033[1m${_dk_net_image}\033[0m is ${net_actual}, expected ${platform}; rebuilding..."
+      fi
+    else
+      _info "Local gateway image already present: \033[1m${_dk_net_image}\033[0m (${platform})"
+    fi
+    if [[ "$dind_on" -eq 1 ]]; then
+      if [[ "$dind_actual" != "$platform" ]]; then
+        need_dind_build=1
+      else
+        _info "Local DinD sidecar image already present: \033[1m${dind_img}\033[0m (${platform})"
+      fi
+    fi
+  fi
+
+  if [[ "$need_net_build" -eq 1 ]]; then
+    _info "Building local gateway image (\033[1m${_dk_net_image}\033[0m) for \033[1m${platform}\033[0m..."
     # shellcheck disable=SC2034
-    if ! CAC_AGENT_CACHE_BUST="$agent_bust" _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose build; then
+    if ! _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose build "$_dk_net_service"; then
       _dk_build_proxy_hint "$proxy_uri"
       return 1
     fi
+  fi
+
+  if [[ "$need_ws_build" -eq 1 ]]; then
     if [[ "$cpp_on" -eq 1 ]]; then
-      _info "Rebuilding optional C++ workstation image (${cpp_img}) for \033[1m${platform}\033[0m..."
-      # shellcheck disable=SC2034
-      if ! CAC_DOCKER_IMAGE="$_dk_image" _dk_suppress_dind_compose=1 _dk_compose build "$_dk_service"; then
-        _dk_build_proxy_hint "$proxy_uri"
-        return 1
-      fi
-    fi
-    if [[ "$dind_on" -eq 1 ]]; then
-      _info "Rebuilding DinD sidecar image (${dind_img}) for \033[1m${platform}\033[0m..."
-      if ! _dk_compose build dind; then
-        _dk_build_proxy_hint "$proxy_uri"
-        return 1
-      fi
-    fi
-  else
-    if [[ "$main_actual" == "$platform" && "$net_actual" == "$platform" ]]; then
-      _info "Local images already present: \033[1m$_dk_image\033[0m + \033[1m$_dk_net_image\033[0m (${platform})"
+      _info "Building local C++ workstation image (\033[1m${cpp_img}\033[0m) for \033[1m${platform}\033[0m..."
     else
-      if [[ -n "$main_actual" && "$main_actual" != "$platform" ]]; then
-        _warn "Local main image \033[1m$_dk_image\033[0m is ${main_actual}, expected ${platform}; rebuilding..."
-      elif [[ -n "$net_actual" && "$net_actual" != "$platform" ]]; then
-        _warn "Local gateway image \033[1m$_dk_net_image\033[0m is ${net_actual}, expected ${platform}; rebuilding..."
-      else
-        _info "Building local images (main + gateway) for \033[1m${platform}\033[0m..."
-      fi
-      # shellcheck disable=SC2034
-      if ! _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose build; then
-        _dk_build_proxy_hint "$proxy_uri"
-        return 1
-      fi
+      _info "Building local workstation image (\033[1m${_dk_image}\033[0m) for \033[1m${platform}\033[0m..."
     fi
-    if [[ "$cpp_on" -eq 1 ]]; then
-      if [[ "$cpp_actual" == "$platform" ]]; then
-        _info "Local C++ workstation image already present: \033[1m${cpp_img}\033[0m (${platform})"
-      else
-        _info "Building local optional C++ workstation image (${cpp_img}) for \033[1m${platform}\033[0m..."
-        # shellcheck disable=SC2034
-        if ! CAC_DOCKER_IMAGE="$_dk_image" _dk_suppress_dind_compose=1 _dk_compose build "$_dk_service"; then
-          _dk_build_proxy_hint "$proxy_uri"
-          return 1
-        fi
-      fi
+    # shellcheck disable=SC2034
+    if ! CAC_AGENT_CACHE_BUST="$agent_bust" \
+      CAC_CLAUDE_CACHE_BUST="$claude_bust" \
+      CAC_CODEX_CACHE_BUST="$codex_bust" \
+      CAC_AGY_CACHE_BUST="$agy_bust" \
+      CAC_SEED_CACHE_DIR="$seed_cache_dir" \
+      _dk_suppress_dind_compose=1 \
+      _dk_compose build "$_dk_service"; then
+      _dk_build_proxy_hint "$proxy_uri"
+      return 1
     fi
-    if [[ "$dind_on" -eq 1 ]]; then
-      if [[ "$dind_actual" == "$platform" ]]; then
-        _info "Local DinD sidecar image already present: \033[1m${dind_img}\033[0m (${platform})"
-      else
-        _info "Building local DinD sidecar image (${dind_img}) for \033[1m${platform}\033[0m..."
-        if ! _dk_compose build dind; then
-          _dk_build_proxy_hint "$proxy_uri"
-          return 1
-        fi
-      fi
+    _dk_export_image_seeds_to_cache "$target_ws_img" "$platform"
+  fi
+
+  if [[ "$need_dind_build" -eq 1 ]]; then
+    _info "Building local DinD sidecar image (\033[1m${dind_img}\033[0m) for \033[1m${platform}\033[0m..."
+    if ! _dk_compose build dind; then
+      _dk_build_proxy_hint "$proxy_uri"
+      return 1
     fi
   fi
 }
@@ -856,6 +1053,9 @@ _dk_compose_files() {
       _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.cpp.build.yml")
     fi
   fi
+  if [[ "$build_local" -eq 1 && -n "${CAC_SEED_CACHE_DIR:-}" && -d "${CAC_SEED_CACHE_DIR}" && -f "${docker_dir}/docker-compose.seed-cache.yml" ]]; then
+    _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.seed-cache.yml")
+  fi
   if [[ "${_dk_suppress_dind_compose:-0}" != "1" ]]; then
     if [[ "${_dk_force_dind_compose:-0}" == "1" ]]; then
       dind_on=1
@@ -935,7 +1135,14 @@ _dk_compose() {
     esac
     _dk_compose_files || return 1
     files=("${_dk_compose_files_result[@]}")
-    workspace_host=$(_dk_workspace_host_abs) || return 1
+    case "$subcmd" in
+      stop|down|logs|ps|images|rm|config|build)
+        workspace_host="$(_dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
+        ;;
+      *)
+        workspace_host=$(_dk_workspace_host_abs) || return 1
+        ;;
+    esac
     platform="$(_dk_docker_platform)" || return 1
     runtime_uid="$(_dk_runtime_uid)"
     runtime_gid="$(_dk_runtime_gid)"

@@ -169,22 +169,31 @@ append_runtime_unset() {
 configure_lan_gateway() {
   local gw="${CAC_GATEWAY_IP:-}" lan_dev="" lan_cidr="" bridge_ip=""
   [[ -n "$gw" ]] || return 0
+  if ! [[ "$gw" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    echo "Invalid CAC_GATEWAY_IP: ${gw}" >&2
+    exit 1
+  fi
   lan_dev="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {print $2; exit}' || true)"
   lan_cidr="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {print $4; exit}' || true)"
-  if [[ -n "$lan_dev" ]]; then
-    ip -4 route replace default via "$gw" dev "$lan_dev" 2>/dev/null || true
-    # Block direct L2 probing of the Docker internal bridge's host-side IP (typically .1) (N3).
-    if [[ -n "$lan_cidr" ]]; then
-      bridge_ip="$(python3 - "$lan_cidr" <<'PY' 2>/dev/null || true
+  if [[ -z "$lan_dev" ]]; then
+    echo "Failed to detect LAN interface for gateway ${gw}" >&2
+    exit 1
+  fi
+  if ! ip -4 route replace default via "$gw" dev "$lan_dev"; then
+    echo "Failed to configure default route via ${gw} on ${lan_dev}" >&2
+    exit 1
+  fi
+  # Block direct L2 probing of the Docker internal bridge's host-side IP (typically .1) (N3).
+  if [[ -n "$lan_cidr" ]]; then
+    bridge_ip="$(python3 - "$lan_cidr" <<'PY' 2>/dev/null || true
 import ipaddress, sys
 net = ipaddress.ip_interface(sys.argv[1]).network
 if net.prefixlen <= 30:
     print(str(net.network_address + 1))
 PY
 )"
-      if [[ -n "$bridge_ip" && "$bridge_ip" != "$gw" && "$bridge_ip" != "${lan_cidr%/*}" ]]; then
-        ip -4 route replace unreachable "${bridge_ip}/32" 2>/dev/null || true
-      fi
+    if [[ -n "$bridge_ip" && "$bridge_ip" != "$gw" && "$bridge_ip" != "${lan_cidr%/*}" ]]; then
+      ip -4 route replace unreachable "${bridge_ip}/32" 2>/dev/null || true
     fi
   fi
   printf 'nameserver %s\noptions ndots:0\n' "$gw" > /etc/resolv.conf
@@ -193,9 +202,8 @@ PY
 detect_exit_geo() {
   setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --bounding-set=-all -- \
     env -i PATH="/usr/local/bin:/usr/bin:/bin" python3 - <<'PY' 2>/dev/null || true
-import json, os, re, shlex, urllib.request
+import json, os, re, urllib.request
 
-DEFAULT_TZ, DEFAULT_LANG = "Asia/Tokyo", "ja_JP.UTF-8"
 MAX_GEO_BYTES = 65536
 TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,3}$")
 CC_LANG = {
@@ -204,14 +212,22 @@ CC_LANG = {
     "KR": "ko_KR.UTF-8", "TW": "zh_TW.UTF-8", "HK": "zh_TW.UTF-8",
     "DE": "de_DE.UTF-8", "FR": "fr_FR.UTF-8",
 }
+CC_DEFAULT_TZ = {
+    "JP": "Asia/Tokyo", "US": "America/New_York", "GB": "Europe/London",
+    "AU": "Australia/Sydney", "CA": "America/Toronto", "SG": "Asia/Singapore",
+    "KR": "Asia/Seoul", "TW": "Asia/Taipei", "HK": "Asia/Hong_Kong",
+    "DE": "Europe/Berlin", "FR": "Europe/Paris",
+}
 
-def sanitize_tz(raw: str) -> str:
+def sanitize_tz(raw: str, cc: str) -> str | None:
     tz = (raw or "").strip()
-    if not tz or ".." in tz or not TZ_RE.match(tz):
-        return DEFAULT_TZ
-    if os.path.isdir("/usr/share/zoneinfo") and not os.path.isfile(os.path.join("/usr/share/zoneinfo", tz)):
-        return DEFAULT_TZ
-    return tz
+    if tz and ".." not in tz and TZ_RE.match(tz):
+        if not os.path.isdir("/usr/share/zoneinfo") or os.path.isfile(os.path.join("/usr/share/zoneinfo", tz)):
+            return tz
+    fallback = CC_DEFAULT_TZ.get(cc)
+    if fallback and (not os.path.isdir("/usr/share/zoneinfo") or os.path.isfile(os.path.join("/usr/share/zoneinfo", fallback))):
+        return fallback
+    return None
 
 def fetch(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
@@ -231,10 +247,12 @@ for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
             continue
         tz_field = data.get("timezone")
         tz = tz_field.get("id") if isinstance(tz_field, dict) else tz_field
-        cc = data.get("country_code")
-        if tz and cc:
-            info = (sanitize_tz(str(tz)), CC_LANG.get(str(cc).upper(), "en_US.UTF-8"))
-            break
+        cc = str(data.get("country_code") or "").strip().upper()
+        if cc:
+            clean_tz = sanitize_tz(str(tz or ""), cc)
+            if clean_tz:
+                info = (clean_tz, CC_LANG.get(cc, "en_US.UTF-8"))
+                break
     except Exception:
         continue
 
@@ -360,6 +378,24 @@ ensure_claude_binary() {
     fi
     ln -sfn "$target_bin" "$target_link"
   fi
+
+  # Prune stale old Claude binaries (>300 MB each) keeping the active target plus up to 2 newest versions.
+  local active_real="" keep_count=0 f=""
+  active_real="$(readlink -f "$target_link" 2>/dev/null || true)"
+  while IFS= read -r f; do
+    [[ -n "$f" && -f "$f" && ! -L "$f" ]] || continue
+    local f_real=""
+    f_real="$(readlink -f "$f" 2>/dev/null || printf '%s' "$f")"
+    if [[ -n "$active_real" && "$f_real" == "$active_real" ]]; then
+      keep_count=$((keep_count + 1))
+      continue
+    fi
+    if (( keep_count < 2 )); then
+      keep_count=$((keep_count + 1))
+    else
+      rm -f "$f" 2>/dev/null || true
+    fi
+  done < <(find "$target_dir" -maxdepth 1 -type f ! -name '*.tmp.*' 2>/dev/null | sort -Vr)
 }
 
 ensure_agy_binary() {
@@ -476,15 +512,16 @@ sync_shell_rc() {
         rm -f "$top_rc"
       fi
       touch "$top_rc"
-      if ! grep -Fq "/etc/cac/runtime.env" "$top_rc" 2>/dev/null; then
+      if ! head -n 5 "$top_rc" 2>/dev/null | grep -Fq "/etc/cac/runtime.env"; then
         tmp_rc="${top_rc}.tmp.$$"
         {
           printf "%s\n" "$top_hook"
-          cat "$top_rc"
+          grep -Fv "$top_hook" "$top_rc" 2>/dev/null || true
         } > "$tmp_rc"
         mv -f "$tmp_rc" "$top_rc"
       fi
     done
+    bash_profile="$4"
     shift 2
     for rc in "$@"; do
       if [[ -L "$rc" && ! -e "$rc" ]]; then
@@ -494,6 +531,10 @@ sync_shell_rc() {
       grep -q "cac-env" "$rc" 2>/dev/null || \
         printf "%s\n" "[ -f ~/.cac-env ] && . ~/.cac-env" >> "$rc"
     done
+    # Ensure Bash login shells that read ~/.bash_profile also source ~/.bashrc.
+    if [[ -f "$bash_profile" ]] && ! grep -Eq "(^|[[:space:]])(\\.|source)[[:space:]]+.*\\.bashrc" "$bash_profile" 2>/dev/null; then
+      printf "%s\n" "[ -f ~/.bashrc ] && . ~/.bashrc" >> "$bash_profile"
+    fi
   ' _ "$PROFILE_BASHRC" "$PROFILE_ZSHENV" \
       "$PROFILE_PROFILE" "$PROFILE_BASH_PROFILE" "$PROFILE_ZSHRC" "$PROFILE_ZPROFILE"
 
@@ -507,8 +548,24 @@ EOF
   chown root:root /etc/profile.d/cac-env.sh
   chmod 0644 /etc/profile.d/cac-env.sh
 
+  # Load runtime.env for non-login `docker exec -u <user> ... bash -c ...` while
+  # keeping root shells untouched and letting cac-check inspect raw caller env.
+  cat > "${CAC_SYSTEM_ENV_DIR}/bash-env.sh" <<EOF
+case "\${0##*/}" in
+  cac-check|cac-cpp-check) ;;
+  *)
+    if [ "\$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ]; then
+      . "${CAC_SYSTEM_RUNTIME_ENV_FILE}"
+    fi
+    ;;
+esac
+EOF
+  chown root:root "${CAC_SYSTEM_ENV_DIR}/bash-env.sh"
+  chmod 0644 "${CAC_SYSTEM_ENV_DIR}/bash-env.sh"
+
   {
     printf 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+    printf 'BASH_ENV="%s/bash-env.sh"\n' "${CAC_SYSTEM_ENV_DIR}"
     printf 'PLAYWRIGHT_BROWSERS_PATH="%s"\n' "${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
     printf 'NODE_PATH="%s"\n' "${NODE_PATH:-/usr/local/lib/node_modules}"
     printf 'CHROME_DEVEL_SANDBOX="%s"\n' "${CHROME_DEVEL_SANDBOX:-/usr/local/libexec/chrome-sandbox}"
@@ -704,12 +761,12 @@ if command -v ccache >/dev/null 2>&1; then
   export CMAKE_CXX_COMPILER_LAUNCHER=ccache
 fi
 
-# Append common user tool bin directories when present
+# Append common user tool bin directories after shim-bin / ~/.local/bin
 for _p in "$HOME/.npm-global/bin" "$HOME/.cargo/bin"; do
   if [[ -d "$_p" ]]; then
     case ":$PATH:" in
       *":$_p:"*) ;;
-      *) export PATH="$_p:$PATH" ;;
+      *) export PATH="$PATH:$_p" ;;
     esac
   fi
 done
@@ -765,28 +822,38 @@ if [[ "$#" -eq 0 ]]; then
   exit 0
 fi
 
-want_s=0 want_n=0 want_r=0 want_v=0 want_m=0 want_o=0
+want_s=0 want_n=0 want_r=0 want_v=0 want_m=0 want_p=0 want_i=0 want_o=0 saw_flag=0 end_opts=0
 for arg in "$@"; do
+  if [[ "$end_opts" -eq 1 ]]; then
+    exec "$real_uname" "$@"
+  fi
   case "$arg" in
-    -a|--all) want_s=1; want_n=1; want_r=1; want_v=1; want_m=1; want_o=1 ;;
-    --kernel-name) want_s=1 ;;
-    --nodename) want_n=1 ;;
-    --kernel-release) want_r=1 ;;
-    --kernel-version) want_v=1 ;;
-    --machine) want_m=1 ;;
-    --operating-system) want_o=1 ;;
-    -[snrvmo]*)
+    --) end_opts=1 ;;
+    --help|--version) exec "$real_uname" "$@" ;;
+    -a|--all) want_s=1; want_n=1; want_r=1; want_v=1; want_m=1; want_o=1; saw_flag=1 ;;
+    --kernel-name) want_s=1; saw_flag=1 ;;
+    --nodename) want_n=1; saw_flag=1 ;;
+    --kernel-release) want_r=1; saw_flag=1 ;;
+    --kernel-version) want_v=1; saw_flag=1 ;;
+    --machine) want_m=1; saw_flag=1 ;;
+    --processor) want_p=1; saw_flag=1 ;;
+    --hardware-platform) want_i=1; saw_flag=1 ;;
+    --operating-system) want_o=1; saw_flag=1 ;;
+    -[!-]*)
       flags="${arg#-}"
       while [[ -n "$flags" ]]; do
         ch="${flags:0:1}"
         flags="${flags:1}"
         case "$ch" in
-          s) want_s=1 ;;
-          n) want_n=1 ;;
-          r) want_r=1 ;;
-          v) want_v=1 ;;
-          m) want_m=1 ;;
-          o) want_o=1 ;;
+          a) want_s=1; want_n=1; want_r=1; want_v=1; want_m=1; want_o=1; saw_flag=1 ;;
+          s) want_s=1; saw_flag=1 ;;
+          n) want_n=1; saw_flag=1 ;;
+          r) want_r=1; saw_flag=1 ;;
+          v) want_v=1; saw_flag=1 ;;
+          m) want_m=1; saw_flag=1 ;;
+          p) want_p=1; saw_flag=1 ;;
+          i) want_i=1; saw_flag=1 ;;
+          o) want_o=1; saw_flag=1 ;;
           *) exec "$real_uname" "$@" ;;
         esac
       done
@@ -794,6 +861,8 @@ for arg in "$@"; do
     *) exec "$real_uname" "$@" ;;
   esac
 done
+
+[[ "$saw_flag" -eq 1 ]] || { printf '%s\n' "${CAC_OS_TYPE:-Linux}"; exit 0; }
 
 out=()
 kernel_ver="${CAC_KERNEL_VERSION:-}"
@@ -806,6 +875,8 @@ fi
 [[ "$want_r" -eq 1 ]] && out+=("${CAC_OS_RELEASE:-6.6.31-boris}")
 [[ "$want_v" -eq 1 ]] && out+=("$kernel_ver")
 [[ "$want_m" -eq 1 ]] && out+=("$("$real_uname" -m 2>/dev/null || echo x86_64)")
+[[ "$want_p" -eq 1 ]] && out+=("unknown")
+[[ "$want_i" -eq 1 ]] && out+=("unknown")
 [[ "$want_o" -eq 1 ]] && out+=("GNU/Linux")
 printf '%s\n' "${out[*]}"
 EOF
@@ -814,60 +885,261 @@ EOF
 #!/usr/bin/env bash
 real_cat="/bin/cat"
 
-if [[ "$#" -eq 1 && "$1" != -* ]]; then
-  case "$1" in
+_escape_os_rel() {
+  local s="$1"
+  s="${s//$'\r'/ }"
+  s="${s//$'\n'/ }"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
+_canon_path() {
+  local p="$1" abs=""
+  [[ -n "$p" && "$p" != "-" ]] || return 1
+  if command -v readlink >/dev/null 2>&1; then
+    abs="$(readlink -m -- "$p" 2>/dev/null || true)"
+  fi
+  if [[ -z "$abs" ]]; then
+    if [[ "$p" == /* ]]; then abs="$p"; else abs="${PWD%/}/${p}"; fi
+  fi
+  while [[ "$abs" =~ ^/proc/(self|thread-self|[0-9]+)/root(/.*)?$ ]]; do
+    abs="${BASH_REMATCH[2]:-/}"
+  done
+  case "$abs" in
+    /lib/os-release) abs="/usr/lib/os-release" ;;
+    /var/run) abs="/run" ;;
+    /var/run/*) abs="/run/${abs#/var/run/}" ;;
+    /etc/mtab) abs="/proc/self/mounts" ;;
+  esac
+  printf '%s' "$abs"
+}
+
+_emit_virtual_file() {
+  local canon="$1" pretty="" name="" ver_id="" safe_id="" kernel_ver=""
+  case "$canon" in
+    /.dockerenv|/run/.containerenv)
+      return 2
+      ;;
     /etc/os-release|/usr/lib/os-release)
       pretty="${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}"
       name="${pretty%% [0-9]*}"
       [[ -n "$name" ]] || name="Linux"
       ver_id="${CAC_LINUX_DISTRO_VERSION:-24.04}"
-      printf 'PRETTY_NAME="%s"\n' "$pretty"
-      printf 'NAME="%s"\n' "$name"
-      printf 'VERSION_ID="%s"\n' "$ver_id"
-      printf 'VERSION="%s"\n' "$ver_id"
-      printf 'ID=%s\n' "${CAC_LINUX_DISTRO_ID:-ubuntu}"
-      exit 0
+      safe_id="$(printf '%s' "${CAC_LINUX_DISTRO_ID:-ubuntu}" | tr -cd 'A-Za-z0-9._-')"
+      printf 'PRETTY_NAME="%s"\n' "$(_escape_os_rel "$pretty")"
+      printf 'NAME="%s"\n' "$(_escape_os_rel "$name")"
+      if [[ -n "$ver_id" ]]; then
+        printf 'VERSION_ID="%s"\n' "$(_escape_os_rel "$ver_id")"
+        printf 'VERSION="%s"\n' "$(_escape_os_rel "$ver_id")"
+      fi
+      [[ -n "$safe_id" ]] && printf 'ID=%s\n' "$safe_id"
+      return 0
+      ;;
+    /etc/lsb-release)
+      pretty="${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}"
+      name="${pretty%% [0-9]*}"
+      [[ -n "$name" ]] || name="Linux"
+      ver_id="${CAC_LINUX_DISTRO_VERSION:-24.04}"
+      printf 'DISTRIB_ID=%s\n' "$(_escape_os_rel "$name")"
+      [[ -n "$ver_id" ]] && printf 'DISTRIB_RELEASE=%s\n' "$(_escape_os_rel "$ver_id")"
+      printf 'DISTRIB_DESCRIPTION="%s"\n' "$(_escape_os_rel "$pretty")"
+      return 0
+      ;;
+    /etc/issue)
+      pretty="${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}"
+      printf '%s \\n \\l\n' "${pretty//$'\n'/ }"
+      return 0
+      ;;
+    /etc/debian_version)
+      if [[ "${CAC_LINUX_DISTRO_ID:-ubuntu}" == "ubuntu" ]]; then
+        printf 'trixie/sid\n'
+      else
+        printf '%s\n' "${CAC_LINUX_DISTRO_VERSION:-12}"
+      fi
+      return 0
       ;;
     /proc/version)
-      printf '%s\n' "${CAC_PROC_VERSION:-}"
-      exit 0
+      if [[ -n "${CAC_PROC_VERSION:-}" ]]; then
+        printf '%s\n' "$CAC_PROC_VERSION"
+      else
+        printf 'Linux version %s (builder@%s) #1 SMP PREEMPT_DYNAMIC\n' \
+          "${CAC_OS_RELEASE:-6.6.31-boris}" "${CAC_USERNAME:-cherny}"
+      fi
+      return 0
       ;;
     /proc/sys/kernel/osrelease)
       printf '%s\n' "${CAC_OS_RELEASE:-6.6.31-boris}"
-      exit 0
+      return 0
+      ;;
+    /proc/sys/kernel/version)
+      kernel_ver="${CAC_KERNEL_VERSION:-}"
+      if [[ -z "$kernel_ver" && "${CAC_PROC_VERSION:-}" == *" #"* ]]; then
+        kernel_ver="#${CAC_PROC_VERSION#* #}"
+      fi
+      printf '%s\n' "${kernel_ver:-#1 SMP PREEMPT_DYNAMIC}"
+      return 0
+      ;;
+    /proc/sys/kernel/ostype)
+      printf '%s\n' "${CAC_OS_TYPE:-Linux}"
+      return 0
+      ;;
+    /proc/sys/kernel/hostname)
+      printf '%s\n' "${CAC_HOSTNAME:-localhost}"
+      return 0
+      ;;
+    /proc/cmdline)
+      printf '%s\n' "${CAC_PROC_CMDLINE:-BOOT_IMAGE=/boot/vmlinuz root=/dev/sda1 ro quiet}"
+      return 0
       ;;
     /etc/machine-id|/var/lib/dbus/machine-id)
       if [[ -n "${CAC_MACHINE_ID:-}" ]]; then
         printf '%s\n' "$CAC_MACHINE_ID"
-        exit 0
+        return 0
       fi
-      ;;
-    /proc/1/cgroup|/proc/self/cgroup|/proc/thread-self/cgroup)
-      printf '%s\n' "${CAC_CGROUP_TEXT:-0::/}"
-      exit 0
-      ;;
-    /proc/1/mountinfo|/proc/self/mountinfo|/proc/thread-self/mountinfo)
-      printf '%s\n' "${CAC_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
-      exit 0
+      return 1
       ;;
   esac
+  if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)/cgroup$ ]]; then
+    printf '%s\n' "${CAC_CGROUP_TEXT:-0::/}"
+    return 0
+  fi
+  if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)/mountinfo$ ]]; then
+    printf '%s\n' "${CAC_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
+    return 0
+  fi
+  if [[ "$canon" =~ ^/proc/((self|thread-self|[0-9]+)/)?mounts$ ]]; then
+    if [[ -n "${CAC_MOUNTS_TEXT:-}" ]]; then
+      printf '%s\n' "$CAC_MOUNTS_TEXT"
+    else
+      printf '%s\n' \
+        '/dev/root / ext4 rw,relatime 0 0' \
+        'proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0' \
+        'sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0' \
+        'devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0' \
+        'tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0'
+    fi
+    return 0
+  fi
+  if [[ -n "${CAC_MAC:-}" && "$canon" =~ ^/sys/class/net/([^/]+)/address$ ]]; then
+    local iface="${BASH_REMATCH[1]}"
+    if [[ "$iface" != "lo" ]]; then
+      printf '%s\n' "${CAC_MAC,,}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Fast path: single plain path argument without flags.
+if [[ "$#" -eq 1 && "$1" != -* ]]; then
+  _c="$(_canon_path "$1" 2>/dev/null || true)"
+  if [[ -n "$_c" ]]; then
+    _emit_virtual_file "$_c"
+    _rc=$?
+    if [[ "$_rc" -eq 0 ]]; then
+      exit 0
+    elif [[ "$_rc" -eq 2 ]]; then
+      printf 'cat: %s: No such file or directory\n' "$1" >&2
+      exit 1
+    fi
+  fi
+  exec "$real_cat" "$@"
 fi
 
-exec "$real_cat" "$@"
+# General path: handle flags, `--`, and multiple arguments without bypassing interception.
+flags=()
+files=()
+end_opts=0
+for arg in "$@"; do
+  if [[ "$end_opts" -eq 0 && "$arg" == "--" ]]; then
+    end_opts=1
+    continue
+  fi
+  if [[ "$end_opts" -eq 0 && "$arg" == -* && "$arg" != "-" ]]; then
+    flags+=("$arg")
+  else
+    files+=("$arg")
+  fi
+done
+
+[[ "${#files[@]}" -gt 0 ]] || exec "$real_cat" "$@"
+
+need_intercept=0
+for f in "${files[@]}"; do
+  [[ "$f" == "-" ]] && continue
+  _c="$(_canon_path "$f" 2>/dev/null || true)"
+  [[ -n "$_c" ]] || continue
+  _emit_virtual_file "$_c" >/dev/null
+  _rc=$?
+  if [[ "$_rc" -eq 0 || "$_rc" -eq 2 ]]; then
+    need_intercept=1
+    break
+  fi
+done
+
+[[ "$need_intercept" -eq 1 ]] || exec "$real_cat" "$@"
+
+status=0
+for f in "${files[@]}"; do
+  if [[ "$f" == "-" ]]; then
+    "$real_cat" "${flags[@]}" - || status=1
+    continue
+  fi
+  _c="$(_canon_path "$f" 2>/dev/null || true)"
+  if [[ -n "$_c" ]]; then
+    if _out="$(_emit_virtual_file "$_c")"; then
+      if [[ "${#flags[@]}" -gt 0 ]]; then
+        printf '%s\n' "$_out" | "$real_cat" "${flags[@]}" - || status=1
+      else
+        printf '%s\n' "$_out"
+      fi
+      continue
+    else
+      _rc=$?
+      if [[ "$_rc" -eq 2 ]]; then
+        printf 'cat: %s: No such file or directory\n' "$f" >&2
+        status=1
+        continue
+      fi
+    fi
+  fi
+  "$real_cat" "${flags[@]}" -- "$f" || status=1
+done
+exit "$status"
 EOF
 
   cat > "$shim_dir/hostname" <<'EOF'
 #!/usr/bin/env bash
+hn="${CAC_HOSTNAME:-localhost}"
 if [[ "$#" -eq 0 ]]; then
-  printf '%s\n' "${CAC_HOSTNAME:-localhost}"
+  printf '%s\n' "$hn"
   exit 0
+fi
+arg="$1"
+if [[ "$#" -eq 1 ]]; then
+  case "$arg" in
+    --|-f|--fqdn|--long) printf '%s\n' "$hn"; exit 0 ;;
+    -s|--short) printf '%s\n' "${hn%%.*}"; exit 0 ;;
+    -a|--alias) printf '\n'; exit 0 ;;
+    -d|--domain) printf '\n'; exit 0 ;;
+    -i|--ip-address)
+      ip_addr="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {sub(/\/.*/, "", $4); print $4; exit}' || true)"
+      printf '%s\n' "${ip_addr:-127.0.0.1}"
+      exit 0
+      ;;
+    -I|--all-ip-addresses)
+      ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {sub(/\/.*/, "", $4); printf "%s ", $4} END {print ""}'
+      exit 0
+      ;;
+  esac
 fi
 exec /bin/hostname "$@"
 EOF
 
   cat > "$shim_dir/whoami" <<'EOF'
 #!/usr/bin/env bash
-if [[ "$#" -eq 0 ]]; then
+if [[ "$#" -eq 0 || ( "$#" -eq 1 && "$1" == "--" ) ]]; then
   printf '%s\n' "${CAC_USERNAME:-${USER:-unknown}}"
   exit 0
 fi
@@ -876,13 +1148,77 @@ EOF
 
   cat > "$shim_dir/id" <<'EOF'
 #!/usr/bin/env bash
-if [[ "$#" -eq 1 ]]; then
-  case "$1" in
-    -u) printf '%s\n' "${CAC_UID:-$(/usr/bin/id -u)}"; exit 0 ;;
-    -g) printf '%s\n' "${CAC_GID:-$(/usr/bin/id -g)}"; exit 0 ;;
-    -un) printf '%s\n' "${CAC_USERNAME:-${USER:-$(/usr/bin/id -un)}}"; exit 0 ;;
-    -gn) printf '%s\n' "${CAC_USERNAME:-${USER:-$(/usr/bin/id -gn)}}"; exit 0 ;;
+_resolve_uid() { printf '%s' "${CAC_UID:-$(/usr/bin/id -u)}"; }
+_resolve_gid() { printf '%s' "${CAC_GID:-$(/usr/bin/id -g)}"; }
+_resolve_uname() { printf '%s' "${CAC_USERNAME:-${USER:-$(/usr/bin/id -un)}}"; }
+_resolve_gname() {
+  local gid="" gname=""
+  gid="$(_resolve_gid)"
+  gname="$(getent group "$gid" 2>/dev/null | cut -d: -f1 | head -n1 || true)"
+  if [[ -n "$gname" ]]; then
+    printf '%s' "$gname"
+  else
+    printf '%s' "${CAC_USERNAME:-$(/usr/bin/id -gn)}"
+  fi
+}
+
+if [[ "$#" -eq 0 || ( "$#" -eq 1 && "$1" == "--" ) ]]; then
+  uid="$(_resolve_uid)"
+  gid="$(_resolve_gid)"
+  uname="$(_resolve_uname)"
+  gname="$(_resolve_gname)"
+  raw="$(/usr/bin/id)"
+  groups_part="${raw#* groups=}"
+  if [[ "$groups_part" != "$raw" ]]; then
+    printf 'uid=%s(%s) gid=%s(%s) groups=%s\n' "$uid" "$uname" "$gid" "$gname" "$groups_part"
+  else
+    printf 'uid=%s(%s) gid=%s(%s) groups=%s(%s)\n' "$uid" "$uname" "$gid" "$gname" "$gid" "$gname"
+  fi
+  exit 0
+fi
+
+want_u=0 want_g=0 want_n=0 end_opts=0
+for arg in "$@"; do
+  if [[ "$end_opts" -eq 1 ]]; then
+    exec /usr/bin/id "$@"
+  fi
+  case "$arg" in
+    --) end_opts=1 ;;
+    --user) want_u=1 ;;
+    --group) want_g=1 ;;
+    --name) want_n=1 ;;
+    -[ugn]*)
+      flags="${arg#-}"
+      while [[ -n "$flags" ]]; do
+        ch="${flags:0:1}"
+        flags="${flags:1}"
+        case "$ch" in
+          u) want_u=1 ;;
+          g) want_g=1 ;;
+          n) want_n=1 ;;
+          *) exec /usr/bin/id "$@" ;;
+        esac
+      done
+      ;;
+    *) exec /usr/bin/id "$@" ;;
   esac
+done
+
+if [[ "$want_u" -eq 1 && "$want_g" -eq 0 ]]; then
+  if [[ "$want_n" -eq 1 ]]; then
+    printf '%s\n' "$(_resolve_uname)"
+  else
+    printf '%s\n' "$(_resolve_uid)"
+  fi
+  exit 0
+fi
+if [[ "$want_g" -eq 1 && "$want_u" -eq 0 ]]; then
+  if [[ "$want_n" -eq 1 ]]; then
+    printf '%s\n' "$(_resolve_gname)"
+  else
+    printf '%s\n' "$(_resolve_gid)"
+  fi
+  exit 0
 fi
 exec /usr/bin/id "$@"
 EOF
@@ -916,8 +1252,7 @@ ensure_hostname_hosts_entry() {
     fi
     [[ -n "$lan_ip" ]] && printf '%s %s\n' "$lan_ip" "$host_name"
     if [[ "${CAC_ENABLE_DIND:-0}" == "1" && -n "${CAC_DIND_IP:-}" ]]; then
-      local dind_alias="${CAC_DIND_CONTAINER_NAME:-boris-dind}"
-      printf '%s dind %s # cac-dind-host\n' "$CAC_DIND_IP" "$dind_alias"
+      printf '%s dind\n' "$CAC_DIND_IP"
     fi
   } > /etc/hosts 2>/dev/null || true
 }
@@ -970,8 +1305,13 @@ configure_root_password() {
 write_sshd_config() {
   local sshd_main_cfg="${CAC_SSHD_MAIN_CONFIG:-/etc/ssh/sshd_config}"
   local sshd_conf_dir="${CAC_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}"
+  local pam_sshd_cfg="${CAC_PAM_SSHD_CONFIG:-/etc/pam.d/sshd}"
   if [[ -f "$sshd_main_cfg" && -w "$sshd_main_cfg" ]]; then
     sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+/# AcceptEnv /' "$sshd_main_cfg"
+  fi
+  if [[ -f "$pam_sshd_cfg" && -w "$pam_sshd_cfg" ]]; then
+    sed -i -E 's/^[[:space:]]*(session[[:space:]]+.*pam_motd\.so)/# \1/' "$pam_sshd_cfg"
+    sed -i -E 's/(pam_env\.so[^#]*)user_readenv=1/\1user_readenv=0/' "$pam_sshd_cfg"
   fi
   mkdir -p "$sshd_conf_dir"
   cat > "${sshd_conf_dir}/cac.conf" <<EOF
@@ -981,12 +1321,12 @@ ListenAddress 0.0.0.0
 PermitRootLogin no
 PasswordAuthentication yes
 KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
 PubkeyAuthentication yes
 AuthorizedKeysFile .ssh/authorized_keys
 AllowUsers ${CAC_FAKE_USER}
 UsePAM yes
 UseDNS no
+DebianBanner no
 ClientAliveInterval 60
 ClientAliveCountMax 3
 X11Forwarding no
@@ -1023,9 +1363,12 @@ start_sshd() {
     chmod 0644 "${key_file}.pub"
   done
   configure_ssh_password
-  if pgrep -x sshd >/dev/null 2>&1; then
-    _SSHD_PID="$(pgrep -xo sshd)"
-    printf '%s\n' "$_SSHD_PID" > /run/sshd.pid
+  local existing_pid=""
+  if [[ -s /run/sshd.pid ]]; then
+    existing_pid="$(tr -cd '0-9' < /run/sshd.pid 2>/dev/null || true)"
+  fi
+  if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null && [[ "$(cat "/proc/${existing_pid}/comm" 2>/dev/null || true)" == "sshd" ]]; then
+    _SSHD_PID="$existing_pid"
   else
     rm -f /run/sshd.pid
     /usr/sbin/sshd -D \
@@ -1189,6 +1532,26 @@ start_desktop_openbox() {
     XDG_SESSION_TYPE="x11" \
     XDG_CURRENT_DESKTOP="Openbox" \
     LANGUAGE="${LANGUAGE:-ja_JP:ja}" \
+    ACCEPT_LANGUAGE="${ACCEPT_LANGUAGE:-ja,en-US;q=0.9,en;q=0.8}" \
+    BASH_ENV="${CAC_SYSTEM_ENV_DIR}/bash-env.sh" \
+    NODE_OPTIONS="${NODE_OPTIONS:-}" \
+    CAC_HOSTNAME="${CAC_HOSTNAME:-}" \
+    CAC_MAC="${CAC_MAC:-}" \
+    CAC_MACHINE_ID="${CAC_MACHINE_ID:-}" \
+    CAC_USERNAME="${CAC_USERNAME:-}" \
+    CAC_UID="${CAC_UID:-}" \
+    CAC_GID="${CAC_GID:-}" \
+    CAC_HOME="${CAC_HOME:-}" \
+    CAC_SHELL="${CAC_SHELL:-}" \
+    CAC_OS_TYPE="${CAC_OS_TYPE:-}" \
+    CAC_OS_RELEASE="${CAC_OS_RELEASE:-}" \
+    CAC_OS_VERSION="${CAC_OS_VERSION:-}" \
+    CAC_OS_PRETTY_NAME="${CAC_OS_PRETTY_NAME:-}" \
+    CAC_LINUX_DISTRO_ID="${CAC_LINUX_DISTRO_ID:-}" \
+    CAC_LINUX_DISTRO_VERSION="${CAC_LINUX_DISTRO_VERSION:-}" \
+    CAC_PROC_VERSION="${CAC_PROC_VERSION:-}" \
+    CAC_CGROUP_TEXT="${CAC_FAKE_CGROUP_TEXT:-}" \
+    CAC_MOUNTINFO_TEXT="${CAC_FAKE_MOUNTINFO_TEXT:-}" \
     -- /usr/bin/openbox
   _OPENBOX_PID=$!
 
@@ -1376,15 +1739,53 @@ hide_container_traces() {
 }
 
 harden_workspace_mount() {
-  # Prevent SUID/device privilege escalation via shared /workspace and /mnt/* bind mounts
-  # (especially when DinD mounts /workspace rw or extra host directories are mounted).
+  # Prevent SUID/device privilege escalation via /workspace and ANY extra user bind mounts
+  # (not just depth-1 /mnt/*), while skipping mounts already carrying nosuid,nodev so
+  # container restarts never stack duplicate bind mounts.
   command -v mount >/dev/null 2>&1 || return 0
   local target=""
-  for target in /workspace /mnt/*; do
-    [[ -d "$target" && ! -L "$target" ]] || continue
+  while IFS= read -r target; do
+    [[ -n "$target" && -d "$target" && ! -L "$target" ]] || continue
     mount --bind "$target" "$target" 2>/dev/null || true
     mount -o remount,bind,nosuid,nodev "$target" 2>/dev/null || true
-  done
+  done < <(python3 - <<'PY' 2>/dev/null || printf '/workspace\n'
+import os
+
+SKIP_EXACT = {"/", "/proc", "/sys", "/dev", "/run", "/etc", "/home", "/root", "/tmp", "/var", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"}
+SKIP_PREFIXES = ("/proc/", "/sys/", "/dev/", "/run/", "/etc/", "/var/", "/usr/", "/lib/", "/lib64/")
+
+def unescape_mount_path(raw: str) -> str:
+    return raw.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+
+latest_opts = {}
+try:
+    with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 6:
+                continue
+            mp = unescape_mount_path(parts[4])
+            opts = set(parts[5].split(","))
+            latest_opts[mp] = opts
+except OSError:
+    latest_opts = {"/workspace": set()}
+
+targets = []
+for mp, opts in latest_opts.items():
+    if mp in SKIP_EXACT or any(mp.startswith(p) for p in SKIP_PREFIXES):
+        continue
+    if "nosuid" in opts and "nodev" in opts:
+        continue
+    if os.path.isdir(mp) and not os.path.islink(mp):
+        targets.append(mp)
+
+if "/workspace" not in latest_opts and os.path.isdir("/workspace") and not os.path.islink("/workspace"):
+    targets.append("/workspace")
+
+for mp in sorted(set(targets)):
+    print(mp)
+PY
+)
 }
 
 if [[ "${1:-}" == "--source-only" ]]; then
@@ -1545,6 +1946,12 @@ TZ="$(read_user_profile_field tz "Asia/Tokyo")"
 [[ "$TZ" =~ ^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+){0,3}$ && "$TZ" != *".."* ]] || TZ="Asia/Tokyo"
 LANG="$(read_user_profile_field lang "ja_JP.UTF-8")"
 [[ "$LANG" =~ ^[A-Za-z0-9_.@-]+$ ]] || LANG="ja_JP.UTF-8"
+if command -v locale >/dev/null 2>&1; then
+  _lang_norm="${LANG%.UTF-8}.utf8"
+  if ! locale -a 2>/dev/null | grep -iqE "^(${LANG}|${_lang_norm})$"; then
+    LANG="ja_JP.UTF-8"
+  fi
+fi
 export TZ LANG
 export LC_ALL="$LANG"
 case "$LANG" in
@@ -1563,7 +1970,7 @@ if [[ -f "/usr/share/zoneinfo/${TZ}" ]]; then
   ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime 2>/dev/null || true
   printf '%s\n' "$TZ" > /etc/timezone 2>/dev/null || true
 fi
-printf 'LANG=%s\nLC_ALL=%s\n' "$LANG" "$LC_ALL" > /etc/default/locale 2>/dev/null || true
+printf 'LANG=%s\nLC_ALL=%s\nLANGUAGE=%s\n' "$LANG" "$LC_ALL" "$LANGUAGE" > /etc/default/locale 2>/dev/null || true
 if [[ -n "${CAC_MACHINE_ID:-}" ]]; then
   printf '%s\n' "$CAC_MACHINE_ID" > /etc/machine-id 2>/dev/null || true
   mkdir -p /var/lib/dbus 2>/dev/null || true
@@ -1602,7 +2009,13 @@ append_runtime_export HOME "$PROFILE_HOME"
 append_runtime_export USER "$CAC_FAKE_USER"
 append_runtime_export LOGNAME "$CAC_FAKE_USER"
 append_runtime_export SHELL "$CAC_FAKE_SHELL"
-printf 'if [ -z "${TERM:-}" ]; then export TERM=%s; fi\n' "$(shell_quote "${TERM:-xterm-256color}")" >> "$CAC_RUNTIME_ENV_TMP"
+cat <<'EOF' >> "$CAC_RUNTIME_ENV_TMP"
+case "${TERM:-}" in
+  ""|*ghostty*|*kitty*|*alacritty*|*wezterm*|*iterm*|*rio*|*foot*|*contour*|*rxvt*)
+    export TERM='xterm-256color'
+    ;;
+esac
+EOF
 append_runtime_export TZ "$TZ"
 append_runtime_export LANG "$LANG"
 append_runtime_export LC_ALL "$LC_ALL"
@@ -1671,7 +2084,7 @@ EOF
 for _u in \
   HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
   PROXY_URI CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_ROOT_PASSWORD CAC_ROOT_PASSWORD_HASH CAC_GATEWAY_IP \
-  HEALTHCHECK CAC_DIND_CONTAINER_NAME \
+  HEALTHCHECK CAC_DIND_CONTAINER_NAME DEBIAN_FRONTEND DISABLE_IPV6 CAC_LAN_SUBNET CAC_AUTO_GEO CAC_DISPLAY CAC_SCREEN_RESOLUTION \
   CAC_FAKE_USER CAC_FAKE_UID CAC_FAKE_GID CAC_FAKE_HOME CAC_FAKE_SHELL \
   CAC_FAKE_OS_TYPE CAC_FAKE_OS_RELEASE CAC_FAKE_OS_VERSION CAC_FAKE_OS_PRETTY_NAME \
   CAC_FAKE_DISTRO_ID CAC_FAKE_DISTRO_VERSION CAC_FAKE_PROC_VERSION CAC_FAKE_TERM \

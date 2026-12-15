@@ -240,6 +240,187 @@ class FingerprintHookTests(unittest.TestCase):
                 self.assertEqual(node_v, expected)
                 self.assertEqual(node_v, shim_v)
 
+    def test_realpath_native_uint8_fd_symlinks_streams_and_new_virtual_files(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_HOSTNAME": "boris-stealth-test",
+                "CAC_MAC": "d8:bb:c1:aa:bb:cc",
+                "CAC_OS_TYPE": "Linux",
+                "CAC_OS_RELEASE": "6.6.31-boris",
+                "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                "CAC_LINUX_DISTRO_ID": "ubuntu",
+                "CAC_LINUX_DISTRO_VERSION": "24.04",
+                "CAC_PROC_VERSION": "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC",
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+            }
+        )
+        script = r"""
+        const fs = require('fs');
+        const os = require('os');
+        (async () => {
+          const fd = fs.openSync('/proc/version', 'r');
+          const fdReadAll = fs.readFileSync(fd, 'utf8').trim();
+          fs.closeSync(fd);
+
+          const fd2 = fs.openSync('/proc/version', 'r');
+          const buf = Buffer.alloc(13);
+          const n = fs.readSync(fd2, buf, 0, 13, 0);
+          const fstatSize = fs.fstatSync(fd2).size;
+          fs.closeSync(fd2);
+
+          const fh = await fs.promises.open('/proc/version', 'r');
+          const fhRead = (await fh.readFile('utf8')).trim();
+          await fh.close();
+
+          const rs = fs.createReadStream('/proc/version', { encoding: 'utf8', start: 0, end: 12 });
+          let streamData = '';
+          for await (const chunk of rs) streamData += chunk;
+
+          const missingStreamErr = await new Promise((resolve) => {
+            const ms = fs.createReadStream('/.dockerenv');
+            ms.on('error', (err) => resolve(err.code));
+            ms.on('end', () => resolve('NO_ERROR'));
+          });
+
+          console.log(JSON.stringify({
+            realpathSyncNative: typeof fs.realpathSync.native,
+            realpathNative: typeof fs.realpath.native,
+            uint8ProcVersion: fs.readFileSync(new TextEncoder().encode('/proc/version'), 'utf8').trim(),
+            fdReadAll,
+            fdReadSlice: buf.subarray(0, n).toString('utf8'),
+            fstatSizeMatches: fstatSize === Buffer.byteLength(fdReadAll + '\n', 'utf8'),
+            fhRead,
+            libOsRelease: fs.readFileSync('/lib/os-release', 'utf8').includes('ID=ubuntu'),
+            varRunMissing: fs.existsSync('/var/run/.containerenv'),
+            procSelfRootVersion: fs.readFileSync('/proc/self/root/proc/version', 'utf8').trim(),
+            mountsClean: !/docker|containerd|overlay/i.test(fs.readFileSync('/proc/self/mounts', 'utf8')),
+            mtabClean: !/docker|containerd|overlay/i.test(fs.readFileSync('/etc/mtab', 'utf8')),
+            cmdlineClean: !/orb/i.test(fs.readFileSync('/proc/cmdline', 'utf8')),
+            kernelVersion: fs.readFileSync('/proc/sys/kernel/version', 'utf8').trim(),
+            kernelHostname: fs.readFileSync('/proc/sys/kernel/hostname', 'utf8').trim(),
+            eth0Mac: fs.readFileSync('/sys/class/net/eth0/address', 'utf8').trim(),
+            streamObjectMode: rs.readableObjectMode,
+            streamPath: rs.path,
+            streamData,
+            missingStreamErr,
+          }));
+        })();
+        """
+        data = json.loads(subprocess.check_output(["node", "-e", script], env=env, text=True).strip())
+        expected_pv = "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC"
+        self.assertEqual(data["realpathSyncNative"], "function")
+        self.assertEqual(data["realpathNative"], "function")
+        self.assertEqual(data["uint8ProcVersion"], expected_pv)
+        self.assertEqual(data["fdReadAll"], expected_pv)
+        self.assertEqual(data["fdReadSlice"], "Linux version")
+        self.assertTrue(data["fstatSizeMatches"])
+        self.assertEqual(data["fhRead"], expected_pv)
+        self.assertTrue(data["libOsRelease"])
+        self.assertFalse(data["varRunMissing"])
+        self.assertEqual(data["procSelfRootVersion"], expected_pv)
+        self.assertTrue(data["mountsClean"])
+        self.assertTrue(data["mtabClean"])
+        self.assertTrue(data["cmdlineClean"])
+        self.assertEqual(data["kernelVersion"], "#1 SMP PREEMPT_DYNAMIC")
+        self.assertEqual(data["kernelHostname"], "boris-stealth-test")
+        self.assertEqual(data["eth0Mac"], "d8:bb:c1:aa:bb:cc")
+        self.assertFalse(data["streamObjectMode"])
+        self.assertEqual(data["streamPath"], "/proc/version")
+        self.assertEqual(data["streamData"], "Linux version")
+        self.assertEqual(data["missingStreamErr"], "ENOENT")
+
+    def test_custom_home_preserved_and_deleted_cwd_survives_abs_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_home = Path(tmp) / "isolated-home"
+            custom_home.mkdir()
+            vanishing = Path(tmp) / "vanish"
+            vanishing.mkdir()
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(custom_home),
+                    "CAC_HOME": "/home/cherny",
+                    "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                    "CAC_LINUX_DISTRO_ID": "ubuntu",
+                    "CAC_LINUX_DISTRO_VERSION": "24.04",
+                    "NODE_OPTIONS": f"--require {HOOK}",
+                }
+            )
+            script = f"""
+            const fs = require('fs');
+            const os = require('os');
+            process.chdir({json.dumps(str(vanishing))});
+            fs.rmdirSync({json.dumps(str(vanishing))});
+            const rel = fs.readFileSync('/etc/os-release', 'utf8');
+            console.log(JSON.stringify({{
+              envHome: process.env.HOME,
+              osHome: os.homedir(),
+              hasUbuntu: rel.includes('ID=ubuntu'),
+            }}));
+            """
+            data = json.loads(subprocess.check_output(["node", "-e", script], env=env, text=True).strip())
+            self.assertEqual(data["envHome"], str(custom_home))
+            self.assertEqual(data["osHome"], str(custom_home))
+            self.assertTrue(data["hasUbuntu"])
+
+    def test_hardened_shell_shims_block_flag_and_path_bypasses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cac_dir = Path(tmp) / ".cac"
+            subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    'source "$1" --source-only; CAC_DIR="$2"; write_runtime_shims',
+                    "_",
+                    str(ENTRYPOINT),
+                    str(cac_dir),
+                ],
+                check=True,
+            )
+            shims = cac_dir / "shim-bin"
+            env = os.environ.copy()
+            env.update(
+                {
+                    "CAC_HOSTNAME": "boris-shim-test",
+                    "CAC_USERNAME": "cherny",
+                    "CAC_UID": "1001",
+                    "CAC_GID": "1001",
+                    "CAC_MAC": "d8:bb:c1:11:22:33",
+                    "CAC_OS_TYPE": "Linux",
+                    "CAC_OS_RELEASE": "6.6.31-boris",
+                    "CAC_OS_PRETTY_NAME": 'Ubuntu 24.04 "LTS"',
+                    "CAC_LINUX_DISTRO_ID": "ubuntu",
+                    "CAC_LINUX_DISTRO_VERSION": "24.04",
+                    "CAC_PROC_VERSION": "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC",
+                    "CAC_CGROUP_TEXT": "0::/",
+                    "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+                }
+            )
+            # uname combos & --
+            self.assertIn("6.6.31-boris", subprocess.check_output([str(shims / "uname"), "-srp"], env=env, text=True))
+            self.assertIn("6.6.31-boris", subprocess.check_output([str(shims / "uname"), "-ar"], env=env, text=True))
+            self.assertEqual(subprocess.check_output([str(shims / "uname"), "-r", "--"], env=env, text=True).strip(), "6.6.31-boris")
+            # cat flags, --, canonicalization, PID mountinfo, /proc/self/mounts, /lib/os-release
+            self.assertIn("6.6.31-boris", subprocess.check_output([str(shims / "cat"), "--", "/proc/version"], env=env, text=True))
+            self.assertIn("1\tLinux version 6.6.31-boris", subprocess.check_output([str(shims / "cat"), "-n", "/proc/version"], env=env, text=True))
+            self.assertEqual(
+                subprocess.check_output([str(shims / "cat"), f"/proc/{os.getpid()}/mountinfo"], env=env, text=True).strip(),
+                "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+            )
+            self.assertNotIn("overlay", subprocess.check_output([str(shims / "cat"), "/proc/self/mounts"], env=env, text=True))
+            self.assertIn('PRETTY_NAME="Ubuntu 24.04 \\"LTS\\""', subprocess.check_output([str(shims / "cat"), "/lib/os-release"], env=env, text=True))
+            # hostname / whoami / id flags
+            self.assertEqual(subprocess.check_output([str(shims / "hostname"), "-s"], env=env, text=True).strip(), "boris-shim-test")
+            self.assertEqual(subprocess.check_output([str(shims / "hostname"), "-f"], env=env, text=True).strip(), "boris-shim-test")
+            self.assertEqual(subprocess.check_output([str(shims / "whoami"), "--"], env=env, text=True).strip(), "cherny")
+            self.assertEqual(subprocess.check_output([str(shims / "id"), "-u", "-n"], env=env, text=True).strip(), "cherny")
+
 
 if __name__ == "__main__":
     unittest.main()

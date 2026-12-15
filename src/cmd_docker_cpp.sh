@@ -107,20 +107,24 @@ _dk_cmd_cpp() {
         esac
       done
 
-      _dk_write_env CAC_ENABLE_CPP "1" || return 1
-      active_img="$(_dk_effective_workstation_image_ref)"
+      active_img="$(CAC_ENABLE_CPP=1 _dk_effective_workstation_image_ref)"
 
       if [[ "$no_apply" -eq 1 ]]; then
+        _dk_write_env CAC_ENABLE_CPP "1" || return 1
         _ok "Optional C++ development toolchain enabled in ${_dk_env_file} (image: ${active_img})."
         _info "Apply with: \033[1mcac docker create && cac docker restart\033[0m"
         return 0
       fi
 
+      # Build or pull the C++ image BEFORE persisting CAC_ENABLE_CPP=1 so a failed
+      # download/build or Ctrl-C never leaves .env half-enabled.
       if _dk_should_build_local; then
-        _dk_build_runtime_image_locally || return 1
+        CAC_ENABLE_CPP=1 _dk_build_runtime_image_locally || return 1
       else
-        _dk_prepare_pinned_runtime_image || return 1
+        CAC_ENABLE_CPP=1 _dk_prepare_pinned_runtime_image || return 1
       fi
+
+      _dk_write_env CAC_ENABLE_CPP "1" || return 1
 
       main_state="$(_dk_container_state)"
       net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"

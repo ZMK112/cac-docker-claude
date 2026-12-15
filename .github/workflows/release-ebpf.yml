@@ -1,8 +1,8 @@
 name: Release cac-ebpf binaries
 
+# Automatic tag-push trigger disabled to conserve GitHub Actions quota.
+# Run manually via Actions -> Run workflow (workflow_dispatch) when needed.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -48,16 +48,27 @@ jobs:
           name: cac-ebpf-linux
           path: dist-ebpf
 
-      - name: Upload binaries to GitHub Release if created
+      - name: Upload binaries to GitHub Release (wait or create on tag push)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if err_out="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" 2>&1 >/dev/null)"; then
-            gh release upload "$TAG" dist-ebpf/* -R "$GITHUB_REPOSITORY" --clobber
-          elif [[ "$err_out" == *"release not found"* || "$err_out" == *"Not Found"* ]]; then
-            echo "Release ${TAG} does not exist yet; skipping release upload."
-          else
-            echo "error: failed checking GitHub Release ${TAG}: ${err_out}" >&2
-            exit 1
+          found=0
+          for attempt in $(seq 1 9); do
+            if err_out="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" 2>&1 >/dev/null)"; then
+              found=1
+              break
+            elif [[ "$err_out" == *"release not found"* || "$err_out" == *"Not Found"* ]]; then
+              echo "Release ${TAG} not found yet (attempt ${attempt}/9); waiting 10s..."
+              sleep 10
+            else
+              echo "error: failed checking GitHub Release ${TAG}: ${err_out}" >&2
+              exit 1
+            fi
+          done
+          if [[ "$found" -eq 0 ]]; then
+            echo "Release ${TAG} still absent after waiting; creating GitHub Release ${TAG}..."
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes || \
+              gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null
           fi
+          gh release upload "$TAG" dist-ebpf/* -R "$GITHUB_REPOSITORY" --clobber

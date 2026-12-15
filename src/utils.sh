@@ -1,19 +1,21 @@
 # ── utils: shared constants, colors, checksum, progress, timers ─────────
 
 # shellcheck disable=SC2034  # referenced across sourced src/*.sh modules
-CAC_VERSION="0.2.30"
+CAC_VERSION="0.2.31"
+_CAC_DEFAULT_IMAGE_REGISTRY="${CAC_IMAGE_REGISTRY:-ghcr.io/zmk112}"
+_CAC_DEFAULT_IMAGE_REGISTRY="${_CAC_DEFAULT_IMAGE_REGISTRY%/}"
 # shellcheck disable=SC2034
-CAC_DOCKER_IMAGE_REPO="${CAC_DOCKER_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude}"
+CAC_DOCKER_IMAGE_REPO="${CAC_DOCKER_IMAGE_REPO:-${_CAC_DEFAULT_IMAGE_REGISTRY}/cac-docker-claude}"
 # shellcheck disable=SC2034
-CAC_NET_IMAGE_REPO="${CAC_NET_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-net}"
+CAC_NET_IMAGE_REPO="${CAC_NET_IMAGE_REPO:-${_CAC_DEFAULT_IMAGE_REGISTRY}/cac-docker-claude-net}"
 # shellcheck disable=SC2034
-CAC_DIND_IMAGE_REPO="${CAC_DIND_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-dind}"
+CAC_DIND_IMAGE_REPO="${CAC_DIND_IMAGE_REPO:-${_CAC_DEFAULT_IMAGE_REGISTRY}/cac-docker-claude-dind}"
 # shellcheck disable=SC2034
-CAC_DIND_ROOTLESS_IMAGE_REPO="${CAC_DIND_ROOTLESS_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-dind-rootless}"
+CAC_DIND_ROOTLESS_IMAGE_REPO="${CAC_DIND_ROOTLESS_IMAGE_REPO:-${_CAC_DEFAULT_IMAGE_REGISTRY}/cac-docker-claude-dind-rootless}"
 # shellcheck disable=SC2034
-CAC_CPP_IMAGE_REPO="${CAC_CPP_IMAGE_REPO:-ghcr.io/zmk112/cac-docker-claude-cpp}"
+CAC_CPP_IMAGE_REPO="${CAC_CPP_IMAGE_REPO:-${_CAC_DEFAULT_IMAGE_REGISTRY}/cac-docker-claude-cpp}"
 # shellcheck disable=SC2034
-CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.30}"
+CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.31}"
 
 _die()        { printf '%s %s\n' "$(_red "error:")" "$*" >&2; exit 1; }
 _bold()       { printf '\033[1m%s\033[0m' "$*"; }

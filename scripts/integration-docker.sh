@@ -525,9 +525,26 @@ assert "systempaths=unconfined" in (cac.get("security_opt") or []), "cac must se
 PY
 
 build_args=()
-[[ -n "${BUILD_PROXY:-}" ]] && build_args+=(--build-arg "BUILD_PROXY=${BUILD_PROXY}")
-docker build --progress=plain ${build_args[@]+"${build_args[@]}"} -f docker/Dockerfile.net -t "$net_image" .
-docker build --progress=plain ${build_args[@]+"${build_args[@]}"} --build-arg "CAC_IMAGE_VERSION=integration-test" -f docker/Dockerfile -t "$main_image" .
+if [[ -n "${BUILD_PROXY:-}" ]]; then
+  build_args+=(
+    --build-arg "HTTP_PROXY=${BUILD_PROXY}"
+    --build-arg "HTTPS_PROXY=${BUILD_PROXY}"
+    --build-arg "ALL_PROXY=${BUILD_PROXY}"
+    --build-arg "http_proxy=${BUILD_PROXY}"
+    --build-arg "https_proxy=${BUILD_PROXY}"
+    --build-arg "all_proxy=${BUILD_PROXY}"
+  )
+fi
+net_cache_args=()
+main_cache_args=()
+if [[ -n "${CAC_NET_CACHE_FROM:-}" ]]; then
+  net_cache_args+=(--cache-from "${CAC_NET_CACHE_FROM}")
+fi
+if [[ -n "${CAC_MAIN_CACHE_FROM:-}" ]]; then
+  main_cache_args+=(--cache-from "${CAC_MAIN_CACHE_FROM}")
+fi
+docker build --progress=plain ${build_args[@]+"${build_args[@]}"} ${net_cache_args[@]+"${net_cache_args[@]}"} -f docker/Dockerfile.net -t "$net_image" .
+docker build --progress=plain ${build_args[@]+"${build_args[@]}"} ${main_cache_args[@]+"${main_cache_args[@]}"} --build-arg "CAC_IMAGE_VERSION=integration-test" -f docker/Dockerfile --target workstation -t "$main_image" .
 
 mkdir -p "$key_dir/secrets"
 chmod 0700 "$key_dir/secrets"

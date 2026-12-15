@@ -1,7 +1,7 @@
 # Rootless DinD mode override (non-privileged user-namespace dockerd with separate data volume).
 services:
   dind:
-    image: ${CAC_DIND_ROOTLESS_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.2.30}
+    image: ${CAC_DIND_ROOTLESS_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.2.31}
     cap_add:
       - NET_ADMIN
       - SYS_ADMIN
@@ -14,6 +14,8 @@ services:
       - /dev/net/tun:/dev/net/tun
     volumes:
       - cac_dind_rootless_data:/home/rootless/.local/share/docker
+    healthcheck:
+      test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && [ \"$$(stat -c %g /run/cac-dind/docker.sock 2>/dev/null)\" = \"${CAC_FAKE_GID:-1001}\" ] && su-exec rootless env HOME=/home/rootless XDG_RUNTIME_DIR=/run/user/1000 DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1"]
 
 volumes:
   cac_dind_rootless_data:

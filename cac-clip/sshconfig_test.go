@@ -247,3 +247,16 @@ func TestSystemSSHSender_HostKeyIgnoreAndKnownHostsQuoting(t *testing.T) {
 		t.Fatalf("expected leading '-' docker user to be rejected")
 	}
 }
+
+func TestSplitSSHConfigWords_QuotedSpaces(t *testing.T) {
+	got := splitSSHConfigWords(`"/Users/John Doe/.ssh/conf.d/*.conf"  'other path/a.conf'  plain.conf`)
+	want := []string{"/Users/John Doe/.ssh/conf.d/*.conf", "other path/a.conf", "plain.conf"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d words (%q), want %d (%q)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("word[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

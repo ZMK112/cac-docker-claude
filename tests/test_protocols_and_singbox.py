@@ -351,6 +351,32 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             parse("hysteria2://supersecretpw@:443")
         self.assertNotIn("supersecretpw", str(hy2_err.exception))
 
+    def test_ss_urlencoded_padding_empty_host_and_imds_protection(self) -> None:
+        # SIP002 ss:// with URL-encoded base64 padding (%3D%3D)
+        p = parse("ss://YWVzLTI1Ni1nY206cGFzcw%3D%3D@198.51.100.5:8388?plugin=obfs-local%3Bobfs%3Dhttp")
+        self.assertEqual((p.method, p.password, p.server, p.port), ("aes-256-gcm", "pass", "198.51.100.5", 8388))
+        self.assertEqual(p.extra.get("plugin"), "obfs-local")
+        self.assertEqual(p.extra.get("plugin_opts"), "obfs=http")
+
+        # Empty server hosts must be rejected across protocols.
+        for bad in ("socks5://:1080", "http://:8080", "vless://uuid@:443", "trojan://pw@:443", ":1080"):
+            with self.assertRaises(ValueError, msg=f"expected empty-host error for {bad}"):
+                parse(bad)
+
+        # Alibaba Cloud IMDS (100.100.100.200/32) must be rejected before 100.64.0.0/10 allow rule.
+        cfg = render(
+            parse("socks5://198.51.100.5:1080"),
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="127.0.0.11",
+            direct_domain_keywords=[],
+            tun_address="172.19.0.1/30",
+            tun_mtu=9000,
+        )
+        rules = cfg["route"]["rules"]
+        imds_idx = rules.index({"ip_cidr": ["100.100.100.200/32"], "action": "reject"})
+        allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "direct"})
+        self.assertLess(imds_idx, allow_idx)
+
 
 if __name__ == "__main__":
     unittest.main()

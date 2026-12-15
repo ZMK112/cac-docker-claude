@@ -145,7 +145,11 @@ def safe_https_url(item):
     u = str(item.get("url") or item.get("browser_download_url") or "")
     return u if u.startswith("https://") else ""
 
-zip_asset = sorted(zip_assets, key=lambda item: str(item.get("name", "")))[-1]
+def _semver_key(item):
+    name = str(item.get("name", ""))
+    return (tuple(int(n) for n in re.findall(r"\d+", name)), name)
+
+zip_asset = sorted(zip_assets, key=_semver_key)[-1]
 expected_sha = str(zip_asset.get("name", ""))[:-4] + ".sha256"
 sha_asset = next((item for item in assets if item.get("name") == expected_sha), None)
 expected_sig = str(zip_asset.get("name", "")) + ".sig"
@@ -245,6 +249,16 @@ download_latest_stable() {
     [[ -n "$sig_name" && -n "$sig_url" ]] || die "stable release ${tag} is missing required .sig signature asset"
   fi
 
+  if [[ "${CAC_FORCE_INSTALL:-0}" != "1" && -f "${HOME}/.cac/source/src/utils.sh" && -x "${HOME}/.cac/bin/cac" ]]; then
+    local installed_ver=""
+    installed_ver="$(awk -F'"' '/^CAC_VERSION=/{print $2; exit}' "${HOME}/.cac/source/src/utils.sh" 2>/dev/null || true)"
+    if [[ -n "$installed_ver" && "${tag#v}" == "${installed_ver#v}" && -x "${HOME}/.cac/bin/cac-clip" ]]; then
+      log "Already up to date (${tag}); set CAC_FORCE_INSTALL=1 to reinstall."
+      printf '%s\n' "__CAC_ALREADY_CURRENT__"
+      return 0
+    fi
+  fi
+
   zip_path="$TMP_DIR/$zip_name"
   log "Downloading ${zip_name} (${tag})"
   curl_github "$zip_url" "$zip_path" "application/octet-stream" &
@@ -324,9 +338,35 @@ PY
   fi
 
   mkdir -p "$clip_dir"
+  curl_github "$sha_url" "${clip_dir}/${art}.sha256" "application/octet-stream"
+  local existing_clip="${HOME}/.cac/bin/cac-clip"
+  if [[ -x "$existing_clip" ]] && python3 - "$existing_clip" "${clip_dir}/${art}.sha256" "$art" <<'PY' 2>/dev/null
+import hashlib, sys
+bin_path, sha_path, art = sys.argv[1:4]
+expected = ""
+with open(sha_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[1].lstrip("* ") == art:
+            expected = parts[0].lower()
+            break
+if not expected:
+    raise SystemExit(1)
+h = hashlib.sha256()
+with open(bin_path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+raise SystemExit(0 if h.hexdigest().lower() == expected else 1)
+PY
+  then
+    log "Reusing existing ${art} (SHA-256 matches)"
+    mkdir -p "${install_dir}/dist/clip"
+    cp "$existing_clip" "${install_dir}/dist/clip/${art}"
+    chmod 0755 "${install_dir}/dist/clip/${art}"
+    return 0
+  fi
   log "Downloading ${art}"
   curl_github "$bin_url" "${clip_dir}/${art}" "application/octet-stream"
-  curl_github "$sha_url" "${clip_dir}/${art}.sha256" "application/octet-stream"
   verify_sha256_file "$clip_dir" "${art}.sha256" "$art" || die "checksum verification failed for ${art}"
   if [[ -n "$VERIFY_PUBKEY" ]]; then
     curl_github "$sig_url" "${clip_dir}/${art}.sig" "application/octet-stream"
@@ -364,6 +404,9 @@ main() {
 
   local zip_path
   zip_path="$(download_latest_stable)"
+  if [[ "$zip_path" == "__CAC_ALREADY_CURRENT__" ]]; then
+    return 0
+  fi
   install_release_zip "$zip_path"
   log "Installed stable cac-docker-claude. Installer files were removed."
 }

@@ -170,11 +170,12 @@ def sync_tree(
                 if is_excluded(r):
                     continue
                 dst_d = os.path.join(root, d)
-                if os.path.islink(dst_d):
+                if r in exclude_ancestors:
+                    if not os.path.islink(dst_d):
+                        kept_dirs.append(d)
+                elif os.path.islink(dst_d):
                     if r not in expected_files:
                         _safe_unlink(dst_d)
-                elif r in exclude_ancestors:
-                    kept_dirs.append(d)
                 elif r not in expected_dirs:
                     _safe_rmtree(dst_d)
                 else:

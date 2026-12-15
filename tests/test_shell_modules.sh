@@ -166,7 +166,8 @@ elapsed_out="$(_timer_elapsed)"
 [[ "$elapsed_out" =~ ^[0-9]+(\.[0-9]+)?(ms|s)$ ]]
 
 # 10. Main Dockerfile keeps single canonical claude seed and has ZERO proxy/sing-box artifacts; Dockerfile.net owns sing-box.
-grep -q '/usr/local/share/cac-claude-seed/versions' "$repo_root/docker/Dockerfile"
+grep -q 'COPY --from=claude-seed /out/cac-claude-seed /usr/local/share/cac-claude-seed' "$repo_root/docker/Dockerfile"
+grep -q '/out/cac-claude-seed/versions' "$repo_root/docker/Dockerfile"
 ! grep -q 'cp /root/.local/bin/claude /usr/local/bin/claude' "$repo_root/docker/Dockerfile"
 ! grep -q '/root/.local/bin' "$repo_root/docker/Dockerfile"
 ! grep -q 'docker\.io' "$repo_root/docker/Dockerfile"
@@ -2399,9 +2400,9 @@ C8_STUB
     docker-compose.dind-privileged.yml \
     docker-compose.dind-rootless.yml \
     docker-compose.dind.build.yml \
+    docker-compose.seed-cache.yml \
     Dockerfile \
-    Dockerfile.net \
-    Dockerfile.cpp; do
+    Dockerfile.net; do
     cp "$repo_root/docker/$yml" "$cpp_dir/$yml"
   done
   mkdir -p "$tmp_dir/cpp-variant/src"
@@ -2882,7 +2883,8 @@ cfg = json.loads(sys.argv[1])
 digest = sys.argv[2]
 svcs = cfg['services']
 assert svcs['cac']['image'] == 'registry.example.internal/team/cac-cpp:cpp-explicit', svcs['cac']['image']
-assert svcs['cac']['build']['args']['CAC_BASE_IMAGE'] == 'registry.example.internal/team/cac-base:custom-tag', svcs['cac']['build']['args']
+assert svcs['cac']['build']['target'] == 'workstation-cpp', svcs['cac']['build']
+assert svcs['cac']['build']['dockerfile'] == 'docker/Dockerfile', svcs['cac']['build']
 assert svcs['net']['image'] == f'registry.example.internal/team/cac-net@{digest}', svcs['net']['image']
 PY
   "
@@ -3497,4 +3499,143 @@ PY
   expected_lc="$(printf 'LANG=ja_JP.UTF-8\nLANGUAGE=ja_JP:ja\nLC_ALL=ja_JP.UTF-8')"
   [[ "$got_lc" == "$expected_lc" ]]
 )
+
+# 48. Comprehensive regression tests: seed cache, Claude version pruning, IPv6 proxy mask,
+#     DinD entrypoint validation, cac-check pre-source leak detection, cac-cpp-check dotfile isolation,
+#     and atomic .env rollback on failed cpp/dind image prep.
+(
+  set -euo pipefail
+
+  # (a) Host seed cache auto-reuses matching-arch ELF from persisted data/home and rejects wrong-arch ELF.
+  sc_root="$tmp_dir/seed-cache-test"
+  mkdir -p "$sc_root/data/home/cherny/.local/share/claude/versions" "$sc_root/data/home/cherny/.local/bin" "$sc_root/cache"
+  python3 - "$sc_root/data/home/cherny/.local/share/claude/versions" "$sc_root/data/home/cherny/.local/bin/agy" <<'PY'
+import os, sys
+vdir, agy_path = sys.argv[1:3]
+# Minimal 64-byte ELF headers: arm64 (e_machine=0x00b7) and amd64 (e_machine=0x003e)
+elf_arm64 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x02\x00\xb7\x00" + b"\x00" * 44
+elf_amd64 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x02\x00\x3e\x00" + b"\x00" * 44
+for name, data in (("2.1.100", elf_arm64), ("2.1.347", elf_arm64), ("9.9.999", elf_amd64)):
+    p = os.path.join(vdir, name)
+    with open(p, "wb") as fh:
+        fh.write(data)
+    os.chmod(p, 0o755)
+with open(agy_path, "wb") as fh:
+    fh.write(elf_arm64)
+os.chmod(agy_path, 0o755)
+PY
+  CAC_DATA="$sc_root/data" \
+  CAC_SEED_CACHE_ROOT="$sc_root/cache" \
+  CAC_FAKE_USER="cherny" \
+  bash -euo pipefail -c "
+    export CAC_ROOT=\"$repo_root\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    _dk_prepare_seed_cache linux/arm64 >/dev/null
+    [[ \"\$CAC_SEED_CACHE_DIR\" == \"$sc_root/cache/arm64\" ]]
+    [[ \"\$(cat \"$sc_root/cache/arm64/claude/version\")\" == \"2.1.347\" ]]
+    [[ -f \"$sc_root/cache/arm64/claude/versions/2.1.347\" ]]
+    [[ ! -f \"$sc_root/cache/arm64/claude/versions/9.9.999\" ]]
+    [[ -f \"$sc_root/cache/arm64/agy/agy\" ]]
+    _dk_prepare_seed_cache linux/amd64 >/dev/null
+    [[ \"\$(cat \"$sc_root/cache/amd64/claude/version\")\" == \"9.9.999\" ]]
+    [[ ! -f \"$sc_root/cache/amd64/agy/agy\" ]]
+  "
+
+  # (b) _dk_mask_proxy_display handles IPv6 without credentials vs with credentials.
+  [[ "$(_dk_mask_proxy_display '[::1]:1080')" == "[::1]:1080" ]]
+  [[ "$(_dk_mask_proxy_display '[::1]:1080:user:secret')" == "[::1]:1080:***" ]]
+
+  # (c) ensure_claude_binary prunes stale versions (keeps active target + up to 2 newest).
+  prune_home="$tmp_dir/claude-prune"
+  mkdir -p "$prune_home/seed/versions" "$prune_home/home/.local/share/claude/versions" "$prune_home/home/.local/bin"
+  printf '2.1.350\n' > "$prune_home/seed/version"
+  printf '#!/bin/sh\necho 2.1.350\n' > "$prune_home/seed/versions/2.1.350"
+  chmod 0755 "$prune_home/seed/versions/2.1.350"
+  for old_v in 2.1.340 2.1.345 2.1.346 2.1.347; do
+    printf '#!/bin/sh\necho %s\n' "$old_v" > "$prune_home/home/.local/share/claude/versions/$old_v"
+    chmod 0755 "$prune_home/home/.local/share/claude/versions/$old_v"
+  done
+  ln -sfn "$prune_home/home/.local/share/claude/versions/2.1.347" "$prune_home/home/.local/bin/claude"
+  python3 - "$repo_root/docker/entrypoint.sh" "$prune_home" <<'PY'
+import re, subprocess, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+vgt = re.search(r"^version_gt\(\) \{.*?^\}", text, re.M | re.S).group(0)
+fn = re.search(r"^ensure_claude_binary\(\) \{.*?^\}", text, re.M | re.S).group(0)
+fn = fn.replace("/usr/local/share/cac-claude-seed", f"{sys.argv[2]}/seed")
+script = f"set -euo pipefail\nPROFILE_HOME='{sys.argv[2]}/home'\n{vgt}\n{fn}\nensure_claude_binary\n"
+subprocess.run(["bash", "-c", script], check=True)
+PY
+  [[ "$(basename "$(readlink -f "$prune_home/home/.local/bin/claude")")" == "2.1.350" ]]
+  kept_cnt="$(find "$prune_home/home/.local/share/claude/versions" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
+  [[ "$kept_cnt" -eq 2 ]]
+  [[ -f "$prune_home/home/.local/share/claude/versions/2.1.350" ]]
+  [[ -f "$prune_home/home/.local/share/claude/versions/2.1.347" ]]
+  [[ ! -f "$prune_home/home/.local/share/claude/versions/2.1.340" ]]
+
+  # (d) dind-entrypoint.sh strict validation (mode, GID bounds, pool/subnet overlap, empty DNS omission).
+  ! CAC_DIND_MODE=bogus sh "$repo_root/docker/dind-entrypoint.sh" >/dev/null 2>&1
+  ! CAC_DIND_SOCK_GID=0 sh "$repo_root/docker/dind-entrypoint.sh" >/dev/null 2>&1
+  ! CAC_DIND_SOCK_GID=100000 sh "$repo_root/docker/dind-entrypoint.sh" >/dev/null 2>&1
+  ! CAC_DIND_BIP=172.26.0.1/16 CAC_DIND_POOL_BASE=172.26.1.0/24 sh "$repo_root/docker/dind-entrypoint.sh" >/dev/null 2>&1
+  ! CAC_DIND_POOL_BASE=172.27.0.0/24 CAC_DIND_POOL_SIZE=16 sh "$repo_root/docker/dind-entrypoint.sh" >/dev/null 2>&1
+  djson_out="$tmp_dir/dind-nodns.json"
+  python3 - "$repo_root/docker/dind-entrypoint.sh" "$djson_out" <<'PY'
+import json, re, subprocess, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+fn = re.search(r"^write_daemon_json\(\) \{.*?^\}", text, re.M | re.S).group(0)
+script = f"set -eu\nCAC_DIND_BIP=172.26.0.1/16\nCAC_DIND_POOL_BASE=172.27.0.0/16\nCAC_DIND_POOL_SIZE=24\nCAC_DIND_GATEWAY_IP=''\n{fn}\nwrite_daemon_json '{sys.argv[2]}'\n"
+subprocess.run(["sh", "-c", script], check=True)
+cfg = json.loads(open(sys.argv[2], "r", encoding="utf-8").read())
+assert "dns" not in cfg, cfg
+PY
+
+  # (e) cac-check detects leaked caller PROXY_URI & CAC_SSH_PASSWORD before sourcing runtime.env.
+  python3 - "$repo_root/docker/cac-check" <<'PY'
+import os, re, subprocess, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+isol = re.search(r"^check_isolation\(\) \{.*?^\}", text, re.M | re.S).group(0)
+head = text.split("PERSONA_HOME=", 1)[0]
+script = f"{head}\nunset PROXY_URI CAC_SSH_PASSWORD\n{isol}\ncheck_isolation\n"
+env = dict(os.environ, PROXY_URI="socks5://leak:1080", CAC_SSH_PASSWORD="leak")
+res = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+assert res.returncode != 0, res.stdout
+assert "env:PROXY_URI" in res.stdout and "env:CAC_SSH_PASSWORD" in res.stdout, res.stdout
+PY
+
+  # (f) cac-cpp-check is immune to noisy ~/.bash_profile (no bash -lc).
+  ! grep -q 'bash -lc' "$repo_root/docker/cac-cpp-check"
+  grep -q 'g++ --version' "$repo_root/docker/cac-cpp-check"
+
+  # (g) install.sh creates ~/.zshrc on fresh zsh home without existing rc file.
+  fresh_zsh_home="$tmp_dir/fresh-zsh-home"
+  mkdir -p "$fresh_zsh_home"
+  HOME="$fresh_zsh_home" SHELL="/bin/zsh" bash "$repo_root/install.sh" --yes >/dev/null
+  [[ -f "$fresh_zsh_home/.zshrc" ]]
+  grep -q '>>> cac-docker-claude >>>' "$fresh_zsh_home/.zshrc"
+
+  # (h) cac docker cpp on does NOT persist CAC_ENABLE_CPP=1 when image build/pull fails.
+  cpp_fail_dir="$tmp_dir/cpp-fail-env"
+  mkdir -p "$cpp_fail_dir/lib"
+  cp "$repo_root/docker/lib/dotenv.py" "$cpp_fail_dir/lib/dotenv.py"
+  printf 'PROXY_URI=socks5://127.0.0.1:1080\nCAC_ENABLE_CPP=0\n' > "$cpp_fail_dir/.env"
+  if CAC_DOCKER_DIR="$cpp_fail_dir" bash -euo pipefail -c "
+    export CAC_ROOT=\"$repo_root\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+    _dk_init() { _dk_env_file=\"$cpp_fail_dir/.env\"; }
+    _dk_should_build_local() { return 1; }
+    _dk_prepare_pinned_runtime_image() { return 1; }
+    _dk_cmd_cpp on
+  " >/dev/null 2>&1; then
+    exit 1
+  fi
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$cpp_fail_dir/.env" get CAC_ENABLE_CPP)" == "0" ]]
+)
+
 

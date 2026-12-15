@@ -1,0 +1,6 @@
+# Local build seed-cache overlay (loaded when CAC_SEED_CACHE_DIR is prepared on the host).
+services:
+  cac:
+    build:
+      additional_contexts:
+        seed-cache: ${CAC_SEED_CACHE_DIR}

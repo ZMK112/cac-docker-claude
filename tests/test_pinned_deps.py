@@ -66,8 +66,22 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertIn('https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${uv_tgz}', df)
         self.assertGreaterEqual(df.count("sha256sum -c -"), 5)
         self.assertIn('npm install -g playwright@"${PLAYWRIGHT_VERSION}"', df)
-        # Pinned Playwright layer should precede cache-busted coding agent layers.
-        self.assertLess(df.index("ARG PLAYWRIGHT_VERSION="), df.index("ARG CAC_AGENT_CACHE_BUST="))
+        # Isolated multi-stage agent seeds & local seed-cache support (decoupled from base-system & cpp-base).
+        self.assertIn("FROM scratch AS seed-cache", df)
+        self.assertIn("AS claude-seed", df)
+        self.assertIn("AS agy-seed", df)
+        self.assertIn("AS codex-seed", df)
+        self.assertIn("AS base-system", df)
+        self.assertIn("AS cpp-base", df)
+        self.assertIn("AS workstation-cpp", df)
+        self.assertIn("AS workstation", df)
+        self.assertIn("ARG CAC_CLAUDE_CACHE_BUST=0", df)
+        self.assertIn("ARG CAC_CODEX_CACHE_BUST=0", df)
+        self.assertIn("ARG CAC_AGY_CACHE_BUST=0", df)
+        self.assertIn("--mount=type=bind,from=seed-cache,source=/,target=/seed-cache", df)
+        self.assertIn("--mount=type=cache,", df)
+        # Never declare custom ARG BUILD_PROXY (standard BuildKit HTTP_PROXY/HTTPS_PROXY exempts cache keys).
+        self.assertNotIn("ARG BUILD_PROXY", df)
         self.assertLess(df.index("ARG CAC_AGENT_CACHE_BUST="), df.index("https://claude.ai/install.sh"))
 
         # Coding agents (Claude Code, Codex, agy) intentionally install latest.
@@ -103,7 +117,8 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertIn("sha256sum -c -", df)
 
     def test_cpp_dockerfile_pins_and_verifies_official_archives(self) -> None:
-        df = (ROOT / "docker/Dockerfile.cpp").read_text(encoding="utf-8")
+        df = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
+        cpp_section = df[df.index("AS cpp-base"):]
         for arg in (
             r"^ARG CMAKE_VERSION=4\.3\.5$",
             r"^ARG CMAKE_SHA256_AMD64=[0-9a-f]{64}$",
@@ -115,22 +130,23 @@ class PinnedDependencyTests(unittest.TestCase):
             r"^ARG NVIM_SHA256_AMD64=[0-9a-f]{64}$",
             r"^ARG NVIM_SHA256_ARM64=[0-9a-f]{64}$",
         ):
-            self.assertRegex(df, re.compile(arg, re.MULTILINE), f"missing pinned C++ arg: {arg}")
-        self.assertGreaterEqual(df.count("sha256sum -c -"), 3)
-        self.assertIn("/usr/local/bin/cac-cpp-check", df)
+            self.assertRegex(cpp_section, re.compile(arg, re.MULTILINE), f"missing pinned C++ arg: {arg}")
+        self.assertGreaterEqual(cpp_section.count("sha256sum -c -"), 2)
+        self.assertIn("/usr/local/bin/cac-cpp-check", cpp_section)
         # /usr/bin/perf wrapper from linux-tools-common fails inside containers (uname -r mismatch);
         # divert it to the installed 6.8.x perf binary alongside /usr/local/bin/perf.
-        self.assertIn("dpkg-divert --local --rename --divert /usr/bin/perf.ubuntu-wrapper /usr/bin/perf", df)
-        self.assertIn('ln -sf "$perf_bin" /usr/bin/perf', df)
+        self.assertIn("dpkg-divert --local --rename --divert /usr/bin/perf.ubuntu-wrapper /usr/bin/perf", cpp_section)
+        self.assertIn('ln -sf "$perf_bin" /usr/bin/perf', cpp_section)
 
     def test_dockerfile_curl_retries_and_ubuntu_persona_defaults(self) -> None:
         # All Dockerfile download helpers must use --retry-all-errors and --http1.1
         # so transient HTTP/2 SETTINGS frame errors (curl exit 16) do not abort CI releases.
-        for rel in ("docker/Dockerfile", "docker/Dockerfile.cpp", "docker/Dockerfile.net"):
+        for rel in ("docker/Dockerfile", "docker/Dockerfile.net"):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertNotIn("curl --retry 3 --retry-delay 2", text, f"unhardened curl retry in {rel}")
             self.assertIn("--retry-all-errors", text, f"missing --retry-all-errors in {rel}")
             self.assertIn("--http1.1", text, f"missing --http1.1 in {rel}")
+            self.assertNotIn("ARG BUILD_PROXY", text, f"custom ARG BUILD_PROXY poisons BuildKit cache in {rel}")
 
         # Base workstation image is Ubuntu 24.04; default persona must align to avoid
         # shell/Node vs native binary OS fingerprint divergence.

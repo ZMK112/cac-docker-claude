@@ -3,6 +3,16 @@
 # Keeps all proxy binaries, configs, TUN interfaces, and routing rules strictly isolated from the main container.
 set -euo pipefail
 
+# Lock down IPv4 forwarding immediately at container start (closes the pre-killswitch
+# startup window when Docker pre-enables net.ipv4.ip_forward=1 on non-privileged net).
+if command -v nft >/dev/null 2>&1; then
+  nft -f - <<'EOF' 2>/dev/null || true
+table inet cac_boot_drop {
+  chain forward { type filter hook forward priority filter - 1; policy drop; }
+}
+EOF
+fi
+
 SINGBOX_ENABLE="${SINGBOX_ENABLE:-1}"
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
 CAC_ENABLE_SSH="${CAC_ENABLE_SSH:-1}"
@@ -129,11 +139,13 @@ install_killswitch() {
   fi
 
   # Prevent internal LAN/DinD containers from reaching the gateway's external SSH forwarder
-  # (socat listens on TCP :22 for WAN-published host SSH only; outbound SSH to external hosts
-  # is already redirected to sing-box's ephemeral port in dstnat or routed via tun0).
+  # or any other local gateway listeners (e.g., sing-box internal ports, cross-LAN DNS, Clash API).
+  # Outbound TCP redirected by sing-box auto_redirect arrives with `ct status dnat` and is permitted.
   if [[ "$CAC_ENABLE_SSH" == "1" && "$ssh_port" =~ ^[1-9][0-9]*$ ]]; then
     if [[ -n "$lan_dev" ]]; then
       input_rules+="    iifname \"${lan_dev}\" tcp dport ${ssh_port} drop"$'\n'
+    elif [[ -n "${CAC_LAN_SUBNET:-}" ]]; then
+      input_rules+="    ip saddr ${CAC_LAN_SUBNET} tcp dport ${ssh_port} drop"$'\n'
     fi
     if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
       if [[ -n "$dind_dev" ]]; then
@@ -141,6 +153,37 @@ install_killswitch() {
       elif [[ -n "${CAC_DIND_LAN_SUBNET:-}" ]]; then
         input_rules+="    ip saddr ${CAC_DIND_LAN_SUBNET} tcp dport ${ssh_port} drop"$'\n'
       fi
+    fi
+  fi
+  input_rules+="    iifname \"lo\" accept"$'\n'
+  input_rules+="    ct state established,related accept"$'\n'
+  input_rules+="    ct status dnat accept"$'\n'
+  if [[ -n "$lan_dev" ]]; then
+    input_rules+="    iifname \"${lan_dev}\" ip daddr ${CAC_GATEWAY_IP} udp dport 53 accept"$'\n'
+    input_rules+="    iifname \"${lan_dev}\" ip daddr ${CAC_GATEWAY_IP} tcp dport 53 accept"$'\n'
+    input_rules+="    iifname \"${lan_dev}\" ip daddr ${CAC_GATEWAY_IP} ip protocol icmp accept"$'\n'
+    input_rules+="    iifname \"${lan_dev}\" drop"$'\n'
+  elif [[ -n "${CAC_LAN_SUBNET:-}" ]]; then
+    input_rules+="    ip saddr ${CAC_LAN_SUBNET} ip daddr ${CAC_GATEWAY_IP} udp dport 53 accept"$'\n'
+    input_rules+="    ip saddr ${CAC_LAN_SUBNET} ip daddr ${CAC_GATEWAY_IP} tcp dport 53 accept"$'\n'
+    input_rules+="    ip saddr ${CAC_LAN_SUBNET} ip daddr ${CAC_GATEWAY_IP} ip protocol icmp accept"$'\n'
+    input_rules+="    ip saddr ${CAC_LAN_SUBNET} drop"$'\n'
+  fi
+  if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
+    if [[ -n "$dind_dev" ]]; then
+      if [[ -n "${CAC_DIND_GATEWAY_IP:-}" ]]; then
+        input_rules+="    iifname \"${dind_dev}\" ip daddr ${CAC_DIND_GATEWAY_IP} udp dport 53 accept"$'\n'
+        input_rules+="    iifname \"${dind_dev}\" ip daddr ${CAC_DIND_GATEWAY_IP} tcp dport 53 accept"$'\n'
+        input_rules+="    iifname \"${dind_dev}\" ip daddr ${CAC_DIND_GATEWAY_IP} ip protocol icmp accept"$'\n'
+      fi
+      input_rules+="    iifname \"${dind_dev}\" drop"$'\n'
+    elif [[ -n "${CAC_DIND_LAN_SUBNET:-}" ]]; then
+      if [[ -n "${CAC_DIND_GATEWAY_IP:-}" ]]; then
+        input_rules+="    ip saddr ${CAC_DIND_LAN_SUBNET} ip daddr ${CAC_DIND_GATEWAY_IP} udp dport 53 accept"$'\n'
+        input_rules+="    ip saddr ${CAC_DIND_LAN_SUBNET} ip daddr ${CAC_DIND_GATEWAY_IP} tcp dport 53 accept"$'\n'
+        input_rules+="    ip saddr ${CAC_DIND_LAN_SUBNET} ip daddr ${CAC_DIND_GATEWAY_IP} ip protocol icmp accept"$'\n'
+      fi
+      input_rules+="    ip saddr ${CAC_DIND_LAN_SUBNET} drop"$'\n'
     fi
   fi
 
@@ -165,6 +208,7 @@ EOF
     echo "Gateway input kill-switch verification failed" >&2
     exit 1
   }
+  nft delete table inet cac_boot_drop 2>/dev/null || true
 }
 
 install_killswitch
@@ -413,33 +457,43 @@ install_ssh_bypass_routes() {
   local spec dev ip_addr tid pref=85 used_sport_rule=0 chain_name
 
   if command -v nft >/dev/null 2>&1 && nft list table inet sing-box >/dev/null 2>&1; then
+    local matched_chains=0
     while IFS= read -r chain_name; do
       [[ -n "$chain_name" ]] || continue
       case "$chain_name" in
         *output*)
+          matched_chains=$((matched_chains + 1))
           for spec in "${_WAN_ROUTE_SPECS[@]}"; do
             IFS='|' read -r dev ip_addr tid <<<"$spec"
             [[ -n "$ip_addr" ]] || continue
-            nft insert rule inet sing-box "$chain_name" ip saddr "$ip_addr" tcp sport "$port" accept 2>/dev/null || true
+            nft insert rule inet sing-box "$chain_name" ip saddr "$ip_addr" tcp sport "$port" accept \
+              || { echo "Failed to insert sing-box SSH output bypass rule on ${chain_name}" >&2; return 1; }
           done
-          nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept 2>/dev/null || true
+          nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept \
+            || { echo "Failed to insert sing-box LAN output bypass rule on ${chain_name}" >&2; return 1; }
           [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
-            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept 2>/dev/null || true
+            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept
           ;;
         *prerouting*|*input*)
+          matched_chains=$((matched_chains + 1))
           # Scope inbound SSH bypass strictly to the gateway's own WAN IP(s) so outbound
           # SSH (e.g. git@github.com:22) from `cac`/`dind` still routes through sing-box.
           for spec in "${_WAN_ROUTE_SPECS[@]}"; do
             IFS='|' read -r dev ip_addr tid <<<"$spec"
             [[ -n "$ip_addr" ]] || continue
-            nft insert rule inet sing-box "$chain_name" ip daddr "$ip_addr" tcp dport "$port" accept 2>/dev/null || true
+            nft insert rule inet sing-box "$chain_name" ip daddr "$ip_addr" tcp dport "$port" accept \
+              || { echo "Failed to insert sing-box SSH input bypass rule on ${chain_name}" >&2; return 1; }
           done
-          nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept 2>/dev/null || true
+          nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept \
+            || { echo "Failed to insert sing-box LAN input bypass rule on ${chain_name}" >&2; return 1; }
           [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
-            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept 2>/dev/null || true
+            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept
           ;;
       esac
     done < <(nft list table inet sing-box 2>/dev/null | awk '/^[[:space:]]*chain[[:space:]]+/ {print $2}')
+    if [[ "$matched_chains" -eq 0 ]]; then
+      echo "Warning: table inet sing-box has no output/prerouting/input chains for SSH bypass" >&2
+    fi
   fi
 
   for spec in "${_WAN_ROUTE_SPECS[@]}"; do
@@ -557,24 +611,47 @@ pin_named_route() {
     [[ -n "$src" ]] && cmd+=(src "$src")
     "${cmd[@]}" 2>/dev/null || true
     if [[ -n "$host" ]]; then
-      awk -v h="$host" '
-        { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if ($i == h) { found = 1; exit 0 } }
-        END { exit(found ? 0 : 1) }
-      ' /etc/hosts 2>/dev/null || printf '%s %s\n' "${dst%/32}" "$host" >> /etc/hosts
+      local ip_only="${dst%/32}" tmp_hosts=""
+      tmp_hosts="$(mktemp /tmp/cac-hosts.XXXXXX)"
+      awk -v h="$host" -v ip="$ip_only" '
+        BEGIN { updated = 0 }
+        {
+          line = $0
+          clean = line
+          sub(/#.*/, "", clean)
+          n = split(clean, f, /[[:space:]]+/)
+          matched = 0
+          for (i = 2; i <= n; i++) {
+            if (f[i] == h) { matched = 1; break }
+          }
+          if (matched && n == 2) {
+            if (!updated) {
+              print ip " " h
+              updated = 1
+            }
+            next
+          }
+          print line
+        }
+        END {
+          if (!updated) print ip " " h
+        }
+      ' /etc/hosts > "$tmp_hosts" 2>/dev/null && cat "$tmp_hosts" > /etc/hosts 2>/dev/null || true
+      rm -f "$tmp_hosts"
     fi
   done <<<"$spec"
 }
 
 patch_gateway_singbox_config() {
   # Delegate to shared singbox.patch_gateway_config so URI mode and base64 Mihomo mode stay aligned.
-  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" <<'PY'
+  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" "${CAC_DIRECT_DNS_SERVER:-}" <<'PY'
 import os, sys
 try:
     from ccimage.singbox import patch_gateway_config
 except ImportError:
     from lib.singbox import patch_gateway_config
 
-path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip = sys.argv[1:8]
+path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip, direct_dns = sys.argv[1:9]
 allow_raw = os.environ["CAC_ALLOW_LAN_CIDRS"] if "CAC_ALLOW_LAN_CIDRS" in os.environ else None
 patch_gateway_config(
     path,
@@ -585,6 +662,7 @@ patch_gateway_config(
     dind_lan_subnet=dind_lan_subnet,
     dind_ip=dind_ip,
     allow_lan_cidrs_raw=allow_raw,
+    direct_dns_server=direct_dns,
 )
 PY
 }
@@ -636,6 +714,15 @@ done < <(proxy_host_targets)
 
 if [[ "$SINGBOX_ENABLE" == "1" ]]; then
   umask 077
+  # Resolve pre-TUN upstream DNS before either Mihomo base64 or URI rendering.
+  # Also rewrite `local` to the pre-TUN IP so overwriting /etc/resolv.conf with TUN_DNS cannot self-loop.
+  _orig_ns="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
+  if [[ -z "$_orig_ns" || "$_orig_ns" == "$TUN_DNS" ]]; then
+    _orig_ns="127.0.0.11"
+  fi
+  if [[ -z "${CAC_DIRECT_DNS_SERVER:-}" || "${CAC_DIRECT_DNS_SERVER:-}" == "local" ]]; then
+    export CAC_DIRECT_DNS_SERVER="$_orig_ns"
+  fi
   if [[ -n "$_NET_SINGBOX_B64" ]]; then
     python3 -c '
 import base64, sys
@@ -647,13 +734,6 @@ except Exception as exc:
 ' <<<"$_NET_SINGBOX_B64" > /etc/sing-box/config.json
     patch_gateway_singbox_config /etc/sing-box/config.json
   else
-    if [[ -z "${CAC_DIRECT_DNS_SERVER:-}" ]]; then
-      _orig_ns="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
-      if [[ -z "$_orig_ns" || "$_orig_ns" == "$TUN_DNS" ]]; then
-        _orig_ns="127.0.0.11"
-      fi
-      export CAC_DIRECT_DNS_SERVER="$_orig_ns"
-    fi
     export CAC_GATEWAY_IP CAC_LAN_SUBNET CAC_ENABLE_DIND CAC_DIND_GATEWAY_IP CAC_DIND_LAN_SUBNET CAC_DIND_IP
     PROXY_URI="$_NET_PROXY_URI" python3 -m ccimage > /etc/sing-box/config.json \
       || { echo "Failed to generate sing-box config" >&2; exit 1; }
@@ -676,9 +756,12 @@ except Exception as exc:
     exit 1
   fi
 
-  # Wait briefly for sing-box auto_redirect to finish creating `table inet sing-box` before inserting SSH bypass rules.
-  for _ in $(seq 1 40); do
-    nft list table inet sing-box >/dev/null 2>&1 && break
+  # Wait for sing-box auto_redirect to finish populating `table inet sing-box` chains before inserting SSH bypass rules.
+  for _ in $(seq 1 160); do
+    if _sb_tbl="$(nft list table inet sing-box 2>/dev/null)" && \
+       printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*(output|prerouting|input)'; then
+      break
+    fi
     kill -0 "$_SINGBOX_PID" 2>/dev/null || break
     sleep 0.05
   done
@@ -688,7 +771,7 @@ except Exception as exc:
   for _spec in "${_PROXY_ROUTE_SPECS[@]}"; do
     pin_named_route "$_spec"
   done
-  install_ssh_bypass_routes
+  install_ssh_bypass_routes || { echo "Failed to install SSH bypass routes" >&2; exit 1; }
   echo "Gateway sing-box TUN active (LAN gateway: ${CAC_GATEWAY_IP}, DNS: ${CAC_GATEWAY_IP}:53)"
 elif [[ "$SINGBOX_ENABLE" == "0" ]]; then
   echo "Gateway running with SINGBOX_ENABLE=0 (SSH forwarding only; no internet routing)."

@@ -376,6 +376,84 @@ patch_gateway_singbox_config '{cfg_path}'
             else:
                 os.environ["CAC_ALLOW_UNVERIFIED_HY2_PIN"] = old_opt_out
 
+    def test_mihomo_strict_booleans_null_cyclic_detour_and_socks_tls(self) -> None:
+        # Fallback YAML parser handles null/~ and strict bool parsing prevents insecure: true on "false"/null.
+        self.assertIsNone(mcs.parse_scalar("null"))
+        self.assertIsNone(mcs.parse_scalar("~"))
+        out_false = mcs.proxy_to_outbound(
+            {
+                "name": "tr-safe",
+                "type": "trojan",
+                "server": "198.51.100.8",
+                "port": 443,
+                "password": "pw",
+                "skip-cert-verify": "false",
+            }
+        )
+        self.assertNotIn("insecure", out_false.get("tls", {}))
+        out_null = mcs.proxy_to_outbound(
+            {
+                "name": "tr-null",
+                "type": "trojan",
+                "server": "198.51.100.8",
+                "port": 443,
+                "password": "pw",
+                "skip-cert-verify": None,
+            }
+        )
+        self.assertNotIn("insecure", out_null.get("tls", {}))
+
+        # socks5 with tls: true must refuse silent plaintext downgrade.
+        with self.assertRaises(SystemExit):
+            mcs.proxy_to_outbound(
+                {
+                    "name": "s5-tls",
+                    "type": "socks5",
+                    "server": "198.51.100.8",
+                    "port": 1080,
+                    "tls": True,
+                }
+            )
+
+        # Cyclic dialer-proxy chain must fail explicitly.
+        proxies = {
+            "a": {"name": "a", "type": "socks5", "server": "198.51.100.1", "port": 1080, "dialer-proxy": "b"},
+            "b": {"name": "b", "type": "socks5", "server": "198.51.100.2", "port": 1080, "dialer-proxy": "a"},
+        }
+        with self.assertRaises(SystemExit):
+            mcs.collect_reachable("a", proxies, {})
+
+        # patch_gateway_config auto-adds missing direct outbound, updates direct-dns, and blocks Alibaba IMDS.
+        from docker.lib.singbox import patch_gateway_config
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "sb.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "dns": {"servers": [{"type": "udp", "tag": "direct-dns", "server": "127.0.0.11", "server_port": 53}]},
+                        "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                        "outbounds": [{"type": "socks", "tag": "proxy", "server": "198.51.100.9", "server_port": 1080}],
+                        "route": {"rules": [{"action": "sniff"}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            patch_gateway_config(
+                str(cfg_path),
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_dns_server="9.9.9.9",
+            )
+            patched = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertTrue(any(o.get("type") == "direct" and o.get("tag") == "direct" for o in patched["outbounds"]))
+            direct_dns = next(s for s in patched["dns"]["servers"] if s.get("tag") == "direct-dns")
+            self.assertEqual(direct_dns["server"], "9.9.9.9")
+            rules = patched["route"]["rules"]
+            imds_idx = rules.index({"ip_cidr": ["100.100.100.200/32"], "action": "reject"})
+            allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "direct"})
+            self.assertLess(imds_idx, allow_idx)
+
 
 if __name__ == "__main__":
     unittest.main()

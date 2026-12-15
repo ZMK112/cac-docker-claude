@@ -49,6 +49,8 @@ def parse(uri: str) -> ProxyConfig:
         cfg = parser(uri)
     else:
         cfg = _parse_compact(uri)
+    if not (cfg.server or "").strip():
+        raise ValueError("Proxy server host is missing")
     if not (1 <= cfg.port <= 65535):
         raise ValueError(f"Port out of range (1-65535): {cfg.port}")
     return cfg
@@ -117,15 +119,18 @@ def _parse_socks5(uri: str) -> ProxyConfig:
 
 
 def _try_b64decode_userinfo(s: str) -> str:
-    if ":" in s or "%" in s:
+    if ":" in s:
         return unquote(s)
+    unquoted = unquote(s)
+    if ":" in unquoted:
+        return unquoted
     try:
-        decoded = _b64decode(s)
+        decoded = _b64decode(unquoted)
         if ":" in decoded:
             return decoded
     except Exception:
         pass
-    return unquote(s)
+    return unquoted
 
 
 def _parse_socks(uri: str) -> ProxyConfig:
@@ -218,7 +223,23 @@ def _split_csv_params(params: dict[str, list[str]], *names: str) -> list[str]:
 
 def _parse_ss(uri: str) -> ProxyConfig:
     uri = uri.split("#", 1)[0]  # strip fragment/tag
-    body = uri[len("ss://"):].split("?", 1)[0].rstrip("/")
+    rest = uri[len("ss://"):]
+    extra: dict = {}
+    if "?" in rest:
+        body, query = rest.split("?", 1)
+        params = parse_qs(query)
+        raw_plugin = _first_param(params, "plugin")
+        if raw_plugin:
+            if ";" in raw_plugin:
+                pname, popts = raw_plugin.split(";", 1)
+                extra["plugin"] = pname.strip()
+                if popts.strip():
+                    extra["plugin_opts"] = popts.strip()
+            else:
+                extra["plugin"] = raw_plugin.strip()
+    else:
+        body = rest
+    body = body.rstrip("/")
 
     # Try format: BASE64(method:password)@host:port
     if "@" in body:
@@ -239,6 +260,7 @@ def _parse_ss(uri: str) -> ProxyConfig:
         port=port,
         password=password,
         method=method,
+        extra=extra,
     )
 
 
@@ -250,27 +272,40 @@ def _parse_ss(uri: str) -> ProxyConfig:
 def _parse_vmess(uri: str) -> ProxyConfig:
     body = uri[len("vmess://"):].split("#", 1)[0].strip()
     data = json.loads(_b64decode(body))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid vmess JSON payload (expected object)")
     raw_aid = data.get("aid", 0)
     alter_id = int(raw_aid) if str(raw_aid).strip() else 0
+    raw_port = str(data.get("port", "")).strip()
+    if not raw_port:
+        raise ValueError("Missing port in vmess URI")
+    port = int(raw_port)
     sni = str(data.get("sni") or data.get("host") or "")
     transport = str(data.get("net") or "tcp").lower()
     if transport == "h2":
         transport = "http"
+    raw_alpn = str(data.get("alpn") or "").strip()
+    alpn = [p.strip() for p in raw_alpn.split(",") if p.strip()] if raw_alpn else []
+    extra: dict = {
+        "transport": transport,
+        "host": str(data.get("host") or ""),
+        "path": str(data.get("path") or ""),
+        "service_name": str(data.get("path") or "") if transport == "grpc" else "",
+        "fp": str(data.get("fp") or ""),
+        "insecure": str(data.get("allowInsecure") or data.get("skip-cert-verify") or "").strip().lower() in {"1", "true", "yes"},
+    }
+    if alpn:
+        extra["alpn"] = alpn
     return ProxyConfig(
         type="vmess",
-        server=str(data.get("add", "")),
-        port=int(data.get("port", 0)),
+        server=str(data.get("add", "")).strip(),
+        port=port,
         uuid=str(data.get("id", "")),
         alter_id=alter_id,
         security=str(data.get("scy") or "auto"),
         tls=str(data.get("tls", "")).lower() == "tls",
         sni=sni,
-        extra={
-            "transport": transport,
-            "host": str(data.get("host") or ""),
-            "path": str(data.get("path") or ""),
-            "service_name": str(data.get("path") or "") if transport == "grpc" else "",
-        },
+        extra=extra,
     )
 
 
@@ -282,37 +317,41 @@ def _parse_vless(uri: str) -> ProxyConfig:
     parsed = urlparse(uri)
     params = parse_qs(parsed.query)
     host = _first_param(params, "host", "authority")
-    sni = _first_param(params, "sni", "servername", "serverName") or host
+    security_mode = (_first_param(params, "security") or "none").lower()
+    sni = _first_param(params, "sni", "servername", "serverName") or host or (parsed.hostname or "" if security_mode == "tls" else "")
     transport = (_first_param(params, "type", "network") or "tcp").lower()
     if transport == "h2":
         transport = "http"
-    security_mode = (_first_param(params, "security") or "none").lower()
+    alpn = _split_csv_params(params, "alpn")
+    extra: dict = {
+        "flow": _first_param(params, "flow"),
+        "security": security_mode,
+        "transport": transport,
+        "host": host,
+        "path": _first_param(params, "path"),
+        "service_name": _first_param(
+            params,
+            "serviceName",
+            "service_name",
+            "grpc-service-name",
+            "grpcServiceName",
+        ),
+        "pbk": _first_param(params, "pbk", "public-key", "publicKey"),
+        "sid": _first_param(params, "sid", "short-id", "shortId"),
+        "fp": _first_param(params, "fp", "fingerprint", "client-fingerprint"),
+        "insecure": _bool_param(params, "allowInsecure", "insecure", "skip-cert-verify"),
+    }
+    if alpn:
+        extra["alpn"] = alpn
 
     return ProxyConfig(
         type="vless",
         server=parsed.hostname or "",
         port=_extract_urlparse_port(parsed, 443),
-        uuid=parsed.username or "",
+        uuid=unquote(parsed.username or ""),
         tls=security_mode in ("tls", "reality"),
         sni=sni,
-        extra={
-            "flow": _first_param(params, "flow"),
-            "security": security_mode,
-            "transport": transport,
-            "host": host,
-            "path": _first_param(params, "path"),
-            "service_name": _first_param(
-                params,
-                "serviceName",
-                "service_name",
-                "grpc-service-name",
-                "grpcServiceName",
-            ),
-            "pbk": _first_param(params, "pbk", "public-key", "publicKey"),
-            "sid": _first_param(params, "sid", "short-id", "shortId"),
-            "fp": _first_param(params, "fp", "fingerprint", "client-fingerprint"),
-            "insecure": _bool_param(params, "allowInsecure", "insecure", "skip-cert-verify"),
-        },
+        extra=extra,
     )
 
 
@@ -333,6 +372,23 @@ def _parse_trojan(uri: str) -> ProxyConfig:
     transport = (_first_param(params, "type", "network") or "tcp").lower()
     if transport == "h2":
         transport = "http"
+    alpn = _split_csv_params(params, "alpn")
+    extra: dict = {
+        "transport": transport,
+        "host": host,
+        "path": _first_param(params, "path"),
+        "service_name": _first_param(
+            params,
+            "serviceName",
+            "service_name",
+            "grpc-service-name",
+            "grpcServiceName",
+        ),
+        "fp": _first_param(params, "fp", "fingerprint", "client-fingerprint"),
+        "insecure": _bool_param(params, "allowInsecure", "insecure", "skip-cert-verify"),
+    }
+    if alpn:
+        extra["alpn"] = alpn
 
     return ProxyConfig(
         type="trojan",
@@ -341,20 +397,7 @@ def _parse_trojan(uri: str) -> ProxyConfig:
         password=raw_password,
         tls=params.get("security", ["tls"])[0].lower() != "none",
         sni=sni,
-        extra={
-            "transport": transport,
-            "host": host,
-            "path": _first_param(params, "path"),
-            "service_name": _first_param(
-                params,
-                "serviceName",
-                "service_name",
-                "grpc-service-name",
-                "grpcServiceName",
-            ),
-            "fp": _first_param(params, "fp", "fingerprint", "client-fingerprint"),
-            "insecure": _bool_param(params, "allowInsecure", "insecure", "skip-cert-verify"),
-        },
+        extra=extra,
     )
 
 

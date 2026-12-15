@@ -2,7 +2,7 @@
 # shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before sourcing
 
 _dk_run_cac_check() {
-  local runtime_user work_dir="" out="" rc="" status="" printed_lines=0 line_count=""
+  local quick_flag="${1:-}" runtime_user work_dir="" out="" rc="" status="" printed_lines=0 line_count=""
   runtime_user="$(_dk_runtime_user_name)"
   work_dir="$(
     _dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -lc 'umask 077 && mktemp -d /tmp/cac-docker-check.XXXXXX' 2>/dev/null |
@@ -12,8 +12,8 @@ _dk_run_cac_check() {
   out="${work_dir}/out"
   rc="${work_dir}/rc"
 
-  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_RC="$rc" "$_dk_service" sh -lc \
-    '(cac-check >"$CAC_CHK_OUT" 2>&1; printf "%s" $? >"$CAC_CHK_RC") &' >/dev/null
+  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_RC="$rc" -e CAC_CHK_ARGS="$quick_flag" "$_dk_service" sh -lc \
+    '(cac-check $CAC_CHK_ARGS >"$CAC_CHK_OUT" 2>&1; printf "%s" $? >"$CAC_CHK_RC") &' >/dev/null
 
   for _ in $(seq 1 90); do
     line_count="$(
@@ -185,7 +185,7 @@ _dk_render_mihomo_chain_b64() {
   [[ -n "$direct_keywords" ]] && chain_extra_args+=(--direct-domain-keyword "$direct_keywords")
   [[ -n "$chain_direct_dns" ]] && chain_extra_args+=(--direct-dns-server "$chain_direct_dns")
 
-  main_cfg="$(mktemp)"
+  main_cfg="$(mktemp)" || return 1
   if ! python3 "$converter" "$proxy_chain_yaml" \
     --policy "$chain_policy" \
     --dns-server "$dns_server" \
@@ -201,7 +201,7 @@ _dk_render_mihomo_chain_b64() {
     _err "Failed to convert Mihomo YAML to sing-box TUN config"
     return 1
   fi
-  main_b64="$(_dk_file_b64 "$main_cfg")"
+  main_b64="$(_dk_file_b64 "$main_cfg")" || { rm -f "$main_cfg"; return 1; }
   rm -f "$main_cfg"
   printf '%s\t%s\n' "$main_b64" "$chain_policy"
 }
@@ -518,7 +518,6 @@ _dk_cmd_setup() {
   prior_proxy_kind="$(_dk_read_env CAC_PROXY_CONFIG_KIND)"
   current_state="$(_dk_container_state)"
   prompt_proxy_default="$prior_proxy"
-  [[ "$prior_proxy_kind" == "mihomo-chain" ]] && prompt_proxy_default=""
   proxy=$(_dk_prompt_value "Proxy URI (host:port, http:// / socks5h://, YAML path, or share links socks:// / ss:// / vmess:// / vless:// / trojan:// / hysteria2://)" "$prompt_proxy_default" 1) || return 1
 
   if proxy_chain_yaml="$(_dk_yaml_file_abs "$proxy" 2>/dev/null)"; then
@@ -964,6 +963,20 @@ _dk_cmd_start() {
     ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
     ssh_enabled="${ssh_enabled:-1}"
     _ok "Container already running"
+    local _cname="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}" _cfg_ws_img="" _cfg_ws_id="" _run_ws_id="" _run_ws_ref=""
+    _cname="${_cname:-boris-main}"
+    if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
+      _cfg_ws_img="$(_dk_effective_workstation_image_ref)"
+    else
+      _cfg_ws_img="$_dk_image"
+    fi
+    _run_ws_id="$(_dk_host_docker inspect -f '{{.Image}}' "$_cname" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    _run_ws_ref="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$_cname" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    _cfg_ws_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_cfg_ws_img" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    if [[ -n "$_run_ws_id" ]] && { [[ -n "$_cfg_ws_id" && "$_run_ws_id" != "$_cfg_ws_id" ]] || [[ -z "$_cfg_ws_id" && -n "$_run_ws_ref" && "$_run_ws_ref" != "$_cfg_ws_img" ]]; }; then
+      _warn "Running container image (${_run_ws_ref:-$_run_ws_id}) differs from configured image (${_cfg_ws_img})."
+      _info "Apply the updated image with: \033[1mcac docker restart\033[0m"
+    fi
     _dk_clip_autostart_if_supported
     _info "Base data:    \033[1m$(_dk_data_dir_display)\033[0m (container /home & /root login/config)"
     [[ -n "$running_workspace" ]] && _info "Workspace:    \033[1m/workspace\033[0m (host: ${running_workspace})"
@@ -1051,7 +1064,7 @@ _dk_cmd_stop() {
   _dk_port_stop_all
   _dk_clip_stop --quiet || true
   _info "Stopping container..."
-  _dk_compose down || return $?
+  _dk_compose down --remove-orphans || return $?
   _ok "Stopped"
 }
 
@@ -1364,12 +1377,74 @@ _dk_prompt_cleanup_project_images() {
 }
 
 _dk_cmd_rebuild() {
+  local refresh_claude=0 refresh_codex=0 refresh_agy=0 disable_seed_cache=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --refresh-agents)
+        refresh_claude=1
+        refresh_codex=1
+        refresh_agy=1
+        shift
+        ;;
+      --refresh-claude)
+        refresh_claude=1
+        shift
+        ;;
+      --refresh-codex)
+        refresh_codex=1
+        shift
+        ;;
+      --refresh-agy)
+        refresh_agy=1
+        shift
+        ;;
+      --no-seed-cache)
+        disable_seed_cache=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: cac docker rebuild [options]
+
+Rebuild local Docker images using cached base/agent layers and host seed cache
+(~/.cac/cache/seeds/<arch>) so Claude Code (320 MB) and Agy (317 MB) are NOT
+re-downloaded unless explicitly requested.
+
+Options:
+  --refresh-agents   Force re-download latest Claude Code, Codex, and Agy
+  --refresh-claude   Force re-download latest Claude Code only
+  --refresh-codex    Force re-download latest Codex CLI only
+  --refresh-agy      Force re-download latest Agy CLI only
+  --no-seed-cache    Ignore host local seed cache for this build
+  -h, --help         Show this help
+EOF
+        return 0
+        ;;
+      *)
+        _err "Unknown option for 'cac docker rebuild': $1"
+        _info "Use: cac docker rebuild --help"
+        return 1
+        ;;
+    esac
+  done
+
   _dk_init || return 1
-  local state="not created" recreate_workspace=""
+  local state="not created" recreate_workspace="" bust_ts=""
   state="$(_dk_container_state)"
   recreate_workspace="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
+  bust_ts="$(date +%s)"
 
-  CAC_DOCKER_REBUILD=1 _dk_cmd_create || return 1
+  local c_bust="${CAC_CLAUDE_CACHE_BUST:-0}" x_bust="${CAC_CODEX_CACHE_BUST:-0}" a_bust="${CAC_AGY_CACHE_BUST:-0}"
+  [[ "$refresh_claude" -eq 1 ]] && c_bust="$bust_ts"
+  [[ "$refresh_codex" -eq 1 ]] && x_bust="$bust_ts"
+  [[ "$refresh_agy" -eq 1 ]] && a_bust="$bust_ts"
+
+  CAC_DOCKER_REBUILD=1 \
+    CAC_CLAUDE_CACHE_BUST="$c_bust" \
+    CAC_CODEX_CACHE_BUST="$x_bust" \
+    CAC_AGY_CACHE_BUST="$a_bust" \
+    CAC_DISABLE_SEED_CACHE="$disable_seed_cache" \
+    _dk_cmd_create || return 1
 
   echo ""
   if [[ "$state" == "running" || "$state" == "exited" || "$state" == "created" || "$state" == "restarting" ]]; then
@@ -1411,6 +1486,20 @@ _dk_cmd_root() {
 }
 
 _dk_cmd_check() {
+  local quick_arg=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --quick) quick_arg="--quick"; shift ;;
+      -h|--help)
+        echo "Usage: cac docker check [--quick]"
+        return 0
+        ;;
+      *)
+        _err "Unknown option for 'cac docker check': $1"
+        return 1
+        ;;
+    esac
+  done
   _dk_init_readonly || return 1
   local rc=0 ssh_enabled ssh_port runtime_user target_platform net_actual_platform net_state singbox_enabled
   local container_name="" ws_state="" configured_ws_img="" configured_ws_id="" configured_ws_plat=""
@@ -1451,7 +1540,7 @@ _dk_cmd_check() {
     _dk_dind_run_host_inspect_check || rc=1
   fi
 
-  _dk_run_cac_check || rc=1
+  _dk_run_cac_check "$quick_arg" || rc=1
 
   ws_state="$(_dk_container_state 2>/dev/null || true)"
   if [[ "$ws_state" == "running" ]]; then
@@ -1631,18 +1720,23 @@ _dk_cmd_status() {
   printf "\033[1mcac docker status\033[0m\n"
   echo ""
 
-  local host_os host_arch target_platform local_platform net_local_platform net_state main_img_note="" net_img_note=""
+  local host_os host_arch target_platform effective_ws_img="" local_platform net_local_platform net_state main_img_note="" net_img_note=""
   host_os="$(_cac_host_os)" || return 1
   host_arch="$(_cac_host_arch)" || return 1
   target_platform="$(_dk_docker_platform)" || return 1
-  local_platform="$(_dk_image_platform "$_dk_image")"
+  if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
+    effective_ws_img="$(_dk_effective_workstation_image_ref)"
+  else
+    effective_ws_img="$_dk_image"
+  fi
+  local_platform="$(_dk_image_platform "$effective_ws_img")"
   net_local_platform="$(_dk_image_platform "$_dk_net_image")"
   net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
-  [[ -n "${_dk_pending_main_image:-}" ]] && main_img_note="; pending update: ${_dk_pending_main_image}"
+  [[ -n "${_dk_pending_main_image:-}" && "$effective_ws_img" == "$_dk_image" ]] && main_img_note="; pending update: ${_dk_pending_main_image}"
   [[ -n "${_dk_pending_net_image:-}" ]] && net_img_note="; pending update: ${_dk_pending_net_image}"
   printf "  Platform:   %s/%s (target: %s)\n" "$host_os" "$host_arch" "$target_platform"
-  printf "  Main image: %s (%s%s)\n" "$_dk_image" "${local_platform:-not built}" "$main_img_note"
-  printf "  Net image:  %s (%s, gateway: %s%s)\n" "$_dk_net_image" "${net_local_platform:-not built}" "${net_state:-not created}" "$net_img_note"
+  printf "  Main image: %s (%s%s)\n" "$effective_ws_img" "${local_platform:-not pulled/built}" "$main_img_note"
+  printf "  Net image:  %s (%s, gateway: %s%s)\n" "$_dk_net_image" "${net_local_platform:-not pulled/built}" "${net_state:-not created}" "$net_img_note"
 
   local proxy
   proxy=$(_dk_read_env PROXY_URI)
@@ -1962,7 +2056,7 @@ cmd_docker() {
   case "$subcmd" in
     setup)    _dk_cmd_setup ;;
     create)   _dk_cmd_create ;;
-    rebuild)  _dk_cmd_rebuild ;;
+    rebuild)  _dk_cmd_rebuild "$@" ;;
     start)    _dk_cmd_start ;;
     stop)     _dk_cmd_stop ;;
     restart)  _dk_cmd_restart "$@" ;;
@@ -1975,7 +2069,7 @@ cmd_docker() {
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
     clip)     _dk_cmd_clip "$@" ;;
-    check)    _dk_cmd_check ;;
+    check)    _dk_cmd_check "$@" ;;
     port)     _dk_cmd_port "$@" ;;
     status)   _dk_cmd_status ;;
     logs)     _dk_cmd_logs "${1:-}" ;;

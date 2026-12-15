@@ -759,8 +759,12 @@ _dk_mask_proxy_display() {
   fi
   if [[ "$proxy" == \[*\]* ]]; then
     local host_part="${proxy%%]*}]" rest="${proxy#*]:}" port=""
-    port="${rest%%:*}"
-    printf '%s:%s:***\n' "$host_part" "$port"
+    if [[ "$rest" == *:* ]]; then
+      port="${rest%%:*}"
+      printf '%s:%s:***\n' "$host_part" "$port"
+    else
+      printf '%s\n' "$proxy"
+    fi
     return 0
   fi
   if [[ "$proxy" == *:*:*:* ]]; then

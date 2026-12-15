@@ -1,10 +1,9 @@
 name: CI
 
+# Automatic push/PR triggers disabled to conserve GitHub Actions quota.
+# Run manually via Actions -> Run workflow (workflow_dispatch) when needed.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -61,6 +60,9 @@ jobs:
     name: Docker validation
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -87,6 +89,14 @@ jobs:
           go-version-file: cac-clip/go.mod
           cache-dependency-path: cac-clip/go.sum
 
+      - name: Log in to GHCR for read-only BuildKit cache
+        continue-on-error: true
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Verify Docker availability
         run: |
           docker version
@@ -97,6 +107,9 @@ jobs:
           fi
 
       - name: Run validation suite
+        env:
+          CAC_MAIN_CACHE_FROM: type=registry,ref=ghcr.io/zmk112/cac-docker-claude:buildcache-workstation
+          CAC_NET_CACHE_FROM: type=registry,ref=ghcr.io/zmk112/cac-docker-claude-net:buildcache-net
         run: bash scripts/validate.sh --suite full
 
   cac-clip:

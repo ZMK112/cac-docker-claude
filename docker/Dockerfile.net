@@ -5,41 +5,38 @@ ARG SINGBOX_VERSION=1.12.14
 ARG SINGBOX_SHA256_AMD64=da47b82d032048f313f6448843a50162e14ed28f7d0f3bd69266ec0e5a2f458b
 ARG SINGBOX_SHA256_ARM64=429fb80e211dc5ed09ceeff3608e41f90263961bc96bf4072ce716c1690fac6f
 ARG TARGETARCH
-ARG BUILD_PROXY
+ARG DEBIAN_FRONTEND=noninteractive
 
 LABEL com.cac-docker-claude.project="true" \
       org.opencontainers.image.title="cac-docker-claude-net" \
       org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
 
-ENV DEBIAN_FRONTEND=noninteractive
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
 
-RUN set -eu; \
-    if [ -n "${BUILD_PROXY:-}" ]; then \
-      export ALL_PROXY="$BUILD_PROXY" all_proxy="$BUILD_PROXY" \
-             HTTP_PROXY="$BUILD_PROXY" HTTPS_PROXY="$BUILD_PROXY" \
-             http_proxy="$BUILD_PROXY" https_proxy="$BUILD_PROXY"; \
-    fi; \
+RUN --mount=type=cache,id=apt-cache-net-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-net-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=cac-dl-cache,target=/tmp/cac-dl-cache,sharing=locked \
+    set -eu; \
     do_curl() { \
-      if [ -n "${BUILD_PROXY:-}" ]; then \
-        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 -x "$BUILD_PROXY" "$@"; \
-      else \
-        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 "$@"; \
-      fi; \
+      curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 "$@"; \
     }; \
     apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl iproute2 nftables procps socat tar \
-    && rm -rf /var/lib/apt/lists/* \
     && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && case "$ARCH" in \
          amd64) SB_ARCH=amd64; SB_SHA256="$SINGBOX_SHA256_AMD64" ;; \
          arm64) SB_ARCH=arm64; SB_SHA256="$SINGBOX_SHA256_ARM64" ;; \
          *) echo "unsupported: $ARCH" >&2; exit 1 ;; \
        esac \
-    && tmp_tgz="$(mktemp /tmp/sing-box.XXXXXX.tar.gz)" \
-    && do_curl -fsSL -o "$tmp_tgz" "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
-    && printf '%s  %s\n' "$SB_SHA256" "$tmp_tgz" | sha256sum -c - \
-    && tar xzO -f "$tmp_tgz" "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /usr/local/bin/sing-box \
-    && rm -f "$tmp_tgz" \
+    && sb_tgz="sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
+    && cached="/tmp/cac-dl-cache/${sb_tgz}" \
+    && if ! { [ -f "$cached" ] && printf '%s  %s\n' "$SB_SHA256" "$cached" | sha256sum -c - >/dev/null 2>&1; }; then \
+         do_curl -fsSL -o "${cached}.tmp.$$" "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${sb_tgz}"; \
+         printf '%s  %s\n' "$SB_SHA256" "${cached}.tmp.$$" | sha256sum -c -; \
+         mv -f "${cached}.tmp.$$" "$cached"; \
+       fi \
+    && tar xzO -f "$cached" "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /usr/local/bin/sing-box \
     && chmod +x /usr/local/bin/sing-box \
     && /usr/local/bin/sing-box version >/dev/null
 

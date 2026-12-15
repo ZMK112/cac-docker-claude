@@ -25,12 +25,11 @@ class VersionSyncTests(unittest.TestCase):
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind:v{version}", dind_priv)
         dind_rootless = (ROOT / "docker/docker-compose.dind-rootless.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-dind-rootless:v{version}", dind_rootless)
-        cpp_df = (ROOT / "docker/Dockerfile.cpp").read_text(encoding="utf-8")
-        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", cpp_df)
         cpp_compose = (ROOT / "docker/docker-compose.cpp.yml").read_text(encoding="utf-8")
         self.assertIn(f"ghcr.io/zmk112/cac-docker-claude-cpp:v{version}", cpp_compose)
         cpp_build = (ROOT / "docker/docker-compose.cpp.build.yml").read_text(encoding="utf-8")
-        self.assertIn(f"ghcr.io/zmk112/cac-docker-claude:v{version}", cpp_build)
+        self.assertIn("dockerfile: docker/Dockerfile", cpp_build)
+        self.assertIn("target: workstation-cpp", cpp_build)
         self.assertIn("platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}", compose)
         self.assertIn("internal: true", compose)
         workflow = (ROOT / ".github/workflows/docker.yml").read_text(encoding="utf-8")
@@ -51,9 +50,9 @@ class VersionSyncTests(unittest.TestCase):
         self.assertTrue(os.access(launcher, os.X_OK))
         for rel in (
             "docker/Dockerfile",
-            "docker/Dockerfile.cpp",
             "docker/Dockerfile.net",
             "docker/Dockerfile.dind",
+            "docker/docker-compose.seed-cache.yml",
             "docker/entrypoint.sh",
             "docker/net-entrypoint.sh",
             "docker/dind-entrypoint.sh",

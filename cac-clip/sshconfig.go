@@ -295,11 +295,37 @@ func splitSSHConfigDirective(line string) (string, string, bool) {
 
 func splitSSHConfigWords(val string) []string {
 	var out []string
-	for _, w := range strings.Fields(val) {
-		w = strings.Trim(w, `"'`)
-		if w != "" {
-			out = append(out, w)
+	var cur strings.Builder
+	var quote rune
+	inToken := false
+	for _, r := range val {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			inToken = true
+			continue
 		}
+		if r == '"' || r == '\'' {
+			quote = r
+			inToken = true
+			continue
+		}
+		if r == ' ' || r == '\t' {
+			if inToken {
+				out = append(out, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		cur.WriteRune(r)
+		inToken = true
+	}
+	if inToken {
+		out = append(out, cur.String())
 	}
 	return out
 }

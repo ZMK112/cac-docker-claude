@@ -48,16 +48,28 @@ PY
 }
 
 _dk_migrate_detect_rc_file() {
-  local shell_name rc
+  local shell_name rc host_os=""
   shell_name="$(basename "${SHELL:-/bin/bash}")"
+  host_os="$(uname -s 2>/dev/null || echo Linux)"
   case "$shell_name" in
     zsh)
-      [[ -f "${HOME}/.zshrc" ]] && { printf '%s\n' "${HOME}/.zshrc"; return 0; }
+      printf '%s\n' "${HOME}/.zshrc"
+      return 0
       ;;
     bash)
-      for rc in "${HOME}/.bashrc" "${HOME}/.bash_profile"; do
-        [[ -f "$rc" ]] && { printf '%s\n' "$rc"; return 0; }
-      done
+      if [[ "$host_os" == "Darwin" ]]; then
+        for rc in "${HOME}/.bash_profile" "${HOME}/.bashrc"; do
+          [[ -f "$rc" ]] && { printf '%s\n' "$rc"; return 0; }
+        done
+        printf '%s\n' "${HOME}/.bash_profile"
+        return 0
+      else
+        for rc in "${HOME}/.bashrc" "${HOME}/.bash_profile"; do
+          [[ -f "$rc" ]] && { printf '%s\n' "$rc"; return 0; }
+        done
+        printf '%s\n' "${HOME}/.bashrc"
+        return 0
+      fi
       ;;
   esac
   for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile"; do
@@ -68,7 +80,8 @@ _dk_migrate_detect_rc_file() {
 
 _dk_migrate_rc_status() {
   local rc_file="$1"
-  [[ -n "$rc_file" && -f "$rc_file" ]] || { printf 'none\n'; return 0; }
+  [[ -n "$rc_file" ]] || { printf 'none\n'; return 0; }
+  [[ -f "$rc_file" ]] || { printf 'missing\n'; return 0; }
   python3 - "$rc_file" <<'PY'
 import os, sys
 
@@ -100,7 +113,8 @@ PY
 
 _dk_migrate_update_rc_file() {
   local rc_file="$1"
-  [[ -n "$rc_file" && -f "$rc_file" ]] || return 0
+  [[ -n "$rc_file" ]] || return 0
+  [[ -f "$rc_file" ]] || touch "$rc_file" || return 1
   python3 - "$rc_file" <<'PY'
 import os, stat, sys, tempfile
 
@@ -1162,14 +1176,17 @@ _dk_cmd_migrate() {
       actions+=("[secrets] Sync isolated secret files (.secrets/net.env & .secrets/cac.env, mode 0600)")
     fi
 
-    # Extra mounts compose sync
-    local mounts_rc=0
-    _dk_migrate_mounts_need_refresh "${docker_dir}/mounts.json" "${docker_dir}/docker-compose.mounts.yml" || mounts_rc=$?
+    # Extra mounts compose sync (also inspect legacy ~/.cac-dist/docker/mounts.json if pending migration)
+    local mounts_rc=0 audit_mounts_json="${docker_dir}/mounts.json"
+    if [[ ! -f "$audit_mounts_json" && "$need_cac_dist_migrate" -eq 1 && -f "${HOME}/.cac-dist/docker/mounts.json" ]]; then
+      audit_mounts_json="${HOME}/.cac-dist/docker/mounts.json"
+    fi
+    _dk_migrate_mounts_need_refresh "$audit_mounts_json" "${docker_dir}/docker-compose.mounts.yml" || mounts_rc=$?
     if [[ "$mounts_rc" -eq 0 ]]; then
       need_mounts_refresh=1
       actions+=("[mounts] Regenerate docker-compose.mounts.yml from mounts.json")
     elif [[ "$mounts_rc" -gt 1 ]]; then
-      _err "Invalid mounts configuration in ${docker_dir}/mounts.json"
+      _err "Invalid mounts configuration in ${audit_mounts_json}"
       return 1
     fi
 
@@ -1298,7 +1315,14 @@ _dk_cmd_migrate() {
         warnings+=("--no-restart set: existing containers will keep old runtime until you run 'cac migrate' or 'cac docker restart'.")
       fi
 
-      if old_image_candidates="$(_dk_project_image_cleanup_candidates)"; then
+      if old_image_candidates="$(
+        CAC_DOCKER_IMAGE="$_dk_image" \
+        CAC_NET_IMAGE="$_dk_net_image" \
+        CAC_CPP_IMAGE="${target_cpp_image_env:-$target_ws_image}" \
+        CAC_DIND_IMAGE="${target_dind_image_env:-$target_dind_img}" \
+        CAC_DIND_ROOTLESS_IMAGE="${target_dind_rootless_env:-$target_dind_img}" \
+        _dk_project_image_cleanup_candidates
+      )"; then
         if [[ -n "$old_image_candidates" ]]; then
           old_image_count="$(printf '%s\n' "$old_image_candidates" | grep -c . || true)"
           if [[ "$cleanup_images" -eq 1 ]]; then
@@ -1474,65 +1498,72 @@ _dk_cmd_migrate() {
     }
     [[ -n "$backup_dir" ]] && _ok "Backed up config to ${backup_dir}"
 
-    if [[ "${#obsolete_keys_found[@]}" -gt 0 ]]; then
-      local caller_ws="" caller_ws_set=0
-      if [[ -n "${CAC_WORKSPACE_HOST+x}" ]]; then
-        caller_ws="$CAC_WORKSPACE_HOST"
-        caller_ws_set=1
-      fi
-      _dk_delete_env_keys "${obsolete_keys_found[@]}" || return 1
-      [[ "$caller_ws_set" -eq 1 ]] && export CAC_WORKSPACE_HOST="$caller_ws"
-      _ok "Removed ${#obsolete_keys_found[@]} obsolete legacy .env key(s)"
+    local caller_ws="" caller_ws_set=0
+    if [[ -n "${CAC_WORKSPACE_HOST+x}" ]]; then
+      caller_ws="$CAC_WORKSPACE_HOST"
+      caller_ws_set=1
     fi
-
+    local -a migrate_env_ops=()
+    local -a migrate_env_notes=()
+    local ok_del=""
+    for ok_del in "${obsolete_keys_found[@]+"${obsolete_keys_found[@]}"}"; do
+      migrate_env_ops+=(del "$ok_del")
+    done
+    if [[ "${#obsolete_keys_found[@]}" -gt 0 ]]; then
+      migrate_env_notes+=("Removed ${#obsolete_keys_found[@]} obsolete legacy .env key(s)")
+    fi
     if [[ "$need_image_update" -eq 1 ]]; then
-      _dk_write_env CAC_DOCKER_IMAGE "$target_image" || return 1
-      _ok "Updated CAC_DOCKER_IMAGE -> ${target_image}"
+      migrate_env_ops+=(set CAC_DOCKER_IMAGE "$target_image")
+      migrate_env_notes+=("Updated CAC_DOCKER_IMAGE -> ${target_image}")
     fi
     if [[ "$need_net_image_update" -eq 1 ]]; then
-      _dk_write_env CAC_NET_IMAGE "$target_net_image" || return 1
-      _ok "Updated CAC_NET_IMAGE -> ${target_net_image}"
+      migrate_env_ops+=(set CAC_NET_IMAGE "$target_net_image")
+      migrate_env_notes+=("Updated CAC_NET_IMAGE -> ${target_net_image}")
     fi
     if [[ "$need_dind_image_update" -eq 1 ]]; then
-      _dk_write_env CAC_DIND_IMAGE "$target_dind_image_env" || return 1
-      _ok "Updated CAC_DIND_IMAGE -> ${target_dind_image_env}"
+      migrate_env_ops+=(set CAC_DIND_IMAGE "$target_dind_image_env")
+      migrate_env_notes+=("Updated CAC_DIND_IMAGE -> ${target_dind_image_env}")
     fi
     if [[ "$need_dind_rootless_update" -eq 1 ]]; then
-      _dk_write_env CAC_DIND_ROOTLESS_IMAGE "$target_dind_rootless_env" || return 1
-      _ok "Updated CAC_DIND_ROOTLESS_IMAGE -> ${target_dind_rootless_env}"
+      migrate_env_ops+=(set CAC_DIND_ROOTLESS_IMAGE "$target_dind_rootless_env")
+      migrate_env_notes+=("Updated CAC_DIND_ROOTLESS_IMAGE -> ${target_dind_rootless_env}")
     fi
     if [[ "$need_cpp_image_update" -eq 1 ]]; then
-      _dk_write_env CAC_CPP_IMAGE "$target_cpp_image_env" || return 1
-      _ok "Updated CAC_CPP_IMAGE -> ${target_cpp_image_env}"
+      migrate_env_ops+=(set CAC_CPP_IMAGE "$target_cpp_image_env")
+      migrate_env_notes+=("Updated CAC_CPP_IMAGE -> ${target_cpp_image_env}")
     fi
-
     if [[ "${#env_updates[@]}" -gt 0 ]]; then
       local kv="" uk="" uv=""
       for kv in "${env_updates[@]}"; do
         uk="${kv%%=*}"
         uv="${kv#*=}"
-        _dk_write_env "$uk" "$uv" || return 1
+        migrate_env_ops+=(set "$uk" "$uv")
       done
-      _ok "Backfilled ${#env_updates[@]} dual-container default key(s) in .env"
+      migrate_env_notes+=("Backfilled ${#env_updates[@]} dual-container default key(s) in .env")
     fi
-
     if [[ "$need_ssh_pw_rotate" -eq 1 ]]; then
       local new_ssh_pw=""
       new_ssh_pw="$(_dk_random_secret)" || return 1
-      _dk_write_env CAC_SSH_PASSWORD "$new_ssh_pw" || return 1
+      migrate_env_ops+=(set CAC_SSH_PASSWORD "$new_ssh_pw")
       ssh_password_rotated=1
-      _ok "Rotated legacy/empty SSH password (view with: cac docker ssh-password)"
+      migrate_env_notes+=("Rotated legacy/empty SSH password (view with: cac docker ssh-password)")
     fi
-
     if [[ "$need_dind_mode_fix" -eq 1 ]]; then
-      _dk_write_env CAC_DIND_MODE "rootless" || return 1
-      _ok "Switched CAC_DIND_MODE -> rootless for native Linux host"
+      migrate_env_ops+=(set CAC_DIND_MODE "rootless" del CAC_DIND_ALLOW_LINUX_PRIVILEGED)
+      migrate_env_notes+=("Switched CAC_DIND_MODE -> rootless for native Linux host")
     fi
-
     if [[ "$need_mihomo_rerender" -eq 1 && -n "$mihomo_rendered_b64" ]]; then
-      _dk_write_env CAC_SINGBOX_CONFIG_B64 "$mihomo_rendered_b64" || return 1
-      [[ -n "$mihomo_rendered_policy" ]] && _dk_write_env CAC_PROXY_CHAIN_POLICY "$mihomo_rendered_policy"
-      _ok "Re-rendered Mihomo sing-box TUN config"
+      migrate_env_ops+=(set CAC_SINGBOX_CONFIG_B64 "$mihomo_rendered_b64")
+      [[ -n "$mihomo_rendered_policy" ]] && migrate_env_ops+=(set CAC_PROXY_CHAIN_POLICY "$mihomo_rendered_policy")
+      migrate_env_notes+=("Re-rendered Mihomo sing-box TUN config")
+    fi
+    if [[ "${#migrate_env_ops[@]}" -gt 0 ]]; then
+      _dk_write_env_batch "${migrate_env_ops[@]}" || return 1
+      [[ "$caller_ws_set" -eq 1 ]] && export CAC_WORKSPACE_HOST="$caller_ws"
+      local note=""
+      for note in "${migrate_env_notes[@]}"; do
+        _ok "$note"
+      done
     fi
 
     if [[ "$need_env_chmod" -eq 1 ]]; then
@@ -1569,9 +1600,19 @@ _dk_cmd_migrate() {
     _dk_init || return 1
     _dk_load_env
 
+    # Run host AppArmor/rootless DinD preflight BEFORE heavy image pull/build so Linux hosts fail fast.
+    if [[ "$need_recreate" -eq 1 && "$env_dind_on" -eq 1 ]] \
+      && declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
+      CAC_NONINTERACTIVE="$assume_yes" _dk_dind_preflight_rootless_host "$env_dind_mode" || return 1
+    fi
+
     if [[ "$need_recreate" -eq 1 || ( "$force_rebuild" -eq 1 && "$no_restart" -eq 0 ) ]]; then
       # Prepare target images BEFORE stopping the existing container so a build/pull failure leaves it intact.
       if [[ "$force_rebuild" -eq 1 ]]; then
+        if ! _dk_can_build_local; then
+          _err "Cannot run --rebuild: local Dockerfiles/build context are not available in this installation"
+          return 1
+        fi
         CAC_DOCKER_REBUILD=1 _dk_build_runtime_image_locally || return 1
       elif _dk_should_build_local; then
         _dk_build_runtime_image_locally || return 1
@@ -1589,10 +1630,6 @@ _dk_cmd_migrate() {
     fi
 
     if [[ "$need_recreate" -eq 1 ]]; then
-      if [[ "$env_dind_on" -eq 1 ]] \
-        && declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
-        CAC_NONINTERACTIVE="$assume_yes" _dk_dind_preflight_rootless_host "$env_dind_mode" || return 1
-      fi
       _dk_port_stop_all
       _dk_clip_stop --quiet || true
       _info "Stopping existing containers (preserving ${data_dir_abs})..."

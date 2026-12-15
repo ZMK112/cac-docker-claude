@@ -35,13 +35,51 @@ const fakeKernelVersion = (() => {
 })();
 const fakeCgroupText = process.env.CAC_CGROUP_TEXT;
 const fakeMountinfoText = process.env.CAC_MOUNTINFO_TEXT;
+const fakeMountsText = process.env.CAC_MOUNTS_TEXT || (fakeMountinfoText
+  ? [
+      '/dev/root / ext4 rw,relatime 0 0',
+      'proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0',
+      'sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0',
+      'devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0',
+      'tmpfs /run tmpfs rw,nosuid,nodev,relatime 0 0',
+    ].join('\n')
+  : '');
+const fakeProcCmdline = process.env.CAC_PROC_CMDLINE || (
+  (fakeProcVersion || fakeOsRelease)
+    ? 'BOOT_IMAGE=/boot/vmlinuz root=/dev/sda1 ro quiet'
+    : ''
+);
 
-if (fakeHome) process.env.HOME = fakeHome;
-if (fakeUsername) {
-  process.env.USER = fakeUsername;
-  process.env.LOGNAME = fakeUsername;
+let realUserInfo = null;
+try {
+  realUserInfo = os.userInfo();
+} catch (_) {
+  realUserInfo = null;
 }
-if (fakeShell) process.env.SHELL = fakeShell;
+
+const isExplicitCustomHome = Boolean(
+  process.env.HOME
+  && process.env.HOME !== '/root'
+  && (!realUserInfo || process.env.HOME !== realUserInfo.homedir)
+  && process.env.HOME !== fakeHome
+);
+
+if (fakeHome && !isExplicitCustomHome) {
+  process.env.HOME = fakeHome;
+}
+if (fakeUsername) {
+  if (!process.env.USER || process.env.USER === 'root' || (realUserInfo && process.env.USER === realUserInfo.username)) {
+    process.env.USER = fakeUsername;
+  }
+  if (!process.env.LOGNAME || process.env.LOGNAME === 'root' || (realUserInfo && process.env.LOGNAME === realUserInfo.username)) {
+    process.env.LOGNAME = fakeUsername;
+  }
+}
+if (fakeShell) {
+  if (!process.env.SHELL || (realUserInfo && process.env.SHELL === realUserInfo.shell)) {
+    process.env.SHELL = fakeShell;
+  }
+}
 
 // --- os.hostname() ---
 const fakeHostname = process.env.CAC_HOSTNAME;
@@ -60,7 +98,13 @@ if (fakeKernelVersion && typeof os.version === 'function') {
   os.version = () => fakeKernelVersion;
 }
 if (fakeHome) {
-  os.homedir = () => fakeHome;
+  os.homedir = () => {
+    const curHome = process.env.HOME;
+    if (curHome && curHome !== '/root' && (!realUserInfo || curHome !== realUserInfo.homedir)) {
+      return curHome;
+    }
+    return fakeHome;
+  };
 }
 
 // --- process identity helpers ---
@@ -81,29 +125,44 @@ if (Number.isFinite(fakeGid)) {
   }
 }
 
-// --- os.networkInterfaces() ---
+// --- os.networkInterfaces() & /sys/class/net/<iface>/address ---
 const MAC_RE = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 const fakeMac = process.env.CAC_MAC;
+let getDerivedMacForInterface = null;
 if (fakeMac && MAC_RE.test(fakeMac)) {
   const _origNetworkInterfaces = os.networkInterfaces.bind(os);
   const macParts = fakeMac.split(':').map(h => parseInt(h, 16));
-  os.networkInterfaces = () => {
+  const computeIfaceMacMap = () => {
     const ifaces = _origNetworkInterfaces();
+    const macByName = new Map();
     let ifIdx = 0;
     for (const name of Object.keys(ifaces)) {
       let rewritten = false;
+      let assigned = null;
       for (const info of ifaces[name]) {
         if (info.mac && info.mac !== '00:00:00:00:00:00') {
-          // Derive per-interface MAC: XOR last octet with non-loopback interface index
           const derived = macParts.slice();
           derived[5] = (derived[5] ^ ifIdx) & 0xff;
-          info.mac = derived.map(b => b.toString(16).padStart(2, '0')).join(':');
+          assigned = derived.map(b => b.toString(16).padStart(2, '0')).join(':');
+          info.mac = assigned;
           rewritten = true;
         }
       }
-      if (rewritten) ifIdx++;
+      if (rewritten) {
+        macByName.set(name, assigned);
+        ifIdx++;
+      }
     }
-    return ifaces;
+    return { ifaces, macByName };
+  };
+  os.networkInterfaces = () => computeIfaceMacMap().ifaces;
+  getDerivedMacForInterface = (ifaceName) => {
+    if (!ifaceName || ifaceName === 'lo') return null;
+    try {
+      const { macByName } = computeIfaceMacMap();
+      if (macByName.has(ifaceName)) return macByName.get(ifaceName);
+    } catch (_) { /* ignore */ }
+    return fakeMac.toLowerCase();
   };
 }
 
@@ -112,14 +171,13 @@ if (fakeUsername) {
   os.userInfo = (opts) => {
     const useBuffer = opts && opts.encoding === 'buffer';
     const enc = useBuffer ? (value) => Buffer.from(String(value)) : (value) => String(value);
-    const info = {
+    return {
       uid: Number.isFinite(fakeUid) ? fakeUid : 1000,
       gid: Number.isFinite(fakeGid) ? fakeGid : 1000,
       username: enc(fakeUsername),
       homedir: enc(fakeHome || process.env.HOME || '/home/user'),
       shell: enc(fakeShell || process.env.SHELL || '/bin/sh'),
     };
-    return info;
   };
 }
 
@@ -155,6 +213,21 @@ function buildOsReleaseFile() {
   return `${lines.join('\n')}\n`;
 }
 
+function buildLsbReleaseFile() {
+  if (!fakeOsPrettyName && !fakeDistroId && !fakeDistroVersion) return '';
+  const fullVersion = escapeOsReleaseValue(fakeOsPrettyName || fakeOsVersion || 'Linux');
+  const distribId = escapeOsReleaseValue(
+    (fakeOsPrettyName || fakeOsVersion || fakeDistroId || 'Linux').replace(/\s+\d.*$/, '') || 'Linux'
+  );
+  const versionLabel = escapeOsReleaseValue(fakeDistroVersion || '');
+  const lines = [
+    `DISTRIB_ID=${distribId}`,
+    ...(versionLabel ? [`DISTRIB_RELEASE=${versionLabel}`] : []),
+    `DISTRIB_DESCRIPTION="${fullVersion}"`,
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
 const fakeMachineId = process.env.CAC_MACHINE_ID;
 if (fakeMachineId) {
   const fakeData = `${fakeMachineId}\n`;
@@ -167,12 +240,33 @@ const fakeOsReleaseFile = buildOsReleaseFile();
 if (fakeOsReleaseFile) {
   setVirtualFile('/etc/os-release', fakeOsReleaseFile);
   setVirtualFile('/usr/lib/os-release', fakeOsReleaseFile);
+  setVirtualFile('/etc/lsb-release', buildLsbReleaseFile());
+  setVirtualFile('/etc/issue', `${(fakeOsPrettyName || fakeOsVersion || 'Linux').replace(/[\r\n]/g, ' ')} \\n \\l\n`);
+  if (fakeDistroId === 'debian' && fakeDistroVersion) {
+    setVirtualFile('/etc/debian_version', fakeDistroVersion);
+  } else if (fakeDistroId === 'ubuntu') {
+    setVirtualFile('/etc/debian_version', 'trixie/sid');
+  } else if (fakeDistroVersion) {
+    setVirtualFile('/etc/debian_version', fakeDistroVersion);
+  }
 }
 if (fakeProcVersion) {
   setVirtualFile('/proc/version', fakeProcVersion);
 }
 if (fakeOsRelease) {
   setVirtualFile('/proc/sys/kernel/osrelease', fakeOsRelease);
+}
+if (fakeKernelVersion) {
+  setVirtualFile('/proc/sys/kernel/version', fakeKernelVersion);
+}
+if (fakeOsType) {
+  setVirtualFile('/proc/sys/kernel/ostype', fakeOsType);
+}
+if (fakeHostname) {
+  setVirtualFile('/proc/sys/kernel/hostname', fakeHostname);
+}
+if (fakeProcCmdline) {
+  setVirtualFile('/proc/cmdline', fakeProcCmdline);
 }
 if (fakeCgroupText) {
   [
@@ -188,29 +282,74 @@ if (fakeMountinfoText) {
     '/proc/thread-self/mountinfo',
   ].forEach(p => setVirtualFile(p, fakeMountinfoText));
 }
+if (fakeMountsText) {
+  [
+    '/proc/mounts',
+    '/proc/1/mounts',
+    '/proc/self/mounts',
+    '/proc/thread-self/mounts',
+    '/etc/mtab',
+  ].forEach(p => setVirtualFile(p, fakeMountsText));
+}
 
+const PROC_ROOT_PREFIX_RE = /^\/proc\/(?:self|thread-self|\d+)\/root(?=\/|$)/;
 const PROC_CGROUP_RE = /^\/proc\/(?:self|thread-self|\d+)\/cgroup$/;
 const PROC_MOUNTINFO_RE = /^\/proc\/(?:self|thread-self|\d+)\/mountinfo$/;
+const PROC_MOUNTS_RE = /^\/proc\/(?:self|thread-self|\d+)\/mounts$/;
+const SYS_NET_ADDR_RE = /^\/sys\/class\/net\/([^/]+)\/address$/;
+
+function safeCwd() {
+  try {
+    return process.cwd();
+  } catch (_) {
+    return '/';
+  }
+}
+
+function canonicalizeVirtualAliases(resolved) {
+  let cur = resolved;
+  // Unwrap repeated /proc/<pid|self|thread-self>/root prefixes
+  for (let i = 0; i < 8 && PROC_ROOT_PREFIX_RE.test(cur); i++) {
+    cur = cur.replace(PROC_ROOT_PREFIX_RE, '') || '/';
+    cur = path.posix.resolve('/', cur);
+  }
+  if (cur === '/lib/os-release') return '/usr/lib/os-release';
+  if (cur === '/var/run') return '/run';
+  if (cur.startsWith('/var/run/')) return `/run/${cur.slice('/var/run/'.length)}`;
+  if (cur === '/etc/mtab') return '/proc/self/mounts';
+  return cur;
+}
 
 function normalizePathValue(p) {
-  if (typeof p === 'number') return '';
+  if (typeof p === 'number' || p === null || p === undefined) return '';
+  if (typeof p === 'object' && p[VIRTUAL_HANDLE_SYM]) return '';
   let raw = '';
   if (typeof p === 'string') {
     raw = p;
   } else if (Buffer.isBuffer(p)) {
-    raw = p.toString();
+    raw = p.toString('utf8');
+  } else if (ArrayBuffer.isView(p)) {
+    raw = Buffer.from(p.buffer, p.byteOffset, p.byteLength).toString('utf8');
   } else if (p && typeof p === 'object' && p.href && p.protocol === 'file:') {
     try {
       raw = require('url').fileURLToPath(p);
     } catch (_) {
       return '';
     }
+  } else if (p && typeof p === 'object' && typeof p.fd === 'number') {
+    return '';
   } else {
     raw = p && p.toString ? p.toString() : '';
   }
   if (!raw) return '';
-  return path.posix.resolve(process.cwd(), raw);
+  const resolved = raw.startsWith('/')
+    ? path.posix.resolve('/', raw)
+    : path.posix.resolve(safeCwd(), raw);
+  return canonicalizeVirtualAliases(resolved);
 }
+
+const VIRTUAL_HANDLE_SYM = Symbol('cacVirtualFileHandle');
+const VIRTUAL_FDS = new Map();
 
 function getVirtualFile(pathValue) {
   const filePath = normalizePathValue(pathValue);
@@ -221,6 +360,16 @@ function getVirtualFile(pathValue) {
   }
   if (fakeMountinfoText && PROC_MOUNTINFO_RE.test(filePath)) {
     return fakeMountinfoText.endsWith('\n') ? fakeMountinfoText : `${fakeMountinfoText}\n`;
+  }
+  if (fakeMountsText && PROC_MOUNTS_RE.test(filePath)) {
+    return fakeMountsText.endsWith('\n') ? fakeMountsText : `${fakeMountsText}\n`;
+  }
+  if (getDerivedMacForInterface) {
+    const m = SYS_NET_ADDR_RE.exec(filePath);
+    if (m) {
+      const mac = getDerivedMacForInterface(m[1]);
+      if (mac) return `${mac}\n`;
+    }
   }
   return null;
 }
@@ -236,18 +385,12 @@ function adjustVirtualStat(st, pathValue) {
   return st;
 }
 
-function filterReaddirEntries(dirPath, entries) {
-  if (!Array.isArray(entries)) return entries;
-  const base = normalizePathValue(dirPath);
-  if (base !== '/' && base !== '/run') return entries;
-  return entries.filter((entry) => {
-    const name = typeof entry === 'string'
-      ? entry
-      : (Buffer.isBuffer(entry) ? entry.toString() : (entry && entry.name ? String(entry.name) : ''));
-    if (!name) return true;
-    const full = base === '/' ? `/${name}` : `${base}/${name}`;
-    return !VIRTUAL_MISSING_PATHS.has(full);
-  });
+function adjustVirtualStatSize(st, byteLen) {
+  if (!st) return st;
+  try {
+    st.size = typeof st.size === 'bigint' ? BigInt(byteLen) : byteLen;
+  } catch (_) { /* ignore readonly stat */ }
+  return st;
 }
 
 function isVirtualMissingPath(pathValue) {
@@ -255,11 +398,35 @@ function isVirtualMissingPath(pathValue) {
   return Boolean(filePath && VIRTUAL_MISSING_PATHS.has(filePath));
 }
 
+function filterReaddirEntries(dirPath, entries) {
+  if (!Array.isArray(entries)) return entries;
+  const base = normalizePathValue(dirPath);
+  if (!base) return entries;
+  return entries.filter((entry) => {
+    let parent = base;
+    let name = '';
+    if (typeof entry === 'string') {
+      name = entry;
+    } else if (Buffer.isBuffer(entry)) {
+      name = entry.toString('utf8');
+    } else if (entry && typeof entry === 'object' && entry.name) {
+      name = Buffer.isBuffer(entry.name) ? entry.name.toString('utf8') : String(entry.name);
+      const entryParent = entry.parentPath || entry.path;
+      if (entryParent) {
+        parent = normalizePathValue(entryParent) || base;
+      }
+    }
+    if (!name) return true;
+    const full = canonicalizeVirtualAliases(path.posix.resolve(parent, name));
+    return !VIRTUAL_MISSING_PATHS.has(full);
+  });
+}
+
 function fakeResult(options, data) {
   const enc = typeof options === 'string'
     ? options
     : (options && typeof options === 'object' ? options.encoding : null);
-  const buf = Buffer.from(data, 'utf8');
+  const buf = Buffer.isBuffer(data) ? Buffer.from(data) : Buffer.from(data, 'utf8');
   if (!enc || enc === 'buffer') return buf;
   return buf.toString(enc);
 }
@@ -273,10 +440,129 @@ const notFoundError = (filePath, syscall) => {
   return err;
 };
 
-// --- fs.readFileSync / fs.readFile / fs.promises.readFile ---
+function readFromVirtualEntry(entry, buffer, offset, length, position) {
+  const start = (position !== null && position !== undefined && position >= 0) ? Number(position) : entry.pos;
+  const avail = Math.max(0, entry.buf.length - start);
+  const toCopy = Math.min(length, avail);
+  if (toCopy > 0) {
+    entry.buf.copy(buffer, offset, start, start + toCopy);
+  }
+  if (position === null || position === undefined || position < 0) {
+    entry.pos = start + toCopy;
+  }
+  return toCopy;
+}
+
+function normalizeReadArgs(buffer, offsetOrOpts, length, position) {
+  if (offsetOrOpts && typeof offsetOrOpts === 'object') {
+    const off = offsetOrOpts.offset ?? 0;
+    const len = offsetOrOpts.length ?? (buffer.byteLength - off);
+    const pos = offsetOrOpts.position ?? null;
+    return { offset: off, length: len, position: pos };
+  }
+  const off = typeof offsetOrOpts === 'number' ? offsetOrOpts : 0;
+  const len = typeof length === 'number' ? length : (buffer.byteLength - off);
+  const pos = (typeof position === 'number' || typeof position === 'bigint') ? Number(position) : null;
+  return { offset: off, length: len, position: pos };
+}
+
+function createVirtualReadStream(filePath, fakeData, options) {
+  const { Readable } = require('stream');
+  const opts = typeof options === 'string' ? { encoding: options } : (options || {});
+  const fullBuf = Buffer.from(fakeData, 'utf8');
+  const start = typeof opts.start === 'number' && opts.start >= 0 ? opts.start : 0;
+  const end = typeof opts.end === 'number' && opts.end >= 0 ? Math.min(opts.end + 1, fullBuf.length) : fullBuf.length;
+  const slice = start < end ? fullBuf.subarray(start, end) : Buffer.alloc(0);
+  let pushed = false;
+  const stream = new Readable({
+    read() {
+      if (!pushed) {
+        pushed = true;
+        if (slice.length > 0) {
+          this.push(slice);
+        }
+        this.push(null);
+      }
+    },
+  });
+  if (opts.encoding && opts.encoding !== 'buffer') {
+    stream.setEncoding(opts.encoding);
+  }
+  stream.path = filePath;
+  stream.bytesRead = slice.length;
+  process.nextTick(() => {
+    stream.emit('open', -1);
+    stream.emit('ready');
+  });
+  return stream;
+}
+
+function wrapVirtualDir(dirPath, dir) {
+  if (!dir) return dir;
+  const base = normalizePathValue(dirPath);
+  const isHiddenEntry = (dirent) => {
+    if (!dirent || !dirent.name) return false;
+    const name = Buffer.isBuffer(dirent.name) ? dirent.name.toString('utf8') : String(dirent.name);
+    const parent = (dirent.parentPath || dirent.path) ? normalizePathValue(dirent.parentPath || dirent.path) : base;
+    const full = canonicalizeVirtualAliases(path.posix.resolve(parent || '/', name));
+    return VIRTUAL_MISSING_PATHS.has(full);
+  };
+  if (typeof dir.readSync === 'function') {
+    const _origReadSync = dir.readSync.bind(dir);
+    dir.readSync = () => {
+      while (true) {
+        const entry = _origReadSync();
+        if (!entry || !isHiddenEntry(entry)) return entry;
+      }
+    };
+  }
+  if (typeof dir.read === 'function') {
+    const _origRead = dir.read.bind(dir);
+    dir.read = (cb) => {
+      if (typeof cb === 'function') {
+        const next = () => {
+          _origRead((err, entry) => {
+            if (err || !entry || !isHiddenEntry(entry)) return cb(err, entry);
+            next();
+          });
+        };
+        next();
+        return;
+      }
+      return (async () => {
+        while (true) {
+          const entry = await _origRead();
+          if (!entry || !isHiddenEntry(entry)) return entry;
+        }
+      })();
+    };
+  }
+  if (Symbol.asyncIterator in dir) {
+    dir[Symbol.asyncIterator] = async function* () {
+      try {
+        while (true) {
+          const entry = await dir.read();
+          if (!entry) break;
+          yield entry;
+        }
+      } finally {
+        try { await dir.close(); } catch (_) { /* ignore */ }
+      }
+    };
+  }
+  return dir;
+}
+
+// --- fs.readFileSync / fs.readFile / fs.promises.readFile / FD & FileHandle ---
 {
   const _origReadFileSync = fs.readFileSync.bind(fs);
   fs.readFileSync = (pathValue, options) => {
+    if (typeof pathValue === 'number' && VIRTUAL_FDS.has(pathValue)) {
+      const entry = VIRTUAL_FDS.get(pathValue);
+      const remaining = entry.buf.subarray(entry.pos);
+      entry.pos = entry.buf.length;
+      return fakeResult(options, remaining);
+    }
     if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'open');
     const fakeData = getVirtualFile(pathValue);
     if (fakeData !== null) return fakeResult(options, fakeData);
@@ -285,6 +571,17 @@ const notFoundError = (filePath, syscall) => {
 
   const _origReadFile = fs.readFile.bind(fs);
   fs.readFile = (pathValue, ...args) => {
+    if (typeof pathValue === 'number' && VIRTUAL_FDS.has(pathValue)) {
+      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+      if (cb) {
+        const entry = VIRTUAL_FDS.get(pathValue);
+        const remaining = entry.buf.subarray(entry.pos);
+        entry.pos = entry.buf.length;
+        const opts = args.length > 1 ? args[0] : null;
+        process.nextTick(cb, null, fakeResult(opts, remaining));
+        return;
+      }
+    }
     if (isVirtualMissingPath(pathValue)) {
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (cb) {
@@ -304,12 +601,90 @@ const notFoundError = (filePath, syscall) => {
     return _origReadFile(pathValue, ...args);
   };
 
+  const _origReadSync = fs.readSync.bind(fs);
+  fs.readSync = (fd, buffer, offsetOrOpts, length, position) => {
+    if (typeof fd === 'number' && VIRTUAL_FDS.has(fd)) {
+      const entry = VIRTUAL_FDS.get(fd);
+      const { offset, length: len, position: pos } = normalizeReadArgs(buffer, offsetOrOpts, length, position);
+      return readFromVirtualEntry(entry, buffer, offset, len, pos);
+    }
+    return _origReadSync(fd, buffer, offsetOrOpts, length, position);
+  };
+
+  const _origRead = fs.read.bind(fs);
+  fs.read = (fd, ...args) => {
+    if (typeof fd === 'number' && VIRTUAL_FDS.has(fd)) {
+      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+      if (cb) {
+        const entry = VIRTUAL_FDS.get(fd);
+        let buffer;
+        let offset = 0;
+        let len;
+        let pos = null;
+        if (args.length === 1) {
+          buffer = Buffer.alloc(16384);
+          len = buffer.byteLength;
+        } else if (args.length === 2 && args[0] && typeof args[0] === 'object' && !ArrayBuffer.isView(args[0])) {
+          const opts = args[0];
+          buffer = opts.buffer || Buffer.alloc(16384);
+          offset = opts.offset ?? 0;
+          len = opts.length ?? (buffer.byteLength - offset);
+          pos = opts.position ?? null;
+        } else {
+          buffer = args[0];
+          const norm = normalizeReadArgs(buffer, args[1], args[2], args[3]);
+          offset = norm.offset;
+          len = norm.length;
+          pos = norm.position;
+        }
+        const bytesRead = readFromVirtualEntry(entry, buffer, offset, len, pos);
+        process.nextTick(cb, null, bytesRead, buffer);
+        return;
+      }
+    }
+    return _origRead(fd, ...args);
+  };
+
+  const _origFstatSync = fs.fstatSync.bind(fs);
+  fs.fstatSync = (fd, options) => {
+    const st = _origFstatSync(fd, options);
+    if (typeof fd === 'number' && VIRTUAL_FDS.has(fd)) {
+      return adjustVirtualStatSize(st, VIRTUAL_FDS.get(fd).buf.length);
+    }
+    return st;
+  };
+
+  const _origFstat = fs.fstat.bind(fs);
+  fs.fstat = (fd, ...args) => {
+    const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+    if (typeof fd === 'number' && VIRTUAL_FDS.has(fd) && cb) {
+      const byteLen = VIRTUAL_FDS.get(fd).buf.length;
+      args[args.length - 1] = (err, st) => cb(err, err ? st : adjustVirtualStatSize(st, byteLen));
+    }
+    return _origFstat(fd, ...args);
+  };
+
+  const _origCloseSync = fs.closeSync.bind(fs);
+  fs.closeSync = (fd) => {
+    if (typeof fd === 'number') VIRTUAL_FDS.delete(fd);
+    return _origCloseSync(fd);
+  };
+
+  const _origClose = fs.close.bind(fs);
+  fs.close = (fd, ...args) => {
+    if (typeof fd === 'number') VIRTUAL_FDS.delete(fd);
+    return _origClose(fd, ...args);
+  };
+
   // Patch fs.promises.readFile (used by modern Node.js code)
   try {
     const fsp = require('fs').promises || require('fs/promises');
     if (fsp && fsp.readFile) {
       const _origPromiseReadFile = fsp.readFile.bind(fsp);
       fsp.readFile = (pathValue, options) => {
+        if (pathValue && typeof pathValue === 'object' && pathValue[VIRTUAL_HANDLE_SYM]) {
+          return pathValue.readFile(options);
+        }
         if (isVirtualMissingPath(pathValue)) {
           return Promise.reject(notFoundError(normalizePathValue(pathValue), 'open'));
         }
@@ -323,13 +698,24 @@ const notFoundError = (filePath, syscall) => {
   } catch (_) { /* fs/promises not available on older Node */ }
 }
 
-// --- fs.exists/access/stat/lstat for hidden container traces ---
+// --- fs.exists/access/stat/lstat/realpath/open/opendir/glob for hidden traces ---
 {
   const _origExistsSync = fs.existsSync.bind(fs);
   fs.existsSync = (pathValue) => {
     if (isVirtualMissingPath(pathValue)) return false;
     return _origExistsSync(pathValue);
   };
+
+  if (typeof fs.exists === 'function') {
+    const _origExists = fs.exists.bind(fs);
+    fs.exists = (pathValue, cb) => {
+      if (isVirtualMissingPath(pathValue)) {
+        if (typeof cb === 'function') process.nextTick(cb, false);
+        return;
+      }
+      return _origExists(pathValue, cb);
+    };
+  }
 
   const _origAccessSync = fs.accessSync.bind(fs);
   fs.accessSync = (pathValue, mode) => {
@@ -367,45 +753,134 @@ const notFoundError = (filePath, syscall) => {
     return _origReaddir(pathValue, ...args);
   };
 
+  if (typeof fs.opendirSync === 'function') {
+    const _origOpendirSync = fs.opendirSync.bind(fs);
+    fs.opendirSync = (pathValue, options) => wrapVirtualDir(pathValue, _origOpendirSync(pathValue, options));
+  }
+  if (typeof fs.opendir === 'function') {
+    const _origOpendir = fs.opendir.bind(fs);
+    fs.opendir = (pathValue, ...args) => {
+      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+      if (!cb) return _origOpendir(pathValue, ...args);
+      args[args.length - 1] = (err, dir) => cb(err, err ? dir : wrapVirtualDir(pathValue, dir));
+      return _origOpendir(pathValue, ...args);
+    };
+  }
+
+  if (typeof fs.globSync === 'function') {
+    const _origGlobSync = fs.globSync.bind(fs);
+    fs.globSync = (pattern, options) => {
+      const cwd = (options && options.cwd) ? normalizePathValue(options.cwd) : safeCwd();
+      const res = _origGlobSync(pattern, options);
+      if (!Array.isArray(res)) return res;
+      return res.filter((item) => {
+        const p = typeof item === 'string'
+          ? item
+          : (item && item.name ? path.posix.join(item.parentPath || item.path || cwd, String(item.name)) : '');
+        if (!p) return true;
+        const full = canonicalizeVirtualAliases(path.posix.resolve(cwd, p));
+        return !VIRTUAL_MISSING_PATHS.has(full);
+      });
+    };
+  }
+
+  const _origRealpathSyncNative = typeof fs.realpathSync.native === 'function'
+    ? fs.realpathSync.native.bind(fs.realpathSync)
+    : null;
   const _origRealpathSync = fs.realpathSync.bind(fs);
   fs.realpathSync = (pathValue, options) => {
     if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'lstat');
     return _origRealpathSync(pathValue, options);
   };
-  if (typeof _origRealpathSync.native === 'function') {
+  if (_origRealpathSyncNative) {
     fs.realpathSync.native = (pathValue, options) => {
       if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'lstat');
-      return _origRealpathSync.native(pathValue, options);
+      return _origRealpathSyncNative(pathValue, options);
+    };
+  }
+
+  const _origRealpathNative = typeof fs.realpath.native === 'function'
+    ? fs.realpath.native.bind(fs.realpath)
+    : null;
+  const _origRealpath = fs.realpath.bind(fs);
+  fs.realpath = (pathValue, ...args) => {
+    if (isVirtualMissingPath(pathValue)) {
+      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+      if (cb) {
+        process.nextTick(cb, notFoundError(normalizePathValue(pathValue), 'lstat'));
+        return;
+      }
+    }
+    return _origRealpath(pathValue, ...args);
+  };
+  if (_origRealpathNative) {
+    fs.realpath.native = (pathValue, ...args) => {
+      if (isVirtualMissingPath(pathValue)) {
+        const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+        if (cb) {
+          process.nextTick(cb, notFoundError(normalizePathValue(pathValue), 'lstat'));
+          return;
+        }
+      }
+      return _origRealpathNative(pathValue, ...args);
     };
   }
 
   const _origOpenSync = fs.openSync.bind(fs);
   fs.openSync = (pathValue, ...args) => {
     if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'open');
+    const fakeData = getVirtualFile(pathValue);
+    if (fakeData !== null) {
+      const fd = _origOpenSync('/dev/null', 'r');
+      VIRTUAL_FDS.set(fd, {
+        buf: Buffer.from(fakeData, 'utf8'),
+        pos: 0,
+        filePath: normalizePathValue(pathValue),
+      });
+      return fd;
+    }
     return _origOpenSync(pathValue, ...args);
   };
 
   const _origOpen = fs.open.bind(fs);
   fs.open = (pathValue, ...args) => {
+    const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
     if (isVirtualMissingPath(pathValue)) {
-      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (cb) {
         process.nextTick(cb, notFoundError(normalizePathValue(pathValue), 'open'));
         return;
       }
+    }
+    const fakeData = getVirtualFile(pathValue);
+    if (fakeData !== null && cb) {
+      const filePath = normalizePathValue(pathValue);
+      return _origOpen('/dev/null', 'r', (err, fd) => {
+        if (!err && typeof fd === 'number') {
+          VIRTUAL_FDS.set(fd, {
+            buf: Buffer.from(fakeData, 'utf8'),
+            pos: 0,
+            filePath,
+          });
+        }
+        cb(err, fd);
+      });
     }
     return _origOpen(pathValue, ...args);
   };
 
   const _origCreateReadStream = fs.createReadStream.bind(fs);
   fs.createReadStream = (pathValue, options) => {
+    if (isVirtualMissingPath(pathValue)) {
+      const { Readable } = require('stream');
+      const missingPath = normalizePathValue(pathValue);
+      const stream = new Readable({ read() {} });
+      stream.path = missingPath;
+      process.nextTick(() => stream.destroy(notFoundError(missingPath, 'open')));
+      return stream;
+    }
     const fakeData = getVirtualFile(pathValue);
     if (fakeData !== null) {
-      const { Readable } = require('stream');
-      const enc = typeof options === 'string'
-        ? options
-        : (options && typeof options === 'object' ? options.encoding : null);
-      return Readable.from([enc && enc !== 'buffer' ? Buffer.from(fakeData, 'utf8').toString(enc) : Buffer.from(fakeData, 'utf8')]);
+      return createVirtualReadStream(normalizePathValue(pathValue), fakeData, options);
     }
     return _origCreateReadStream(pathValue, options);
   };
@@ -480,10 +955,69 @@ const notFoundError = (filePath, syscall) => {
       if (_origReaddirPromise) {
         fsp.readdir = (pathValue, options) => _origReaddirPromise(pathValue, options).then((files) => filterReaddirEntries(pathValue, files));
       }
+      const _origOpendirPromise = fsp.opendir?.bind(fsp);
+      if (_origOpendirPromise) {
+        fsp.opendir = (pathValue, options) => _origOpendirPromise(pathValue, options).then((dir) => wrapVirtualDir(pathValue, dir));
+      }
+      const _origGlobPromise = fsp.glob?.bind(fsp);
+      if (_origGlobPromise) {
+        fsp.glob = (pattern, options) => {
+          const cwd = (options && options.cwd) ? normalizePathValue(options.cwd) : safeCwd();
+          const iter = _origGlobPromise(pattern, options);
+          return (async function* () {
+            for await (const item of iter) {
+              const p = typeof item === 'string'
+                ? item
+                : (item && item.name ? path.posix.join(item.parentPath || item.path || cwd, String(item.name)) : '');
+              if (p) {
+                const full = canonicalizeVirtualAliases(path.posix.resolve(cwd, p));
+                if (VIRTUAL_MISSING_PATHS.has(full)) continue;
+              }
+              yield item;
+            }
+          })();
+        };
+      }
       const _origOpenPromise = fsp.open?.bind(fsp);
       if (_origOpenPromise) {
         fsp.open = (pathValue, ...args) => {
           if (isVirtualMissingPath(pathValue)) return Promise.reject(notFoundError(normalizePathValue(pathValue), 'open'));
+          const fakeData = getVirtualFile(pathValue);
+          if (fakeData !== null) {
+            const filePath = normalizePathValue(pathValue);
+            return _origOpenPromise('/dev/null', 'r').then((fh) => {
+              const entry = { buf: Buffer.from(fakeData, 'utf8'), pos: 0, filePath };
+              if (typeof fh.fd === 'number') VIRTUAL_FDS.set(fh.fd, entry);
+              const _origCloseFh = fh.close.bind(fh);
+              const _origStatFh = fh.stat.bind(fh);
+              fh[VIRTUAL_HANDLE_SYM] = true;
+              fh.readFile = async (opts) => {
+                const remaining = entry.buf.subarray(entry.pos);
+                entry.pos = entry.buf.length;
+                return fakeResult(opts, remaining);
+              };
+              fh.read = async (bufferOrOpts, offset, length, position) => {
+                let buf = bufferOrOpts;
+                let norm;
+                if (bufferOrOpts && typeof bufferOrOpts === 'object' && !ArrayBuffer.isView(bufferOrOpts)) {
+                  buf = bufferOrOpts.buffer || Buffer.alloc(16384);
+                  norm = normalizeReadArgs(buf, bufferOrOpts);
+                } else {
+                  if (!buf) buf = Buffer.alloc(16384);
+                  norm = normalizeReadArgs(buf, offset, length, position);
+                }
+                const bytesRead = readFromVirtualEntry(entry, buf, norm.offset, norm.length, norm.position);
+                return { bytesRead, buffer: buf };
+              };
+              fh.stat = async (opts) => adjustVirtualStatSize(await _origStatFh(opts), entry.buf.length);
+              fh.createReadStream = (opts) => createVirtualReadStream(filePath, fakeData, opts);
+              fh.close = async () => {
+                if (typeof fh.fd === 'number') VIRTUAL_FDS.delete(fh.fd);
+                return _origCloseFh();
+              };
+              return fh;
+            });
+          }
           return _origOpenPromise(pathValue, ...args);
         };
       }

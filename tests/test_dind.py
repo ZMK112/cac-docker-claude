@@ -401,8 +401,10 @@ fi
         self.assertNotIn("chown -R 1000:1000 /home/rootless/.config /home/rootless/.local", dind_ep)
         self.assertNotIn('chown -R 1000:"${CAC_DIND_SOCK_GID}" /home/rootless/.config /home/rootless/.local', dind_ep)
         self.assertIn("apparmor_restrict_unprivileged_userns", dind_ep)
-        self.assertIn("su-exec rootless unshare -U true", dind_ep)
+        self.assertIn("su-exec rootless unshare --user --map-root-user --pid --fork --mount-proc true", dind_ep)
         self.assertIn("/etc/sysctl.d/99-cac-userns.conf", dind_ep)
+        dind_df = (ROOT / "docker/Dockerfile.dind").read_text(encoding="utf-8")
+        self.assertIn("util-linux-misc", dind_df)
 
         # 3) Gateway kill-switch forward chain must drop all non-tun0 WAN forwarding and strictly guard SSH input.
         net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")

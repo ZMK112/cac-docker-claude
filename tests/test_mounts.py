@@ -118,6 +118,28 @@ class MountsRenderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mounts.render_mounts_compose(state_path, home_env=str(home), allow_unsafe=True)
 
+            # /root, /var, and /var/lib/docker must be blocked by default.
+            for unsafe_host in ("/root", "/root/.ssh", "/var", "/var/lib/docker", "/var/lib/docker/volumes"):
+                state_path.write_text(
+                    json.dumps([{"host_path": unsafe_host, "container_path": "/mnt/data"}]),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=f"expected block for {unsafe_host}"):
+                    mounts.render_mounts_compose(state_path, home_env=str(home), allow_unsafe=False)
+
+            # Symlink host path is emitted as resolved realpath (prevents TOCTOU symlink swap).
+            real_proj = base / "real-project"
+            real_proj.mkdir()
+            link_proj = base / "link-project"
+            link_proj.symlink_to(real_proj)
+            state_path.write_text(
+                json.dumps([{"host_path": str(link_proj), "container_path": "/mnt/proj"}]),
+                encoding="utf-8",
+            )
+            rendered = mounts.render_mounts_compose(state_path, home_env=str(home), allow_unsafe=False)
+            self.assertIsNotNone(rendered)
+            self.assertIn(str(real_proj.resolve()), rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

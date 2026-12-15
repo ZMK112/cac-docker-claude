@@ -122,7 +122,7 @@ int cac_sockmap_verdict(struct __sk_buff *skb) {
 	struct sock_meta *meta = bpf_map_lookup_elem(&meta_map, &src_cookie);
 	if (meta) {
 		meta->last_redirect_ns = bpf_ktime_get_ns();
-		meta->redirected_bytes += len;
+		__sync_fetch_and_add(&meta->redirected_bytes, len);
 	}
 
 	inc_stat(STAT_REDIRECT_OK, 1);

@@ -6,6 +6,22 @@ PASS="\033[32mok\033[0m"
 FAIL="\033[31mFAIL\033[0m"
 INFO="\033[36minfo\033[0m"
 errors=0
+CAC_CHECK_QUICK=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --quick) CAC_CHECK_QUICK=1 ;;
+  esac
+done
+
+# Snapshot caller env BEFORE sourcing /etc/cac/runtime.env so env-leak checks
+# genuinely detect variables leaked into the calling shell.
+_CALLER_ENV_LEAKS=()
+for _v in PROXY_URI HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_GATEWAY_IP; do
+  [[ -n "${!_v:-}" ]] && _CALLER_ENV_LEAKS+=("env:${_v}")
+done
+_CALLER_AUTH_LEAKS="${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}"
+_CALLER_DIND_CONTAINER_NAME="${CAC_DIND_CONTAINER_NAME:-}"
+_CALLER_DISABLE_IPV6="${DISABLE_IPV6:-}"
 
 PERSONA_HOME="${CAC_HOME:-${CAC_FAKE_HOME:-/home/${CAC_RUNTIME_USER:-${CAC_FAKE_USER:-cherny}}}}"
 [ -d "$PERSONA_HOME" ] && export HOME="$PERSONA_HOME"
@@ -18,13 +34,6 @@ elif [ -f "$HOME/.cac-env" ]; then
 fi
 PERSONA_HOME="${CAC_HOME:-$HOME}"
 export HOME="$PERSONA_HOME"
-if [ -d "$HOME/.cac/shim-bin" ]; then
-  case ":$PATH:" in
-    *":$HOME/.cac/shim-bin:"*) ;;
-    *) PATH="$HOME/.cac/shim-bin:$PATH" ;;
-  esac
-  export PATH
-fi
 
 current_profile() {
   cat "${CAC_HOME:-$HOME}/.cac/current" 2>/dev/null || true
@@ -89,7 +98,7 @@ check_gateway() {
 }
 
 check_isolation() {
-  local leaks=()
+  local leaks=("${_CALLER_ENV_LEAKS[@]}")
   ip -o link show tun0 >/dev/null 2>&1 && leaks+=("tun0-iface")
   command -v sing-box >/dev/null 2>&1 && leaks+=("sing-box-bin")
   pgrep -x sing-box >/dev/null 2>&1 && leaks+=("sing-box-proc")
@@ -98,7 +107,12 @@ check_isolation() {
   [[ -d /opt/ccimage ]] && leaks+=("/opt/ccimage")
   local var
   for var in PROXY_URI HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_GATEWAY_IP; do
-    [[ -n "${!var:-}" ]] && leaks+=("env:${var}")
+    if [[ -n "${!var:-}" ]]; then
+      case " ${leaks[*]} " in
+        *" env:${var} "*) ;;
+        *) leaks+=("env:${var}") ;;
+      esac
+    fi
   done
   if [[ "${#leaks[@]}" -gt 0 ]]; then
     echo "proxy/TUN artifacts visible inside main container: ${leaks[*]}"
@@ -108,11 +122,23 @@ check_isolation() {
 }
 
 check_ipv6_disabled() {
+  if [[ "${_CALLER_DISABLE_IPV6:-}" == "0" ]]; then
+    echo "IPv6 explicitly enabled (DISABLE_IPV6=0)"
+    return 0
+  fi
   local all_v6 def_v6 lo_v6 addrs
+  addrs="$(ip -6 addr show 2>/dev/null || true)"
+  if [[ ! -d /proc/sys/net/ipv6 ]]; then
+    if [[ -n "$addrs" ]]; then
+      echo "IPv6 addresses present without /proc/sys/net/ipv6"
+      return 1
+    fi
+    echo "IPv6 disabled at kernel level (0 IPv6 addresses)"
+    return 0
+  fi
   all_v6="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
   def_v6="$(cat /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || echo 0)"
   lo_v6="$(cat /proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null || echo 0)"
-  addrs="$(ip -6 addr show 2>/dev/null || true)"
   if [[ "$all_v6" != "1" || "$def_v6" != "1" || "$lo_v6" != "1" || -n "$addrs" ]]; then
     echo "IPv6 not fully disabled (all=${all_v6} def=${def_v6} lo=${lo_v6})"
     return 1
@@ -176,6 +202,10 @@ PY
   [[ -n "$country_code" ]] || return 1
   if [[ "$country_code" == "CN" ]]; then
     echo "CC=CN (${country_name:-China}) exit=${exit_ip:-unknown} TZ=$tz LANG=$lang Accept=$accept"
+    return 1
+  fi
+  if [[ "$tz" == "not set" || "$tz" == "Asia/Shanghai" || "$tz" == "PRC" || "$lang" == *zh_CN* || "$accept" == *zh-CN* ]]; then
+    echo "Locale/TZ mismatch for CC=${country_code}: TZ=$tz LANG=$lang Accept=$accept"
     return 1
   fi
   echo "CC=${country_code} (${country_name:-unknown}) exit=${exit_ip:-unknown} TZ=$tz LANG=$lang Accept=$accept"
@@ -362,11 +392,14 @@ check_agy_binary() {
 }
 
 check_hostname() {
-  local spoofed_hn current current_hn actual_hn
+  local spoofed_hn current current_hn actual_hn kernel_hn etc_hn node_hn
   spoofed_hn="${CAC_HOSTNAME:-}"
   current=$(cat "${CAC_HOME:-$HOME}/.cac/current" 2>/dev/null || echo "")
   current_hn=""
   actual_hn="$(hostname 2>/dev/null || true)"
+  kernel_hn="$(/bin/hostname 2>/dev/null || true)"
+  etc_hn="$(tr -d '[:space:]' < /etc/hostname 2>/dev/null || true)"
+  node_hn="$(node -e "process.stdout.write(require('os').hostname())" 2>/dev/null || true)"
   if [ -n "$current" ] && [ -f "${CAC_HOME:-$HOME}/.cac/envs/$current/hostname" ]; then
     current_hn=$(tr -d '[:space:]' < "${CAC_HOME:-$HOME}/.cac/envs/$current/hostname")
   fi
@@ -379,7 +412,19 @@ check_hostname() {
     echo "hostname mismatch: actual=$actual_hn expected=$spoofed_hn"
     return 1
   fi
-  echo "spoofed: $spoofed_hn"
+  if [ -n "$etc_hn" ] && [ "$etc_hn" != "$spoofed_hn" ]; then
+    echo "/etc/hostname mismatch: $etc_hn (expected $spoofed_hn)"
+    return 1
+  fi
+  if [ -n "$node_hn" ] && [ "$node_hn" != "$spoofed_hn" ]; then
+    echo "Node os.hostname() mismatch: $node_hn (expected $spoofed_hn)"
+    return 1
+  fi
+  if [ -r /etc/hosts ] && ! grep -qw "$spoofed_hn" /etc/hosts 2>/dev/null; then
+    echo "/etc/hosts missing hostname $spoofed_hn"
+    return 1
+  fi
+  echo "spoofed: $spoofed_hn (kernel=${kernel_hn:-unknown})"
 }
 
 check_persona() {
@@ -402,34 +447,24 @@ check_persona() {
   [[ "$actual_home" == "$expected_home" ]] || return 1
   [[ "$actual_shell" == "$expected_shell" ]] || return 1
 
-  node_info=$(
-    CAC_USERNAME="$expected_user" \
-    CAC_UID="$expected_uid" \
-    CAC_GID="$expected_gid" \
-    CAC_HOME="$expected_home" \
-    CAC_SHELL="$expected_shell" \
-    NODE_OPTIONS="--require /usr/local/bin/fingerprint-hook.js" \
-    node -e "const os=require('os'); process.stdout.write([os.homedir(), process.getuid(), process.getgid()].join('|'))" 2>/dev/null
-  ) || return 1
-
+  # Verify actual runtime NODE_OPTIONS + CAC_* without manually re-injecting them.
+  node_info="$(node -e "const os=require('os'); process.stdout.write([os.homedir(), process.getuid(), process.getgid()].join('|'))" 2>/dev/null)" || return 1
   [[ "$node_info" == "$expected_home|$expected_uid|$expected_gid" ]] || return 1
   echo "$expected_user uid=$expected_uid home=$expected_home"
 }
 
 check_kernel_mask() {
-  local expected_type expected_release actual_uname node_uname
+  local expected_type expected_release actual_uname actual_ver node_uname node_ver
   expected_type="$(read_profile_value os_type)" || return 1
   expected_release="$(read_profile_value os_release)" || return 1
   actual_uname="$(uname -sr 2>/dev/null || true)"
+  actual_ver="$(uname -v 2>/dev/null || true)"
   [[ "$actual_uname" == "$expected_type $expected_release" ]] || return 1
-  node_uname=$(
-    CAC_OS_TYPE="$expected_type" \
-    CAC_OS_RELEASE="$expected_release" \
-    NODE_OPTIONS="--require /usr/local/bin/fingerprint-hook.js" \
-    node -e "const os=require('os'); process.stdout.write(os.type() + ' ' + os.release())" 2>/dev/null
-  ) || return 1
+  node_uname="$(node -e "const os=require('os'); process.stdout.write(os.type() + ' ' + os.release())" 2>/dev/null)" || return 1
+  node_ver="$(node -e "const os=require('os'); process.stdout.write(os.version())" 2>/dev/null)" || return 1
   [[ "$node_uname" == "$expected_type $expected_release" ]] || return 1
-  echo "$actual_uname"
+  [[ -n "$actual_ver" && "$node_ver" == "$actual_ver" ]] || return 1
+  echo "$actual_uname ($actual_ver)"
 }
 
 check_distro_mask() {
@@ -439,16 +474,10 @@ check_distro_mask() {
   os_release_text="$(cat /etc/os-release 2>/dev/null || true)"
   grep -q "^ID=${expected_id}$" <<<"$os_release_text" || return 1
   grep -q "^VERSION_ID=\"${expected_version}\"$" <<<"$os_release_text" || return 1
-  node_release_text=$(
-    CAC_LINUX_DISTRO_ID="$expected_id" \
-    CAC_LINUX_DISTRO_VERSION="$expected_version" \
-    CAC_OS_PRETTY_NAME="$(read_profile_value os_pretty_name 2>/dev/null || echo "")" \
-    CAC_OS_VERSION="$(read_profile_value os_version 2>/dev/null || echo "")" \
-    NODE_OPTIONS="--require /usr/local/bin/fingerprint-hook.js" \
-    node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/os-release','utf8'))" 2>/dev/null
-  ) || return 1
+  node_release_text="$(node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/os-release','utf8'))" 2>/dev/null)" || return 1
   grep -q "^ID=${expected_id}$" <<<"$node_release_text" || return 1
   grep -q "^VERSION_ID=\"${expected_version}\"$" <<<"$node_release_text" || return 1
+  [[ "$node_release_text" == "$os_release_text" ]] || return 1
   echo "ID=${expected_id} VERSION_ID=${expected_version}"
 }
 
@@ -486,7 +515,7 @@ check_sudo_access() {
     echo "sudo failed hostname resolution: ${sudo_err}"
     return 1
   fi
-  if [[ -n "${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}" ]]; then
+  if [[ -n "${_CALLER_AUTH_LEAKS:-}${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}" ]]; then
     echo "auth secret env leaked into runtime shell"
     return 1
   fi
@@ -500,12 +529,28 @@ check_sudo_access() {
 }
 
 check_sshd() {
-  local port="${CAC_SSH_CONTAINER_PORT:-22}"
+  local port="${CAC_SSH_CONTAINER_PORT:-22}" master_pid=""
   [[ -x /usr/sbin/sshd ]] || command -v sshd >/dev/null 2>&1 || return 1
-  pgrep -x sshd >/dev/null 2>&1 || return 1
+  if [[ -r /run/sshd.pid ]]; then
+    master_pid="$(tr -cd '0-9' < /run/sshd.pid 2>/dev/null || true)"
+  fi
+  if [[ -n "$master_pid" ]]; then
+    kill -0 "$master_pid" 2>/dev/null || pgrep -F /run/sshd.pid -x sshd >/dev/null 2>&1 || return 1
+  else
+    pgrep -x sshd >/dev/null 2>&1 || return 1
+  fi
+  grep -q '^PermitRootLogin no$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^PasswordAuthentication yes$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^PubkeyAuthentication yes$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
   grep -q '^AuthorizedKeysFile .ssh/authorized_keys$' /etc/ssh/sshd_config.d/cac.conf 2>/dev/null || return 1
+  if [[ -r /etc/ssh/sshd_config ]] && grep -Eq '^[[:space:]]*AcceptEnv[[:space:]]+' /etc/ssh/sshd_config 2>/dev/null; then
+    echo "sshd_config still has active AcceptEnv directive"
+    return 1
+  fi
+  if [[ -r /etc/pam.d/sshd ]] && grep -Eq '^[[:space:]]*session[[:space:]]+.*pam_motd\.so' /etc/pam.d/sshd 2>/dev/null; then
+    echo "/etc/pam.d/sshd still enables pam_motd.so"
+    return 1
+  fi
   [[ "$port" =~ ^[1-9][0-9]*$ ]] && (( 10#$port <= 65535 )) || return 1
   timeout 3 bash --noprofile --norc -c 'echo >/dev/tcp/127.0.0.1/"$1"' _ "$port" 2>/dev/null || return 1
   echo "sshd listening on ${port} with password+pubkey auth"
@@ -554,7 +599,7 @@ check_dind() {
   [[ -n "$srv_ver" ]] || { echo "cannot reach isolated DinD daemon at ${expected_host}"; return 1; }
   compose_ver="$(timeout 8 docker compose version --short 2>/dev/null | head -n1 || true)"
   ps_names="$(timeout 8 docker ps -a --format '{{.Names}}' 2>/dev/null || true)"
-  for forbidden in boris-net boris-main boris-dind "${CAC_NET_CONTAINER_NAME:-}" "${CAC_CONTAINER_NAME:-}" "${CAC_DIND_CONTAINER_NAME:-}"; do
+  for forbidden in boris-net boris-main boris-dind "${CAC_NET_CONTAINER_NAME:-}" "${CAC_CONTAINER_NAME:-}" "${_CALLER_DIND_CONTAINER_NAME:-}" "${CAC_DIND_CONTAINER_NAME:-}"; do
     [[ -n "$forbidden" ]] || continue
     if grep -Fxq "$forbidden" <<<"$ps_names"; then
       echo "host stack container '${forbidden}' visible in docker ps (isolation broken)"
@@ -611,13 +656,28 @@ check_unpriv_sandbox() {
 }
 
 check_container_traces() {
-  local cgroup_text mountinfo_text raw_cgroup raw_mountinfo shim_note=""
+  local cgroup_text mountinfo_text self_mountinfo mounts_text raw_cgroup raw_mountinfo shim_note=""
   [ ! -e /.dockerenv ] || return 1
   [ ! -e /run/.containerenv ] || return 1
   cgroup_text="$(cat /proc/1/cgroup 2>/dev/null || true)"
   mountinfo_text="$(cat /proc/1/mountinfo 2>/dev/null || true)"
+  self_mountinfo="$(cat "/proc/$$/mountinfo" 2>/dev/null || true)"
+  mounts_text="$(cat /proc/self/mounts 2>/dev/null || true)"
   ! grep -qiE 'docker|containerd|kubepods|libpod' <<<"$cgroup_text" || return 1
   ! grep -qiE 'docker|containerd|kubepods|libpod|overlay' <<<"$mountinfo_text" || return 1
+  ! grep -qiE 'docker|containerd|kubepods|libpod|overlay' <<<"$self_mountinfo" || return 1
+  ! grep -qiE 'docker|containerd|kubepods|libpod|overlay' <<<"$mounts_text" || return 1
+  if [ -r /etc/hosts ] && grep -q 'cac-dind-host' /etc/hosts 2>/dev/null; then
+    echo "/etc/hosts contains container marker comment"
+    return 1
+  fi
+  node -e '
+    const fs = require("fs");
+    if (typeof fs.realpathSync.native !== "function") process.exit(2);
+    if (fs.existsSync("/.dockerenv") || fs.existsSync("/var/run/.containerenv")) process.exit(3);
+    const m = fs.readFileSync("/proc/self/mounts", "utf8");
+    if (/docker|containerd|overlay/i.test(m)) process.exit(4);
+  ' 2>/dev/null || return 1
   raw_cgroup="$(/bin/cat /proc/1/cgroup 2>/dev/null || true)"
   raw_mountinfo="$(/bin/cat /proc/1/mountinfo 2>/dev/null || true)"
   if [[ "$raw_cgroup" != "$cgroup_text" || "$raw_mountinfo" != "$mountinfo_text" ]]; then
@@ -637,8 +697,10 @@ run_check "TCP"   "TCP connect failed — check gateway proxy" check_tcp
 run_check "HTTP"  "HTTP request failed — check TLS and gateway proxy" check_http
 run_check "EXIT"  "Cannot determine exit IP" check_exit_ip
 run_check "GEO"   "Exit geolocation check failed" check_geo
-run_check "YTP"   "YouTube Premium is not available in your country" check_youtube_premium
-run_info_check "SPD" "proxy speed unavailable" check_proxy_speed
+if [ "$CAC_CHECK_QUICK" -eq 0 ]; then
+  run_check "YTP"   "YouTube Premium is not available in your country" check_youtube_premium
+  run_info_check "SPD" "proxy speed unavailable" check_proxy_speed
+fi
 run_check "WS"    "Workspace is not writable by runtime user" check_workspace_write
 
 echo ""

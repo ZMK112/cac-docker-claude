@@ -435,7 +435,11 @@ assets = data.get("assets") or []
 zips = [a for a in assets if re.fullmatch(r"cac-docker-claude-source-[A-Za-z0-9._-]+\.zip", str(a.get("name", "")))]
 if not zips:
     raise SystemExit(1)
-z = sorted(zips, key=lambda a: str(a.get("name", "")))[-1]
+def _semver_key(a):
+    name = str(a.get("name", ""))
+    return (tuple(int(n) for n in re.findall(r"\d+", name)), name)
+
+z = sorted(zips, key=_semver_key)[-1]
 name = str(z.get("name", ""))
 sha = next((a for a in assets if a.get("name") == name[:-4] + ".sha256"), None)
 sig = next((a for a in assets if a.get("name") == name + ".sig"), None)

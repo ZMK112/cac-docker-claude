@@ -9,7 +9,7 @@ LEGACY_BIN="${HOME}/bin/cac"
 LEGACY_DIST_DIR="${HOME}/.cac-dist"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P || pwd -P)"
 
-NONINTERACTIVE=0
+NONINTERACTIVE=1
 
 green()  { printf '\033[32m%s\033[0m\n' "$*"; }
 yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
@@ -503,16 +503,28 @@ link_docker_resources() {
 }
 
 detect_rc_file() {
-  local shell_name rc
+  local shell_name rc host_os=""
   shell_name="$(basename "${SHELL:-/bin/bash}")"
+  host_os="$(uname -s 2>/dev/null || echo Linux)"
   case "$shell_name" in
     zsh)
-      [[ -f "${HOME}/.zshrc" ]] && { printf '%s\n' "${HOME}/.zshrc"; return 0; }
+      printf '%s\n' "${HOME}/.zshrc"
+      return 0
       ;;
     bash)
-      for rc in "${HOME}/.bashrc" "${HOME}/.bash_profile"; do
-        [[ -f "$rc" ]] && { printf '%s\n' "$rc"; return 0; }
-      done
+      if [[ "$host_os" == "Darwin" ]]; then
+        for rc in "${HOME}/.bash_profile" "${HOME}/.bashrc"; do
+          [[ -f "$rc" ]] && { printf '%s\n' "$rc"; return 0; }
+        done
+        printf '%s\n' "${HOME}/.bash_profile"
+        return 0
+      else
+        for rc in "${HOME}/.bashrc" "${HOME}/.bash_profile"; do
+          [[ -f "$rc" ]] && { printf '%s\n' "$rc"; return 0; }
+        done
+        printf '%s\n' "${HOME}/.bashrc"
+        return 0
+      fi
       ;;
   esac
   for rc in "${HOME}/.zshrc" "${HOME}/.bashrc" "${HOME}/.bash_profile"; do
@@ -529,6 +541,7 @@ install_shell_path_config() {
     printf '  export PATH="$HOME/.cac/bin:$PATH"\n'
     return 0
   fi
+  [[ -f "$rc_file" ]] || touch "$rc_file" || return 1
 
   python3 - "$rc_file" <<'PY'
 import os

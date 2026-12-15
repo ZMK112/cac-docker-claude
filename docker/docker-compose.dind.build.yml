@@ -6,4 +6,11 @@ services:
       dockerfile: docker/Dockerfile.dind
       target: ${CAC_DIND_MODE:-privileged}
       args:
-        BUILD_PROXY: ${BUILD_PROXY:-}
+        HTTP_PROXY: ${BUILD_PROXY:-${HTTP_PROXY:-}}
+        HTTPS_PROXY: ${BUILD_PROXY:-${HTTPS_PROXY:-}}
+        ALL_PROXY: ${BUILD_PROXY:-${ALL_PROXY:-}}
+        http_proxy: ${BUILD_PROXY:-${http_proxy:-}}
+        https_proxy: ${BUILD_PROXY:-${https_proxy:-}}
+        all_proxy: ${BUILD_PROXY:-${all_proxy:-}}
+        NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+        no_proxy: ${no_proxy:-localhost,127.0.0.1}

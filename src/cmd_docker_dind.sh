@@ -465,7 +465,23 @@ _dk_cmd_dind() {
       fi
 
       local prev_mode=""
-      prev_mode="$(_dk_dind_mode 2>/dev/null || echo "privileged")"
+      if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && _dk_has_env CAC_DIND_MODE; then
+        prev_mode="$(_dk_read_env CAC_DIND_MODE)"
+      else
+        prev_mode="$(CAC_DIND_MODE="" _dk_dind_mode 2>/dev/null || echo "privileged")"
+      fi
+
+      ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
+      _dk_dind_warn_sensitive_workspace "$ws_host"
+
+      # Build or pull DinD image BEFORE mutating .env or tearing down the previous
+      # DinD container so a failed pull/build never leaves .env broken.
+      if _dk_should_build_local; then
+        CAC_ENABLE_DIND=1 CAC_DIND_MODE="$mode" _dk_build_runtime_image_locally || return 1
+      else
+        CAC_ENABLE_DIND=1 CAC_DIND_MODE="$mode" _dk_prepare_pinned_runtime_image || return 1
+      fi
+
       if _dk_dind_enabled && [[ "$prev_mode" != "$mode" ]]; then
         _info "Switching DinD mode from ${prev_mode} to ${mode}; removing previous DinD container..."
         _dk_dind_compose_with_files "$prev_mode" stop dind >/dev/null 2>&1 || true
@@ -477,17 +493,12 @@ _dk_cmd_dind() {
         set CAC_DIND_MODE "$mode"
         set CAC_DIND_WORKSPACE_RO "$ws_ro"
       )
-      [[ "$allow_linux_priv" == "1" ]] && dind_env_ops+=(set CAC_DIND_ALLOW_LINUX_PRIVILEGED "1")
-      _dk_write_env_batch "${dind_env_ops[@]}" || return 1
-
-      ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
-      _dk_dind_warn_sensitive_workspace "$ws_host"
-
-      if _dk_should_build_local; then
-        _dk_build_runtime_image_locally || return 1
-      else
-        _dk_prepare_pinned_runtime_image || return 1
+      if [[ "$mode" == "privileged" && "$allow_linux_priv" == "1" ]]; then
+        dind_env_ops+=(set CAC_DIND_ALLOW_LINUX_PRIVILEGED "1")
+      elif [[ "$mode" == "rootless" ]]; then
+        dind_env_ops+=(del CAC_DIND_ALLOW_LINUX_PRIVILEGED)
       fi
+      _dk_write_env_batch "${dind_env_ops[@]}" || return 1
 
       main_state="$(_dk_container_state)"
       net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
@@ -534,7 +545,7 @@ _dk_cmd_dind() {
       CAC_WORKSPACE_HOST="$ws_host" _dk_dind_compose_with_files "$prev_mode" rm -f dind >/dev/null 2>&1 || true
       _dk_host_docker rm -f "$dind_name" >/dev/null 2>&1 || true
 
-      _dk_write_env CAC_ENABLE_DIND "0"
+      _dk_write_env_batch set CAC_ENABLE_DIND "0" del CAC_DIND_ALLOW_LINUX_PRIVILEGED
 
       if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
         _info "Recreating gateway and workstation without DinD sidecar..."

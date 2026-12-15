@@ -82,7 +82,7 @@ _dk_load_env() {
     return 0
   }
   tool="$(_dk_env_tool)" || return 1
-  parsed="$(umask 077 && mktemp)"
+  parsed="$(umask 077 && mktemp)" || return 1
   if ! python3 "$tool" "$_dk_env_file" export0 > "$parsed"; then
     rm -f "$parsed"
     return 1

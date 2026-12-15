@@ -50,11 +50,11 @@ ALWAYS_MANAGED_SOURCE_PATHS: frozenset[str] = frozenset(
         "scripts",
         "docker/lib",
         "docker/Dockerfile",
-        "docker/Dockerfile.cpp",
         "docker/Dockerfile.net",
         "docker/Dockerfile.dind",
         "docker/docker-compose.yml",
         "docker/docker-compose.build.yml",
+        "docker/docker-compose.seed-cache.yml",
         "docker/docker-compose.cpp.yml",
         "docker/docker-compose.cpp.build.yml",
         "docker/docker-compose.dind.yml",
@@ -136,21 +136,28 @@ def _collect_managed_paths(incoming_src: str | None) -> set[str]:
     return managed
 
 
+def _norm_cmp(p: str) -> str:
+    return p.lower() if sys.platform == "darwin" else p
+
+
 def _check_source_conflict(rel: str, managed_paths: set[str], raw_cac_data: str) -> None:
-    if rel == "":
+    rel_cmp = _norm_cmp(rel)
+    if rel_cmp == "":
         raise ValueError(f"CAC_DATA ({raw_cac_data!r}) resolves to the install source root itself")
-    if rel == "docker":
+    if rel_cmp == "docker":
         raise ValueError(f"CAC_DATA ({raw_cac_data!r}) resolves to the docker config root itself")
-    if rel == "docker/data":
+    if rel_cmp == "docker/data":
         return
-    if rel in {"docker/.env", "docker/mounts.json", "docker/docker-compose.mounts.yml"}:
+    if rel_cmp in {"docker/.env", "docker/mounts.json", "docker/docker-compose.mounts.yml"}:
         raise ValueError(f"CAC_DATA ({raw_cac_data!r}) conflicts with managed state file '{rel}'")
     for reserved in RESERVED_DOCKER_SUBPATHS:
         rpath = f"docker/{reserved}"
-        if rel == rpath or rel.startswith(rpath + "/"):
+        rcmp = _norm_cmp(rpath)
+        if rel_cmp == rcmp or rel_cmp.startswith(rcmp + "/"):
             raise ValueError(f"CAC_DATA ({raw_cac_data!r}) conflicts with reserved path '{rpath}'")
     for mp in managed_paths:
-        if rel == mp or rel.startswith(mp + "/") or mp.startswith(rel + "/"):
+        mcmp = _norm_cmp(mp)
+        if rel_cmp == mcmp or rel_cmp.startswith(mcmp + "/") or mcmp.startswith(rel_cmp + "/"):
             raise ValueError(f"CAC_DATA ({raw_cac_data!r}) conflicts with managed source path '{mp}'")
 
 
@@ -239,6 +246,17 @@ def _read_cac_data_from_env(env_path: str) -> tuple[bool, str]:
     return True, raw.strip()
 
 
+def _escape_rsync_glob(path_str: str) -> str:
+    """Escape rsync pattern metacharacters so literal paths with [, ], *, ? are never treated as globs."""
+    out: list[str] = []
+    for ch in path_str:
+        if ch in {"\\", "*", "?", "[", "]"}:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _rsync_args_for_excludes(source_excludes: list[str]) -> list[str]:
     """Build exact root-anchored rsync exclude/protect arguments for preserved paths."""
     args: list[str] = []
@@ -248,7 +266,7 @@ def _rsync_args_for_excludes(source_excludes: list[str]) -> list[str]:
         if not clean:
             continue
         # Root-anchored without trailing slash protects directories, files, and symlinks alike.
-        args.append(f"--exclude=/{clean}")
+        args.append(f"--exclude=/{_escape_rsync_glob(clean)}")
         parts = clean.split("/")
         # For nested preserved paths (e.g. docker/custom/state), protect intermediate non-root dirs
         # on the receiver side so rsync --delete will not attempt to remove ancestor directories.
@@ -256,7 +274,7 @@ def _rsync_args_for_excludes(source_excludes: list[str]) -> list[str]:
             anc = "/".join(parts[:i])
             if anc != "docker" and anc not in protected_ancestors:
                 protected_ancestors.add(anc)
-                args.append(f"--filter=P /{anc}/")
+                args.append(f"--filter=P /{_escape_rsync_glob(anc)}/")
     return args
 
 
@@ -499,7 +517,13 @@ def verify_manifest(
                     if not stat.S_ISLNK(sst.st_mode) or os.readlink(spath) != sample.get("target"):
                         errors.append(f"preserved symlink mismatch inside {expected}: {srel}")
                 elif sample.get("kind") == "file":
-                    if not stat.S_ISREG(sst.st_mode) or sst.st_size != sample.get("size"):
+                    expected_size = sample.get("size")
+                    size_bad = (
+                        sst.st_size < expected_size
+                        if mode == "in-place" and isinstance(expected_size, int)
+                        else sst.st_size != expected_size
+                    )
+                    if not stat.S_ISREG(sst.st_mode) or size_bad:
                         errors.append(f"preserved file size/type mismatch inside {expected}: {srel}")
         else:
             if stat.S_ISDIR(st.st_mode):

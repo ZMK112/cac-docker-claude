@@ -206,6 +206,54 @@ class PreservedStateTests(unittest.TestCase):
             res_bad = self._run("plan", "--source-dir", str(src_bad), "--docker-dir", str(docker_bad))
             self.assertNotEqual(res_bad.returncode, 0)
 
+    def test_rsync_glob_escaping_sync_tree_symlink_ancestor_and_growing_file(self) -> None:
+        from docker.lib import preserved_state, sync_tree
+
+        # Glob metacharacters in CAC_DATA exclude paths must be escaped for rsync.
+        rsync_args = preserved_state._rsync_args_for_excludes(["docker/data[1]/sub*dir"])
+        self.assertIn("--exclude=/docker/data\\[1\\]/sub\\*dir", rsync_args)
+        self.assertIn("--filter=P /docker/data\\[1\\]/", rsync_args)
+
+        # sync_tree --delete must preserve a symlink ancestor of an excluded path.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            dst = root / "dst"
+            ext = root / "ext-target"
+            (src / "other").mkdir(parents=True)
+            (src / "other/a.txt").write_text("ok\n", encoding="utf-8")
+            (ext / "state").mkdir(parents=True)
+            (ext / "state/keep.txt").write_text("keep\n", encoding="utf-8")
+            dst.mkdir()
+            os.symlink(ext, dst / "docker")
+            sync_tree.sync_tree(str(src), str(dst), exclude_paths={"docker/state"}, exclude_names=(), delete=True)
+            self.assertTrue((dst / "docker").is_symlink())
+            self.assertTrue((ext / "state/keep.txt").is_file())
+
+            # In-place verify_manifest allows live appending to a preserved file without false rollback.
+            src_l, docker_l = self._make_install_layout(root / "live", "./data")
+            live_file = docker_l / "data/home/log.txt"
+            live_file.parent.mkdir(parents=True, exist_ok=True)
+            live_file.write_text("initial\n", encoding="utf-8")
+            manifest = root / "live-manifest.json"
+            res = self._run(
+                "plan",
+                "--source-dir", str(src_l),
+                "--docker-dir", str(docker_l),
+                "--incoming-src", str(ROOT),
+                "--manifest-out", str(manifest),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            live_file.write_text("initial\nappended-while-running\n", encoding="utf-8")
+            ver = self._run(
+                "verify",
+                "--manifest", str(manifest),
+                "--source-dir", str(src_l),
+                "--docker-dir", str(docker_l),
+                "--mode", "in-place",
+            )
+            self.assertEqual(ver.returncode, 0, ver.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

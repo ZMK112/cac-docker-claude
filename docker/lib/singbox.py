@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import socket
 import sys
 from typing import Any
 from urllib.parse import urlparse
@@ -13,6 +14,7 @@ from .protocols import ProxyConfig
 
 LINK_LOCAL_V4_NET = ipaddress.ip_network("169.254.0.0/16")
 LINK_LOCAL_V6_NET = ipaddress.ip_network("fe80::/10")
+ALIBABA_IMDS_CIDR = "100.100.100.200/32"
 
 DEFAULT_ALLOW_PRIVATE_CIDRS: tuple[str, ...] = (
     "10.0.0.0/8",
@@ -225,6 +227,9 @@ def _route_section(
         dind_cidr = str(ipaddress.ip_network(f"{dind_ip.strip()}/32", strict=False))
         if dind_cidr not in allowed_cidrs:
             allowed_cidrs.append(dind_cidr)
+    # Block cloud metadata inside 100.64.0.0/10 (Alibaba Cloud IMDS 100.100.100.200/32)
+    # before private CIDR allowlisting.
+    rules.append({"ip_cidr": [ALIBABA_IMDS_CIDR], "action": "reject"})
     if allowed_cidrs:
         rules.append({"ip_cidr": allowed_cidrs, "outbound": "direct"})
     # Reject unapproved private/link-local (e.g. 169.254.0.0/16 metadata) targets by default.
@@ -350,7 +355,7 @@ def _outbound_socks5(p: ProxyConfig, tag: str) -> dict[str, Any]:
 
 
 def _outbound_shadowsocks(p: ProxyConfig, tag: str) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "type": "shadowsocks",
         "tag": tag,
         "server": p.server,
@@ -358,6 +363,11 @@ def _outbound_shadowsocks(p: ProxyConfig, tag: str) -> dict[str, Any]:
         "method": p.method,
         "password": p.password,
     }
+    if p.extra.get("plugin"):
+        out["plugin"] = str(p.extra["plugin"])
+    if p.extra.get("plugin_opts"):
+        out["plugin_opts"] = str(p.extra["plugin_opts"])
+    return out
 
 
 def _outbound_http(p: ProxyConfig, tag: str) -> dict[str, Any]:
@@ -467,6 +477,39 @@ def _is_localhost_domain(domain: str) -> bool:
     return norm == "localhost" or norm.endswith(".localhost")
 
 
+def _is_etc_hosts_alias(hostname: str) -> bool:
+    target = hostname.strip().lower()
+    if not target:
+        return False
+    if target in {"localhost", "host.docker.internal"}:
+        return True
+    try:
+        with open("/etc/hosts", "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and any(alias.lower() == target for alias in parts[1:]):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_etc_hosts_server(server: str) -> str:
+    host = (server or "").strip()
+    if not host or is_ip_address(host) or not _is_etc_hosts_alias(host):
+        return host
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+        if infos:
+            return str(infos[0][4][0])
+    except OSError:
+        pass
+    return host
+
+
 def patch_gateway_config(
     path: str,
     *,
@@ -477,16 +520,44 @@ def patch_gateway_config(
     dind_lan_subnet: str = "",
     dind_ip: str = "",
     allow_lan_cidrs_raw: str | None = None,
+    direct_dns_server: str = "",
 ) -> None:
     """Normalize a pre-rendered (base64 Mihomo) sing-box JSON config for gateway use.
 
     Ensures LAN/DinD DNS inbounds, TUN route exclusions, safe direct-CIDR allowlisting
     (revoking stale baked-in CIDRs when CAC_ALLOW_LAN_CIDRS is explicitly overridden),
-    link-local metadata (169.254.0.0/16) stripping, localhost route-bypass removal,
-    and strict placement of ip_is_private: reject BEFORE any domain_keyword rule.
+    link-local/cloud metadata stripping, localhost route-bypass removal, /etc/hosts
+    local proxy alias resolution, direct-dns override alignment, and strict placement
+    of ip_is_private: reject BEFORE any domain_keyword rule.
     """
     with open(path, "r", encoding="utf-8") as fh:
         cfg = json.load(fh)
+
+    # Resolve /etc/hosts-only local proxy server aliases (e.g. host.docker.internal) to IPv4
+    # so native Linux Docker's 127.0.0.11 DNS does not return NXDOMAIN.
+    outbounds = cfg.setdefault("outbounds", [])
+    for out in outbounds:
+        if isinstance(out, dict) and isinstance(out.get("server"), str) and out["server"].strip():
+            resolved = _resolve_etc_hosts_server(out["server"])
+            if resolved != out["server"]:
+                out["server"] = resolved
+                if is_ip_address(resolved):
+                    out.pop("domain_resolver", None)
+
+    # Align direct-dns server with pre-TUN DNS / CAC_DIRECT_DNS_SERVER (avoiding `local` self-loop).
+    clean_direct_dns = (direct_dns_server or "").strip()
+    if clean_direct_dns and clean_direct_dns != "local":
+        dns_cfg = cfg.get("dns")
+        if isinstance(dns_cfg, dict) and isinstance(dns_cfg.get("servers"), list):
+            new_srv = dns_server("direct-dns", clean_direct_dns, None)
+            replaced_dns = False
+            for idx, srv in enumerate(dns_cfg["servers"]):
+                if isinstance(srv, dict) and srv.get("tag") == "direct-dns":
+                    dns_cfg["servers"][idx] = new_srv
+                    replaced_dns = True
+                    break
+            if not replaced_dns:
+                dns_cfg["servers"].insert(0, new_srv)
 
     inbounds = cfg.setdefault("inbounds", [])
     for ib in inbounds:
@@ -527,14 +598,17 @@ def patch_gateway_config(
 
     direct_tags = {
         str(o.get("tag"))
-        for o in cfg.get("outbounds", [])
+        for o in outbounds
         if isinstance(o, dict) and o.get("type") == "direct" and o.get("tag")
     }
     direct_tag = next(
-        (str(o.get("tag")) for o in cfg.get("outbounds", []) if isinstance(o, dict) and o.get("type") == "direct" and o.get("tag")),
-        "direct",
+        (str(o.get("tag")) for o in outbounds if isinstance(o, dict) and o.get("type") == "direct" and o.get("tag")),
+        "",
     )
-    direct_tags.update({"direct", "internal-direct"})
+    if not direct_tag:
+        direct_tag = "direct"
+        outbounds.append({"type": "direct", "tag": direct_tag})
+    direct_tags.update({"direct", "internal-direct", direct_tag})
 
     if allow_lan_cidrs_raw == UNSET_ALLOW_LAN_SENTINEL:
         allow_lan_cidrs_raw = None
@@ -624,6 +698,22 @@ def patch_gateway_config(
     missing_allow = [c for c in allow_cidrs if c not in existing_direct_cidrs]
     if missing_allow:
         filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
+
+    # Ensure Alibaba Cloud IMDS (100.100.100.200/32) is rejected before any private CIDR allow rule.
+    imds_rule = {"ip_cidr": [ALIBABA_IMDS_CIDR], "action": "reject"}
+    filtered_rules = [r for r in filtered_rules if r != imds_rule]
+    first_direct_cidr_idx = next(
+        (i for i, r in enumerate(filtered_rules) if r.get("outbound") in direct_tags and "ip_cidr" in r),
+        None,
+    )
+    if first_direct_cidr_idx is not None:
+        filtered_rules.insert(first_direct_cidr_idx, imds_rule)
+    else:
+        rej = next(
+            (i for i, r in enumerate(filtered_rules) if r.get("ip_is_private") is True and r.get("action") == "reject"),
+            len(filtered_rules),
+        )
+        filtered_rules.insert(rej, imds_rule)
 
     route["rules"] = filtered_rules
 

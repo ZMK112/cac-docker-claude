@@ -161,6 +161,8 @@ def parse_scalar(raw: str) -> Any:
             idx += 1
         return "".join(out)
     lowered = value.lower()
+    if lowered in {"null", "~"}:
+        return None
     if lowered == "true":
         return True
     if lowered == "false":
@@ -169,6 +171,22 @@ def parse_scalar(raw: str) -> Any:
         return int(value)
     except ValueError:
         return value
+
+
+def _parse_bool(raw: Any, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in {"true", "1", "yes", "on"}:
+            return True
+        if val in {"false", "0", "no", "off", "", "null", "~"}:
+            return False
+    return bool(raw)
 
 
 def load_mihomo_subset(path: Path) -> dict[str, Any]:
@@ -331,7 +349,7 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
         raise SystemExit(f"proxy {tag} has invalid server/port")
 
     extra = _transport_extra(proxy)
-    if bool(proxy.get("skip-cert-verify", False)):
+    if _parse_bool(proxy.get("skip-cert-verify"), default=False):
         extra["insecure"] = True
     raw_alpn = proxy.get("alpn")
     if isinstance(raw_alpn, list):
@@ -399,9 +417,13 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
 
     tls_enabled = (
         typ in {"trojan", "https", "hysteria2", "hy2"}
-        or bool(proxy.get("tls", False))
+        or _parse_bool(proxy.get("tls"), default=False)
         or (typ == "vless" and bool(reality_opts))
     )
+    if mapped == "socks5" and _parse_bool(proxy.get("tls"), default=False):
+        raise SystemExit(
+            f"proxy {tag}: socks5 with tls: true is not supported by sing-box (refusing plaintext downgrade)"
+        )
     password = str(proxy.get("password", ""))
     if typ in {"hysteria2", "hy2"} and not password:
         password = str(proxy.get("auth-str") or proxy.get("auth") or "")
@@ -440,12 +462,17 @@ def collect_reachable(
     proxies: dict[str, dict[str, Any]],
     groups: dict[str, dict[str, Any]],
     seen: set[str] | None = None,
+    visiting: set[str] | None = None,
 ) -> list[str]:
-    seen = seen or set()
+    seen = seen if seen is not None else set()
+    visiting = visiting if visiting is not None else set()
+    if tag in visiting:
+        raise SystemExit(f"cyclic dialer-proxy/group chain detected at: {tag}")
     if tag in seen:
         return []
     if tag in {"DIRECT", "REJECT"}:
         raise SystemExit(f"policy chain contains bypass target: {tag}")
+    visiting.add(tag)
     seen.add(tag)
 
     ordered = [tag]
@@ -454,13 +481,14 @@ def collect_reachable(
             member_tag = str(member)
             if member_tag in {"DIRECT", "REJECT"}:
                 continue
-            ordered.extend(collect_reachable(member_tag, proxies, groups, seen))
+            ordered.extend(collect_reachable(member_tag, proxies, groups, seen, visiting))
     elif tag in proxies:
         detour = proxies[tag].get("dialer-proxy")
         if detour:
-            ordered.extend(collect_reachable(str(detour), proxies, groups, seen))
+            ordered.extend(collect_reachable(str(detour), proxies, groups, seen, visiting))
     else:
         raise SystemExit(f"policy/proxy referenced but not found: {tag}")
+    visiting.discard(tag)
     return ordered
 
 
@@ -559,7 +587,9 @@ def build_config(
             outbounds.append(proxy_to_outbound(proxies[tag]))
     outbounds.append({"type": "direct", "tag": "internal-direct"})
 
-    internal_rules: list[dict[str, Any]] = []
+    internal_rules: list[dict[str, Any]] = [
+        {"ip_cidr": ["100.100.100.200/32"], "action": "reject"},
+    ]
     if internal_cidrs:
         internal_rules.append({"ip_cidr": internal_cidrs, "outbound": "internal-direct"})
     route_internal_domains = [

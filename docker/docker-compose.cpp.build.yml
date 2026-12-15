@@ -3,7 +3,19 @@ services:
   cac:
     build:
       context: ..
-      dockerfile: docker/Dockerfile.cpp
+      dockerfile: docker/Dockerfile
+      target: workstation-cpp
       args:
-        CAC_BASE_IMAGE: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.30}
-        BUILD_PROXY: ${BUILD_PROXY:-}
+        HTTP_PROXY: ${BUILD_PROXY:-${HTTP_PROXY:-}}
+        HTTPS_PROXY: ${BUILD_PROXY:-${HTTPS_PROXY:-}}
+        ALL_PROXY: ${BUILD_PROXY:-${ALL_PROXY:-}}
+        http_proxy: ${BUILD_PROXY:-${http_proxy:-}}
+        https_proxy: ${BUILD_PROXY:-${https_proxy:-}}
+        all_proxy: ${BUILD_PROXY:-${all_proxy:-}}
+        NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+        no_proxy: ${no_proxy:-localhost,127.0.0.1}
+        CAC_AGENT_CACHE_BUST: ${CAC_AGENT_CACHE_BUST:-0}
+        CAC_CLAUDE_CACHE_BUST: ${CAC_CLAUDE_CACHE_BUST:-0}
+        CAC_CODEX_CACHE_BUST: ${CAC_CODEX_CACHE_BUST:-0}
+        CAC_AGY_CACHE_BUST: ${CAC_AGY_CACHE_BUST:-0}
+        CAC_IMAGE_VERSION: ${CAC_IMAGE_VERSION:-dev}
