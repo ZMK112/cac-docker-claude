@@ -796,10 +796,15 @@ for arg in "$@"; do
 done
 
 out=()
+kernel_ver="${CAC_KERNEL_VERSION:-}"
+if [[ -z "$kernel_ver" && "${CAC_PROC_VERSION:-}" == *" #"* ]]; then
+  kernel_ver="#${CAC_PROC_VERSION#* #}"
+fi
+[[ -n "$kernel_ver" ]] || kernel_ver="#1 SMP PREEMPT_DYNAMIC"
 [[ "$want_s" -eq 1 ]] && out+=("${CAC_OS_TYPE:-Linux}")
 [[ "$want_n" -eq 1 ]] && out+=("${CAC_HOSTNAME:-localhost}")
 [[ "$want_r" -eq 1 ]] && out+=("${CAC_OS_RELEASE:-6.6.31-boris}")
-[[ "$want_v" -eq 1 ]] && out+=("#1 SMP PREEMPT_DYNAMIC")
+[[ "$want_v" -eq 1 ]] && out+=("$kernel_ver")
 [[ "$want_m" -eq 1 ]] && out+=("$("$real_uname" -m 2>/dev/null || echo x86_64)")
 [[ "$want_o" -eq 1 ]] && out+=("GNU/Linux")
 printf '%s\n' "${out[*]}"
@@ -963,8 +968,13 @@ configure_root_password() {
 }
 
 write_sshd_config() {
-  mkdir -p /etc/ssh/sshd_config.d
-  cat > /etc/ssh/sshd_config.d/cac.conf <<EOF
+  local sshd_main_cfg="${CAC_SSHD_MAIN_CONFIG:-/etc/ssh/sshd_config}"
+  local sshd_conf_dir="${CAC_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}"
+  if [[ -f "$sshd_main_cfg" && -w "$sshd_main_cfg" ]]; then
+    sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+/# AcceptEnv /' "$sshd_main_cfg"
+  fi
+  mkdir -p "$sshd_conf_dir"
+  cat > "${sshd_conf_dir}/cac.conf" <<EOF
 Port ${CAC_SSH_CONTAINER_PORT}
 AddressFamily inet
 ListenAddress 0.0.0.0
@@ -1667,6 +1677,8 @@ for _u in \
   CAC_FAKE_DISTRO_ID CAC_FAKE_DISTRO_VERSION CAC_FAKE_PROC_VERSION CAC_FAKE_TERM \
   CAC_FAKE_CGROUP_TEXT CAC_FAKE_MOUNTINFO_TEXT \
   TERM_PROGRAM TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION \
+  LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES \
+  LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION \
   ITERM_SESSION_ID ITERM_PROFILE GHOSTTY_RESOURCES_DIR WEZTERM_EXECUTABLE WEZTERM_PANE \
   STY KONSOLE_VERSION GNOME_TERMINAL_SERVICE XTERM_VERSION VTE_VERSION \
   TERMINATOR_UUID KITTY_WINDOW_ID ALACRITTY_LOG TILIX_ID WT_SESSION SESSIONNAME \

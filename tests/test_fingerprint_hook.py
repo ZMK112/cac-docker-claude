@@ -168,6 +168,78 @@ class FingerprintHookTests(unittest.TestCase):
                 self.assertEqual(shim_out, node_out)
                 self.assertIn(persona["expected_name"], shim_out)
 
+    def test_node_os_version_matches_uname_v_and_proc_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cac_dir = Path(tmp) / ".cac"
+            subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    'source "$1" --source-only; CAC_DIR="$2"; write_runtime_shims',
+                    "_",
+                    str(ENTRYPOINT),
+                    str(cac_dir),
+                ],
+                check=True,
+            )
+            uname_shim = cac_dir / "shim-bin" / "uname"
+            self.assertTrue(uname_shim.is_file())
+
+            cases = [
+                # Default container persona: CAC_OS_VERSION is distro string, CAC_PROC_VERSION holds kernel version.
+                (
+                    {
+                        "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                        "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                        "CAC_PROC_VERSION": "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC",
+                    },
+                    "#1 SMP PREEMPT_DYNAMIC",
+                ),
+                # Custom /proc/version kernel build string must propagate identically to both uname -v and os.version().
+                (
+                    {
+                        "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                        "CAC_PROC_VERSION": "Linux version 6.8.0-45-generic (buildd@lcy02) #45-Ubuntu SMP PREEMPT_DYNAMIC",
+                    },
+                    "#45-Ubuntu SMP PREEMPT_DYNAMIC",
+                ),
+                # Explicit CAC_KERNEL_VERSION takes precedence in both uname -v and os.version().
+                (
+                    {
+                        "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                        "CAC_KERNEL_VERSION": "#99 SMP PREEMPT_DYNAMIC",
+                        "CAC_PROC_VERSION": "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC",
+                    },
+                    "#99 SMP PREEMPT_DYNAMIC",
+                ),
+                # Even without CAC_PROC_VERSION, distro CAC_OS_VERSION must NOT leak into Linux os.version().
+                (
+                    {
+                        "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                        "CAC_OS_RELEASE": "6.6.31-boris",
+                    },
+                    "#1 SMP PREEMPT_DYNAMIC",
+                ),
+            ]
+
+            for overrides, expected in cases:
+                env = {
+                    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                    "NODE_OPTIONS": f"--require {HOOK}",
+                }
+                env.update(overrides)
+                shim_v = subprocess.check_output([str(uname_shim), "-v"], env=env, text=True).strip()
+                node_v = subprocess.check_output(
+                    ["node", "-e", "process.stdout.write(require('os').version())"],
+                    env=env,
+                    text=True,
+                ).strip()
+                self.assertEqual(shim_v, expected)
+                self.assertEqual(node_v, expected)
+                self.assertEqual(node_v, shim_v)
+
 
 if __name__ == "__main__":
     unittest.main()

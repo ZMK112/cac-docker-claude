@@ -1,6 +1,6 @@
 # Optional C++ development workstation image variant layered on top of the base
 # Ubuntu 24.04 workstation image. Base `docker/Dockerfile` stays lean when C++ mode is off.
-ARG CAC_BASE_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.29
+ARG CAC_BASE_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.30
 FROM ${CAC_BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive

@@ -19,6 +19,20 @@ const fakeOsPrettyName = process.env.CAC_OS_PRETTY_NAME || fakeOsVersion;
 const fakeDistroId = process.env.CAC_LINUX_DISTRO_ID;
 const fakeDistroVersion = process.env.CAC_LINUX_DISTRO_VERSION;
 const fakeProcVersion = process.env.CAC_PROC_VERSION;
+const fakeKernelVersion = (() => {
+  if (process.env.CAC_KERNEL_VERSION) return process.env.CAC_KERNEL_VERSION;
+  if (fakeProcVersion) {
+    const idx = fakeProcVersion.indexOf(' #');
+    if (idx !== -1) return fakeProcVersion.slice(idx + 1).trim();
+  }
+  if (fakeOsVersion && /^#\d+/.test(fakeOsVersion.trim())) {
+    return fakeOsVersion.trim();
+  }
+  if (fakeOsRelease || fakeOsVersion || fakeOsPrettyName) {
+    return '#1 SMP PREEMPT_DYNAMIC';
+  }
+  return '';
+})();
 const fakeCgroupText = process.env.CAC_CGROUP_TEXT;
 const fakeMountinfoText = process.env.CAC_MOUNTINFO_TEXT;
 
@@ -42,8 +56,8 @@ if (fakeOsType) {
 if (fakeOsRelease) {
   os.release = () => fakeOsRelease;
 }
-if (fakeOsVersion && typeof os.version === 'function') {
-  os.version = () => fakeOsVersion;
+if (fakeKernelVersion && typeof os.version === 'function') {
+  os.version = () => fakeKernelVersion;
 }
 if (fakeHome) {
   os.homedir = () => fakeHome;

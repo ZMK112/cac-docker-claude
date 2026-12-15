@@ -3442,3 +3442,59 @@ EOF
   grep -q "running container lacks /usr/local/bin/cac-cpp-check" <<<"$out_drift46"
 )
 
+# 47. v0.2.29 live audit fixes:
+#     (a) write_sshd_config disables active AcceptEnv directives in sshd_config so SSH clients cannot leak host LC_* vars.
+#     (b) runtime.env unset list strips all 12 POSIX LC_* category vars while preserving LANG/LANGUAGE/LC_ALL.
+(
+  set -euo pipefail
+
+  # (a) Test write_sshd_config against an isolated temp sshd_config + sshd_config.d.
+  sshd_dir="$tmp_dir/test47-ssh"
+  mkdir -p "$sshd_dir/sshd_config.d"
+  cat > "$sshd_dir/sshd_config" <<'EOF'
+Include /etc/ssh/sshd_config.d/*.conf
+Port 22
+AcceptEnv LANG LC_*
+  AcceptEnv COLORTERM
+Subsystem sftp /usr/lib/openssh/sftp-server
+EOF
+  CAC_SSHD_MAIN_CONFIG="$sshd_dir/sshd_config" \
+  CAC_SSHD_CONFIG_D="$sshd_dir/sshd_config.d" \
+  CAC_SSH_CONTAINER_PORT=22 \
+  CAC_FAKE_USER=cherny \
+  bash -euo pipefail -c '
+    source "$1" --source-only
+    write_sshd_config
+  ' _ "$repo_root/docker/entrypoint.sh"
+  if grep -Eq '^[[:space:]]*AcceptEnv[[:space:]]+' "$sshd_dir/sshd_config"; then
+    exit 1
+  fi
+  grep -q '^# AcceptEnv LANG LC_\*' "$sshd_dir/sshd_config"
+  grep -q '^# AcceptEnv COLORTERM' "$sshd_dir/sshd_config"
+  grep -q '^PermitUserEnvironment no$' "$sshd_dir/sshd_config.d/cac.conf"
+
+  # (b) Extract runtime.env unset loop from docker/entrypoint.sh and verify POSIX LC_* vars are stripped while LC_ALL/LANG survive.
+  unset_snippet="$tmp_dir/test47-unset.sh"
+  python3 - "$repo_root/docker/entrypoint.sh" "$unset_snippet" <<'PY'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"^for _u in \\\n((?:  [^\n]+\n)+)do\n  append_runtime_unset \"\$_u\"\ndone", text, re.M)
+assert m, "runtime unset loop not found in docker/entrypoint.sh"
+vars_list = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m.group(1))
+assert "LC_ALL" not in vars_list, "LC_ALL must not be unset"
+Path(sys.argv[2]).write_text("".join(f"unset {v}\n" for v in vars_list), encoding="utf-8")
+PY
+  got_lc="$(
+    env -i PATH="/usr/bin:/bin" \
+      LANG=ja_JP.UTF-8 LANGUAGE=ja_JP:ja LC_ALL=ja_JP.UTF-8 \
+      LC_CTYPE=zh_CN.UTF-8 LC_NUMERIC=zh_CN.UTF-8 LC_TIME=zh_CN.UTF-8 \
+      LC_COLLATE=zh_CN.UTF-8 LC_MONETARY=zh_CN.UTF-8 LC_MESSAGES=zh_CN.UTF-8 \
+      LC_PAPER=zh_CN.UTF-8 LC_NAME=zh_CN.UTF-8 LC_ADDRESS=zh_CN.UTF-8 \
+      LC_TELEPHONE=zh_CN.UTF-8 LC_MEASUREMENT=zh_CN.UTF-8 LC_IDENTIFICATION=zh_CN.UTF-8 \
+      /bin/bash -c ". \"$unset_snippet\"; env | grep -E '^(LANG|LANGUAGE|LC_)' | sort"
+  )"
+  expected_lc="$(printf 'LANG=ja_JP.UTF-8\nLANGUAGE=ja_JP:ja\nLC_ALL=ja_JP.UTF-8')"
+  [[ "$got_lc" == "$expected_lc" ]]
+)
+

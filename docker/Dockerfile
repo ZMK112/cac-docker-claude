@@ -48,6 +48,7 @@ RUN set -eu; \
       openssh-server openssl ripgrep sqlite3 sudo tree unzip util-linux uuid-runtime zip tzdata \
       vim tmux less bat zsh fonts-powerline \
     && rm -rf /var/lib/apt/lists/* \
+    && sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+/# AcceptEnv /' /etc/ssh/sshd_config \
     && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
     && locale-gen \
     && corepack enable \

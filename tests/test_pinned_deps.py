@@ -154,13 +154,29 @@ class PinnedDependencyTests(unittest.TestCase):
             "TERM_PROGRAM_VERSION",
             "LC_TERMINAL",
             "LC_TERMINAL_VERSION",
+            "LC_CTYPE",
+            "LC_NUMERIC",
+            "LC_TIME",
+            "LC_COLLATE",
+            "LC_MONETARY",
+            "LC_MESSAGES",
+            "LC_PAPER",
+            "LC_NAME",
+            "LC_ADDRESS",
+            "LC_TELEPHONE",
+            "LC_MEASUREMENT",
+            "LC_IDENTIFICATION",
             "ITERM_SESSION_ID",
             "ITERM_PROFILE",
             "GHOSTTY_RESOURCES_DIR",
             "WEZTERM_EXECUTABLE",
             "WEZTERM_PANE",
         ):
-            self.assertIn(leak_var, ep, f"missing terminal env unset: {leak_var}")
+            self.assertIn(leak_var, ep, f"missing terminal/locale env unset: {leak_var}")
+        # Both Dockerfile and runtime write_sshd_config must disable sshd AcceptEnv LANG LC_*
+        # so SSH clients cannot leak host locale vars into the container.
+        self.assertIn("AcceptEnv", df)
+        self.assertIn("AcceptEnv", ep)
         self.assertNotIn("export BUN_OPTIONS=", ep)
         self.assertNotIn("append_runtime_export BUN_OPTIONS", ep)
 

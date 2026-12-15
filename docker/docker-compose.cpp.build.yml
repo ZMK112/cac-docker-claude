@@ -5,5 +5,5 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.cpp
       args:
-        CAC_BASE_IMAGE: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.29}
+        CAC_BASE_IMAGE: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.30}
         BUILD_PROXY: ${BUILD_PROXY:-}
