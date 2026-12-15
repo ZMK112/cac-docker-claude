@@ -455,8 +455,10 @@ LABEL com.cac-docker-claude.project="true" \
 
 COPY --from=claude-seed /out/cac-claude-seed /usr/local/share/cac-claude-seed
 COPY --from=codex-seed /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
-COPY --from=codex-seed /usr/local/bin/codex /usr/local/bin/codex
 COPY --from=agy-seed /out/cac-agy-seed /usr/local/share/cac-agy-seed
+# Recreate symlink instead of single-file COPY --from (which dereferences symlinks and breaks codex ESM package resolution).
+RUN ln -sf ../lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex \
+    && codex --version
 
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_UID="${CAC_FAKE_UID}" \
@@ -516,8 +518,10 @@ LABEL com.cac-docker-claude.project="true" \
 
 COPY --from=claude-seed /out/cac-claude-seed /usr/local/share/cac-claude-seed
 COPY --from=codex-seed /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
-COPY --from=codex-seed /usr/local/bin/codex /usr/local/bin/codex
 COPY --from=agy-seed /out/cac-agy-seed /usr/local/share/cac-agy-seed
+# Recreate symlink instead of single-file COPY --from (which dereferences symlinks and breaks codex ESM package resolution).
+RUN ln -sf ../lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex \
+    && codex --version
 
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_UID="${CAC_FAKE_UID}" \

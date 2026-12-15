@@ -238,7 +238,7 @@ def fetch(url: str):
         return json.loads(body.decode("utf-8"))
 
 info = None
-for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+for url in ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json"):
     try:
         data = fetch(url)
         if not isinstance(data, dict):
@@ -247,7 +247,9 @@ for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
             continue
         tz_field = data.get("timezone")
         tz = tz_field.get("id") if isinstance(tz_field, dict) else tz_field
-        cc = str(data.get("country_code") or "").strip().upper()
+        raw_country = data.get("country")
+        fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
+        cc = str(data.get("country_code") or fallback_cc).strip().upper()
         if cc:
             clean_tz = sanitize_tz(str(tz or ""), cc)
             if clean_tz:
@@ -501,22 +503,25 @@ sync_shell_rc() {
   done
 
   # Runtime user shell rc files are modified strictly as the runtime user.
-  # Prepend /etc/cac/runtime.env at the very top of ~/.bashrc and ~/.zshenv so
-  # non-interactive `ssh user@host 'cmd'` loads runtime env before /etc/skel/.bashrc's
-  # non-interactive early `return`.
+  # Prepend a once-only /etc/cac/runtime.env hook at the very top of ~/.bashrc
+  # and ~/.zshenv so non-interactive `ssh user@host 'cmd'` and `docker exec`
+  # load runtime env before /etc/skel/.bashrc's early `return`, while child
+  # bash/zsh scripts inherit the already-loaded environment without clobbering
+  # per-command overrides (HOME, DOCKER_HOST, CAC_*, TZ, etc.).
   run_as_runtime_user /bin/bash -c '
     set -euo pipefail
-    top_hook='\''[ "$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
+    old_hook='\''[ "$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
+    top_hook='\''[ -z "${CAC_RUNTIME_USER:-}" ] && [ "$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
     for top_rc in "$1" "$2"; do
       if [[ -L "$top_rc" && ! -e "$top_rc" ]]; then
         rm -f "$top_rc"
       fi
       touch "$top_rc"
-      if ! head -n 5 "$top_rc" 2>/dev/null | grep -Fq "/etc/cac/runtime.env"; then
+      if ! head -n 5 "$top_rc" 2>/dev/null | grep -Fq "$top_hook"; then
         tmp_rc="${top_rc}.tmp.$$"
         {
           printf "%s\n" "$top_hook"
-          grep -Fv "$top_hook" "$top_rc" 2>/dev/null || true
+          grep -Fv "$top_hook" "$top_rc" 2>/dev/null | grep -Fv "$old_hook" || true
         } > "$tmp_rc"
         mv -f "$tmp_rc" "$top_rc"
       fi
@@ -548,13 +553,14 @@ EOF
   chown root:root /etc/profile.d/cac-env.sh
   chmod 0644 /etc/profile.d/cac-env.sh
 
-  # Load runtime.env for non-login `docker exec -u <user> ... bash -c ...` while
-  # keeping root shells untouched and letting cac-check inspect raw caller env.
+  # Load runtime.env once for non-login `docker exec -u <user> ... bash -c ...`
+  # while keeping root shells untouched, letting cac-check inspect raw caller env,
+  # and never clobbering per-command overrides in already-initialized child scripts.
   cat > "${CAC_SYSTEM_ENV_DIR}/bash-env.sh" <<EOF
 case "\${0##*/}" in
   cac-check|cac-cpp-check) ;;
   *)
-    if [ "\$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ]; then
+    if [ -z "\${CAC_RUNTIME_USER:-}" ] && [ "\$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ]; then
       . "${CAC_SYSTEM_RUNTIME_ENV_FILE}"
     fi
     ;;
@@ -1021,8 +1027,8 @@ _emit_virtual_file() {
     fi
     return 0
   fi
-  if [[ -n "${CAC_MAC:-}" && "$canon" =~ ^/sys/class/net/([^/]+)/address$ ]]; then
-    local iface="${BASH_REMATCH[1]}"
+  if [[ -n "${CAC_MAC:-}" && "$canon" =~ ^/sys/(class/net|devices/.+/net)/([^/]+)/address$ ]]; then
+    local iface="${BASH_REMATCH[2]}"
     if [[ "$iface" != "lo" ]]; then
       printf '%s\n' "${CAC_MAC,,}"
       return 0

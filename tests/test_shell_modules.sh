@@ -3636,6 +3636,54 @@ PY
     exit 1
   fi
   [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$cpp_fail_dir/.env" get CAC_ENABLE_CPP)" == "0" ]]
+
+  # (i) ipinfo.io/json fallback parsing in both entrypoint.sh detect_exit_geo and cac-check check_geo,
+  #     plus cac-check check_exit_ip IPv4 (-4) and ipinfo.io/ip fallback, plus MAC check in [TRACE].
+  grep -q 'https://ipinfo.io/json' "$repo_root/docker/entrypoint.sh"
+  grep -q 'https://ipinfo.io/json' "$repo_root/docker/cac-check"
+  grep -q 'https://ipinfo.io/ip' "$repo_root/docker/cac-check"
+  grep -q 'curl -4 -sf' "$repo_root/docker/cac-check"
+  grep -q 'fs.realpathSync("/sys/class/net/eth0/address")' "$repo_root/docker/cac-check"
+  python3 - "$repo_root/docker/entrypoint.sh" "$repo_root/docker/cac-check" <<'PY'
+import json, re, sys
+
+# Validate ipinfo.io 2-letter "country" schema handling against the exact logic in both scripts.
+for path in sys.argv[1:3]:
+    txt = open(path, "r", encoding="utf-8").read()
+    assert 'fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""' in txt, path
+
+sample_ipinfo = {"ip": "61.124.24.162", "city": "Tokyo", "country": "JP", "timezone": "Asia/Tokyo"}
+raw_country = sample_ipinfo.get("country")
+fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
+cc = str(sample_ipinfo.get("country_code") or fallback_cc).strip().upper()
+assert cc == "JP", cc
+PY
+
+  # (j) BASH_ENV (/etc/cac/bash-env.sh) loads runtime.env once when CAC_RUNTIME_USER is unset
+  #     (fresh docker exec), but does NOT clobber per-command overrides in child bash scripts.
+  benv_dir="$tmp_dir/bash-env-once"
+  mkdir -p "$benv_dir"
+  cat > "$benv_dir/runtime.env" <<'EOF'
+export CAC_RUNTIME_USER='cherny'
+export DOCKER_HOST='unix:///run/cac-dind/docker.sock'
+export CAC_OS_PRETTY_NAME='Ubuntu 24.04 LTS'
+EOF
+  python3 - "$repo_root/docker/entrypoint.sh" "$benv_dir" <<'PY'
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r'cat > "\$\{CAC_SYSTEM_ENV_DIR\}/bash-env\.sh" <<EOF\n(.*?)\nEOF', text, re.S)
+assert m, "bash-env.sh template missing"
+rendered = m.group(1)
+rendered = rendered.replace("${CAC_SYSTEM_RUNTIME_ENV_FILE}", f"{sys.argv[2]}/runtime.env")
+rendered = rendered.replace(r"\${", "${").replace(r"\$(", "$(")
+open(f"{sys.argv[2]}/bash-env.sh", "w", encoding="utf-8").write(rendered + "\n")
+PY
+  # Fresh non-login bash (CAC_RUNTIME_USER unset): loads runtime.env.
+  fresh_out="$(env -u CAC_RUNTIME_USER -u DOCKER_HOST -u CAC_OS_PRETTY_NAME BASH_ENV="$benv_dir/bash-env.sh" bash -c 'printf "%s|%s|%s\n" "${CAC_RUNTIME_USER:-}" "${DOCKER_HOST:-}" "${CAC_OS_PRETTY_NAME:-}"')"
+  [[ "$fresh_out" == "cherny|unix:///run/cac-dind/docker.sock|Ubuntu 24.04 LTS" ]]
+  # Child bash inside already-initialized shell (CAC_RUNTIME_USER set): preserves caller overrides.
+  child_out="$(CAC_RUNTIME_USER=cherny DOCKER_HOST="unix:///tmp/custom.sock" CAC_OS_PRETTY_NAME="Custom OS" BASH_ENV="$benv_dir/bash-env.sh" bash -c 'printf "%s|%s|%s\n" "${CAC_RUNTIME_USER:-}" "${DOCKER_HOST:-}" "${CAC_OS_PRETTY_NAME:-}"')"
+  [[ "$child_out" == "cherny|unix:///tmp/custom.sock|Custom OS" ]]
 )
 
 

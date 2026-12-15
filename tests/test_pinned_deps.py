@@ -88,6 +88,10 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertNotIn("ARG CLAUDE_CODE_VERSION=", df)
         self.assertNotIn("ARG CODEX_VERSION=", df)
         self.assertIn("npm install -g @openai/codex;", df)
+        # Never single-file COPY --from=codex-seed /usr/local/bin/codex (dereferences symlink and breaks codex ESM layout).
+        self.assertNotIn("COPY --from=codex-seed /usr/local/bin/codex", df)
+        self.assertEqual(df.count("ln -sf ../lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex"), 2)
+        self.assertGreaterEqual(df.count("codex --version"), 3)
         self.assertIn('https://claude.ai/install.sh -o "$TMP_CLAUDE_HOME/install.sh"', df)
         self.assertIn('CURL_HOME="$TMP_CLAUDE_HOME" timeout -k 10s 20m', df)
         self.assertIn('speed-time = 90', df)

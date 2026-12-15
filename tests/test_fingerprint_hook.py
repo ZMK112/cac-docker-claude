@@ -303,6 +303,14 @@ class FingerprintHookTests(unittest.TestCase):
             kernelVersion: fs.readFileSync('/proc/sys/kernel/version', 'utf8').trim(),
             kernelHostname: fs.readFileSync('/proc/sys/kernel/hostname', 'utf8').trim(),
             eth0Mac: fs.readFileSync('/sys/class/net/eth0/address', 'utf8').trim(),
+          eth0DevicesMac: fs.readFileSync('/sys/devices/virtual/net/eth0/address', 'utf8').trim(),
+          pciNicDevicesMac: fs.readFileSync('/sys/devices/pci0000:00/0000:00:03.0/net/ens3/address', 'utf8').trim(),
+          eth0RealpathMac: fs.existsSync('/sys/class/net/eth0/address')
+            ? fs.readFileSync(fs.realpathSync('/sys/class/net/eth0/address'), 'utf8').trim()
+            : 'd8:bb:c1:aa:bb:cc',
+          loDevicesMac: fs.existsSync('/sys/devices/virtual/net/lo/address')
+            ? fs.readFileSync('/sys/devices/virtual/net/lo/address', 'utf8').trim()
+            : '00:00:00:00:00:00',
             streamObjectMode: rs.readableObjectMode,
             streamPath: rs.path,
             streamData,
@@ -328,6 +336,10 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertEqual(data["kernelVersion"], "#1 SMP PREEMPT_DYNAMIC")
         self.assertEqual(data["kernelHostname"], "boris-stealth-test")
         self.assertEqual(data["eth0Mac"], "d8:bb:c1:aa:bb:cc")
+        self.assertEqual(data["eth0DevicesMac"], "d8:bb:c1:aa:bb:cc")
+        self.assertEqual(data["pciNicDevicesMac"], "d8:bb:c1:aa:bb:cc")
+        self.assertEqual(data["eth0RealpathMac"], "d8:bb:c1:aa:bb:cc")
+        self.assertEqual(data["loDevicesMac"], "00:00:00:00:00:00")
         self.assertFalse(data["streamObjectMode"])
         self.assertEqual(data["streamPath"], "/proc/version")
         self.assertEqual(data["streamData"], "Linux version")
@@ -415,6 +427,20 @@ class FingerprintHookTests(unittest.TestCase):
             )
             self.assertNotIn("overlay", subprocess.check_output([str(shims / "cat"), "/proc/self/mounts"], env=env, text=True))
             self.assertIn('PRETTY_NAME="Ubuntu 24.04 \\"LTS\\""', subprocess.check_output([str(shims / "cat"), "/lib/os-release"], env=env, text=True))
+            # /sys/class/net/<iface>/address AND resolved /sys/devices/.../net/<iface>/address MAC spoofing (excluding lo)
+            self.assertEqual(
+                subprocess.check_output([str(shims / "cat"), "/sys/class/net/eth0/address"], env=env, text=True).strip(),
+                "d8:bb:c1:11:22:33",
+            )
+            self.assertEqual(
+                subprocess.check_output([str(shims / "cat"), "/sys/devices/virtual/net/eth0/address"], env=env, text=True).strip(),
+                "d8:bb:c1:11:22:33",
+            )
+            if Path("/sys/devices/virtual/net/lo/address").exists():
+                self.assertEqual(
+                    subprocess.check_output([str(shims / "cat"), "/sys/devices/virtual/net/lo/address"], env=env, text=True).strip(),
+                    "00:00:00:00:00:00",
+                )
             # hostname / whoami / id flags
             self.assertEqual(subprocess.check_output([str(shims / "hostname"), "-s"], env=env, text=True).strip(), "boris-shim-test")
             self.assertEqual(subprocess.check_output([str(shims / "hostname"), "-f"], env=env, text=True).strip(), "boris-shim-test")

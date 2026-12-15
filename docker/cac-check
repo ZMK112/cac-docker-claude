@@ -166,8 +166,8 @@ check_http() {
 
 check_exit_ip() {
   local ip="" url=""
-  for url in https://ifconfig.me https://api.ipify.org https://icanhazip.com; do
-    ip="$(timeout 8 curl -sf "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+  for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com https://ipinfo.io/ip; do
+    ip="$(timeout 8 curl -4 -sf --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ "$ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
       echo "$ip"
       return 0
@@ -180,15 +180,17 @@ check_geo() {
   local tz="${TZ:-not set}" lang="${LANG:-not set}" accept="${ACCEPT_LANGUAGE:-not set}" geo
   geo="$(python3 - <<'PY' 2>/dev/null || true
 import json, urllib.request
-for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+for url in ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json"):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if not isinstance(data, dict) or ("success" in data and not data.get("success")):
             continue
-        cc = data.get("country_code") or ""
-        country = data.get("country") or data.get("country_name") or ""
+        raw_country = data.get("country")
+        fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
+        cc = str(data.get("country_code") or fallback_cc).strip().upper()
+        country = data.get("country_name") or (raw_country if raw_country and raw_country != cc else cc)
         ip = data.get("ip") or ""
         if cc:
             print(f"{cc}|{country}|{ip}")
@@ -671,12 +673,29 @@ check_container_traces() {
     echo "/etc/hosts contains container marker comment"
     return 1
   fi
+  if [ -n "${CAC_MAC:-}" ] && [ -r /sys/class/net/eth0/address ]; then
+    local eth0_mac=""
+    eth0_mac="$(cat /sys/class/net/eth0/address 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+    if [[ "$eth0_mac" != "${CAC_MAC,,}" ]]; then
+      echo "/sys/class/net/eth0/address leaked real MAC (${eth0_mac:-empty} != ${CAC_MAC,,})"
+      return 1
+    fi
+  fi
   node -e '
     const fs = require("fs");
+    const os = require("os");
     if (typeof fs.realpathSync.native !== "function") process.exit(2);
     if (fs.existsSync("/.dockerenv") || fs.existsSync("/var/run/.containerenv")) process.exit(3);
     const m = fs.readFileSync("/proc/self/mounts", "utf8");
     if (/docker|containerd|overlay/i.test(m)) process.exit(4);
+    const fakeMac = (process.env.CAC_MAC || "").toLowerCase();
+    if (fakeMac && fs.existsSync("/sys/class/net/eth0/address")) {
+      const nics = os.networkInterfaces();
+      const expectedMac = ((nics.eth0 && nics.eth0[0] && nics.eth0[0].mac) || fakeMac).toLowerCase();
+      const directMac = fs.readFileSync("/sys/class/net/eth0/address", "utf8").trim().toLowerCase();
+      const realMac = fs.readFileSync(fs.realpathSync("/sys/class/net/eth0/address"), "utf8").trim().toLowerCase();
+      if (directMac !== expectedMac || realMac !== expectedMac) process.exit(5);
+    }
   ' 2>/dev/null || return 1
   raw_cgroup="$(/bin/cat /proc/1/cgroup 2>/dev/null || true)"
   raw_mountinfo="$(/bin/cat /proc/1/mountinfo 2>/dev/null || true)"

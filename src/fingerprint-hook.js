@@ -296,7 +296,7 @@ const PROC_ROOT_PREFIX_RE = /^\/proc\/(?:self|thread-self|\d+)\/root(?=\/|$)/;
 const PROC_CGROUP_RE = /^\/proc\/(?:self|thread-self|\d+)\/cgroup$/;
 const PROC_MOUNTINFO_RE = /^\/proc\/(?:self|thread-self|\d+)\/mountinfo$/;
 const PROC_MOUNTS_RE = /^\/proc\/(?:self|thread-self|\d+)\/mounts$/;
-const SYS_NET_ADDR_RE = /^\/sys\/class\/net\/([^/]+)\/address$/;
+const SYS_NET_ADDR_RE = /^\/sys\/(?:class\/net|devices\/.+\/net)\/([^/]+)\/address$/;
 
 function safeCwd() {
   try {
