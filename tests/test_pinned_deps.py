@@ -119,6 +119,32 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertGreaterEqual(df.count("sha256sum -c -"), 3)
         self.assertIn("/usr/local/bin/cac-cpp-check", df)
 
+    def test_dockerfile_curl_retries_and_ubuntu_persona_defaults(self) -> None:
+        # All Dockerfile download helpers must use --retry-all-errors and --http1.1
+        # so transient HTTP/2 SETTINGS frame errors (curl exit 16) do not abort CI releases.
+        for rel in ("docker/Dockerfile", "docker/Dockerfile.cpp", "docker/Dockerfile.net"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("curl --retry 3 --retry-delay 2", text, f"unhardened curl retry in {rel}")
+            self.assertIn("--retry-all-errors", text, f"missing --retry-all-errors in {rel}")
+            self.assertIn("--http1.1", text, f"missing --http1.1 in {rel}")
+
+        # Base workstation image is Ubuntu 24.04; default persona must align to avoid
+        # shell/Node vs native binary OS fingerprint divergence.
+        df = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
+        compose = (ROOT / "docker/docker-compose.yml").read_text(encoding="utf-8")
+        ep = (ROOT / "docker/entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('CAC_FAKE_DISTRO_ID="ubuntu"', df)
+        self.assertIn('CAC_FAKE_DISTRO_VERSION="24.04"', df)
+        self.assertIn("CAC_FAKE_DISTRO_ID: ${CAC_FAKE_DISTRO_ID:-ubuntu}", compose)
+        self.assertIn("CAC_FAKE_DISTRO_VERSION: ${CAC_FAKE_DISTRO_VERSION:-24.04}", compose)
+        self.assertIn('CAC_FAKE_DISTRO_ID="${CAC_FAKE_DISTRO_ID:-ubuntu}"', ep)
+        self.assertIn('CAC_FAKE_DISTRO_VERSION="${CAC_FAKE_DISTRO_VERSION:-24.04}"', ep)
+
+        # Entrypoint must export CAC_ENABLE_CPP into runtime.env and must not inject BUN_OPTIONS.
+        self.assertIn("append_runtime_export CAC_ENABLE_CPP", ep)
+        self.assertNotIn("export BUN_OPTIONS=", ep)
+        self.assertNotIn("append_runtime_export BUN_OPTIONS", ep)
+
 
 if __name__ == "__main__":
     unittest.main()

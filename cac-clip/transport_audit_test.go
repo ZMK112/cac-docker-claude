@@ -780,13 +780,13 @@ func TestSSHInteractivePrompt_SkipsOnTCPDialFailureAndSurvivesSlowPasswordEntry(
 	slowSender := slowAny.(*PersistentSSHSender)
 	defer slowSender.Close()
 	slowSender.dialTCPHook = srv.dialHook(2222)
-	slowSender.defaultHandshakeD = 200 * time.Millisecond
+	slowSender.defaultHandshakeD = 800 * time.Millisecond
 	slowSender.isInteractiveHook = func() bool { return true }
 
 	var slowPrompts atomic.Int32
 	slowSender.promptSecretHook = func(ctx context.Context, prompt string) (string, error) {
 		slowPrompts.Add(1)
-		time.Sleep(350 * time.Millisecond) // deliberately exceeds defaultHandshakeD (200ms)
+		time.Sleep(1050 * time.Millisecond) // deliberately exceeds defaultHandshakeD (800ms)
 		return "secret", nil
 	}
 

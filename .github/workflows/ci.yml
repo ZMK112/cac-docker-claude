@@ -55,6 +55,7 @@ jobs:
             src/cmd_version.sh \
             src/cmd_help.sh \
             src/main.sh
+          python3 scripts/check-shell-vars.py
 
   validate:
     name: Docker validation

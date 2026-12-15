@@ -3,7 +3,7 @@
 # - `cac` attaches ONLY to the internal LAN network (no direct internet, no tun0, no sing-box, no proxy env).
 services:
   net:
-    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.27}
+    image: ${CAC_NET_IMAGE:-ghcr.io/zmk112/cac-docker-claude-net:v0.2.28}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_NET_CONTAINER_NAME:-boris-net}
     mem_limit: ${CAC_NET_MEM_LIMIT:-512m}
@@ -70,7 +70,7 @@ services:
       start_period: 5s
 
   cac:
-    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.27}
+    image: ${CAC_DOCKER_IMAGE:-ghcr.io/zmk112/cac-docker-claude:v0.2.28}
     platform: ${CAC_DOCKER_PLATFORM:-linux/amd64}
     container_name: ${CAC_CONTAINER_NAME:-boris-main}
     hostname: ${CAC_CONTAINER_RUNTIME_HOSTNAME:-boris-main}
@@ -87,7 +87,7 @@ services:
     cap_add:
       - NET_ADMIN
       - SYS_ADMIN
-      - SYS_PTRACE # required in CapBnd by Debian SUID /usr/bin/bwrap acquire_privs() capset()
+      - SYS_PTRACE # required in CapBnd by SUID /usr/bin/bwrap acquire_privs() capset()
     security_opt:
       - seccomp:unconfined
       - apparmor:unconfined
@@ -110,10 +110,10 @@ services:
       CAC_FAKE_SHELL: ${CAC_FAKE_SHELL:-/bin/bash}
       CAC_FAKE_OS_TYPE: ${CAC_FAKE_OS_TYPE:-Linux}
       CAC_FAKE_OS_RELEASE: ${CAC_FAKE_OS_RELEASE:-6.6.31-boris}
-      CAC_FAKE_OS_VERSION: "${CAC_FAKE_OS_VERSION:-Debian GNU/Linux 12}"
-      CAC_FAKE_OS_PRETTY_NAME: "${CAC_FAKE_OS_PRETTY_NAME:-Debian GNU/Linux 12 (bookworm)}"
-      CAC_FAKE_DISTRO_ID: ${CAC_FAKE_DISTRO_ID:-debian}
-      CAC_FAKE_DISTRO_VERSION: ${CAC_FAKE_DISTRO_VERSION:-12}
+      CAC_FAKE_OS_VERSION: "${CAC_FAKE_OS_VERSION:-Ubuntu 24.04 LTS}"
+      CAC_FAKE_OS_PRETTY_NAME: "${CAC_FAKE_OS_PRETTY_NAME:-Ubuntu 24.04 LTS}"
+      CAC_FAKE_DISTRO_ID: ${CAC_FAKE_DISTRO_ID:-ubuntu}
+      CAC_FAKE_DISTRO_VERSION: ${CAC_FAKE_DISTRO_VERSION:-24.04}
       CAC_FAKE_PROC_VERSION: "${CAC_FAKE_PROC_VERSION:-Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC}"
       CAC_FAKE_CGROUP_TEXT: "${CAC_FAKE_CGROUP_TEXT:-0::/}"
       CAC_FAKE_MOUNTINFO_TEXT: "${CAC_FAKE_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"

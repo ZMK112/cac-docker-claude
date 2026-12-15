@@ -1,6 +1,6 @@
 # Optional C++ development workstation image variant layered on top of the base
 # Ubuntu 24.04 workstation image. Base `docker/Dockerfile` stays lean when C++ mode is off.
-ARG CAC_BASE_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.27
+ARG CAC_BASE_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.28
 FROM ${CAC_BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -53,9 +53,9 @@ RUN set -eu; \
     fi; \
     do_curl() { \
       if [ -n "${BUILD_PROXY:-}" ]; then \
-        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 -x "$BUILD_PROXY" "$@"; \
       else \
-        curl --retry 3 --retry-delay 2 "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 "$@"; \
       fi; \
     }; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \

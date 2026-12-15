@@ -87,6 +87,8 @@ if ! sh -n docker/dind-entrypoint.sh; then
 fi
 pass "shell-syntax"
 
+python3 scripts/check-shell-vars.py --optional
+
 python3 -m unittest discover -s tests -p 'test_*.py'
 bash tests/test_shell_modules.sh
 pass "modular-tests"

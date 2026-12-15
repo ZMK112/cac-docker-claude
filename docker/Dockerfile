@@ -37,9 +37,9 @@ RUN set -eu; \
     fi; \
     do_curl() { \
       if [ -n "${BUILD_PROXY:-}" ]; then \
-        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 -x "$BUILD_PROXY" "$@"; \
       else \
-        curl --retry 3 --retry-delay 2 "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 "$@"; \
       fi; \
     }; \
     apt-get update && apt-get install -y --no-install-recommends \
@@ -82,9 +82,9 @@ RUN set -eu; \
     fi; \
     do_curl() { \
       if [ -n "${BUILD_PROXY:-}" ]; then \
-        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 -x "$BUILD_PROXY" "$@"; \
       else \
-        curl --retry 3 --retry-delay 2 "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 "$@"; \
       fi; \
     }; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
@@ -132,9 +132,9 @@ RUN set -eu; \
     fi; \
     do_curl() { \
       if [ -n "${BUILD_PROXY:-}" ]; then \
-        curl --retry 3 --retry-delay 2 -x "$BUILD_PROXY" "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 -x "$BUILD_PROXY" "$@"; \
       else \
-        curl --retry 3 --retry-delay 2 "$@"; \
+        curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 "$@"; \
       fi; \
     }; \
     tmp_zsh="$(mktemp -d /tmp/zsh-install.XXXXXX)"; \
@@ -257,7 +257,7 @@ RUN set -eu; \
     ok=0; \
     for attempt in 1 2 3; do \
       rm -rf "$TMP_AGY_HOME/.local/bin/agy" "$TMP_AGY_HOME/.cache/antigravity"; \
-      if HOME="$TMP_AGY_HOME" curl --retry 3 --retry-delay 2 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://antigravity.google/cli/install.sh \
+      if HOME="$TMP_AGY_HOME" curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 120 ${BUILD_PROXY:+-x "$BUILD_PROXY"} -fsSL https://antigravity.google/cli/install.sh \
         | HOME="$TMP_AGY_HOME" bash -s -- --dir "$TMP_AGY_HOME/.local/bin"; then \
         ok=1; break; \
       fi; \
@@ -282,10 +282,10 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_SHELL="/bin/bash" \
     CAC_FAKE_OS_TYPE="Linux" \
     CAC_FAKE_OS_RELEASE="6.6.31-boris" \
-    CAC_FAKE_OS_VERSION="Debian GNU/Linux 12" \
-    CAC_FAKE_OS_PRETTY_NAME="Debian GNU/Linux 12 (bookworm)" \
-    CAC_FAKE_DISTRO_ID="debian" \
-    CAC_FAKE_DISTRO_VERSION="12" \
+    CAC_FAKE_OS_VERSION="Ubuntu 24.04 LTS" \
+    CAC_FAKE_OS_PRETTY_NAME="Ubuntu 24.04 LTS" \
+    CAC_FAKE_DISTRO_ID="ubuntu" \
+    CAC_FAKE_DISTRO_VERSION="24.04" \
     CAC_FAKE_PROC_VERSION="Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC" \
     CAC_ENABLE_DESKTOP="1" \
     CAC_DISPLAY=":99" \

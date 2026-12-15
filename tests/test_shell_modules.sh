@@ -3205,3 +3205,110 @@ EOF
   printf '%s\n' "$out_fail" | grep -q "Aborted old project image cleanup"
 )
 
+# 45. cac migrate regression: assume_yes (no unbound yes_all), custom CAC_DATA in ~/.cac-dist,
+#     ambient CAC_ENABLE_CPP isolation, and resilient post-migration cleanup query.
+(
+  set -euo pipefail
+  m45_home="$tmp_dir/migrate45-home"
+  m45_ws="$tmp_dir/migrate45-ws"
+  mkdir -p "$m45_home" "$m45_ws"
+  HOME="$m45_home" bash "$repo_root/install.sh" --yes >/dev/null
+
+  # (a) Legacy ~/.cac-dist/docker with custom CAC_DATA is detected in audit and migrated cleanly.
+  mkdir -p "$m45_home/.cac-dist/docker/custom-dist-state/home/cherny/.claude"
+  printf 'dist-login-token\n' > "$m45_home/.cac-dist/docker/custom-dist-state/home/cherny/.claude/token"
+  cat > "$m45_home/.cac-dist/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./custom-dist-state
+CAC_ENABLE_DIND=1
+CAC_ENABLE_CPP=0
+EOF
+  # Even if target docker dir already has a .env (e.g. from partial reinstall), audit must still
+  # detect the missing custom-dist-state directory instead of deleting ~/.cac-dist blindly.
+  cat > "$m45_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./custom-dist-state
+CAC_ENABLE_DIND=1
+CAC_DIND_MODE=rootless
+CAC_ENABLE_CPP=0
+CAC_DOCKER_BUILD_LOCAL=0
+EOF
+  chmod 0600 "$m45_home/.cac/docker/.env"
+
+  dry_dist_out="$(
+    unset CAC_DATA CAC_SSH_PASSWORD CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE
+    HOME="$m45_home" CAC_ENABLE_CPP=1 CAC_DOCKER_DIR="" bash -euo pipefail -c "
+      export CAC_ROOT=\"$m45_home/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_self.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_ports.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_clip.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_migrate.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker.sh\"
+      _dk_migrate_docker_available() { return 1; }
+      _dk_cmd_migrate --dry-run --no-restart
+    "
+  )"
+  grep -q "Migrate legacy ~/.cac-dist/docker/custom-dist-state into " <<<"$dry_dist_out"
+
+  # (b) Full non-interactive migrate with DinD recreate: must pass CAC_NONINTERACTIVE=1 (no unbound yes_all),
+  #     ignore ambient CAC_ENABLE_CPP=1 / CAC_DIND_MODE=privileged, migrate custom-dist-state, and survive failing post-migrate cleanup query.
+  preflight_log="$tmp_dir/migrate45-preflight.log"
+  ws_img_log="$tmp_dir/migrate45-ws-img.log"
+  : > "$preflight_log"
+  : > "$ws_img_log"
+
+  run_m45_out="$(
+    unset CAC_DATA CAC_SSH_PASSWORD CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE
+    HOME="$m45_home" CAC_ENABLE_CPP=1 CAC_DIND_MODE=privileged CAC_DOCKER_DIR="" CAC_WORKSPACE_HOST="$m45_ws" bash -euo pipefail -c "
+      export CAC_ROOT=\"$m45_home/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_self.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_ports.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_clip.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_migrate.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker.sh\"
+      _dk_migrate_docker_available() { return 0; }
+      _dk_migrate_inspect_stack() {
+        printf '%s\n' \"\$6\" > \"$ws_img_log\"
+        printf 'EXISTS=1\nMAIN_STATE=running\nNET_STATE=running\nDIND_STATE=running\nMAIN_WORKSPACE=%s\nREASON=workstation container is running an older image\n' \"$m45_ws\"
+      }
+      _dk_migrate_find_legacy_sidecars() { return 0; }
+      _dk_prepare_pinned_runtime_image() { return 0; }
+      _dk_dind_preflight_rootless_host() {
+        printf 'NONINTERACTIVE=%s MODE=%s\n' \"\${CAC_NONINTERACTIVE:-unset}\" \"\${1:-}\" > \"$preflight_log\"
+        return 0
+      }
+      _dk_port_stop_all() { return 0; }
+      _dk_clip_stop() { return 0; }
+      _dk_clip_autostart_if_supported() { return 0; }
+      _dk_compose() { return 0; }
+      _dk_wait_runtime_ready() { return 0; }
+      _dk_prepare_host_ports() { return 0; }
+      _dk_migrate_cleanup_conflicting_networks() { return 0; }
+      _dk_host_docker() { return 1; }
+      _dk_project_image_cleanup_candidates() { return 1; }
+      _dk_cmd_migrate --yes --no-check --workspace \"$m45_ws\"
+    "
+  )"
+  grep -q "Migration complete" <<<"$run_m45_out"
+  grep -q "Could not query local Docker images for post-migration cleanup summary" <<<"$run_m45_out"
+  [[ "$(cat "$preflight_log")" == "NONINTERACTIVE=1 MODE=rootless" ]]
+  # Ambient CAC_ENABLE_CPP=1 must NOT override .env CAC_ENABLE_CPP=0 during migration inspection.
+  grep -q "cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" "$ws_img_log"
+  if grep -q "cac-docker-claude-cpp" "$ws_img_log"; then exit 1; fi
+  # Custom CAC_DATA from ~/.cac-dist/docker was migrated and legacy dir cleaned up.
+  [[ "$(cat "$m45_home/.cac/docker/custom-dist-state/home/cherny/.claude/token")" == "dist-login-token" ]]
+  [[ ! -e "$m45_home/.cac-dist" ]]
+)
+

@@ -25,10 +25,10 @@ CAC_FAKE_HOME="${CAC_FAKE_HOME:-/home/${CAC_FAKE_USER}}"
 CAC_FAKE_SHELL="${CAC_FAKE_SHELL:-/bin/bash}"
 CAC_FAKE_OS_TYPE="${CAC_FAKE_OS_TYPE:-Linux}"
 CAC_FAKE_OS_RELEASE="${CAC_FAKE_OS_RELEASE:-6.6.31-boris}"
-CAC_FAKE_OS_VERSION="${CAC_FAKE_OS_VERSION:-Debian GNU/Linux 12}"
-CAC_FAKE_OS_PRETTY_NAME="${CAC_FAKE_OS_PRETTY_NAME:-Debian GNU/Linux 12 (bookworm)}"
-CAC_FAKE_DISTRO_ID="${CAC_FAKE_DISTRO_ID:-debian}"
-CAC_FAKE_DISTRO_VERSION="${CAC_FAKE_DISTRO_VERSION:-12}"
+CAC_FAKE_OS_VERSION="${CAC_FAKE_OS_VERSION:-Ubuntu 24.04 LTS}"
+CAC_FAKE_OS_PRETTY_NAME="${CAC_FAKE_OS_PRETTY_NAME:-Ubuntu 24.04 LTS}"
+CAC_FAKE_DISTRO_ID="${CAC_FAKE_DISTRO_ID:-ubuntu}"
+CAC_FAKE_DISTRO_VERSION="${CAC_FAKE_DISTRO_VERSION:-24.04}"
 CAC_FAKE_PROC_VERSION="${CAC_FAKE_PROC_VERSION:-Linux version ${CAC_FAKE_OS_RELEASE} (builder@${CAC_FAKE_USER}) #1 SMP PREEMPT_DYNAMIC}"
 CAC_FAKE_TERM="${CAC_FAKE_TERM:-xterm-256color}"
 CAC_FAKE_CGROUP_TEXT="${CAC_FAKE_CGROUP_TEXT:-0::/}"
@@ -812,11 +812,11 @@ real_cat="/bin/cat"
 if [[ "$#" -eq 1 && "$1" != -* ]]; then
   case "$1" in
     /etc/os-release|/usr/lib/os-release)
-      printf 'PRETTY_NAME="%s"\n' "${CAC_OS_PRETTY_NAME:-Debian GNU/Linux 12 (bookworm)}"
-      printf 'NAME="%s"\n' "${CAC_OS_VERSION:-Debian GNU/Linux}"
-      printf 'VERSION_ID="%s"\n' "${CAC_LINUX_DISTRO_VERSION:-12}"
-      printf 'VERSION="%s"\n' "${CAC_OS_VERSION:-Debian GNU/Linux 12}"
-      printf 'ID=%s\n' "${CAC_LINUX_DISTRO_ID:-debian}"
+      printf 'PRETTY_NAME="%s"\n' "${CAC_OS_PRETTY_NAME:-Ubuntu 24.04 LTS}"
+      printf 'NAME="%s"\n' "${CAC_OS_VERSION:-Ubuntu}"
+      printf 'VERSION_ID="%s"\n' "${CAC_LINUX_DISTRO_VERSION:-24.04}"
+      printf 'VERSION="%s"\n' "${CAC_OS_VERSION:-Ubuntu 24.04 LTS}"
+      printf 'ID=%s\n' "${CAC_LINUX_DISTRO_ID:-ubuntu}"
       exit 0
       ;;
     /proc/version)
@@ -889,11 +889,8 @@ prepend_fingerprint_options() {
     *" --require $hook "*) ;;
     *) export NODE_OPTIONS="--require ${hook}${NODE_OPTIONS:+ ${NODE_OPTIONS}}" ;;
   esac
-
-  case " ${BUN_OPTIONS:-} " in
-    *" --preload $hook "*) ;;
-    *) export BUN_OPTIONS="--preload ${hook}${BUN_OPTIONS:+ ${BUN_OPTIONS}}" ;;
-  esac
+  # Do not inject BUN_OPTIONS=--preload: compiled Bun executables (e.g. Claude Code)
+  # ignore --preload in BUN_OPTIONS and print a noisy warning on interactive TTYs.
 }
 
 ensure_hostname_hosts_entry() {
@@ -1636,6 +1633,12 @@ else
   append_runtime_unset TESTCONTAINERS_HOST_OVERRIDE
 fi
 
+if [[ "${CAC_ENABLE_CPP:-0}" == "1" || -x /usr/local/bin/cac-cpp-check ]]; then
+  append_runtime_export CAC_ENABLE_CPP "1"
+else
+  append_runtime_unset CAC_ENABLE_CPP
+fi
+
 {
   printf '_cac_local_bin=%s\n' "$(shell_quote "${PROFILE_HOME}/.local/bin")"
   printf '_cac_shim_bin=%s\n' "$(shell_quote "${CAC_DIR}/shim-bin")"
@@ -1682,7 +1685,6 @@ append_runtime_export CAC_EFFECTIVE_GID "$CURRENT_RUNTIME_GID"
 append_runtime_export CAC_RUNTIME_USER "$CAC_FAKE_USER"
 append_runtime_export WORKSPACES_ROOT "/workspace"
 append_runtime_export NODE_OPTIONS "${NODE_OPTIONS:-}"
-append_runtime_export BUN_OPTIONS "${BUN_OPTIONS:-}"
 
 chown root:root "$CAC_RUNTIME_ENV_TMP"
 chmod 0644 "$CAC_RUNTIME_ENV_TMP"

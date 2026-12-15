@@ -869,16 +869,27 @@ _dk_cmd_migrate() {
 
     if [[ -e "${HOME}/.cac-dist" || -L "${HOME}/.cac-dist" ]]; then
       if [[ -d "${HOME}/.cac-dist/docker" ]]; then
-        if [[ -e "${HOME}/.cac-dist/docker/data" && -e "${docker_dir}/data" ]]; then
-          cac_dist_data_collision=1
-          warnings+=("Both ~/.cac-dist/docker/data and ${docker_dir}/data exist; ~/.cac-dist will be preserved to prevent data loss.")
+        local dist_items_out="" st_item=""
+        local -a dist_audit_items=()
+        if ! dist_items_out="$(_dk_migrate_docker_state_items "${cac_home}/source" "${HOME}/.cac-dist/docker")"; then
+          _err "Failed to inspect preserved state in legacy ~/.cac-dist/docker; fix or remove it manually before migrating."
+          return 1
         fi
-        local st_item=""
-        for st_item in .env .secrets data mounts.json docker-compose.mounts.yml; do
-          if [[ ( -e "${HOME}/.cac-dist/docker/${st_item}" || -L "${HOME}/.cac-dist/docker/${st_item}" ) \
-            && ! -e "${docker_dir}/${st_item}" && ! -L "${docker_dir}/${st_item}" ]]; then
-            need_cac_dist_migrate=1
-            actions+=("[layout] Migrate legacy ~/.cac-dist/docker/${st_item} into ${docker_dir}/${st_item}")
+        while IFS= read -r st_item; do
+          [[ -n "$st_item" ]] && dist_audit_items+=("$st_item")
+        done <<< "$dist_items_out"
+
+        for st_item in "${dist_audit_items[@]+"${dist_audit_items[@]}"}"; do
+          if [[ -e "${HOME}/.cac-dist/docker/${st_item}" || -L "${HOME}/.cac-dist/docker/${st_item}" ]]; then
+            if [[ -e "${docker_dir}/${st_item}" || -L "${docker_dir}/${st_item}" ]]; then
+              if [[ "$st_item" != ".env" && "$st_item" != ".secrets" && "$st_item" != "mounts.json" && "$st_item" != "docker-compose.mounts.yml" ]]; then
+                cac_dist_data_collision=1
+                warnings+=("Both ~/.cac-dist/docker/${st_item} and ${docker_dir}/${st_item} exist; ~/.cac-dist will be preserved to prevent data loss.")
+              fi
+            else
+              need_cac_dist_migrate=1
+              actions+=("[layout] Migrate legacy ~/.cac-dist/docker/${st_item} into ${docker_dir}/${st_item}")
+            fi
           fi
         done
       fi
@@ -1016,9 +1027,13 @@ _dk_cmd_migrate() {
       fi
     fi
 
-    if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
-      env_cpp_on=1
-    fi
+    # Inspect CAC_ENABLE_CPP directly from .env so ambient shell env vars never skew migration.
+    local file_cpp_flag=""
+    file_cpp_flag="$(_dk_read_env CAC_ENABLE_CPP 2>/dev/null || true)"
+    case "$file_cpp_flag" in
+      1|true|True|TRUE|on|ON|yes|YES) env_cpp_on=1 ;;
+      *) env_cpp_on=0 ;;
+    esac
 
     env_container_name="$(_dk_read_env CAC_CONTAINER_NAME 2>/dev/null || true)"
     if [[ -z "$env_container_name" ]]; then
@@ -1419,7 +1434,10 @@ _dk_cmd_migrate() {
     if [[ "$need_cac_dist_migrate" -eq 1 ]]; then
       local st_item="" dist_items_out=""
       local -a dist_items=()
-      dist_items_out="$(_dk_migrate_docker_state_items "${HOME}/.cac/source" "${HOME}/.cac-dist/docker" 2>/dev/null || printf '%s\n' .env .secrets data mounts.json docker-compose.mounts.yml)"
+      if ! dist_items_out="$(_dk_migrate_docker_state_items "${HOME}/.cac/source" "${HOME}/.cac-dist/docker")"; then
+        _err "Failed to enumerate preserved state in legacy ~/.cac-dist/docker"
+        return 1
+      fi
       while IFS= read -r st_item; do
         [[ -n "$st_item" ]] && dist_items+=("$st_item")
       done <<< "$dist_items_out"
@@ -1571,9 +1589,9 @@ _dk_cmd_migrate() {
     fi
 
     if [[ "$need_recreate" -eq 1 ]]; then
-      if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled \
+      if [[ "$env_dind_on" -eq 1 ]] \
         && declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
-        CAC_NONINTERACTIVE="$yes_all" _dk_dind_preflight_rootless_host "$(_dk_dind_mode 2>/dev/null || echo "")" || return 1
+        CAC_NONINTERACTIVE="$assume_yes" _dk_dind_preflight_rootless_host "$env_dind_mode" || return 1
       fi
       _dk_port_stop_all
       _dk_clip_stop --quiet || true
@@ -1621,10 +1639,13 @@ _dk_cmd_migrate() {
       _dk_prompt_cleanup_project_images
     else
       local rem_candidates="" rem_count=0
-      rem_candidates="$(_dk_project_image_cleanup_candidates)"
-      if [[ -n "$rem_candidates" ]]; then
-        rem_count="$(printf '%s\n' "$rem_candidates" | grep -c . || true)"
-        _info "Found ${rem_count} unused old project Docker image(s). Run \033[1mcac migrate --cleanup-images\033[0m to remove them."
+      if rem_candidates="$(_dk_project_image_cleanup_candidates)"; then
+        if [[ -n "$rem_candidates" ]]; then
+          rem_count="$(printf '%s\n' "$rem_candidates" | grep -c . || true)"
+          _info "Found ${rem_count} unused old project Docker image(s). Run \033[1mcac migrate --cleanup-images\033[0m to remove them."
+        fi
+      else
+        _warn "Could not query local Docker images for post-migration cleanup summary."
       fi
     fi
   fi

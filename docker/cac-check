@@ -564,6 +564,23 @@ check_dind() {
   echo "isolated ${expected_host} (mode=${CAC_DIND_MODE:-privileged}, server=${srv_ver}, compose=${compose_ver:-missing}, host socket absent)"
 }
 
+check_cpp_toolchain() {
+  local cpp_check="${CAC_IMAGE_CPP_CHECK:-/usr/local/bin/cac-cpp-check}"
+  local out="" rc=0 ok_count=0 failed_tools=""
+  if [[ ! -x "$cpp_check" ]]; then
+    echo "C++ toolchain enabled, but ${cpp_check} is missing (apply: cac docker cpp on)"
+    return 1
+  fi
+  out="$("$cpp_check" 2>&1)" || rc=$?
+  ok_count="$(grep -c '^\[OK  \]' <<<"$out" 2>/dev/null || true)"
+  if [[ "$rc" -ne 0 ]]; then
+    failed_tools="$(awk '/^\[FAIL\]/{print $2}' <<<"$out" | paste -sd ',' -)"
+    echo "C++ toolchain check failed (${failed_tools:-exit $rc}; run cac-cpp-check for details)"
+    return 1
+  fi
+  echo "${ok_count:-20} pinned C++ tools verified (cac-cpp-check ok)"
+}
+
 check_image_version() {
   local version_file="${CAC_IMAGE_VERSION_FILE:-/etc/cac/image-version}"
   local cpp_check="${CAC_IMAGE_CPP_CHECK:-/usr/local/bin/cac-cpp-check}"
@@ -646,6 +663,9 @@ if [ "${CAC_ENABLE_DESKTOP:-1}" = "1" ]; then
 fi
 if [ "${CAC_ENABLE_DIND:-0}" = "1" ]; then
   run_check "DIND"  "Isolated DinD check failed" check_dind
+fi
+if [ "${CAC_ENABLE_CPP:-0}" = "1" ] || [ -x "${CAC_IMAGE_CPP_CHECK:-/usr/local/bin/cac-cpp-check}" ]; then
+  run_check "CPP"   "Optional C++ development toolchain check failed" check_cpp_toolchain
 fi
 run_check "UNAME" "Kernel version not spoofed" check_kernel_mask
 run_check "DIST"  "Linux distro info not spoofed" check_distro_mask

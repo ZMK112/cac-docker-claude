@@ -187,6 +187,52 @@ class YouTubePremiumCheckTests(unittest.TestCase):
                 self.assertIn("dir owner=", res_ro.stdout)
                 self.assertIn("mode=555", res_ro.stdout)
 
+    def test_cpp_toolchain_check(self) -> None:
+        text = CAC_CHECK.read_text(encoding="utf-8")
+        self.assertIn('run_check "CPP"', text)
+        cpp_fn = extract_function(text, "check_cpp_toolchain")
+
+        def run_cpp(cpp_check: Path) -> subprocess.CompletedProcess[str]:
+            env = os.environ.copy()
+            env["CAC_IMAGE_CPP_CHECK"] = str(cpp_check)
+            script = f"set -uo pipefail\n{cpp_fn}\ncheck_cpp_toolchain\n"
+            return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_cpp = tmp_path / "cac-cpp-check"
+
+            # 1) Missing executable fails with actionable hint.
+            res_missing = run_cpp(fake_cpp)
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn("is missing", res_missing.stdout)
+
+            # 2) Passing check reports verified count.
+            fake_cpp.write_text(
+                "#!/bin/sh\n"
+                "echo '[OK  ] GCC           13.3.0   (gcc 13.3.0)'\n"
+                "echo '[OK  ] CMake         4.3.5    (cmake 4.3.5)'\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_cpp.chmod(fake_cpp.stat().st_mode | stat.S_IXUSR)
+            res_ok = run_cpp(fake_cpp)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertIn("2 pinned C++ tools verified", res_ok.stdout)
+
+            # 3) Failing check lists failing tool names.
+            fake_cpp.write_text(
+                "#!/bin/sh\n"
+                "echo '[OK  ] GCC           13.3.0   (gcc 13.3.0)'\n"
+                "echo '[FAIL] CMake         expected=4.3.5 actual=3.28.3'\n"
+                "echo '[FAIL] nvim          expected=0.12.7 actual=0.9.5'\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            res_fail = run_cpp(fake_cpp)
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("CMake,nvim", res_fail.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
