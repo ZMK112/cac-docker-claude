@@ -565,6 +565,437 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertTrue(data["closedAfterStream"])
         self.assertEqual(data["taskCgroup"], "0::/")
 
+    def test_open_as_blob_glob_callback_copy_readlink_statfs_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env.update(
+                {
+                    "NODE_OPTIONS": f"--require {HOOK}",
+                    "CAC_MAC": "d8:bb:c1:aa:bb:cc",
+                    "CAC_MACHINE_ID": "0123456789abcdef0123456789abcdef",
+                    "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                    "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                    "CAC_LINUX_DISTRO_ID": "ubuntu",
+                    "CAC_LINUX_DISTRO_VERSION": "24.04",
+                    "CAC_PROC_VERSION": "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC",
+                    "CAC_CGROUP_TEXT": "0::/",
+                }
+            )
+            script = r"""
+            const fs = require('fs');
+            const fsp = fs.promises;
+            const path = require('path');
+            const tmpDir = process.argv[1];
+            (async () => {
+              const out = {};
+
+              // 1. fs.openAsBlob on virtual files & hidden paths
+              if (typeof fs.openAsBlob === 'function') {
+                const osRelBlob = await fs.openAsBlob('/etc/os-release', { type: 'text/plain' });
+                out.blobOsRel = await osRelBlob.text();
+                out.blobType = osRelBlob.type;
+                out.blobProcVer = (await (await fs.openAsBlob('/proc/version')).text()).trim();
+                out.blobCgroup = (await (await fs.openAsBlob('/proc/1/cgroup')).text()).trim();
+                out.blobMachineId = (await (await fs.openAsBlob('/etc/machine-id')).text()).trim();
+                if (fs.existsSync('/sys/class/net/eth0/address')) {
+                  out.blobEth0Mac = (await (await fs.openAsBlob('/sys/class/net/eth0/address')).text()).trim();
+                } else {
+                  out.blobEth0Mac = 'd8:bb:c1:aa:bb:cc';
+                }
+                try {
+                  await fs.openAsBlob('/.dockerenv');
+                  out.blobHiddenErr = 'NO_ERROR';
+                } catch (e) {
+                  out.blobHiddenErr = `${e.constructor.name}:${e.code}`;
+                }
+              }
+
+              // 2. readlink / statfs / watch on hidden paths -> ENOENT
+              const errCode = (fn) => { try { fn(); return 'NO_ERROR'; } catch (e) { return e.code; } };
+              const errCodeAsync = async (fn) => { try { await fn(); return 'NO_ERROR'; } catch (e) { return e.code; } };
+              out.readlinkSyncHidden = errCode(() => fs.readlinkSync('/.dockerenv'));
+              out.readlinkCbHidden = await new Promise((r) => fs.readlink('/run/.containerenv', (e) => r(e ? e.code : 'NO_ERROR')));
+              out.readlinkPromHidden = await errCodeAsync(() => fsp.readlink('/.dockerenv'));
+              if (typeof fs.statfsSync === 'function') {
+                out.statfsSyncHidden = errCode(() => fs.statfsSync('/.dockerenv'));
+                out.statfsCbHidden = await new Promise((r) => fs.statfs('/run/.containerenv', (e) => r(e ? e.code : 'NO_ERROR')));
+                out.statfsPromHidden = await errCodeAsync(() => fsp.statfs('/.dockerenv'));
+              }
+              out.watchSyncHidden = errCode(() => fs.watch('/.dockerenv'));
+              out.watchPromHidden = await errCodeAsync(async () => {
+                for await (const _ of fsp.watch('/run/.containerenv')) {}
+              });
+
+              // 3. copyFile / cp on hidden & virtual files
+              const d1 = path.join(tmpDir, 'copy1.txt');
+              const d2 = path.join(tmpDir, 'copy2.txt');
+              const d3 = path.join(tmpDir, 'copy3.txt');
+              const d4 = path.join(tmpDir, 'cp1.txt');
+              const d5 = path.join(tmpDir, 'cp2.txt');
+              const d6 = path.join(tmpDir, 'cp3.txt');
+              out.copyFileSyncHidden = errCode(() => fs.copyFileSync('/.dockerenv', d1));
+              out.copyFileCbHidden = await new Promise((r) => fs.copyFile('/.dockerenv', d1, (e) => r(e ? e.code : 'NO_ERROR')));
+              out.copyFilePromHidden = await errCodeAsync(() => fsp.copyFile('/.dockerenv', d1));
+              fs.copyFileSync('/etc/machine-id', d1);
+              out.copyFileSyncContent = fs.readFileSync(d1, 'utf8').trim();
+              out.copyFileSyncExcl = errCode(() => fs.copyFileSync('/etc/machine-id', d1, fs.constants.COPYFILE_EXCL));
+              await new Promise((res, rej) => fs.copyFile('/proc/1/cgroup', d2, (e) => e ? rej(e) : res()));
+              out.copyFileCbContent = fs.readFileSync(d2, 'utf8').trim();
+              await fsp.copyFile('/proc/version', d3);
+              out.copyFilePromContent = fs.readFileSync(d3, 'utf8').trim();
+
+              if (typeof fs.cpSync === 'function') {
+                out.cpSyncHidden = errCode(() => fs.cpSync('/.dockerenv', d4));
+                fs.cpSync('/etc/machine-id', d4);
+                out.cpSyncContent = fs.readFileSync(d4, 'utf8').trim();
+                await new Promise((res, rej) => fs.cp('/proc/1/cgroup', d5, (e) => e ? rej(e) : res()));
+                out.cpCbContent = fs.readFileSync(d5, 'utf8').trim();
+                await fsp.cp('/proc/version', d6);
+                out.cpPromContent = fs.readFileSync(d6, 'utf8').trim();
+              }
+
+              // 4. createReadStream with explicit real fd ignores virtual path arg
+              const realPath = path.join(tmpDir, 'real.txt');
+              fs.writeFileSync(realPath, 'REAL_FD_PAYLOAD\n');
+              const realFd = fs.openSync(realPath, 'r');
+              const rs = fs.createReadStream('/proc/1/cgroup', { fd: realFd, encoding: 'utf8' });
+              let realFromFd = '';
+              for await (const c of rs) realFromFd += c;
+              out.explicitFdStream = realFromFd.trim();
+
+              console.log(JSON.stringify(out));
+            })();
+            """
+            data = json.loads(subprocess.check_output(["node", "-e", script, tmp], env=env, text=True).strip())
+            self.assertIn('PRETTY_NAME="Ubuntu 24.04 LTS"', data["blobOsRel"])
+            self.assertEqual(data["blobType"], "text/plain")
+            self.assertEqual(data["blobProcVer"], "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC")
+            self.assertEqual(data["blobCgroup"], "0::/")
+            self.assertEqual(data["blobMachineId"], "0123456789abcdef0123456789abcdef")
+            self.assertEqual(data["blobEth0Mac"], "d8:bb:c1:aa:bb:cc")
+            self.assertEqual(data["blobHiddenErr"], "TypeError:ERR_INVALID_ARG_VALUE")
+            self.assertEqual(data["readlinkSyncHidden"], "ENOENT")
+            self.assertEqual(data["readlinkCbHidden"], "ENOENT")
+            self.assertEqual(data["readlinkPromHidden"], "ENOENT")
+            if "statfsSyncHidden" in data:
+                self.assertEqual(data["statfsSyncHidden"], "ENOENT")
+                self.assertEqual(data["statfsCbHidden"], "ENOENT")
+                self.assertEqual(data["statfsPromHidden"], "ENOENT")
+            self.assertEqual(data["watchSyncHidden"], "ENOENT")
+            self.assertEqual(data["watchPromHidden"], "ENOENT")
+            self.assertEqual(data["copyFileSyncHidden"], "ENOENT")
+            self.assertEqual(data["copyFileCbHidden"], "ENOENT")
+            self.assertEqual(data["copyFilePromHidden"], "ENOENT")
+            self.assertEqual(data["copyFileSyncContent"], "0123456789abcdef0123456789abcdef")
+            self.assertEqual(data["copyFileSyncExcl"], "EEXIST")
+            self.assertEqual(data["copyFileCbContent"], "0::/")
+            self.assertEqual(data["copyFilePromContent"], "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC")
+            if "cpSyncContent" in data:
+                self.assertEqual(data["cpSyncHidden"], "ENOENT")
+                self.assertEqual(data["cpSyncContent"], "0123456789abcdef0123456789abcdef")
+                self.assertEqual(data["cpCbContent"], "0::/")
+                self.assertEqual(data["cpPromContent"], "Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC")
+            self.assertEqual(data["explicitFdStream"], "REAL_FD_PAYLOAD")
+
+        # Deterministic callback fs.glob / fs.globSync / fs.promises.glob filter proof
+        # (pre-stub raw glob functions before requiring fingerprint-hook.js so we verify filtering
+        # even when /.dockerenv has already been removed from the container rootfs).
+        clean_env = {k: v for k, v in os.environ.items() if k != "NODE_OPTIONS"}
+        glob_script = r"""
+        const fs = require('fs');
+        const fsp = fs.promises;
+        if (typeof fs.glob !== 'function') {
+          console.log(JSON.stringify({ skipped: true }));
+          process.exit(0);
+        }
+        const fakeStrings = ['.dockerenv', 'etc', '/run/.containerenv', 'usr'];
+        const fakeDirents = [
+          { name: '.dockerenv', parentPath: '/' },
+          { name: '.containerenv', parentPath: '/var/run' },
+          { name: 'etc', parentPath: '/' },
+        ];
+        fs.globSync = (_pat, opts) => (opts && opts.withFileTypes ? fakeDirents : fakeStrings);
+        fs.glob = (_pat, ...args) => {
+          const cb = args[args.length - 1];
+          const opts = args.length >= 2 ? args[0] : {};
+          process.nextTick(cb, null, opts && opts.withFileTypes ? fakeDirents : fakeStrings);
+        };
+        fsp.glob = (_pat, opts) => (async function* () {
+          for (const item of (opts && opts.withFileTypes ? fakeDirents : fakeStrings)) yield item;
+        })();
+
+        require(process.argv[1]);
+
+        (async () => {
+          const syncStr = fs.globSync('*', { cwd: '/' });
+          const syncDir = fs.globSync('*', { cwd: '/', withFileTypes: true }).map((d) => d.name);
+          const cbStr = await new Promise((res, rej) => fs.glob('*', { cwd: '/' }, (e, m) => e ? rej(e) : res(m)));
+          const cbDir = (await new Promise((res, rej) => fs.glob('*', { cwd: '/', withFileTypes: true }, (e, m) => e ? rej(e) : res(m)))).map((d) => d.name);
+          const promStr = [];
+          for await (const m of fsp.glob('*', { cwd: '/' })) promStr.push(m);
+          const promDir = [];
+          for await (const d of fsp.glob('*', { cwd: '/', withFileTypes: true })) promDir.push(d.name);
+          console.log(JSON.stringify({ syncStr, syncDir, cbStr, cbDir, promStr, promDir }));
+        })();
+        """
+        gdata = json.loads(subprocess.check_output(["node", "-e", glob_script, str(HOOK)], env=clean_env, text=True).strip())
+        if not gdata.get("skipped"):
+            self.assertEqual(gdata["syncStr"], ["etc", "usr"])
+            self.assertEqual(gdata["syncDir"], ["etc"])
+            self.assertEqual(gdata["cbStr"], ["etc", "usr"])
+            self.assertEqual(gdata["cbDir"], ["etc"])
+            self.assertEqual(gdata["promStr"], ["etc", "usr"])
+            self.assertEqual(gdata["promDir"], ["etc"])
+
+    def test_virtual_file_handle_parity_with_real_file_handle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_file = Path(tmp) / "sample.txt"
+            real_file.write_text(
+                'PRETTY_NAME="Ubuntu 24.04 LTS"\nNAME="Ubuntu"\nVERSION_ID="24.04"\nVERSION="24.04"\nID=ubuntu\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "NODE_OPTIONS": f"--require {HOOK}",
+                    "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                    "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                    "CAC_LINUX_DISTRO_ID": "ubuntu",
+                    "CAC_LINUX_DISTRO_VERSION": "24.04",
+                }
+            )
+            script = r"""
+            const fsp = require('fs').promises;
+            const realPath = process.argv[1];
+            const virtPath = '/etc/os-release';
+
+            async function probeClosedCodes(fh) {
+              const run = async (fn) => {
+                try { await fn(); return 'NO_ERROR'; }
+                catch (e) { return e.code || e.message; }
+              };
+              const res = {
+                read: await run(() => fh.read(Buffer.alloc(4), 0, 4, 0)),
+                readv: await run(() => fh.readv([Buffer.alloc(4)], 0)),
+                readFile: await run(() => fh.readFile('utf8')),
+                stat: await run(() => fh.stat()),
+                createReadStream: await run(async () => {
+                  const s = fh.createReadStream();
+                  for await (const _ of s) {}
+                }),
+              };
+              if (typeof fh.readableWebStream === 'function') {
+                res.readableWebStream = await run(async () => {
+                  const s = fh.readableWebStream();
+                  for await (const _ of s) {}
+                });
+              }
+              if (typeof fh.readLines === 'function') {
+                res.readLines = await run(async () => {
+                  for await (const _ of fh.readLines()) {}
+                });
+              }
+              return res;
+            }
+
+            async function exercisePath(targetPath) {
+              // A. Sequential read followed by createReadStream({ autoClose: false }) continues from current offset.
+              const fh1 = await fsp.open(targetPath, 'r');
+              const headBuf = Buffer.alloc(12);
+              const r1 = await fh1.read(headBuf, 0, 12, null);
+              let rest1 = '';
+              for await (const chunk of fh1.createReadStream({ encoding: 'utf8', autoClose: false })) {
+                rest1 += chunk;
+              }
+              // After autoClose: false stream, fh1 is still open and readable at offset 0.
+              const checkBuf = Buffer.alloc(6);
+              const rCheck = await fh1.read(checkBuf, 0, 6, 0);
+              await fh1.close();
+              const afterExplicitClose = await probeClosedCodes(fh1);
+
+              // B. Explicit start/end stream with autoClose: false leaves handle offset untouched.
+              const fh2 = await fsp.open(targetPath, 'r');
+              let slice2 = '';
+              for await (const chunk of fh2.createReadStream({ start: 2, end: 5, encoding: 'utf8', autoClose: false })) {
+                slice2 += chunk;
+              }
+              const nextBuf = Buffer.alloc(6);
+              await fh2.read(nextBuf, 0, 6, null);
+              await fh2.close();
+
+              // C. Default autoClose: true closes fh immediately when stream finishes.
+              const fh3 = await fsp.open(targetPath, 'r');
+              let full3 = '';
+              for await (const chunk of fh3.createReadStream({ encoding: 'utf8' })) {
+                full3 += chunk;
+              }
+              const afterAutoClose = await probeClosedCodes(fh3);
+
+              // D. Symbol.asyncDispose closes fh.
+              let afterDispose = null;
+              if (typeof Symbol.asyncDispose === 'symbol') {
+                const fh4 = await fsp.open(targetPath, 'r');
+                if (typeof fh4[Symbol.asyncDispose] === 'function') {
+                  await fh4[Symbol.asyncDispose]();
+                  try { await fh4.read(Buffer.alloc(4), 0, 4, 0); afterDispose = 'NO_ERROR'; }
+                  catch (e) { afterDispose = e.code; }
+                }
+              }
+
+              return {
+                head: headBuf.subarray(0, r1.bytesRead).toString('utf8'),
+                restPrefix: rest1.slice(0, 18),
+                stillOpenAfterNoAutoClose: checkBuf.subarray(0, rCheck.bytesRead).toString('utf8'),
+                slice2,
+                nextAfterExplicitStart: nextBuf.toString('utf8'),
+                fullLen: full3.length,
+                afterExplicitClose,
+                afterAutoClose,
+                afterDispose,
+              };
+            }
+
+            (async () => {
+              const realRes = await exercisePath(realPath);
+              const virtRes = await exercisePath(virtPath);
+              console.log(JSON.stringify({ realRes, virtRes }));
+            })();
+            """
+            res = json.loads(subprocess.check_output(["node", "-e", script, str(real_file)], env=env, text=True).strip())
+            self.assertEqual(res["virtRes"], res["realRes"])
+
+    def test_node_fs_api_surface_inventory_guard(self) -> None:
+        # Guard against future Node.js upgrades introducing new fs / fs.promises / FileHandle
+        # read or metadata APIs that silently bypass fingerprint-hook.js, and verify that
+        # every hooked API is wrapped and preserves own Symbol properties.
+        clean_env = {k: v for k, v in os.environ.items() if k != "NODE_OPTIONS"}
+        script = r"""
+        const fs = require('fs');
+        const fsp = fs.promises;
+
+        const origFs = {};
+        const origFsSymbols = {};
+        for (const k of Object.keys(fs)) {
+          if (typeof fs[k] === 'function') {
+            origFs[k] = fs[k];
+            origFsSymbols[k] = Object.getOwnPropertySymbols(fs[k]).map((s) => s.toString()).sort();
+          }
+        }
+        const origFsp = {};
+        for (const k of Object.keys(fsp)) {
+          if (typeof fsp[k] === 'function') origFsp[k] = fsp[k];
+        }
+
+        require(process.argv[1]);
+
+        (async () => {
+          const fh = await fsp.open('/etc/hosts', 'r');
+          const fhProto = Object.getOwnPropertyNames(Object.getPrototypeOf(fh)).sort();
+          await fh.close();
+
+          const hookedFs = [];
+          const lostSymbols = {};
+          for (const k of Object.keys(origFs)) {
+            if (fs[k] !== origFs[k]) {
+              hookedFs.push(k);
+              const afterSyms = Object.getOwnPropertySymbols(fs[k]).map((s) => s.toString()).sort();
+              const missing = origFsSymbols[k].filter((s) => !afterSyms.includes(s));
+              if (missing.length) lostSymbols[k] = missing;
+            }
+          }
+          const hookedFsp = Object.keys(origFsp).filter((k) => fsp[k] !== origFsp[k]);
+
+          console.log(JSON.stringify({
+            allFs: Object.keys(origFs).sort(),
+            allFsp: Object.keys(origFsp).sort(),
+            fhProto,
+            hookedFs: hookedFs.sort(),
+            hookedFsp: hookedFsp.sort(),
+            lostSymbols,
+          }));
+        })();
+        """
+        inv = json.loads(subprocess.check_output(["node", "-e", script, str(HOOK)], env=clean_env, text=True).strip())
+
+        expected_hooked_fs = {
+            "access", "accessSync",
+            "close", "closeSync",
+            "copyFile", "copyFileSync",
+            "cp", "cpSync",
+            "createReadStream",
+            "exists", "existsSync",
+            "fstat", "fstatSync",
+            "glob", "globSync",
+            "lstat", "lstatSync",
+            "open", "openAsBlob", "openSync",
+            "opendir", "opendirSync",
+            "read", "readFile", "readFileSync", "readSync",
+            "readdir", "readdirSync",
+            "readlink", "readlinkSync",
+            "readv", "readvSync",
+            "realpath", "realpathSync",
+            "stat", "statSync",
+            "statfs", "statfsSync",
+            "watch",
+        }
+        intentionally_unhooked_fs = {
+            # Classes / constructors / internal helpers
+            "Dir", "Dirent", "FileReadStream", "FileWriteStream", "ReadStream", "Stats", "WriteStream", "_toUnixTimestamp",
+            # Mutating / write / polling-stat APIs
+            "appendFile", "appendFileSync",
+            "chmod", "chmodSync", "chown", "chownSync",
+            "createWriteStream",
+            "fchmod", "fchmodSync", "fchown", "fchownSync", "fdatasync", "fdatasyncSync",
+            "fsync", "fsyncSync", "ftruncate", "ftruncateSync", "futimes", "futimesSync",
+            "lchmod", "lchmodSync", "lchown", "lchownSync",
+            "link", "linkSync", "lutimes", "lutimesSync",
+            "mkdir", "mkdirSync", "mkdtemp", "mkdtempSync",
+            "rename", "renameSync", "rm", "rmSync", "rmdir", "rmdirSync",
+            "symlink", "symlinkSync", "truncate", "truncateSync",
+            "unlink", "unlinkSync", "unwatchFile", "utimes", "utimesSync", "watchFile",
+            "write", "writeFile", "writeFileSync", "writeSync", "writev", "writevSync",
+        }
+
+        expected_hooked_fsp = {
+            "access", "copyFile", "cp", "glob", "lstat", "open", "opendir",
+            "readFile", "readdir", "readlink", "realpath", "stat", "statfs", "watch",
+        }
+        intentionally_unhooked_fsp = {
+            "appendFile", "chmod", "chown", "lchmod", "lchown", "link", "lutimes",
+            "mkdir", "mkdtemp", "rename", "rm", "rmdir", "symlink", "truncate",
+            "unlink", "utimes", "writeFile",
+        }
+
+        known_fh_proto = {
+            # Virtual-handle overridden or delegating-through-overridden read methods
+            "read", "readFile", "readv", "stat", "createReadStream", "readLines", "readableWebStream",
+            # Metadata / lifecycle / mutating methods
+            "constructor", "fd", "getAsyncId", "close",
+            "appendFile", "chmod", "chown", "createWriteStream", "datasync",
+            "sync", "truncate", "utimes", "write", "writeFile", "writev",
+        }
+
+        all_fs = set(inv["allFs"])
+        all_fsp = set(inv["allFsp"])
+        fh_proto = set(inv["fhProto"])
+
+        # 1. No unknown/uncategorized fs / fs.promises / FileHandle APIs on the current Node runtime
+        unknown_fs = all_fs - expected_hooked_fs - intentionally_unhooked_fs
+        unknown_fsp = all_fsp - expected_hooked_fsp - intentionally_unhooked_fsp
+        unknown_fh = fh_proto - known_fh_proto
+        self.assertEqual(unknown_fs, set(), f"Uncategorized fs APIs detected on Node runtime: {sorted(unknown_fs)}")
+        self.assertEqual(unknown_fsp, set(), f"Uncategorized fs.promises APIs detected on Node runtime: {sorted(unknown_fsp)}")
+        self.assertEqual(unknown_fh, set(), f"Uncategorized FileHandle methods detected on Node runtime: {sorted(unknown_fh)}")
+
+        # 2. Every expected read/stat/glob API present on this Node version MUST be hooked
+        missing_fs_hooks = (expected_hooked_fs & all_fs) - set(inv["hookedFs"])
+        missing_fsp_hooks = (expected_hooked_fsp & all_fsp) - set(inv["hookedFsp"])
+        self.assertEqual(missing_fs_hooks, set(), f"Expected fs hooks missing: {sorted(missing_fs_hooks)}")
+        self.assertEqual(missing_fsp_hooks, set(), f"Expected fs.promises hooks missing: {sorted(missing_fsp_hooks)}")
+
+        # 3. No hooked fs function may drop own Symbol properties (e.g. util.promisify.custom / customPromisifyArgs)
+        self.assertEqual(inv["lostSymbols"], {}, f"Hooked fs functions lost Symbol properties: {inv['lostSymbols']}")
+
 
 if __name__ == "__main__":
     unittest.main()

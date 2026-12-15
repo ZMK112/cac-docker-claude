@@ -793,12 +793,12 @@ alias cc='claude -r'
 
 # Tool & build defaults
 # Make the Claude Code Bash tool use bash instead of zsh
-export CLAUDE_CODE_SHELL=/usr/bin/bash
-export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K
-export CMAKE_EXPORT_COMPILE_COMMANDS=ON
+export CLAUDE_CODE_SHELL="${CLAUDE_CODE_SHELL:-/usr/bin/bash}"
+export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"
+export CMAKE_EXPORT_COMPILE_COMMANDS="${CMAKE_EXPORT_COMPILE_COMMANDS:-ON}"
 if command -v ccache >/dev/null 2>&1; then
-  export CMAKE_C_COMPILER_LAUNCHER=ccache
-  export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+  export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-ccache}"
+  export CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER:-ccache}"
 fi
 
 # Append common user tool bin directories after shim-bin / ~/.local/bin
@@ -814,6 +814,47 @@ unset _p
 
 [[ ! -r ~/.tmux-agnoster.zsh ]] || builtin source ~/.tmux-agnoster.zsh
 EOF
+}
+
+migrate_default_zshrc() {
+  local target="$1" tmp_rc=""
+  [[ -f "$target" && ! -L "$target" ]] || return 0
+  # Only migrate exact legacy template lines in cac-managed default .zshrc files;
+  # preserve all user customizations and custom .zshrc files verbatim.
+  [[ "$(head -n 1 "$target" 2>/dev/null || true)" == "# cac-docker-claude default zsh" ]] || return 0
+  tmp_rc="${target}.tmp.$$"
+  awk '
+    $0 == "export CLAUDE_CODE_SHELL=/usr/bin/bash" {
+      print "export CLAUDE_CODE_SHELL=\"${CLAUDE_CODE_SHELL:-/usr/bin/bash}\""
+      next
+    }
+    $0 == "export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K" {
+      print "export AGY_CLI_AUTO_COMPACT_OVERRIDE=\"${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}\""
+      next
+    }
+    $0 == "export CMAKE_EXPORT_COMPILE_COMMANDS=ON" {
+      print "export CMAKE_EXPORT_COMPILE_COMMANDS=\"${CMAKE_EXPORT_COMPILE_COMMANDS:-ON}\""
+      next
+    }
+    $0 == "  export CMAKE_C_COMPILER_LAUNCHER=ccache" {
+      print "  export CMAKE_C_COMPILER_LAUNCHER=\"${CMAKE_C_COMPILER_LAUNCHER:-ccache}\""
+      next
+    }
+    $0 == "  export CMAKE_CXX_COMPILER_LAUNCHER=ccache" {
+      print "  export CMAKE_CXX_COMPILER_LAUNCHER=\"${CMAKE_CXX_COMPILER_LAUNCHER:-ccache}\""
+      next
+    }
+    $0 == "      *) export PATH=\"$_p:$PATH\" ;;" {
+      print "      *) export PATH=\"$PATH:$_p\" ;;"
+      next
+    }
+    { print }
+  ' "$target" > "$tmp_rc"
+  if ! cmp -s "$target" "$tmp_rc"; then
+    mv -f "$tmp_rc" "$target"
+  else
+    rm -f "$tmp_rc"
+  fi
 }
 
 should_initialize_zshrc() {
@@ -840,6 +881,8 @@ configure_zsh_defaults_if_selected() {
   if should_initialize_zshrc "$PROFILE_ZSHRC"; then
     [[ -L "$PROFILE_ZSHRC" ]] && rm -f "$PROFILE_ZSHRC"
     write_default_zshrc "$PROFILE_ZSHRC"
+  else
+    migrate_default_zshrc "$PROFILE_ZSHRC"
   fi
 }
 

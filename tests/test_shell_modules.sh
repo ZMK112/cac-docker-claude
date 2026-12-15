@@ -706,7 +706,7 @@ from pathlib import Path
 
 ep = Path(sys.argv[1]).read_text(encoding="utf-8")
 parts = []
-for name in ("write_default_tmux_conf", "write_default_zshrc", "should_initialize_zshrc", "configure_zsh_defaults_if_selected"):
+for name in ("write_default_tmux_conf", "write_default_zshrc", "migrate_default_zshrc", "should_initialize_zshrc", "configure_zsh_defaults_if_selected"):
     m = re.search(rf"^{name}\(\) \{{.*?^\}}", ep, re.MULTILINE | re.DOTALL)
     assert m, f"{name} not found"
     parts.append(m.group(0))
@@ -739,10 +739,10 @@ for expected in (
     "alias tt='tmux switch-client -t'",
     "alias tkw='tmux kill-window -t'",
     "alias cc='claude -r'",
-    "export CLAUDE_CODE_SHELL=/usr/bin/bash",
-    "export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K",
-    "export CMAKE_EXPORT_COMPILE_COMMANDS=ON",
-    "export CMAKE_C_COMPILER_LAUNCHER=ccache",
+    'export CLAUDE_CODE_SHELL="${CLAUDE_CODE_SHELL:-/usr/bin/bash}"',
+    'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"',
+    'export CMAKE_EXPORT_COMPILE_COMMANDS="${CMAKE_EXPORT_COMPILE_COMMANDS:-ON}"',
+    'export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-ccache}"',
     "[[ ! -r ~/.tmux-agnoster.zsh ]] || builtin source ~/.tmux-agnoster.zsh",
 ):
     assert expected.strip() in text, f"missing: {expected}"
@@ -3864,6 +3864,91 @@ PY
   ")"
   [[ "$got_clip" == "ctrl+alt+p|2MB" ]]
 )
+
+# 50. write_default_zshrc & migrate_default_zshrc preserve caller env overrides and user customizations.
+(
+  z_dir="$tmp_dir/zshrc-overrides"
+  mkdir -p "$z_dir/fresh" "$z_dir/legacy" "$z_dir/custom"
+
+  # (a) Fresh write_default_zshrc emits overridable ${VAR:-default} exports and preserves caller overrides.
+  bash -euo pipefail -c '
+    source "$1" --source-only
+    write_default_zshrc "$2"
+  ' _ "$repo_root/docker/entrypoint.sh" "$z_dir/fresh/.zshrc"
+  grep -Fq 'export CLAUDE_CODE_SHELL="${CLAUDE_CODE_SHELL:-/usr/bin/bash}"' "$z_dir/fresh/.zshrc"
+  grep -Fq 'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"' "$z_dir/fresh/.zshrc"
+  grep -Fq 'export CMAKE_EXPORT_COMPILE_COMMANDS="${CMAKE_EXPORT_COMPILE_COMMANDS:-ON}"' "$z_dir/fresh/.zshrc"
+  grep -Fq 'export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-ccache}"' "$z_dir/fresh/.zshrc"
+  grep -Fq 'export CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER:-ccache}"' "$z_dir/fresh/.zshrc"
+
+  # Exercise actual interactive zsh when available (stripping oh-my-zsh source for standalone temp HOME).
+  if command -v zsh >/dev/null 2>&1; then
+    grep -Fv 'source "$ZSH/oh-my-zsh.sh"' "$z_dir/fresh/.zshrc" > "$z_dir/fresh/eval.zshrc"
+    got_zsh_overrides="$(
+      CAC_RUNTIME_USER=cherny \
+      CLAUDE_CODE_SHELL=/bin/sh \
+      AGY_CLI_AUTO_COMPACT_OVERRIDE=200K \
+      CMAKE_EXPORT_COMPILE_COMMANDS=OFF \
+      CMAKE_C_COMPILER_LAUNCHER=distcc \
+      CMAKE_CXX_COMPILER_LAUNCHER=distcc \
+      zsh -f -c 'source "$1"; printf "%s|%s|%s|%s|%s\n" "$CLAUDE_CODE_SHELL" "$AGY_CLI_AUTO_COMPACT_OVERRIDE" "$CMAKE_EXPORT_COMPILE_COMMANDS" "$CMAKE_C_COMPILER_LAUNCHER" "$CMAKE_CXX_COMPILER_LAUNCHER"' _ "$z_dir/fresh/eval.zshrc"
+    )"
+    [[ "$got_zsh_overrides" == "/bin/sh|200K|OFF|distcc|distcc" ]]
+    got_zsh_defaults="$(
+      env -u CLAUDE_CODE_SHELL -u AGY_CLI_AUTO_COMPACT_OVERRIDE -u CMAKE_EXPORT_COMPILE_COMMANDS -u CMAKE_C_COMPILER_LAUNCHER -u CMAKE_CXX_COMPILER_LAUNCHER \
+      CAC_RUNTIME_USER=cherny \
+      zsh -f -c 'source "$1"; printf "%s|%s|%s\n" "$CLAUDE_CODE_SHELL" "$AGY_CLI_AUTO_COMPACT_OVERRIDE" "$CMAKE_EXPORT_COMPILE_COMMANDS"' _ "$z_dir/fresh/eval.zshrc"
+    )"
+    [[ "$got_zsh_defaults" == "/usr/bin/bash|500K|ON" ]]
+  fi
+
+  # (b) migrate_default_zshrc upgrades legacy cac-managed default .zshrc while keeping user edits intact.
+  cat > "$z_dir/legacy/.zshrc" <<'EOF'
+# cac-docker-claude default zsh
+export ZSH="$HOME/.oh-my-zsh"
+# User custom setting must remain untouched
+export MY_CUSTOM_VAR=keep-me
+export CLAUDE_CODE_SHELL=/usr/bin/bash
+export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K
+export CMAKE_EXPORT_COMPILE_COMMANDS=ON
+if command -v ccache >/dev/null 2>&1; then
+  export CMAKE_C_COMPILER_LAUNCHER=ccache
+  export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+fi
+for _p in "$HOME/.npm-global/bin" "$HOME/.cargo/bin"; do
+  if [[ -d "$_p" ]]; then
+    case ":$PATH:" in
+      *":$_p:"*) ;;
+      *) export PATH="$_p:$PATH" ;;
+    esac
+  fi
+done
+EOF
+  bash -euo pipefail -c '
+    source "$1" --source-only
+    migrate_default_zshrc "$2"
+  ' _ "$repo_root/docker/entrypoint.sh" "$z_dir/legacy/.zshrc"
+  grep -Fq 'export MY_CUSTOM_VAR=keep-me' "$z_dir/legacy/.zshrc"
+  grep -Fq 'export CLAUDE_CODE_SHELL="${CLAUDE_CODE_SHELL:-/usr/bin/bash}"' "$z_dir/legacy/.zshrc"
+  grep -Fq 'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"' "$z_dir/legacy/.zshrc"
+  grep -Fq 'export CMAKE_EXPORT_COMPILE_COMMANDS="${CMAKE_EXPORT_COMPILE_COMMANDS:-ON}"' "$z_dir/legacy/.zshrc"
+  grep -Fq 'export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-ccache}"' "$z_dir/legacy/.zshrc"
+  grep -Fq 'export CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER:-ccache}"' "$z_dir/legacy/.zshrc"
+  grep -Fq '*) export PATH="$PATH:$_p" ;;' "$z_dir/legacy/.zshrc"
+  ! grep -Fq 'export PATH="$_p:$PATH"' "$z_dir/legacy/.zshrc"
+
+  # (c) migrate_default_zshrc never touches a non-default user .zshrc.
+  cat > "$z_dir/custom/.zshrc" <<'EOF'
+# my own custom zshrc
+export CLAUDE_CODE_SHELL=/usr/bin/bash
+EOF
+  bash -euo pipefail -c '
+    source "$1" --source-only
+    migrate_default_zshrc "$2"
+  ' _ "$repo_root/docker/entrypoint.sh" "$z_dir/custom/.zshrc"
+  grep -Fxq 'export CLAUDE_CODE_SHELL=/usr/bin/bash' "$z_dir/custom/.zshrc"
+)
+
 
 
 
