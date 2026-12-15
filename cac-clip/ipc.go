@@ -144,24 +144,55 @@ func startTriggerSocket(
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	if info, lerr := os.Lstat(sockPath); lerr == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("refusing to remove non-socket path %s", sockPath)
+
+	var (
+		ln        net.Listener
+		ownedInfo os.FileInfo
+	)
+	if err := withTriggerSocketLock(sockPath, func() error {
+		if info, lerr := os.Lstat(sockPath); lerr == nil {
+			if info.Mode()&os.ModeSocket == 0 {
+				return fmt.Errorf("refusing to remove non-socket path %s", sockPath)
+			}
+			alive, stale, perr := probeTriggerSocketState(sockPath)
+			if alive {
+				return fmt.Errorf("trigger socket %s is already active (another cac-clip instance is running)", sockPath)
+			}
+			if !stale {
+				return fmt.Errorf("refusing to remove trigger socket %s: could not confirm stale endpoint: %w", sockPath, perr)
+			}
+			if rerr := os.Remove(sockPath); rerr != nil {
+				return fmt.Errorf("remove stale trigger socket %s: %w", sockPath, rerr)
+			}
+		} else if !os.IsNotExist(lerr) {
+			return fmt.Errorf("stat trigger socket %s: %w", sockPath, lerr)
 		}
-		if rerr := os.Remove(sockPath); rerr != nil {
-			return nil, fmt.Errorf("remove stale trigger socket %s: %w", sockPath, rerr)
+
+		listener, lerr := net.Listen("unix", sockPath)
+		if lerr != nil {
+			return fmt.Errorf("listen trigger socket %s: %w", sockPath, lerr)
 		}
-	} else if !os.IsNotExist(lerr) {
-		return nil, fmt.Errorf("stat trigger socket %s: %w", sockPath, lerr)
-	}
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		return nil, fmt.Errorf("listen trigger socket %s: %w", sockPath, err)
-	}
-	if err := os.Chmod(sockPath, 0600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
-		return nil, fmt.Errorf("chmod trigger socket %s: %w", sockPath, err)
+		// Disable Go's automatic unlink-on-Close so stop() only unlinks sockPath
+		// inside the lock after verifying inode ownership via os.SameFile.
+		if uln, ok := listener.(*net.UnixListener); ok {
+			uln.SetUnlinkOnClose(false)
+		}
+		if cerr := os.Chmod(sockPath, 0600); cerr != nil {
+			_ = listener.Close()
+			_ = os.Remove(sockPath)
+			return fmt.Errorf("chmod trigger socket %s: %w", sockPath, cerr)
+		}
+		fi, serr := os.Lstat(sockPath)
+		if serr != nil {
+			_ = listener.Close()
+			_ = os.Remove(sockPath)
+			return fmt.Errorf("stat bound trigger socket %s: %w", sockPath, serr)
+		}
+		ln = listener
+		ownedInfo = fi
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	connSem := make(chan struct{}, MaxConcurrentIPCConns)
@@ -191,7 +222,12 @@ func startTriggerSocket(
 	stop := func() {
 		stopOnce.Do(func() {
 			_ = ln.Close()
-			_ = os.Remove(sockPath)
+			_ = withTriggerSocketLock(sockPath, func() error {
+				if curInfo, serr := os.Lstat(sockPath); serr == nil && ownedInfo != nil && os.SameFile(ownedInfo, curInfo) {
+					_ = os.Remove(sockPath)
+				}
+				return nil
+			})
 		})
 	}
 	go func() {

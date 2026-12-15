@@ -29,6 +29,7 @@ _self_cleanup_state_dir() {
 _self_copy_if_present() {
   local src="$1" dst="$2"
   [[ -e "$src" || -L "$src" ]] || return 0
+  mkdir -p "$(dirname "$dst")" || return 1
   _self_safe_rm_path "$dst" || return 1
   cp -RPp "$src" "$dst" || return 1
   _self_normalize_copy_permissions "$dst" || return 1
@@ -37,6 +38,7 @@ _self_copy_if_present() {
 _self_copy_if_present_with_progress() {
   local src="$1" dst="$2" label="$3"
   [[ -e "$src" || -L "$src" ]] || return 0
+  mkdir -p "$(dirname "$dst")" || return 1
   _self_safe_rm_path "$dst" || return 1
   cp -RPp "$src" "$dst" &
   _wait_with_progress "$label" "$!" || return 1
@@ -74,49 +76,146 @@ _self_validate_staged_source() {
   bash "${stage_dir}/cac" --help >/dev/null 2>&1 || return 1
 }
 
+_self_preserved_state_tool() {
+  local extra_root="${1:-}" cand=""
+  for cand in \
+    "${extra_root:+${extra_root}/docker/lib/preserved_state.py}" \
+    "${CAC_ROOT:+${CAC_ROOT}/docker/lib/preserved_state.py}" \
+    "${HOME}/.cac/source/docker/lib/preserved_state.py" \
+    "${HOME}/.cac/docker/lib/preserved_state.py"
+  do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 _self_sync_source_tree() {
-  local src="$1" dst="$2" delete_mode="${3:-0}" sync_script=""
+  local src="$1" dst="$2" delete_mode="${3:-0}" excludes_file="${4:-}" rsync_args_file="${5:-}"
+  local sync_script="" item="" tmp_plan_dir="" tool=""
+  local -a rsync_preserved=() py_preserved=()
+
+  if [[ -z "$excludes_file" || ! -f "$excludes_file" ]]; then
+    if tool="$(_self_preserved_state_tool "$src" 2>/dev/null || true)" && [[ -n "$tool" ]]; then
+      tmp_plan_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-self-sync-plan.XXXXXX")" || return 1
+      local plan_docker_dir="${dst}/docker"
+      [[ ! -e "$plan_docker_dir" && -e "${src}/docker" ]] && plan_docker_dir="${src}/docker"
+      if ! python3 "$tool" plan \
+        --source-dir "$dst" \
+        --docker-dir "$plan_docker_dir" \
+        --extra-docker-dir "${src}/docker" \
+        --extra-docker-dir "${HOME}/.cac/docker" \
+        --excludes-out "${tmp_plan_dir}/excludes.txt" \
+        --rsync-args-out "${tmp_plan_dir}/rsync-args.txt" \
+        >/dev/null; then
+        _self_safe_rm_path "$tmp_plan_dir" || true
+        return 1
+      fi
+      excludes_file="${tmp_plan_dir}/excludes.txt"
+      rsync_args_file="${tmp_plan_dir}/rsync-args.txt"
+    fi
+  fi
+
+  if [[ -n "$rsync_args_file" && -f "$rsync_args_file" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && rsync_preserved+=("$item")
+    done < "$rsync_args_file"
+  elif [[ -n "$excludes_file" && -f "$excludes_file" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && rsync_preserved+=("--exclude=/${item}")
+    done < "$excludes_file"
+  else
+    rsync_preserved=(
+      --exclude=/docker/data
+      --exclude=/docker/.env
+      --exclude=/docker/.secrets
+      --exclude=/docker/mounts.json
+      --exclude=/docker/docker-compose.mounts.yml
+    )
+  fi
+
+  if [[ -n "$excludes_file" && -f "$excludes_file" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && py_preserved+=(--exclude-path "$item")
+    done < "$excludes_file"
+  else
+    py_preserved=(
+      --exclude-path docker/data
+      --exclude-path docker/.env
+      --exclude-path docker/.secrets
+      --exclude-path docker/mounts.json
+      --exclude-path docker/docker-compose.mounts.yml
+    )
+  fi
+
+  local rc=0
   if command -v rsync >/dev/null 2>&1; then
     local -a opts=(-a)
     [[ "$delete_mode" == "1" ]] && opts+=(--delete)
     rsync "${opts[@]}" \
-      --exclude 'docker/data/' \
-      --exclude 'docker/.env' \
-      --exclude 'docker/.secrets/' \
-      --exclude 'docker/mounts.json' \
-      --exclude 'docker/docker-compose.mounts.yml' \
-      "${src}/" "${dst}/"
-    return $?
+      ${rsync_preserved[@]+"${rsync_preserved[@]}"} \
+      "${src}/" "${dst}/" || rc=$?
+    [[ -n "$tmp_plan_dir" ]] && { _self_safe_rm_path "$tmp_plan_dir" || true; }
+    return "$rc"
   fi
   for sync_script in "${src}/docker/lib/sync_tree.py" "${dst}/docker/lib/sync_tree.py" "${CAC_ROOT:-}/docker/lib/sync_tree.py"; do
     [[ -n "$sync_script" && -f "$sync_script" ]] && break
     sync_script=""
   done
-  [[ -n "$sync_script" ]] || return 1
+  if [[ -z "$sync_script" ]]; then
+    [[ -n "$tmp_plan_dir" ]] && { _self_safe_rm_path "$tmp_plan_dir" || true; }
+    return 1
+  fi
   local -a py_args=()
   [[ "$delete_mode" == "1" ]] && py_args+=(--delete)
   python3 "$sync_script" ${py_args[@]+"${py_args[@]}"} \
-    --exclude-path 'docker/data' \
-    --exclude-path 'docker/.env' \
-    --exclude-path 'docker/.secrets' \
-    --exclude-path 'docker/mounts.json' \
-    --exclude-path 'docker/docker-compose.mounts.yml' \
-    "$src" "$dst"
+    ${py_preserved[@]+"${py_preserved[@]}"} \
+    "$src" "$dst" || rc=$?
+  [[ -n "$tmp_plan_dir" ]] && { _self_safe_rm_path "$tmp_plan_dir" || true; }
+  return "$rc"
 }
 
 _self_backup_current_install() {
-  local backup_dir="$1"
+  local backup_dir="$1" incoming_src="${2:-}"
   local bin_entry="$HOME/.cac/bin/cac"
   local clip_entry="$HOME/.cac/bin/cac-clip"
   local legacy_bin="$HOME/bin/cac"
   local legacy_dist_bin="$HOME/.cac-dist/cac"
   local docker_dir="$HOME/.cac/docker"
   local source_dir="$HOME/.cac/source"
-  local source_docker_abs="" docker_abs="" in_place=0 item
+  local source_docker_abs="" docker_abs="" in_place=0 item="" tool=""
+  local -a docker_items=()
 
   [[ -n "${CAC_TEST_FAIL_BACKUP:-}" ]] && return 1
 
   mkdir -p "$backup_dir" || return 1
+
+  tool="$(_self_preserved_state_tool "$incoming_src")" || {
+    printf '%b\n' "$(_red "error:") docker/lib/preserved_state.py is required for safe upgrade backup" >&2
+    return 1
+  }
+  local plan_docker_dir="$docker_dir"
+  [[ ! -e "$plan_docker_dir" && ! -L "$plan_docker_dir" ]] && plan_docker_dir="${source_dir}/docker"
+  local -a plan_args=(
+    plan
+    --source-dir "$source_dir"
+    --docker-dir "$plan_docker_dir"
+    --extra-docker-dir "${source_dir}/docker"
+    --manifest-out "${backup_dir}/preserved-manifest.json"
+    --excludes-out "${backup_dir}/source-excludes.txt"
+    --docker-items-out "${backup_dir}/docker-items.txt"
+    --rsync-args-out "${backup_dir}/rsync-args.txt"
+  )
+  [[ -n "$incoming_src" ]] && plan_args+=(--incoming-src "$incoming_src")
+  if ! python3 "$tool" "${plan_args[@]}" >/dev/null; then
+    printf '%b\n' "$(_red "error:") refusing upgrade because existing CAC_DATA could not be safely planned for preservation" >&2
+    return 1
+  fi
+  while IFS= read -r item; do
+    [[ -n "$item" ]] && docker_items+=("$item")
+  done < "${backup_dir}/docker-items.txt"
 
   if [[ -e "$bin_entry" || -L "$bin_entry" ]]; then
     printf '1\n' > "${backup_dir}/has-cac-entry" || return 1
@@ -146,7 +245,7 @@ _self_backup_current_install() {
   if [[ -d "$source_dir" ]]; then
     if [[ "$in_place" -eq 1 ]]; then
       mkdir -p "${backup_dir}/source" || return 1
-      _self_sync_source_tree "$source_dir" "${backup_dir}/source" 0 &
+      _self_sync_source_tree "$source_dir" "${backup_dir}/source" 0 "${backup_dir}/source-excludes.txt" "${backup_dir}/rsync-args.txt" &
       _wait_with_progress "Backing up source tree" "$!" || return 1
       printf '1\n' > "${backup_dir}/docker-in-place" || return 1
     else
@@ -158,7 +257,7 @@ _self_backup_current_install() {
     readlink "$docker_dir" > "${backup_dir}/docker-link-target" || return 1
     if [[ "$in_place" -ne 1 ]]; then
       mkdir -p "${backup_dir}/docker-state" || return 1
-      for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
+      for item in "${docker_items[@]+"${docker_items[@]}"}"; do
         _self_copy_if_present "${docker_dir}/${item}" "${backup_dir}/docker-state/${item}" || return 1
       done
     fi
@@ -168,7 +267,7 @@ _self_backup_current_install() {
 
   # Record pre-upgrade state manifest for BOTH in-place and migrated upgrades so validation is never a no-op.
   : > "${backup_dir}/preserved-manifest" || return 1
-  for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
+  for item in "${docker_items[@]+"${docker_items[@]}"}"; do
     if [[ -e "${docker_dir}/${item}" || -L "${docker_dir}/${item}" ]]; then
       printf '%s\n' "$item" >> "${backup_dir}/preserved-manifest" || return 1
     fi
@@ -192,7 +291,7 @@ _self_restore_install_backup() {
 
   if [[ -f "${backup_dir}/docker-in-place" && -d "${backup_dir}/source" ]]; then
     mkdir -p "$source_dir" || rc=1
-    _self_sync_source_tree "${backup_dir}/source" "$source_dir" 1 || rc=1
+    _self_sync_source_tree "${backup_dir}/source" "$source_dir" 1 "${backup_dir}/source-excludes.txt" "${backup_dir}/rsync-args.txt" || rc=1
     if [[ -f "${backup_dir}/docker-link-target" ]]; then
       target="$(cat "${backup_dir}/docker-link-target" 2>/dev/null || true)"
       if [[ -n "$target" ]]; then
@@ -218,7 +317,15 @@ _self_restore_install_backup() {
         ln -s "$target" "$docker_dir" || rc=1
       fi
       if [[ -e "$docker_dir" && -d "${backup_dir}/docker-state" ]]; then
-        for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
+        local -a restore_items=()
+        if [[ -f "${backup_dir}/docker-items.txt" ]]; then
+          while IFS= read -r item; do
+            [[ -n "$item" ]] && restore_items+=("$item")
+          done < "${backup_dir}/docker-items.txt"
+        else
+          restore_items=(.env .secrets data mounts.json docker-compose.mounts.yml)
+        fi
+        for item in "${restore_items[@]+"${restore_items[@]}"}"; do
           _self_copy_if_present "${backup_dir}/docker-state/${item}" "${docker_dir}/${item}" || rc=1
         done
       fi
@@ -309,7 +416,16 @@ _self_validate_upgraded_install() {
 }
 
 _self_validate_preserved_state() {
-  local backup_dir="$1" docker_dir="$HOME/.cac/docker" item
+  local backup_dir="$1" docker_dir="$HOME/.cac/docker" source_dir="$HOME/.cac/source" item="" tool="" mode="migrated"
+  if [[ -f "${backup_dir}/preserved-manifest.json" ]] && tool="$(_self_preserved_state_tool 2>/dev/null || true)" && [[ -n "$tool" ]]; then
+    [[ -f "${backup_dir}/docker-in-place" ]] && mode="in-place"
+    python3 "$tool" verify \
+      --manifest "${backup_dir}/preserved-manifest.json" \
+      --source-dir "$source_dir" \
+      --docker-dir "$docker_dir" \
+      --mode "$mode" || return 1
+    return 0
+  fi
   if [[ -f "${backup_dir}/preserved-manifest" ]]; then
     while IFS= read -r item; do
       [[ -n "$item" ]] || continue
@@ -559,7 +675,7 @@ PY
 
   echo "Upgrading cac from $(_cyan "$install_dir") ..."
   _timer_start
-  if ! _self_backup_current_install "$backup_dir"; then
+  if ! _self_backup_current_install "$backup_dir" "$install_dir"; then
     _self_safe_rm_path "$tmp_dir" || true
     _self_cleanup_state_dir "$backup_dir"
     printf '%b\n' "$(_red "error:") failed to back up existing ~/.cac installation; aborting upgrade without modifying ~/.cac" >&2

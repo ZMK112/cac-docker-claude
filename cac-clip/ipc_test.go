@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/color"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -276,4 +279,224 @@ func makeTestNoisyPNG(w, h int) []byte {
 	img := makeNoisyRGBA(w, h)
 	_ = encodePNG(&raw, img)
 	return raw.Bytes()
+}
+
+func dialPingSocket(sockPath string) (string, error) {
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if _, err := fmt.Fprintln(conn, "ping"); err != nil {
+		return "", err
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
+func TestTriggerSocketRejectsDuplicateAndPreservesLiveInstance(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket test skipped on windows")
+	}
+	dir, err := os.MkdirTemp("/tmp", "ccdup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "clip.sock")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	stop1, err := startTriggerSocket(ctx1, sockPath, 4096, func(bool) string { return "OK inst1" }, nil)
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("unix socket listen not permitted: %v", err)
+		}
+		t.Fatalf("start instance 1: %v", err)
+	}
+	defer stop1()
+
+	if resp, err := dialPingSocket(sockPath); err != nil || resp != "OK pong" {
+		t.Fatalf("instance 1 ping failed: resp=%q err=%v", resp, err)
+	}
+
+	// Second instance on the same path must be rejected without touching the live socket.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	if stop2, err := startTriggerSocket(ctx2, sockPath, 4096, func(bool) string { return "OK inst2" }, nil); err == nil {
+		stop2()
+		t.Fatalf("expected duplicate startTriggerSocket on %s to be rejected", sockPath)
+	} else if !strings.Contains(err.Error(), "already active") {
+		t.Fatalf("expected 'already active' error, got: %v", err)
+	}
+
+	// Original instance must still respond to both ping and push.
+	if resp, err := dialPingSocket(sockPath); err != nil || resp != "OK pong" {
+		t.Fatalf("instance 1 ping broken after duplicate attempt: resp=%q err=%v", resp, err)
+	}
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		t.Fatalf("dial instance 1 after duplicate attempt: %v", err)
+	}
+	reply, used, err := sendTriggerOnConn(conn)
+	if err != nil || !used || reply != "OK inst1" {
+		t.Fatalf("expected instance 1 to serve trigger, got used=%v reply=%q err=%v", used, reply, err)
+	}
+}
+
+func TestTriggerSocketRecoversStaleEndpoint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket test skipped on windows")
+	}
+	dir, err := os.MkdirTemp("/tmp", "ccstale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "clip.sock")
+
+	// Create a bound Unix listener with SetUnlinkOnClose(false) and close it to leave
+	// a real stale socket file (connect returns ECONNREFUSED), mimicking SIGKILL.
+	rawLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("unix socket listen not permitted: %v", err)
+		}
+		t.Fatalf("listen raw unix socket: %v", err)
+	}
+	rawLn.SetUnlinkOnClose(false)
+	if err := rawLn.Close(); err != nil {
+		t.Fatalf("close raw unix socket: %v", err)
+	}
+	if _, err := os.Lstat(sockPath); err != nil {
+		t.Fatalf("expected stale socket file to remain: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, err := startTriggerSocket(ctx, sockPath, 4096, func(bool) string { return "OK recovered" }, nil)
+	if err != nil {
+		t.Fatalf("expected stale socket to be recovered, got err: %v", err)
+	}
+	defer stop()
+
+	if resp, err := dialPingSocket(sockPath); err != nil || resp != "OK pong" {
+		t.Fatalf("recovered socket ping failed: resp=%q err=%v", resp, err)
+	}
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		t.Fatalf("dial recovered socket: %v", err)
+	}
+	reply, used, err := sendTriggerOnConn(conn)
+	if err != nil || !used || reply != "OK recovered" {
+		t.Fatalf("unexpected trigger reply from recovered socket: used=%v reply=%q err=%v", used, reply, err)
+	}
+}
+
+func TestTriggerSocketStopOnlyRemovesOwnedSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket test skipped on windows")
+	}
+	dir, err := os.MkdirTemp("/tmp", "ccown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "clip.sock")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	stop1, err := startTriggerSocket(ctx1, sockPath, 4096, func(bool) string { return "OK inst1" }, nil)
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("unix socket listen not permitted: %v", err)
+		}
+		t.Fatalf("start instance 1: %v", err)
+	}
+
+	// Simulate an external replacement of sockPath with a different inode.
+	if err := os.Remove(sockPath); err != nil {
+		t.Fatal(err)
+	}
+	otherLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherLn.Close()
+	otherInfo, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stopping instance 1 must NOT unlink the replacement socket owned by otherLn.
+	stop1()
+	afterInfo, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("stop1 removed replacement socket it did not own: %v", err)
+	}
+	if !os.SameFile(otherInfo, afterInfo) {
+		t.Fatalf("replacement socket inode changed unexpectedly")
+	}
+}
+
+func TestTriggerSocketConcurrentStartsAllowExactlyOneWinner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket test skipped on windows")
+	}
+	dir, err := os.MkdirTemp("/tmp", "ccrace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "clip.sock")
+
+	const workers = 6
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		stops   []func()
+		winners int
+		permErr bool
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	startCh := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-startCh
+			stop, err := startTriggerSocket(ctx, sockPath, 4096, func(bool) string {
+				return fmt.Sprintf("OK w%d", id)
+			}, nil)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				winners++
+				stops = append(stops, stop)
+			} else if errors.Is(err, syscall.EPERM) {
+				permErr = true
+			}
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+
+	for _, stop := range stops {
+		defer stop()
+	}
+	if permErr && winners == 0 {
+		t.Skip("unix socket listen not permitted")
+	}
+	if winners != 1 {
+		t.Fatalf("expected exactly 1 concurrent winner, got %d", winners)
+	}
+	if resp, err := dialPingSocket(sockPath); err != nil || resp != "OK pong" {
+		t.Fatalf("winning instance ping failed: resp=%q err=%v", resp, err)
+	}
 }

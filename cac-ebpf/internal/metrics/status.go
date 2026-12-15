@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -167,5 +168,36 @@ func (c *Collector) WriteStatusFile(path string) error {
 		return err
 	}
 	cleanup = false
+	return nil
+}
+
+// ReadStatusFile reads and decodes a JSON status snapshot written by WriteStatusFile.
+func ReadStatusFile(path string) (Snapshot, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	var snap Snapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return Snapshot{}, err
+	}
+	return snap, nil
+}
+
+// CheckStatusFreshness validates both readiness and updated_at freshness so external
+// health monitors do not trust a stale ready=true snapshot after write failures.
+func CheckStatusFreshness(snap Snapshot, now time.Time, maxAge time.Duration) error {
+	if !snap.Ready {
+		return fmt.Errorf("status snapshot reports ready=false")
+	}
+	if snap.UpdatedAt.IsZero() {
+		return fmt.Errorf("status snapshot is missing updated_at timestamp")
+	}
+	if maxAge > 0 {
+		age := now.Sub(snap.UpdatedAt)
+		if age > maxAge {
+			return fmt.Errorf("status snapshot is stale (updated_at age %s exceeds %s)", age.Round(time.Millisecond), maxAge)
+		}
+	}
 	return nil
 }

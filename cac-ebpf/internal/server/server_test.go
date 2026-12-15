@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"log"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -281,5 +285,114 @@ func TestServerPostDialLiveAntiLoopAndAcceptExitNoDeadlock(t *testing.T) {
 	}
 	if snap.TotalCompleted != 0 {
 		t.Fatalf("expected 0 completed sessions on anti-loop reject, got %d", snap.TotalCompleted)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServerStatusFileWriteFailureThrottleRecoveryAndShutdownWarn(t *testing.T) {
+	dir := t.TempDir()
+	// Place a regular file where the parent directory should be to trigger ENOTDIR deterministically.
+	parentPath := filepath.Join(dir, "status-parent")
+	if err := os.WriteFile(parentPath, []byte("blocker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statusPath := filepath.Join(parentPath, "status.json")
+
+	col := metrics.NewCollector("copy", "copy", "", 4)
+	eng := relay.NewCopyEngine(col)
+	defer eng.Close()
+
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf syncBuffer
+	srv, err := New(Options{
+		InterceptMode:         tproxy.InterceptDirect,
+		Upstream:              config.UpstreamSOCKS5{Host: "127.0.0.1", Port: 1080},
+		MaxSessions:           4,
+		Guard:                 policy.NewGuard(policy.GuardConfig{AllowLoopbackForTest: true}),
+		Engine:                eng,
+		Collector:             col,
+		StatusFile:            statusPath,
+		StatusRefreshInterval: 40 * time.Millisecond,
+		StatusLogInterval:     5 * time.Second,
+		Logger:                log.New(&logBuf, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ctx, ln) }()
+
+	// Let startup + several refresh ticks fail under throttling.
+	time.Sleep(220 * time.Millisecond)
+	duringFailLogs := logBuf.String()
+	failCount := strings.Count(duringFailLogs, "WARN status file write failed")
+	if failCount != 1 {
+		t.Fatalf("expected exactly 1 initial failure warning (throttled), got %d; logs:\n%s", failCount, duringFailLogs)
+	}
+
+	// Unblock parent path -> next refresh tick must recover and log recovery once.
+	if err := os.Remove(parentPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(parentPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logBuf.String(), "INFO status file write recovered") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(logBuf.String(), "INFO status file write recovered") {
+		t.Fatalf("expected status file recovery log, got:\n%s", logBuf.String())
+	}
+	if _, err := metrics.ReadStatusFile(statusPath); err != nil {
+		t.Fatalf("expected valid recovered status file, got: %v", err)
+	}
+
+	// Re-break parent path right before cancel so shutdown status write fails and logs a dedicated warning.
+	if err := os.RemoveAll(parentPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(parentPath, []byte("blocker-again"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("expected Serve to exit cleanly on ctx cancel, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not exit promptly after context cancel")
+	}
+
+	finalLogs := logBuf.String()
+	if !strings.Contains(finalLogs, "WARN failed to write shutdown status file") {
+		t.Fatalf("expected dedicated shutdown status write warning, got:\n%s", finalLogs)
 	}
 }

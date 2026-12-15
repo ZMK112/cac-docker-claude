@@ -81,10 +81,10 @@ git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scri
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.26
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.27
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.26 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.27 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -155,7 +155,7 @@ cac migrate --lan      # Update CLI from internal Gitea first, then run full mig
 | `cac docker port` | Forward a localhost port to the workstation container (`<port>` / `list` / `stop`). | 把本机端口转发到主容器。 |
 | `cac update [--lan]` / `cac docker update` | Update from GitHub Release or internal Gitea (`--lan`) with rollback on failure. | 从 GitHub Release 或内网 Gitea（`--lan`）原子更新，失败自动回滚。 |
 | `cac migrate [--dry-run] [--update\|--lan]` | Audit and migrate older `v0.1.x` / `v0.2.x` layouts, `.env`, `.secrets`, and containers with automatic config backup while preserving `data/`. | 一键检测并迁移旧版（`v0.1.x` / 旧 `v0.2.x`）安装目录、`.env`、`.secrets` 与容器栈（自动备份配置并保留 `data/` 登录态，支持 `--dry-run` 预览与 `--lan` 联更迁移）。 |
-| `cac docker destroy` | Remove containers, networks, and local images. | 删除容器、网络和本地镜像。 |
+| `cac docker destroy [--purge-dind-data]` | Remove containers, networks, and local images (preserves DinD persistent data volumes by default; pass `--purge-dind-data` to inspect and delete them after separate confirmation). | 删除容器、网络和本地镜像（默认保留 DinD 持久化数据卷；如需一并清除请加 `--purge-dind-data` 并经单独确认）。 |
 
 ## Proxy Modes
 
@@ -251,7 +251,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.26 bash scripts/package-source.sh
+PKG_VERSION=v0.2.27 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.26.zip`, `dist/cac-docker-claude-source-v0.2.26.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.27.zip`, `dist/cac-docker-claude-source-v0.2.27.sha256`, and `scripts/install-stable.sh` to the GitHub release.

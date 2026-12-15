@@ -976,7 +976,7 @@ _dk_cmd_start() {
     _info "Check with:   \033[1mcac docker check\033[0m"
     return 0
   fi
-  _dk_prepare_host_ports "$current_state" || return 1
+  _dk_prepare_host_ports || return 1
   local target_platform start_workspace="" data_dir_abs=""
   data_dir_abs="$(_dk_data_dir_abs)" || return 1
   _dk_assert_safe_data_dir_path "$data_dir_abs" || return 1
@@ -1217,39 +1217,69 @@ EOF
   esac
 }
 
-_dk_project_image_cleanup_candidates() {
-  local current_id protected_file images_file repo container_id
-  protected_file="$(mktemp)"
-  images_file="$(mktemp)"
+_dk_docker_err_is_not_found() {
+  local msg=""
+  msg="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$msg" in
+    *"no such image"*|*"no such object"*|*"no such container"*|*"not found"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
-  current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_dk_image" 2>/dev/null || true)"
-  [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
-  current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_dk_net_image" 2>/dev/null || true)"
-  [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
+_dk_project_image_cleanup_candidates() {
+  local current_id="" err_out="" protected_file="" images_file="" repo="" container_id=""
+  local ps_out="" ls_out="" ref=""
+  local -a protect_refs=("$_dk_image" "$_dk_net_image")
+
+  protected_file="$(mktemp)" || return 1
+  images_file="$(mktemp)" || { rm -f "$protected_file"; return 1; }
+
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     local cpp_ref=""
     cpp_ref="$(_dk_cpp_image_ref 2>/dev/null || true)"
-    if [[ -n "$cpp_ref" ]]; then
-      current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$cpp_ref" 2>/dev/null || true)"
-      [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
-    fi
+    [[ -n "$cpp_ref" ]] && protect_refs+=("$cpp_ref")
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     local dind_ref=""
     dind_ref="$(_dk_dind_image_ref 2>/dev/null || true)"
-    if [[ -n "$dind_ref" ]]; then
-      current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$dind_ref" 2>/dev/null || true)"
-      [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
-    fi
+    [[ -n "$dind_ref" ]] && protect_refs+=("$dind_ref")
   fi
 
+  for ref in "${protect_refs[@]}"; do
+    [[ -n "$ref" ]] || continue
+    if current_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$ref" 2>&1)"; then
+      [[ -n "$current_id" ]] && printf '%s\n' "$current_id" >> "$protected_file"
+    elif ! _dk_docker_err_is_not_found "$current_id"; then
+      _err "Failed to inspect protected image ${ref}: ${current_id:-unknown error}"
+      rm -f "$protected_file" "$images_file"
+      return 1
+    fi
+  done
+
+  if ! ps_out="$(_dk_host_docker ps -aq 2>&1)"; then
+    _err "Failed to list containers before old image cleanup: ${ps_out:-unknown error}"
+    rm -f "$protected_file" "$images_file"
+    return 1
+  fi
   while IFS= read -r container_id; do
     [[ -n "$container_id" ]] || continue
-    _dk_host_docker inspect -f '{{.Image}}' "$container_id" 2>/dev/null >> "$protected_file" || true
-  done < <(_dk_host_docker ps -aq 2>/dev/null || true)
+    if err_out="$(_dk_host_docker inspect -f '{{.Image}}' "$container_id" 2>&1)"; then
+      [[ -n "$err_out" ]] && printf '%s\n' "$err_out" >> "$protected_file"
+    elif ! _dk_docker_err_is_not_found "$err_out"; then
+      _err "Failed to inspect container ${container_id} before old image cleanup: ${err_out:-unknown error}"
+      rm -f "$protected_file" "$images_file"
+      return 1
+    fi
+  done <<< "$ps_out"
 
-  _dk_host_docker image ls --no-trunc --filter "label=com.cac-docker-claude.project=true" \
-    --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null >> "$images_file" || true
+  if ! ls_out="$(_dk_host_docker image ls --no-trunc --filter "label=com.cac-docker-claude.project=true" \
+    --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>&1)"; then
+    _err "Failed to list labeled project images: ${ls_out:-unknown error}"
+    rm -f "$protected_file" "$images_file"
+    return 1
+  fi
+  [[ -n "$ls_out" ]] && printf '%s\n' "$ls_out" >> "$images_file"
+
   for repo in \
     "ghcr.io/zmk112/cac-docker-claude" \
     "ghcr.io/zmk112/cac-docker-claude-cpp" \
@@ -1263,12 +1293,17 @@ _dk_project_image_cleanup_candidates() {
     "ghcr.io/zmk112/cac-docker" \
     "ghcr.io/nmhjklnm/cac-docker"
   do
-    _dk_host_docker image ls --no-trunc "$repo" \
-      --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null >> "$images_file" || true
+    if ! ls_out="$(_dk_host_docker image ls --no-trunc "$repo" \
+      --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>&1)"; then
+      _err "Failed to list images for ${repo}: ${ls_out:-unknown error}"
+      rm -f "$protected_file" "$images_file"
+      return 1
+    fi
+    [[ -n "$ls_out" ]] && printf '%s\n' "$ls_out" >> "$images_file"
   done
 
   awk -F '\t' '
-    NR == FNR { if ($1 != "") protected[$1] = 1; next }
+    FILENAME == ARGV[1] { if ($1 != "") protected[$1] = 1; next }
     {
       id=$1; repo=$2; tag=$3; size=$4; created=$5
       if (id == "" || seen[id "|" repo "|" tag]++) next
@@ -1283,7 +1318,10 @@ _dk_project_image_cleanup_candidates() {
 
 _dk_cleanup_project_images_now() {
   local candidates ref _repo _tag _size _created removed=0 failed=0
-  candidates="$(_dk_project_image_cleanup_candidates)"
+  if ! candidates="$(_dk_project_image_cleanup_candidates)"; then
+    _err "Aborted old project image cleanup because Docker image discovery failed."
+    return 1
+  fi
   [[ -n "$candidates" ]] || return 0
 
   while IFS=$'\t' read -r ref _repo _tag _size _created; do
@@ -1304,7 +1342,10 @@ _dk_cleanup_project_images_now() {
 
 _dk_prompt_cleanup_project_images() {
   local candidates ref _repo _tag size created
-  candidates="$(_dk_project_image_cleanup_candidates)"
+  if ! candidates="$(_dk_project_image_cleanup_candidates)"; then
+    _warn "Skipping old project image cleanup because Docker image discovery failed."
+    return 1
+  fi
   [[ -n "$candidates" ]] || return 0
 
   echo ""
@@ -1333,7 +1374,7 @@ _dk_cmd_rebuild() {
   echo ""
   if [[ "$state" == "running" || "$state" == "exited" || "$state" == "created" || "$state" == "restarting" ]]; then
     _dk_load_env
-    _dk_prepare_host_ports "$state" || return 1
+    _dk_prepare_host_ports || return 1
     _info "Recreating existing container to use the rebuilt image..."
     CAC_WORKSPACE_HOST="$recreate_workspace" _dk_compose up -d --force-recreate || return 1
     if _dk_wait_runtime_ready; then
@@ -1371,11 +1412,19 @@ _dk_cmd_root() {
 
 _dk_cmd_check() {
   _dk_init_readonly || return 1
-  local rc=0 ssh_enabled ssh_port runtime_user target_platform actual_platform net_actual_platform net_state singbox_enabled
+  local rc=0 ssh_enabled ssh_port runtime_user target_platform net_actual_platform net_state singbox_enabled
+  local container_name="" ws_state="" configured_ws_img="" configured_ws_id="" configured_ws_plat=""
+  local running_ws_id="" running_ws_ref="" ws_plat=""
   runtime_user="$(_dk_runtime_user_name)"
   target_platform="$(_dk_docker_platform)" || return 1
-  actual_platform="$(_dk_image_platform "$_dk_image")"
   net_actual_platform="$(_dk_image_platform "$_dk_net_image")"
+  if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
+    configured_ws_img="$(_dk_effective_workstation_image_ref)"
+  else
+    configured_ws_img="$_dk_image"
+  fi
+  container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
+  container_name="${container_name:-boris-main}"
   singbox_enabled="${SINGBOX_ENABLE:-$(_dk_read_env SINGBOX_ENABLE)}"
   singbox_enabled="${singbox_enabled:-1}"
 
@@ -1403,22 +1452,40 @@ _dk_cmd_check() {
   fi
 
   _dk_run_cac_check || rc=1
-  if [[ -n "$actual_platform" && "$actual_platform" != "$target_platform" ]]; then
-    _err "Main image platform mismatch: local image is ${actual_platform}, expected ${target_platform}"
-    rc=1
+
+  ws_state="$(_dk_container_state 2>/dev/null || true)"
+  if [[ "$ws_state" == "running" ]]; then
+    running_ws_id="$(_dk_host_docker inspect -f '{{.Image}}' "$container_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    running_ws_ref="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$container_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
   fi
+  if [[ -n "$running_ws_id" ]]; then
+    ws_plat="$(_dk_image_platform "$running_ws_id")"
+    if [[ -n "$ws_plat" && "$ws_plat" != "$target_platform" ]]; then
+      _err "Workstation running image platform mismatch (${running_ws_ref:-$running_ws_id}): running image is ${ws_plat}, expected ${target_platform}"
+      rc=1
+    fi
+    configured_ws_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$configured_ws_img" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    if [[ ( -n "$configured_ws_id" && "$running_ws_id" != "$configured_ws_id" ) || ( -z "$configured_ws_id" && -n "$running_ws_ref" && "$running_ws_ref" != "$configured_ws_img" ) ]]; then
+      _warn "Workstation image differs from configuration: running ${running_ws_ref:-$running_ws_id}, configured ${configured_ws_img} (apply with: cac docker restart)"
+      configured_ws_plat="$(_dk_image_platform "$configured_ws_img")"
+      if [[ -n "$configured_ws_plat" && "$configured_ws_plat" != "$target_platform" ]]; then
+        _err "Configured workstation image platform mismatch (${configured_ws_img}): local image is ${configured_ws_plat}, expected ${target_platform}"
+        rc=1
+      fi
+    fi
+  else
+    ws_plat="$(_dk_image_platform "$configured_ws_img")"
+    if [[ -n "$ws_plat" && "$ws_plat" != "$target_platform" ]]; then
+      _err "Workstation image platform mismatch (${configured_ws_img}): local image is ${ws_plat}, expected ${target_platform}"
+      rc=1
+    fi
+  fi
+
   if [[ -n "$net_actual_platform" && "$net_actual_platform" != "$target_platform" ]]; then
     _err "Gateway image platform mismatch: local image is ${net_actual_platform}, expected ${target_platform}"
     rc=1
   fi
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
-    local cpp_active_img="" cpp_plat=""
-    cpp_active_img="$(_dk_effective_workstation_image_ref)"
-    cpp_plat="$(_dk_image_platform "$cpp_active_img")"
-    if [[ -n "$cpp_plat" && "$cpp_plat" != "$target_platform" ]]; then
-      _err "C++ image platform mismatch (${cpp_active_img}): local image is ${cpp_plat}, expected ${target_platform}"
-      rc=1
-    fi
     printf "\033[1mC++ Toolchain\033[0m\n"
     if _dk_compose exec -T "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
       if _dk_compose exec -T "$_dk_service" /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
@@ -1657,10 +1724,44 @@ _dk_cmd_status() {
   echo ""
 }
 
+_dk_cmd_destroy_usage() {
+  cat <<'EOF'
+Usage: cac docker destroy [options]
+
+Remove containers, networks, and local images while preserving DinD persistent
+data volumes (cac_dind_data, cac_dind_rootless_data) by default.
+
+Options:
+  --purge-dind-data   Inspect and, after a separate confirmation listing the
+                      actual existing DinD persistent data volumes, remove them.
+  -h, --help          Show this help
+EOF
+}
+
 _dk_cmd_destroy() {
+  local purge_dind_data=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --purge-dind-data)
+        purge_dind_data=1
+        shift
+        ;;
+      -h|--help)
+        _dk_cmd_destroy_usage
+        return 0
+        ;;
+      *)
+        _err "Unknown option for 'cac docker destroy': $1"
+        _dk_cmd_destroy_usage
+        return 1
+        ;;
+    esac
+  done
+
   _dk_init || return 1
-  local down_rc=0 dind_mode="privileged" proj_name=""
-  if _dk_prompt_yes_no "Remove container and image?" "N"; then
+  local down_rc=0 dind_mode="privileged" proj_name="" vol="" existing_out=""
+  local -a existing_dind_vols=()
+  if _dk_prompt_yes_no "Remove containers, networks, and local images? (DinD persistent data volumes will be preserved)" "N"; then
     _dk_port_stop_all
     _dk_clip_stop --quiet || true
     if declare -F _dk_dind_mode >/dev/null 2>&1; then
@@ -1674,23 +1775,57 @@ _dk_cmd_destroy() {
       proj_name="$(basename "$(_docker_dir)" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
     fi
     if [[ -f "$(_docker_dir)/docker-compose.dind.yml" ]] && declare -F _dk_dind_compose_with_files >/dev/null 2>&1; then
-      _dk_dind_compose_with_files "$dind_mode" down --rmi local --volumes --remove-orphans || down_rc=$?
+      _dk_dind_compose_with_files "$dind_mode" down --rmi local --remove-orphans || down_rc=$?
     else
-      _dk_compose down --rmi local --volumes --remove-orphans || down_rc=$?
+      _dk_compose down --rmi local --remove-orphans || down_rc=$?
     fi
     if [[ -n "$proj_name" ]]; then
-      # Clean up both privileged and rootless DinD data volumes in case the user ever switched modes.
-      _dk_host_docker volume rm \
-        "${proj_name}_cac_dind_sock" \
-        "${proj_name}_cac_dind_data" \
-        "${proj_name}_cac_dind_rootless_data" >/dev/null 2>&1 || true
+      # Remove only ephemeral DinD runtime transport resources; persistent data volumes stay untouched by default.
+      _dk_host_docker volume rm "${proj_name}_cac_dind_sock" >/dev/null 2>&1 || true
       _dk_host_docker network rm "${proj_name}_cac_dind_lan" >/dev/null 2>&1 || true
     fi
     if [[ "$down_rc" -ne 0 ]]; then
-      _err "Failed to remove one or more containers/volumes (exit ${down_rc})"
+      _err "Failed to remove one or more containers/networks/images (exit ${down_rc})"
       return "$down_rc"
     fi
-    _ok "Removed"
+    _ok "Removed containers, networks, and local images"
+
+    if [[ -n "$proj_name" ]] && declare -F _dk_dind_list_existing_data_volumes >/dev/null 2>&1; then
+      if [[ "$purge_dind_data" -eq 1 ]]; then
+        if ! existing_out="$(_dk_dind_list_existing_data_volumes "$proj_name")"; then
+          return 1
+        fi
+        while IFS= read -r vol; do
+          [[ -n "$vol" ]] && existing_dind_vols+=("$vol")
+        done <<< "$existing_out"
+        if [[ "${#existing_dind_vols[@]}" -eq 0 ]]; then
+          _info "No persistent DinD data volumes found."
+        else
+          echo ""
+          _warn "The following persistent DinD data volume(s) store inner Docker images, containers, named volumes, and database state:"
+          for vol in "${existing_dind_vols[@]}"; do
+            printf '  • %s\n' "$vol"
+          done
+          if _dk_prompt_yes_no "Permanently delete these DinD persistent data volume(s)?" "N"; then
+            _dk_dind_purge_data_volumes "$proj_name" "${existing_dind_vols[@]}" || return 1
+          else
+            _info "Kept DinD persistent data volume(s): ${existing_dind_vols[*]}"
+          fi
+        fi
+      else
+        if existing_out="$(_dk_dind_list_existing_data_volumes "$proj_name" 2>/dev/null)"; then
+          while IFS= read -r vol; do
+            [[ -n "$vol" ]] && existing_dind_vols+=("$vol")
+          done <<< "$existing_out"
+          if [[ "${#existing_dind_vols[@]}" -gt 0 ]]; then
+            _info "Preserved DinD persistent data volume(s): ${existing_dind_vols[*]} (use 'cac docker destroy --purge-dind-data' to delete them)"
+          fi
+        fi
+      fi
+    elif [[ "$purge_dind_data" -eq 1 ]]; then
+      _err "Could not determine Compose project name to inspect DinD data volumes."
+      return 1
+    fi
   fi
 }
 
@@ -1844,7 +1979,7 @@ cmd_docker() {
     logs)     _dk_cmd_logs "${1:-}" ;;
     update)   _dk_cmd_update "$@" ;;
     migrate)  _dk_cmd_migrate "$@" ;;
-    destroy)  _dk_cmd_destroy ;;
+    destroy)  _dk_cmd_destroy "$@" ;;
     ""|help|-h|--help)
       cat <<'EOF'
 Usage: cac docker <subcommand>
@@ -1870,7 +2005,7 @@ Usage: cac docker <subcommand>
   logs       Follow container logs
   update     Update from GitHub Release or internal Gitea (--lan) with rollback
   migrate    Migrate legacy/older config, layout, secrets, and containers to the current architecture
-  destroy    Remove container/network/images
+  destroy    Remove containers/networks/local images (preserves DinD data volumes unless --purge-dind-data)
 EOF
       ;;
     *)

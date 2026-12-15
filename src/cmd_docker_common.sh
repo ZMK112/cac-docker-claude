@@ -651,14 +651,76 @@ _dk_claude_state_summary() {
   fi
 }
 
+_dk_gateway_publishes_ssh_port() {
+  local want_bind="$1" want_port="$2" net_name="" inspect_json=""
+  net_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || true)}"
+  net_name="${net_name:-boris-net}"
+  inspect_json="$(_dk_host_docker inspect "$net_name" 2>/dev/null || true)"
+  [[ -n "$inspect_json" ]] || return 1
+  python3 - "$want_bind" "$want_port" "$inspect_json" <<'PY'
+import json, sys
+
+want_bind, want_port, raw = sys.argv[1:4]
+
+def norm_ip(ip: str) -> str:
+    ip = (ip or "").strip()
+    if ip in ("localhost", "127.0.0.1"):
+        return "127.0.0.1"
+    if ip in ("", "0.0.0.0"):
+        return "0.0.0.0"
+    if ip in ("::", "[::]"):
+        return "::"
+    return ip
+
+try:
+    data = json.loads(raw)
+except Exception:
+    raise SystemExit(1)
+
+if isinstance(data, list):
+    if not data:
+        raise SystemExit(1)
+    obj = data[0]
+elif isinstance(data, dict):
+    obj = data
+else:
+    raise SystemExit(1)
+
+state = obj.get("State") or {}
+if not state.get("Running") and state.get("Status") != "running":
+    raise SystemExit(1)
+
+ports = (obj.get("NetworkSettings") or {}).get("Ports") or {}
+bindings = ports.get("22/tcp") or []
+target_bind = norm_ip(want_bind)
+target_port = str(want_port).strip()
+
+for entry in bindings:
+    if not isinstance(entry, dict):
+        continue
+    hip = norm_ip(str(entry.get("HostIp", "")))
+    hport = str(entry.get("HostPort", "")).strip()
+    if hport == target_port and hip == target_bind:
+        raise SystemExit(0)
+
+raise SystemExit(1)
+PY
+}
+
 _dk_prepare_host_ports() {
-  local current_state="${1:-}" ssh_bind ssh_port next_port
+  local _unused_state="${1:-}" ssh_bind ssh_port next_port
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
   ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
   ssh_port="${ssh_port:-2222}"
 
-  if [[ "$current_state" != "running" ]] && [[ "$(_dk_host_port_available "$ssh_bind" "$ssh_port")" != "1" ]]; then
+  # Reuse the configured host SSH bind/port when this project's running gateway container
+  # already publishes that exact mapping to container port 22/tcp.
+  if _dk_gateway_publishes_ssh_port "$ssh_bind" "$ssh_port"; then
+    return 0
+  fi
+
+  if [[ "$(_dk_host_port_available "$ssh_bind" "$ssh_port")" != "1" ]]; then
     next_port="$(_dk_next_free_host_port "$ssh_bind" "$ssh_port")" || {
       _err "No free SSH port found starting from ${ssh_port}"
       return 1

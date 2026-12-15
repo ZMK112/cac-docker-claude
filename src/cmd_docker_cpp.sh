@@ -21,6 +21,10 @@ _dk_default_cpp_image_ref() {
 }
 
 _dk_cpp_image_ref() {
+  if declare -F _dk_resolved_cpp_image_ref >/dev/null 2>&1; then
+    _dk_resolved_cpp_image_ref
+    return $?
+  fi
   local raw="${CAC_CPP_IMAGE:-}"
   if [[ -z "$raw" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
     raw="$(_dk_read_env CAC_CPP_IMAGE 2>/dev/null || true)"
@@ -31,6 +35,8 @@ _dk_cpp_image_ref() {
 _dk_effective_workstation_image_ref() {
   if _dk_cpp_enabled; then
     _dk_cpp_image_ref
+  elif declare -F _dk_resolved_base_image_ref >/dev/null 2>&1; then
+    _dk_resolved_base_image_ref
   else
     printf '%s\n' "${_dk_image:-$(_dk_default_image_ref)}"
   fi

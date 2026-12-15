@@ -2461,3 +2461,747 @@ C8_STUB
   [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$cpp_dir/.env" get CAC_ENABLE_CPP)" == "0" ]]
 )
 
+# 37. v0.2.26 Audit #01: Reinstall, legacy migration, upgrade, and rollback preserve custom CAC_DATA (both sync_tree.py and rsync paths).
+(
+  set -euo pipefail
+  audit01_root="$tmp_dir/audit01"
+  mkdir -p "$audit01_root"
+
+  # Build a lightweight rsync shim when host lacks rsync so BOTH branches in install.sh & cmd_self.sh are exercised.
+  rsync_shim_bin="$audit01_root/rsync-bin"
+  rsync_args_log="$audit01_root/rsync-args.log"
+  mkdir -p "$rsync_shim_bin"
+  if command -v rsync >/dev/null 2>&1; then
+    cat > "$rsync_shim_bin/rsync" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$rsync_args_log"
+exec "$(command -v rsync)" "\$@"
+EOF
+  else
+    cat > "$rsync_shim_bin/rsync" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "$rsync_args_log"
+py_args=()
+src=""
+dst=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -a) shift ;;
+    --delete) py_args+=(--delete); shift ;;
+    --exclude=*)
+      val="\${1#--exclude=}"
+      val="\${val#/}"
+      val="\${val%/}"
+      if [[ "\$val" == *"*"* || "\$val" == ".DS_Store" || "\$val" == "__pycache__" ]]; then
+        py_args+=(--exclude-name "\$val")
+      else
+        py_args+=(--exclude-path "\$val")
+      fi
+      shift
+      ;;
+    --exclude)
+      val="\${2#/}"
+      val="\${val%/}"
+      if [[ "\$val" == *"*"* || "\$val" == ".DS_Store" || "\$val" == "__pycache__" ]]; then
+        py_args+=(--exclude-name "\$val")
+      else
+        py_args+=(--exclude-path "\$val")
+      fi
+      shift 2
+      ;;
+    --filter=*) shift ;;
+    --filter) shift 2 ;;
+    *)
+      if [[ -z "\$src" ]]; then
+        src="\${1%/}"
+      else
+        dst="\${1%/}"
+      fi
+      shift
+      ;;
+  esac
+done
+exec python3 "$repo_root/docker/lib/sync_tree.py" "\${py_args[@]}" "\$src" "\$dst"
+EOF
+  fi
+  chmod +x "$rsync_shim_bin/rsync"
+
+  # Prepare a PATH without rsync so we also explicitly test the Python sync_tree.py branch even on hosts with rsync.
+  py_only_bin="$audit01_root/py-only-bin"
+  mkdir -p "$py_only_bin"
+  for tool_name in bash sh python3 mkdir cp mv rm ln chmod cat grep sed awk tr head tail find mktemp dirname basename uname id readlink touch sleep date cmp; do
+    tool_path="$(command -v "$tool_name" 2>/dev/null || true)"
+    [[ -n "$tool_path" ]] && ln -sfn "$tool_path" "$py_only_bin/$tool_name"
+  done
+
+  stat_ino() {
+    python3 -c 'import os,sys; print(os.lstat(sys.argv[1]).st_ino)' "$1"
+  }
+
+  for sync_mode in py rsync; do
+    run_path="$PATH"
+    if [[ "$sync_mode" == "py" ]]; then
+      run_path="$py_only_bin"
+    else
+      : > "$rsync_args_log"
+      run_path="$rsync_shim_bin:$PATH"
+    fi
+
+    # 37a. Custom relative CAC_DATA + default data: reinstall, upgrade success, and upgrade rollback keep files and inodes intact.
+    h_rel="$audit01_root/home-rel-${sync_mode}"
+    mkdir -p "$h_rel"
+    PATH="$run_path" HOME="$h_rel" bash "$repo_root/install.sh" --yes >/dev/null
+    mkdir -p "$h_rel/.cac/docker/state-local/home" "$h_rel/.cac/docker/data/home"
+    printf 'rel-custom-%s\n' "$sync_mode" > "$h_rel/.cac/docker/state-local/home/marker.txt"
+    printf 'rel-default-%s\n' "$sync_mode" > "$h_rel/.cac/docker/data/home/marker.txt"
+    python3 "$repo_root/docker/lib/dotenv.py" "$h_rel/.cac/docker/.env" set CAC_DATA "./state-local"
+    ino_custom_0="$(stat_ino "$h_rel/.cac/docker/state-local")"
+    ino_default_0="$(stat_ino "$h_rel/.cac/docker/data")"
+
+    PATH="$run_path" HOME="$h_rel" bash "$repo_root/install.sh" --yes >/dev/null
+    [[ "$(stat_ino "$h_rel/.cac/docker/state-local")" == "$ino_custom_0" ]]
+    [[ "$(stat_ino "$h_rel/.cac/docker/data")" == "$ino_default_0" ]]
+    [[ "$(cat "$h_rel/.cac/docker/state-local/home/marker.txt")" == "rel-custom-${sync_mode}" ]]
+    [[ "$(cat "$h_rel/.cac/docker/data/home/marker.txt")" == "rel-default-${sync_mode}" ]]
+    if [[ "$sync_mode" == "rsync" ]]; then
+      grep -q -- '--exclude=/docker/state-local' "$rsync_args_log"
+    fi
+
+    # Upgrade success preserves custom directory and inode.
+    PATH="$run_path" HOME="$h_rel" bash -euo pipefail -c "
+      export CAC_ROOT=\"$h_rel/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_self.sh\"
+      _self_cmd_upgrade \"$repo_root\" >/dev/null
+    "
+    [[ "$(stat_ino "$h_rel/.cac/docker/state-local")" == "$ino_custom_0" ]]
+    [[ "$(cat "$h_rel/.cac/docker/state-local/home/marker.txt")" == "rel-custom-${sync_mode}" ]]
+
+    # Upgrade rollback (broken incoming install.sh) restores previous install and keeps custom CAC_DATA & inode intact.
+    bad_src="$audit01_root/bad-src-${sync_mode}"
+    python3 "$repo_root/docker/lib/sync_tree.py" --exclude-path .git --exclude-path tests "$repo_root" "$bad_src"
+    printf '\nexit 42\n' >> "$bad_src/install.sh"
+    if PATH="$run_path" HOME="$h_rel" bash -euo pipefail -c "
+      export CAC_ROOT=\"$h_rel/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_self.sh\"
+      _self_cmd_upgrade \"$bad_src\" >/dev/null 2>&1
+    "; then
+      exit 1
+    fi
+    [[ "$(stat_ino "$h_rel/.cac/docker/state-local")" == "$ino_custom_0" ]]
+    [[ "$(cat "$h_rel/.cac/docker/state-local/home/marker.txt")" == "rel-custom-${sync_mode}" ]]
+    [[ "$(cat "$h_rel/.cac/docker/data/home/marker.txt")" == "rel-default-${sync_mode}" ]]
+
+    # 37b. Absolute in-tree CAC_DATA, in-tree symlink to external target, and external CAC_DATA.
+    h_abs="$audit01_root/home-abs-${sync_mode}"
+    ext_target="$audit01_root/ext-target-${sync_mode}"
+    ext_only="$audit01_root/ext-only-${sync_mode}"
+    mkdir -p "$h_abs" "$ext_target/home" "$ext_only/home"
+    printf 'ext-link-data\n' > "$ext_target/home/link.txt"
+    printf 'ext-only-data\n' > "$ext_only/home/only.txt"
+    PATH="$run_path" HOME="$h_abs" bash "$repo_root/install.sh" --yes >/dev/null
+
+    abs_custom="$h_abs/.cac/source/docker/abs-state"
+    mkdir -p "$abs_custom/home"
+    printf 'abs-ok\n' > "$abs_custom/home/a.txt"
+    python3 "$repo_root/docker/lib/dotenv.py" "$h_abs/.cac/docker/.env" set CAC_DATA "$abs_custom"
+    ino_abs="$(stat_ino "$abs_custom")"
+    PATH="$run_path" HOME="$h_abs" bash "$repo_root/install.sh" --yes >/dev/null
+    [[ "$(stat_ino "$abs_custom")" == "$ino_abs" ]]
+    [[ "$(cat "$abs_custom/home/a.txt")" == "abs-ok" ]]
+
+    # In-tree symlink preserved as symlink, external target intact.
+    ln -s "$ext_target" "$h_abs/.cac/docker/link-state"
+    python3 "$repo_root/docker/lib/dotenv.py" "$h_abs/.cac/docker/.env" set CAC_DATA "./link-state"
+    ino_link="$(stat_ino "$h_abs/.cac/docker/link-state")"
+    PATH="$run_path" HOME="$h_abs" bash "$repo_root/install.sh" --yes >/dev/null
+    [[ -L "$h_abs/.cac/docker/link-state" ]]
+    [[ "$(stat_ino "$h_abs/.cac/docker/link-state")" == "$ino_link" ]]
+    [[ "$(cat "$ext_target/home/link.txt")" == "ext-link-data" ]]
+
+    # External path stays untouched in place.
+    python3 "$repo_root/docker/lib/dotenv.py" "$h_abs/.cac/docker/.env" set CAC_DATA "$ext_only"
+    ino_ext="$(stat_ino "$ext_only")"
+    PATH="$run_path" HOME="$h_abs" bash "$repo_root/install.sh" --yes >/dev/null
+    [[ "$(stat_ino "$ext_only")" == "$ino_ext" ]]
+    [[ "$(cat "$ext_only/home/only.txt")" == "ext-only-data" ]]
+  done
+
+  # 37c. Legacy non-symlink ~/.cac/docker with custom CAC_DATA migrates custom directory cleanly into ~/.cac/source/docker.
+  h_mig="$audit01_root/home-legacy-mig"
+  mkdir -p "$h_mig/.cac/docker/custom-mig/home" "$h_mig/.cac/docker/data/home"
+  printf 'mig-custom\n' > "$h_mig/.cac/docker/custom-mig/home/m.txt"
+  printf 'mig-default\n' > "$h_mig/.cac/docker/data/home/d.txt"
+  python3 "$repo_root/docker/lib/dotenv.py" "$h_mig/.cac/docker/.env" set CAC_DATA "./custom-mig"
+  HOME="$h_mig" bash "$repo_root/install.sh" --yes >/dev/null
+  [[ -L "$h_mig/.cac/docker" ]]
+  [[ "$(cat "$h_mig/.cac/docker/custom-mig/home/m.txt")" == "mig-custom" ]]
+  [[ "$(cat "$h_mig/.cac/docker/data/home/d.txt")" == "mig-default" ]]
+
+  # 37d. Conflicting CAC_DATA (managed source path ./lib) aborts reinstall before deleting anything.
+  h_bad="$audit01_root/home-conflict"
+  mkdir -p "$h_bad"
+  HOME="$h_bad" bash "$repo_root/install.sh" --yes >/dev/null
+  printf 'keep-extra\n' > "$h_bad/.cac/source/unmanaged-sentinel.txt"
+  python3 "$repo_root/docker/lib/dotenv.py" "$h_bad/.cac/docker/.env" set CAC_DATA "./lib"
+  if HOME="$h_bad" bash "$repo_root/install.sh" --yes >/dev/null 2>&1; then
+    exit 1
+  fi
+  [[ -f "$h_bad/.cac/source/unmanaged-sentinel.txt" ]]
+)
+
+# 38. v0.2.26 Audit #02: cac migrate works when config is already complete, detects standalone CAC_CPP_IMAGE update, and plans recreate for running C++ container.
+(
+  set -euo pipefail
+  m02_home="$tmp_dir/audit02-home"
+  m02_bin="$tmp_dir/audit02-bin"
+  m02_ws="$tmp_dir/audit02-ws"
+  mkdir -p "$m02_home" "$m02_bin" "$m02_ws"
+  HOME="$m02_home" bash "$repo_root/install.sh" --yes >/dev/null
+
+  cat > "$m02_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  info) exit 0 ;;
+  ps) exit 0 ;;
+  image)
+    if [[ "${2:-}" == "inspect" ]]; then
+      echo "Error response from daemon: No such image: ${4:-}" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  inspect)
+    if [[ "${MIGRATE_MOCK_RUNNING:-0}" == "1" ]]; then
+      target="${2:-}"
+      case "$target" in
+        boris-main)
+          printf '[{"State":{"Status":"running","Running":true},"Image":"sha256:cppold","Config":{"Image":"ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.25","Env":["CAC_PROXY_GATEWAY=192.168.188.2"]},"HostConfig":{"NetworkMode":"cac_lan","SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"]},"Mounts":[{"Destination":"/workspace","Source":"%s"}]}]\n' "${MIGRATE_MOCK_WS:-/tmp}"
+          exit 0
+          ;;
+        boris-net)
+          printf '[{"State":{"Status":"running","Running":true},"Image":"sha256:netcur","Config":{"Image":"ghcr.io/zmk112/cac-docker-claude-net:%s"},"HostConfig":{"NetworkMode":"cac_wan"}}]\n' "${MIGRATE_MOCK_TAG:-v0.2.27}"
+          exit 0
+          ;;
+      esac
+    fi
+    echo "Error: No such object" >&2
+    exit 1
+    ;;
+  compose)
+    if [[ "${2:-}" == "version" ]]; then echo "Docker Compose version v2.33.0"; exit 0; fi
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  chmod +x "$m02_bin/docker"
+
+  cat > "$m02_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./data
+CAC_ENABLE_DIND=0
+EOF
+
+  # Populate all current defaults first.
+  PATH="$m02_bin:$PATH" HOME="$m02_home" CAC_DOCKER_DIR="$m02_home/.cac/docker" "$m02_home/.cac/bin/cac" migrate --yes --no-restart >/dev/null
+
+  # Now config is fully up to date (no obsolete keys, no missing defaults): all three commands must exit 0.
+  out_dry="$(PATH="$m02_bin:$PATH" HOME="$m02_home" CAC_DOCKER_DIR="$m02_home/.cac/docker" "$m02_home/.cac/bin/cac" migrate --dry-run 2>&1)"
+  printf '%s\n' "$out_dry" | grep -q "no migration needed"
+  PATH="$m02_bin:$PATH" HOME="$m02_home" CAC_DOCKER_DIR="$m02_home/.cac/docker" "$m02_home/.cac/bin/cac" migrate --dry-run --no-restart >/dev/null
+  PATH="$m02_bin:$PATH" HOME="$m02_home" CAC_DOCKER_DIR="$m02_home/.cac/docker" "$m02_home/.cac/bin/cac" migrate --yes --no-restart >/dev/null
+
+  # Setting only CAC_CPP_IMAGE to previous release must list only that single update.
+  python3 "$repo_root/docker/lib/dotenv.py" "$m02_home/.cac/docker/.env" set CAC_CPP_IMAGE "ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.25"
+  out_cpp_only="$(PATH="$m02_bin:$PATH" HOME="$m02_home" CAC_DOCKER_DIR="$m02_home/.cac/docker" "$m02_home/.cac/bin/cac" migrate --dry-run 2>&1)"
+  printf '%s\n' "$out_cpp_only" | grep -q "Migration Plan (1 item)"
+  printf '%s\n' "$out_cpp_only" | grep -q "Migrate CAC_CPP_IMAGE: ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.25"
+
+  # With CAC_ENABLE_CPP=1 and a running container on old C++ image, dry-run must plan container recreation.
+  python3 "$repo_root/docker/lib/dotenv.py" "$m02_home/.cac/docker/.env" set CAC_ENABLE_CPP "1"
+  out_cpp_run="$(MIGRATE_MOCK_RUNNING=1 MIGRATE_MOCK_WS="$m02_ws" MIGRATE_MOCK_TAG="$CAC_DOCKER_IMAGE_TAG" PATH="$m02_bin:$PATH" HOME="$m02_home" CAC_DOCKER_DIR="$m02_home/.cac/docker" "$m02_home/.cac/bin/cac" migrate --dry-run --workspace "$m02_ws" 2>&1)"
+  printf '%s\n' "$out_cpp_run" | grep -q "Migrate CAC_CPP_IMAGE:"
+  printf '%s\n' "$out_cpp_run" | grep -qE "Container upgrade needed|Recreate running/existing stack"
+)
+
+# 39. v0.2.26 Audit #03: destroy preserves DinD persistent volumes by default; --purge-dind-data lists actual volumes and requires explicit confirmation.
+(
+  set -euo pipefail
+  d03_home="$tmp_dir/audit03-home"
+  d03_bin="$tmp_dir/audit03-bin"
+  d03_log="$tmp_dir/audit03-docker.log"
+  mkdir -p "$d03_home" "$d03_bin"
+  HOME="$d03_home" bash "$repo_root/install.sh" --yes >/dev/null
+
+  cat > "$d03_bin/docker" <<EOF
+#!/usr/bin/env bash
+printf 'CALL: %s\n' "\$*" >> "$d03_log"
+if [[ "\${1:-}" == "inspect" ]]; then
+  echo "cac03"
+  exit 0
+fi
+if [[ "\${1:-}" == "volume" && "\${2:-}" == "inspect" ]]; then
+  case "\${3:-}" in
+    \${MOCK_EXISTING_VOLS:-none}) exit 0 ;;
+  esac
+  for v in \${MOCK_EXISTING_VOLS:-}; do
+    if [[ "\$v" == "\${3:-}" ]]; then exit 0; fi
+  done
+  echo "Error response from daemon: get \${3:-}: no such volume" >&2
+  exit 1
+fi
+if [[ "\${1:-}" == "volume" && "\${2:-}" == "rm" ]]; then
+  if [[ "\${MOCK_RM_FAIL:-0}" == "1" ]]; then
+    echo "Error response from daemon: volume is in use" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+EOF
+  chmod +x "$d03_bin/docker"
+
+  # Test across DinD disabled, privileged, rootless, and mode-switched (both volumes existing).
+  for case_spec in "0:privileged:cac03_cac_dind_data" "1:privileged:cac03_cac_dind_data" "1:rootless:cac03_cac_dind_rootless_data" "1:rootless:cac03_cac_dind_data cac03_cac_dind_rootless_data"; do
+    IFS=':' read -r d_en d_mode vols_exist <<< "$case_spec"
+    cat > "$d03_home/.cac/docker/.env" <<EOF
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_ENABLE_DIND=${d_en}
+CAC_DIND_MODE=${d_mode}
+CAC_NET_CONTAINER_NAME=boris-net
+EOF
+    : > "$d03_log"
+    MOCK_EXISTING_VOLS="$vols_exist" PATH="$d03_bin:$PATH" HOME="$d03_home" CAC_DOCKER_DIR="$d03_home/.cac/docker" \
+      "$d03_home/.cac/bin/cac" docker destroy <<< "y" >/dev/null 2>&1
+    # Plain destroy must NEVER pass --volumes or remove persistent DinD data volumes.
+    if grep -q -- '--volumes' "$d03_log"; then exit 1; fi
+    if grep -qE 'volume rm.*cac03_cac_dind(_rootless)?_data' "$d03_log"; then exit 1; fi
+  done
+
+  # --purge-dind-data with cancelled second confirmation must list volumes but NOT delete them.
+  : > "$d03_log"
+  out_cancel="$(printf 'y\nn\n' | MOCK_EXISTING_VOLS="cac03_cac_dind_data cac03_cac_dind_rootless_data" \
+    PATH="$d03_bin:$PATH" HOME="$d03_home" CAC_DOCKER_DIR="$d03_home/.cac/docker" "$d03_home/.cac/bin/cac" docker destroy --purge-dind-data 2>&1)"
+  printf '%s\n' "$out_cancel" | grep -q "cac03_cac_dind_data"
+  printf '%s\n' "$out_cancel" | grep -q "cac03_cac_dind_rootless_data"
+  if grep -qE 'volume rm.*cac03_cac_dind(_rootless)?_data' "$d03_log"; then exit 1; fi
+
+  # --purge-dind-data with both confirmations deletes ONLY the existing listed volume.
+  : > "$d03_log"
+  printf 'y\ny\n' | MOCK_EXISTING_VOLS="cac03_cac_dind_rootless_data" \
+    PATH="$d03_bin:$PATH" HOME="$d03_home" CAC_DOCKER_DIR="$d03_home/.cac/docker" "$d03_home/.cac/bin/cac" docker destroy --purge-dind-data >/dev/null 2>&1
+  grep -q 'CALL: volume rm cac03_cac_dind_rootless_data$' "$d03_log"
+  if grep -q 'CALL: volume rm cac03_cac_dind_data$' "$d03_log"; then exit 1; fi
+)
+
+# 40. v0.2.26 Audit #04: Centralized image resolution keeps CLI preparation and Compose config --images 100% aligned across all 6 modes + custom repo/tag/digest + C++ build.
+(
+  set -euo pipefail
+  unset CAC_DATA CAC_SSH_PASSWORD CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE \
+    CAC_DOCKER_IMAGE_REPO CAC_NET_IMAGE_REPO CAC_CPP_IMAGE_REPO CAC_DIND_IMAGE_REPO CAC_DIND_ROOTLESS_IMAGE_REPO \
+    CAC_DOCKER_IMAGE_TAG CAC_IMAGE_VERSION CAC_ENABLE_CPP CAC_ENABLE_DIND CAC_DIND_MODE CAC_DOCKER_BUILD_LOCAL
+  r04_home="$tmp_dir/audit04-home"
+  mkdir -p "$r04_home"
+  HOME="$r04_home" bash "$repo_root/install.sh" --yes >/dev/null
+  cat > "$r04_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./data
+EOF
+
+  for cpp in 0 1; do
+    for dind_case in off privileged rootless; do
+      dind_on=1
+      dind_mode="$dind_case"
+      if [[ "$dind_case" == "off" ]]; then
+        dind_on=0
+        dind_mode="privileged"
+      fi
+      HOME="$r04_home" \
+      CAC_DOCKER_DIR="$r04_home/.cac/docker" \
+      CAC_DOCKER_IMAGE_TAG="review-test" \
+      CAC_DOCKER_BUILD_LOCAL=0 \
+      CAC_ENABLE_CPP="$cpp" \
+      CAC_ENABLE_DIND="$dind_on" \
+      CAC_DIND_MODE="$dind_mode" \
+      bash -euo pipefail -c "
+        export CAC_ROOT=\"$r04_home/.cac/source\"
+        source \"\$CAC_ROOT/src/utils.sh\"
+        source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+        source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+        source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+        source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+        source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+        _dk_init_readonly >/dev/null 2>&1
+        _dk_load_env
+        if [[ $cpp -eq 1 ]]; then
+          ws_img=\"\$(_dk_resolved_cpp_image_ref)\"
+        else
+          ws_img=\"\$(_dk_resolved_base_image_ref)\"
+        fi
+        net_img=\"\$(_dk_resolved_net_image_ref)\"
+        expected=(\"\$ws_img\" \"\$net_img\")
+        if [[ $dind_on -eq 1 ]]; then
+          expected+=(\"\$(_dk_resolved_dind_image_ref)\")
+        fi
+        want_sorted=\"\$(printf '%s\n' \"\${expected[@]}\" | sort)\"
+        got_sorted=\"\$(_dk_compose config --images 2>/dev/null | sort)\"
+        [[ \"\$want_sorted\" == \"\$got_sorted\" ]]
+        grep -q ':review-test$' <<< \"\$got_sorted\"
+      "
+    done
+  done
+
+  # Custom repo, explicit tag, digest override, and C++ build base-vs-product distinction.
+  digest="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  HOME="$r04_home" \
+  CAC_DOCKER_DIR="$r04_home/.cac/docker" \
+  CAC_DOCKER_IMAGE_REPO="registry.example.internal/team/cac-base" \
+  CAC_DOCKER_IMAGE_TAG="custom-tag" \
+  CAC_CPP_IMAGE="registry.example.internal/team/cac-cpp:cpp-explicit" \
+  CAC_NET_IMAGE="registry.example.internal/team/cac-net@${digest}" \
+  CAC_ENABLE_CPP=1 \
+  CAC_ENABLE_DIND=0 \
+  CAC_DOCKER_BUILD_LOCAL=1 \
+  bash -euo pipefail -c "
+    export CAC_ROOT=\"$r04_home/.cac/source\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+    _dk_init_readonly >/dev/null 2>&1
+    _dk_load_env
+    cfg_json=\"\$(_dk_compose config --format json 2>/dev/null)\"
+    python3 - \"\$cfg_json\" \"$digest\" <<'PY'
+import json, sys
+cfg = json.loads(sys.argv[1])
+digest = sys.argv[2]
+svcs = cfg['services']
+assert svcs['cac']['image'] == 'registry.example.internal/team/cac-cpp:cpp-explicit', svcs['cac']['image']
+assert svcs['cac']['build']['args']['CAC_BASE_IMAGE'] == 'registry.example.internal/team/cac-base:custom-tag', svcs['cac']['build']['args']
+assert svcs['net']['image'] == f'registry.example.internal/team/cac-net@{digest}', svcs['net']['image']
+PY
+  "
+)
+
+# 41. v0.2.26 Audit #05: start and rebuild check gateway's actual published 22/tcp binding instead of workstation state.
+(
+  set -euo pipefail
+  p05_home="$tmp_dir/audit05-home"
+  mkdir -p "$p05_home"
+  HOME="$p05_home" bash "$repo_root/install.sh" --yes >/dev/null
+
+  run_port_case() {
+    local mode="$1" ws_state="$2" gw_running="$3" gw_ip="$4" gw_port="$5" cfg_bind="$6" cfg_port="$7" occupied_ports="$8" expect_port="$9"
+    local env_path="$p05_home/.cac/docker/.env"
+    cat > "$env_path" <<EOF
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./data
+CAC_HOST_SSH_BIND=${cfg_bind}
+CAC_HOST_SSH_PORT=${cfg_port}
+EOF
+    HOME="$p05_home" CAC_DOCKER_DIR="$p05_home/.cac/docker" bash -euo pipefail -c "
+      export CAC_ROOT=\"$p05_home/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_ports.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_clip.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker.sh\"
+      _dk_init() { _dk_env_file=\"$env_path\"; _dk_refresh_image_ref; }
+      _dk_prepare_ssh_password_env() { :; }
+      _dk_container_state() { echo \"$ws_state\"; }
+      _dk_cmd_create() { return 0; }
+      _dk_wait_runtime_ready() { return 0; }
+      _dk_prompt_cleanup_project_images() { return 0; }
+      _dk_compose() {
+        case \"\${1:-}\" in
+          ps) [[ \"$gw_running\" == \"true\" ]] && echo running || echo exited; return 0 ;;
+          up) return 0 ;;
+          *) return 0 ;;
+        esac
+      }
+      _dk_host_docker() {
+        if [[ \"\${1:-}\" == \"inspect\" ]]; then
+          printf '[{\"State\":{\"Running\":%s,\"Status\":\"%s\"},\"NetworkSettings\":{\"Ports\":{\"22/tcp\":[{\"HostIp\":\"%s\",\"HostPort\":\"%s\"}]}}}]\n' \
+            \"$gw_running\" \"\$([[ \"$gw_running\" == \"true\" ]] && echo running || echo exited)\" \"$gw_ip\" \"$gw_port\"
+          return 0
+        fi
+        return 0
+      }
+      _dk_host_port_available() {
+        case \",${occupied_ports},\" in
+          *\",\${2},\"*) echo 0 ;;
+          *) echo 1 ;;
+        esac
+      }
+      _dk_dind_enabled() { return 1; }
+      _dk_cpp_enabled() { return 1; }
+      _dk_docker_platform() { echo linux/amd64; }
+      _dk_local_image_matches_platform() { return 0; }
+      _dk_can_build_local() { return 1; }
+      _dk_assert_safe_data_dir_path() { return 0; }
+      _dk_assert_safe_host_mount_path() { return 0; }
+      _dk_workspace_host_abs() { echo \"$tmp_dir\"; }
+      _dk_workspace_host_current() { echo \"$tmp_dir\"; }
+      _dk_data_dir_abs() { echo \"$p05_home/.cac/docker/data\"; }
+      _dk_clip_autostart_if_supported() { :; }
+      if [[ \"$mode\" == \"start\" ]]; then
+        _dk_cmd_start >/dev/null 2>&1
+      else
+        _dk_cmd_rebuild >/dev/null 2>&1
+      fi
+      got_port=\"\$(_dk_read_env CAC_HOST_SSH_PORT)\"
+      [[ \"\$got_port\" == \"$expect_port\" ]]
+    "
+  }
+
+  # 1) Exited workstation + running gateway publishing 127.0.0.1:2222 -> reuse 2222 on both start and rebuild.
+  run_port_case start   exited  true  127.0.0.1 2222 127.0.0.1 2222 "2222" 2222
+  run_port_case rebuild exited  true  127.0.0.1 2222 127.0.0.1 2222 "2222" 2222
+  # 2) Running workstation + exited gateway + third-party occupying 2222 -> detect real conflict & switch to 2223.
+  run_port_case start   running false 127.0.0.1 2222 127.0.0.1 2222 "2222" 2223
+  run_port_case rebuild running false 127.0.0.1 2222 127.0.0.1 2222 "2222" 2223
+  # 3) Running gateway on 2222 + user changed configured port to 2225 (free -> keep 2225; occupied -> switch to 2226).
+  run_port_case start   exited  true  127.0.0.1 2222 127.0.0.1 2225 "2222"      2225
+  run_port_case rebuild running true  127.0.0.1 2222 127.0.0.1 2225 "2222,2225" 2226
+)
+
+# 42. v0.2.26 Audit #06: cac docker check uses effective/running workstation image, ignores idle base mismatch, catches running mismatch, and warns on config drift.
+(
+  set -euo pipefail
+  unset CAC_ENABLE_SSH SINGBOX_ENABLE CAC_HOST_SSH_PORT CAC_HOST_SSH_BIND CAC_ENABLE_CPP CAC_ENABLE_DIND \
+    CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DOCKER_PLATFORM
+  c06_home="$tmp_dir/audit06-home"
+  mkdir -p "$c06_home"
+  HOME="$c06_home" bash "$repo_root/install.sh" --yes >/dev/null
+  cat > "$c06_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./data
+CAC_ENABLE_CPP=1
+CAC_DOCKER_PLATFORM=linux/amd64
+CAC_ENABLE_SSH=0
+SINGBOX_ENABLE=0
+EOF
+
+  run_check_case() {
+    local run_id="$1" run_ref="$2" cpp_id="$3" run_plat="$4" cpp_plat="$5" base_plat="$6" cpp_tool_ok="$7"
+    HOME="$c06_home" CAC_DOCKER_DIR="$c06_home/.cac/docker" bash -euo pipefail -c "
+      export CAC_ROOT=\"$c06_home/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_ports.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_clip.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker.sh\"
+      _dk_init_readonly() { _dk_env_file=\"$c06_home/.cac/docker/.env\"; _dk_refresh_image_ref; }
+      _dk_docker_platform() { echo linux/amd64; }
+      _dk_container_state() { echo running; }
+      curl() { echo 198.51.100.1; }
+      _dk_host_docker() {
+        if [[ \"\${1:-}\" == \"inspect\" && \"\${3:-}\" == \"{{.Image}}\" ]]; then echo \"$run_id\"; return 0; fi
+        if [[ \"\${1:-}\" == \"inspect\" && \"\${3:-}\" == \"{{.Config.Image}}\" ]]; then echo \"$run_ref\"; return 0; fi
+        if [[ \"\${1:-}\" == \"image\" && \"\${2:-}\" == \"inspect\" && \"\${5:-}\" == *\"-cpp:\"* ]]; then echo \"$cpp_id\"; return 0; fi
+        return 1
+      }
+      _dk_image_platform() {
+        case \"\$1\" in
+          \"$run_id\") echo \"$run_plat\" ;;
+          *\"-cpp:\"*) echo \"$cpp_plat\" ;;
+          *\"-net:\"*) echo linux/amd64 ;;
+          *\"cac-docker-claude:\"*) echo \"$base_plat\" ;;
+          *) echo \"\" ;;
+        esac
+      }
+      _dk_compose() {
+        case \"\${1:-}\" in
+          ps) echo running; return 0 ;;
+          exec)
+            if [[ \"\$*\" == *\"cac-cpp-check\"* && \"$cpp_tool_ok\" != \"1\" ]]; then return 1; fi
+            if [[ \"\$*\" == *\"curl\"* ]]; then echo 203.0.113.10; return 0; fi
+            return 0
+            ;;
+          *) return 0 ;;
+        esac
+      }
+      _dk_run_cac_check() { return 0; }
+      _dk_dind_enabled() { return 1; }
+      _dk_port_list() { echo \"(none)\"; }
+      _dk_cmd_check
+    "
+  }
+
+  # 1) Idle base image is linux/arm64 while active C++ running image is linux/amd64 -> PASS (rc=0).
+  run_check_case "sha256:cpp1" "ghcr.io/zmk112/cac-docker-claude-cpp:${CAC_DOCKER_IMAGE_TAG}" "sha256:cpp1" "linux/amd64" "linux/amd64" "linux/arm64" 1 >/dev/null
+
+  # 2) Running container image ID is linux/arm64 even though configured tag is linux/amd64 -> FAIL (rc=1).
+  if out_bad_run="$(run_check_case "sha256:runarm" "ghcr.io/zmk112/cac-docker-claude-cpp:${CAC_DOCKER_IMAGE_TAG}" "sha256:runarm" "linux/arm64" "linux/amd64" "linux/amd64" 1 2>&1)"; then
+    exit 1
+  fi
+  printf '%s\n' "$out_bad_run" | grep -q "Workstation running image platform mismatch"
+
+  # 3) Config switched to C++ but container still runs base image -> explicit drift warning shown.
+  if out_drift="$(run_check_case "sha256:base1" "ghcr.io/zmk112/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" "sha256:cpp1" "linux/amd64" "linux/amd64" "linux/amd64" 0 2>&1)"; then
+    exit 1
+  fi
+  printf '%s\n' "$out_drift" | grep -q "Workstation image differs from configuration"
+)
+
+# 43. v0.2.26 Audit #07: dind off --purge-data inspects and deletes each volume individually, reporting errors & returning non-zero on failure.
+(
+  set -euo pipefail
+  d07_home="$tmp_dir/audit07-home"
+  mkdir -p "$d07_home"
+  HOME="$d07_home" bash "$repo_root/install.sh" --yes >/dev/null
+
+  run_dind_purge_case() {
+    local vol_state="$1"
+    cat > "$d07_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./data
+CAC_ENABLE_DIND=1
+CAC_DIND_MODE=rootless
+EOF
+    HOME="$d07_home" CAC_DOCKER_DIR="$d07_home/.cac/docker" bash -euo pipefail -c "
+      export CAC_ROOT=\"$d07_home/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+      _dk_init() { _dk_env_file=\"$d07_home/.cac/docker/.env\"; _dk_refresh_image_ref; }
+      _dk_container_state() { echo exited; }
+      _dk_compose() { return 0; }
+      _dk_dind_compose_with_files() { return 0; }
+      _dk_workspace_host_current() { echo \"$tmp_dir\"; }
+      _dk_host_docker() {
+        if [[ \"\${1:-}\" == \"inspect\" ]]; then echo cac07; return 0; fi
+        if [[ \"\${1:-}\" == \"volume\" && \"\${2:-}\" == \"inspect\" ]]; then
+          case \"$vol_state:\${3:-}\" in
+            one_missing:cac07_cac_dind_data) echo 'Error: no such volume' >&2; return 1 ;;
+            one_missing:cac07_cac_dind_rootless_data) return 0 ;;
+            one_in_use:cac07_cac_dind_data) echo 'Error: no such volume' >&2; return 1 ;;
+            one_in_use:cac07_cac_dind_rootless_data) return 0 ;;
+            both_ok:*) return 0 ;;
+          esac
+          return 1
+        fi
+        if [[ \"\${1:-}\" == \"volume\" && \"\${2:-}\" == \"rm\" ]]; then
+          if [[ \"$vol_state\" == \"one_in_use\" && \"\${3:-}\" == \"cac07_cac_dind_rootless_data\" ]]; then
+            echo 'Error response from daemon: volume is in use' >&2
+            return 1
+          fi
+          return 0
+        fi
+        return 0
+      }
+      _dk_cmd_dind off --purge-data
+    "
+  }
+
+  # Case 1: one volume missing, other removed -> rc=0
+  out_one_miss="$(run_dind_purge_case one_missing 2>&1)"
+  printf '%s\n' "$out_one_miss" | grep -q "Isolated DinD sidecar disabled"
+  printf '%s\n' "$out_one_miss" | grep -q "Purged DinD data volume(s): cac07_cac_dind_rootless_data"
+
+  # Case 2: one volume missing, other in use -> rc=1, error preserved, sidecar disable still reported
+  if out_in_use="$(run_dind_purge_case one_in_use 2>&1)"; then
+    exit 1
+  fi
+  printf '%s\n' "$out_in_use" | grep -q "Isolated DinD sidecar disabled"
+  printf '%s\n' "$out_in_use" | grep -q "volume is in use"
+
+  # Case 3: both volumes present and removed -> rc=0
+  out_both="$(run_dind_purge_case both_ok 2>&1)"
+  printf '%s\n' "$out_both" | grep -q "cac07_cac_dind_data"
+  printf '%s\n' "$out_both" | grep -q "cac07_cac_dind_rootless_data"
+)
+
+# 44. v0.2.26 Audit #09: _dk_project_image_cleanup_candidates handles empty protected list, protected IDs, duplicate tags, and Docker query failures.
+(
+  set -euo pipefail
+  c09_home="$tmp_dir/audit09-home"
+  mkdir -p "$c09_home"
+  HOME="$c09_home" bash "$repo_root/install.sh" --yes >/dev/null
+  cat > "$c09_home/.cac/docker/.env" <<'EOF'
+PROXY_URI=socks5://127.0.0.1:1080
+CAC_DATA=./data
+EOF
+
+  run_cleanup_case() {
+    local case_mode="$1"
+    HOME="$c09_home" CAC_DOCKER_DIR="$c09_home/.cac/docker" bash -euo pipefail -c "
+      export CAC_ROOT=\"$c09_home/.cac/source\"
+      source \"\$CAC_ROOT/src/utils.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_dind.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker_cpp.sh\"
+      source \"\$CAC_ROOT/src/cmd_docker.sh\"
+      _dk_env_file=\"$c09_home/.cac/docker/.env\"
+      _dk_refresh_image_ref
+      _dk_host_docker() {
+        if [[ \"\${1:-}\" == \"image\" && \"\${2:-}\" == \"inspect\" ]]; then
+          if [[ \"$case_mode\" == \"with_protected\" && \"\${5:-}\" == \"\$_dk_image\" ]]; then
+            echo \"sha256:prot111\"
+            return 0
+          fi
+          echo \"Error response from daemon: No such image: \${5:-}\" >&2
+          return 1
+        fi
+        if [[ \"\${1:-}\" == \"ps\" ]]; then
+          if [[ \"$case_mode\" == \"docker_fail\" ]]; then
+            echo \"Cannot connect to the Docker daemon\" >&2
+            return 1
+          fi
+          return 0
+        fi
+        if [[ \"\${1:-}\" == \"image\" && \"\${2:-}\" == \"ls\" ]]; then
+          if [[ \"\$*\" == *\"label=com.cac-docker-claude.project=true\"* ]]; then
+            printf 'sha256:old111\tghcr.io/zmk112/cac-docker-claude\tv0.2.20\t2.1GB\t2 weeks ago\n'
+            if [[ \"$case_mode\" == \"with_protected\" ]]; then
+              printf 'sha256:prot111\tghcr.io/zmk112/cac-docker-claude\t%s\t2.2GB\t1 day ago\n' \"\$CAC_DOCKER_IMAGE_TAG\"
+            fi
+          elif [[ \"\$*\" == *\"ghcr.io/zmk112/cac-docker-claude\"* && \"\$*\" != *\"-cpp\"* && \"\$*\" != *\"-net\"* && \"\$*\" != *\"-dind\"* ]]; then
+            # Return duplicate entry for same old tag to verify deduplication.
+            printf 'sha256:old111\tghcr.io/zmk112/cac-docker-claude\tv0.2.20\t2.1GB\t2 weeks ago\n'
+          fi
+          return 0
+        fi
+        return 0
+      }
+      if [[ \"$case_mode\" == \"docker_fail\" ]]; then
+        _dk_cleanup_project_images_now
+      else
+        _dk_project_image_cleanup_candidates
+      fi
+    "
+  }
+
+  # 1) Empty protected list still finds old image and deduplicates duplicate label+repo hits.
+  out_empty="$(run_cleanup_case empty_protected)"
+  [[ "$(printf '%s\n' "$out_empty" | grep -c 'ghcr.io/zmk112/cac-docker-claude:v0.2.20')" -eq 1 ]]
+
+  # 2) Protected ID is excluded while old image remains listed once.
+  out_prot="$(run_cleanup_case with_protected)"
+  [[ "$(printf '%s\n' "$out_prot" | grep -c 'ghcr.io/zmk112/cac-docker-claude:v0.2.20')" -eq 1 ]]
+  if printf '%s\n' "$out_prot" | grep -q "${CAC_DOCKER_IMAGE_TAG}"; then exit 1; fi
+
+  # 3) Docker query failure aborts cleanup with non-zero exit instead of treating as empty list.
+  if out_fail="$(run_cleanup_case docker_fail 2>&1)"; then
+    exit 1
+  fi
+  printf '%s\n' "$out_fail" | grep -q "Aborted old project image cleanup"
+)
+

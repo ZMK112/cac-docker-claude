@@ -66,6 +66,8 @@ class VersionSyncTests(unittest.TestCase):
             "docker/docker-compose.dind-rootless.yml",
             "docker/docker-compose.dind.build.yml",
             "docker/lib/dotenv.py",
+            "docker/lib/preserved_state.py",
+            "docker/lib/sync_tree.py",
             "docker/lib/protocols.py",
             "docker/lib/singbox.py",
             "docker/lib/config.py",

@@ -94,9 +94,64 @@ _dk_is_pinned_image_ref() {
   [[ -n "$tag" && "$tag" != "latest" ]]
 }
 
+_dk_resolve_service_image_ref() {
+  local env_key="$1" default_ref="$2" saved=""
+  if [[ -n "${!env_key:-}" ]] && { ! declare -F _dk_env_is_loaded >/dev/null 2>&1 || ! _dk_env_is_loaded "$env_key"; }; then
+    printf '%s\n' "${!env_key}"
+    return 0
+  fi
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    saved="$(_dk_read_env "$env_key" 2>/dev/null || true)"
+    if [[ -n "$saved" ]]; then
+      printf '%s\n' "$saved"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$default_ref"
+}
+
+_dk_resolved_base_image_ref() {
+  _dk_resolve_service_image_ref CAC_DOCKER_IMAGE "$(_dk_default_image_ref)"
+}
+
+_dk_resolved_net_image_ref() {
+  _dk_resolve_service_image_ref CAC_NET_IMAGE "$(_dk_default_net_image_ref)"
+}
+
+_dk_resolved_cpp_image_ref() {
+  local default_ref=""
+  if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
+    default_ref="$(_dk_default_cpp_image_ref)"
+  else
+    default_ref="${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  fi
+  _dk_resolve_service_image_ref CAC_CPP_IMAGE "$default_ref"
+}
+
+_dk_resolved_dind_image_ref() {
+  local mode="${1:-}" env_key="" default_ref=""
+  if [[ -z "$mode" ]]; then
+    if declare -F _dk_dind_mode >/dev/null 2>&1; then
+      mode="$(_dk_dind_mode)" || return 1
+    else
+      mode="privileged"
+    fi
+  fi
+  if [[ "$mode" == "rootless" ]]; then
+    env_key="CAC_DIND_ROOTLESS_IMAGE"
+    default_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  else
+    env_key="CAC_DIND_IMAGE"
+    default_ref="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  fi
+  _dk_resolve_service_image_ref "$env_key" "$default_ref"
+}
+
 _dk_resolve_image_ref() {
-  local image explicit
-  explicit="${CAC_DOCKER_IMAGE:-}"
+  local image explicit=""
+  if [[ -n "${CAC_DOCKER_IMAGE:-}" ]] && { ! declare -F _dk_env_is_loaded >/dev/null 2>&1 || ! _dk_env_is_loaded CAC_DOCKER_IMAGE; }; then
+    explicit="$CAC_DOCKER_IMAGE"
+  fi
   image="${explicit:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
   if [[ -n "$image" ]]; then
     if [[ -z "$explicit" ]] && _dk_is_legacy_default_image_ref "$image"; then
@@ -374,16 +429,18 @@ _dk_build_runtime_image_locally() {
   local cpp_img="" cpp_actual=""
   platform="$(_dk_docker_platform)" || return 1
   proxy_uri="${PROXY_URI:-$(_dk_read_env PROXY_URI)}"
+  _dk_image="$(_dk_resolved_base_image_ref)" || return 1
+  _dk_net_image="$(_dk_resolved_net_image_ref)" || return 1
   main_actual="$(_dk_image_platform "$_dk_image")"
   net_actual="$(_dk_image_platform "$_dk_net_image")"
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     cpp_on=1
-    cpp_img="$(_dk_cpp_image_ref)" || return 1
+    cpp_img="$(_dk_resolved_cpp_image_ref)" || return 1
     cpp_actual="$(_dk_image_platform "$cpp_img")"
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     dind_on=1
-    dind_img="$(_dk_dind_image_ref)" || return 1
+    dind_img="$(_dk_resolved_dind_image_ref)" || return 1
     dind_actual="$(_dk_image_platform "$dind_img")"
   fi
 
@@ -454,7 +511,7 @@ _dk_build_runtime_image_locally() {
 }
 
 _dk_prepare_pinned_runtime_image() {
-  local platform img actual_platform="" ws_img="" dind_img="" cpp_on=0 dind_on=0
+  local platform img actual_platform="" ws_img="" net_img="" dind_img="" cpp_on=0 dind_on=0
   local -a targets=()
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     cpp_on=1
@@ -464,15 +521,17 @@ _dk_prepare_pinned_runtime_image() {
   fi
 
   if [[ "$cpp_on" -eq 1 ]]; then
-    ws_img="$(_dk_cpp_image_ref)" || return 1
+    ws_img="$(_dk_resolved_cpp_image_ref)" || return 1
   else
-    ws_img="$_dk_image"
+    ws_img="$(_dk_resolved_base_image_ref)" || return 1
   fi
+  net_img="$(_dk_resolved_net_image_ref)" || return 1
+  _dk_net_image="$net_img"
   _dk_assert_pinned_image_ref "$ws_img" || return 1
-  _dk_assert_pinned_image_ref "$_dk_net_image" || return 1
-  targets=("$ws_img" "$_dk_net_image")
+  _dk_assert_pinned_image_ref "$net_img" || return 1
+  targets=("$ws_img" "$net_img")
   if [[ "$dind_on" -eq 1 ]]; then
-    dind_img="$(_dk_dind_image_ref)" || return 1
+    dind_img="$(_dk_resolved_dind_image_ref)" || return 1
     _dk_assert_pinned_image_ref "$dind_img" || return 1
     targets+=("$dind_img")
   fi
@@ -842,11 +901,17 @@ _dk_compose_prepare_context() {
   if declare -F _dk_dind_workspace_mode >/dev/null 2>&1; then
     _dk_prepared_dind_ws_mode="$(_dk_dind_workspace_mode)"
   fi
+  _dk_prepared_base_image="$(_dk_resolved_base_image_ref)"
+  _dk_prepared_net_image="$(_dk_resolved_net_image_ref)"
+  _dk_prepared_cpp_image="$(_dk_resolved_cpp_image_ref)"
+  _dk_prepared_dind_image="$(_dk_resolved_dind_image_ref privileged)"
+  _dk_prepared_dind_rootless_image="$(_dk_resolved_dind_image_ref rootless)"
 }
 
 _dk_compose() {
   local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
   local runtime_uid runtime_gid
+  local resolved_base_img="" resolved_net_img="" resolved_cpp_img="" resolved_dind_img="" resolved_dind_rl_img=""
   local -a files=()
   if [[ "${_dk_compose_prepared:-0}" == "1" ]]; then
     files=("${_dk_prepared_compose_files[@]}")
@@ -856,6 +921,11 @@ _dk_compose() {
     runtime_gid="$_dk_prepared_gid"
     dind_mode="$_dk_prepared_dind_mode"
     dind_ws_mode="$_dk_prepared_dind_ws_mode"
+    resolved_base_img="${_dk_prepared_base_image:-$(_dk_resolved_base_image_ref)}"
+    resolved_net_img="${_dk_prepared_net_image:-$(_dk_resolved_net_image_ref)}"
+    resolved_cpp_img="${_dk_prepared_cpp_image:-$(_dk_resolved_cpp_image_ref)}"
+    resolved_dind_img="${_dk_prepared_dind_image:-$(_dk_resolved_dind_image_ref privileged)}"
+    resolved_dind_rl_img="${_dk_prepared_dind_rootless_image:-$(_dk_resolved_dind_image_ref rootless)}"
   else
     case "$subcmd" in
       up|create|run|restart)
@@ -875,6 +945,11 @@ _dk_compose() {
     if declare -F _dk_dind_workspace_mode >/dev/null 2>&1; then
       dind_ws_mode="$(_dk_dind_workspace_mode)"
     fi
+    resolved_base_img="$(_dk_resolved_base_image_ref)"
+    resolved_net_img="$(_dk_resolved_net_image_ref)"
+    resolved_cpp_img="$(_dk_resolved_cpp_image_ref)"
+    resolved_dind_img="$(_dk_resolved_dind_image_ref privileged)"
+    resolved_dind_rl_img="$(_dk_resolved_dind_image_ref rootless)"
   fi
   case "$subcmd" in
     up|create|run)
@@ -899,6 +974,11 @@ _dk_compose() {
     CAC_DOCKER_PLATFORM="$platform" \
     DOCKER_DEFAULT_PLATFORM="$platform" \
     CAC_IMAGE_VERSION="${CAC_IMAGE_VERSION:-${CAC_DOCKER_IMAGE_TAG:-v${CAC_VERSION:-dev}}}" \
+    CAC_DOCKER_IMAGE="$resolved_base_img" \
+    CAC_NET_IMAGE="$resolved_net_img" \
+    CAC_CPP_IMAGE="$resolved_cpp_img" \
+    CAC_DIND_IMAGE="$resolved_dind_img" \
+    CAC_DIND_ROOTLESS_IMAGE="$resolved_dind_rl_img" \
     CAC_WORKSPACE_HOST="$workspace_host" \
     CAC_FAKE_UID="$runtime_uid" \
     CAC_FAKE_GID="$runtime_gid" \
@@ -912,6 +992,7 @@ _dk_wait_runtime_ready() {
   local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
   local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
+  local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image=""
   local -a _dk_prepared_compose_files=()
 
   runtime_user="$(_dk_runtime_user_name)"
@@ -981,6 +1062,7 @@ _dk_wait_net_ready() {
   local net_state="" ready_rc="" singbox_enabled="" ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
   local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
+  local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image=""
   local -a _dk_prepared_compose_files=()
 
   singbox_enabled="${SINGBOX_ENABLE:-$(_dk_read_env SINGBOX_ENABLE)}"

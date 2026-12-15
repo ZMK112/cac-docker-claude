@@ -190,11 +190,35 @@ _dk_migrate_copy_missing_state_item() {
   [[ -L "$dst" ]] || chmod -R u+rwX "$dst" 2>/dev/null || true
 }
 
+_dk_migrate_docker_state_items() {
+  local src_dir="$1" docker_dir="$2" tool="" cand=""
+  for cand in \
+    "${src_dir}/docker/lib/preserved_state.py" \
+    "${CAC_ROOT:+${CAC_ROOT}/docker/lib/preserved_state.py}" \
+    "${HOME}/.cac/source/docker/lib/preserved_state.py"
+  do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+      tool="$cand"
+      break
+    fi
+  done
+  if [[ -n "$tool" ]]; then
+    python3 "$tool" plan \
+      --source-dir "$src_dir" \
+      --docker-dir "$docker_dir" \
+      --emit docker-items
+    return $?
+  fi
+  printf '%s\n' .env .secrets data mounts.json docker-compose.mounts.yml
+}
+
 _dk_migrate_canonicalize_docker_link() {
   local cac_home="${HOME}/.cac"
-  local source_docker="${cac_home}/source/docker"
+  local source_root="${cac_home}/source"
+  local source_docker="${source_root}/docker"
   local target_dir="${cac_home}/docker"
   local source_abs="" target_abs="" state_dir="" old_backup="" item=""
+  local -a docker_items=()
 
   [[ -d "$source_docker" && -f "${source_docker}/docker-compose.yml" ]] || return 0
   source_abs="$(cd "$source_docker" && pwd -P)"
@@ -205,8 +229,18 @@ _dk_migrate_canonicalize_docker_link() {
 
   state_dir="$(umask 077 && mktemp -d "${cac_home}/.migrate-docker-state.XXXXXX")" || return 1
   if [[ -e "$target_dir" || -L "$target_dir" ]]; then
-    for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
+    local items_out=""
+    if ! items_out="$(_dk_migrate_docker_state_items "$source_root" "$target_dir")"; then
+      rm -rf "$state_dir"
+      return 1
+    fi
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && docker_items+=("$item")
+    done <<< "$items_out"
+
+    for item in "${docker_items[@]+"${docker_items[@]}"}"; do
       if [[ -e "${target_dir}/${item}" || -L "${target_dir}/${item}" ]]; then
+        mkdir -p "$(dirname "${state_dir}/${item}")" || { rm -rf "$state_dir"; return 1; }
         cp -RPp "${target_dir}/${item}" "${state_dir}/${item}" || { rm -rf "$state_dir"; return 1; }
       fi
     done
@@ -225,9 +259,15 @@ _dk_migrate_canonicalize_docker_link() {
   fi
 
   local collision=0
-  for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
+  for item in "${docker_items[@]+"${docker_items[@]}"}"; do
     if [[ -e "${state_dir}/${item}" || -L "${state_dir}/${item}" ]]; then
       if [[ ! -e "${source_abs}/${item}" && ! -L "${source_abs}/${item}" ]]; then
+        mkdir -p "$(dirname "${source_abs}/${item}")" || {
+          rm -f "$target_dir"
+          [[ -n "$old_backup" && ( -e "$old_backup" || -L "$old_backup" ) ]] && mv "$old_backup" "$target_dir"
+          _warn "Preserved state backup: ${state_dir}"
+          return 1
+        }
         if ! cp -RPp "${state_dir}/${item}" "${source_abs}/${item}"; then
           rm -f "$target_dir"
           [[ -n "$old_backup" && ( -e "$old_backup" || -L "$old_backup" ) ]] && mv "$old_backup" "$target_dir"
@@ -235,14 +275,14 @@ _dk_migrate_canonicalize_docker_link() {
           return 1
         fi
         [[ -L "${source_abs}/${item}" ]] || chmod -R u+rwX "${source_abs}/${item}" 2>/dev/null || true
-      elif [[ "$item" == "data" ]]; then
+      elif [[ "$item" != ".env" && "$item" != ".secrets" && "$item" != "mounts.json" && "$item" != "docker-compose.mounts.yml" ]]; then
         collision=1
       fi
     fi
   done
 
   if [[ "$collision" -eq 1 && -n "$old_backup" ]]; then
-    _warn "Both old ~/.cac/docker/data and ~/.cac/source/docker/data existed; preserved previous directory at ${old_backup}"
+    _warn "Both old ~/.cac/docker and ~/.cac/source/docker had existing data; preserved previous directory at ${old_backup}"
   elif [[ -n "$old_backup" ]]; then
     chmod -R u+rwX "$old_backup" 2>/dev/null || true
     rm -rf "$old_backup" 2>/dev/null || true
@@ -1216,7 +1256,7 @@ _dk_cmd_migrate() {
       local config_mutated=0
       if [[ "${#obsolete_keys_found[@]}" -gt 0 || "${#env_updates[@]}" -gt 0 || "$need_image_update" -eq 1 \
         || "$need_net_image_update" -eq 1 || "$need_dind_image_update" -eq 1 || "$need_dind_rootless_update" -eq 1 \
-        || "$need_dind_client_update" -eq 1 || "$need_ssh_pw_rotate" -eq 1 || "$need_dind_mode_fix" -eq 1 \
+        || "$need_cpp_image_update" -eq 1 || "$need_ssh_pw_rotate" -eq 1 || "$need_dind_mode_fix" -eq 1 \
         || "$need_mihomo_rerender" -eq 1 || "$need_secrets_sync" -eq 1 || "$need_mounts_refresh" -eq 1 ]]; then
         config_mutated=1
       fi
@@ -1243,12 +1283,19 @@ _dk_cmd_migrate() {
         warnings+=("--no-restart set: existing containers will keep old runtime until you run 'cac migrate' or 'cac docker restart'.")
       fi
 
-      old_image_candidates="$(_dk_project_image_cleanup_candidates)"
-      if [[ -n "$old_image_candidates" ]]; then
-        old_image_count="$(printf '%s\n' "$old_image_candidates" | grep -c . || true)"
-        if [[ "$cleanup_images" -eq 1 ]]; then
-          actions+=("[docker] Remove ${old_image_count} unused old project Docker image(s)")
+      if old_image_candidates="$(_dk_project_image_cleanup_candidates)"; then
+        if [[ -n "$old_image_candidates" ]]; then
+          old_image_count="$(printf '%s\n' "$old_image_candidates" | grep -c . || true)"
+          if [[ "$cleanup_images" -eq 1 ]]; then
+            actions+=("[docker] Remove ${old_image_count} unused old project Docker image(s)")
+          fi
         fi
+      else
+        if [[ "$cleanup_images" -eq 1 ]]; then
+          _err "Failed to query Docker images for --cleanup-images."
+          return 1
+        fi
+        warnings+=("Could not query local Docker images for old-image cleanup check.")
       fi
     else
       if [[ "$force_rebuild" -eq 1 ]]; then
@@ -1370,8 +1417,14 @@ _dk_cmd_migrate() {
     fi
 
     if [[ "$need_cac_dist_migrate" -eq 1 ]]; then
-      local st_item=""
-      for st_item in .env .secrets data mounts.json docker-compose.mounts.yml; do
+      local st_item="" dist_items_out=""
+      local -a dist_items=()
+      dist_items_out="$(_dk_migrate_docker_state_items "${HOME}/.cac/source" "${HOME}/.cac-dist/docker" 2>/dev/null || printf '%s\n' .env .secrets data mounts.json docker-compose.mounts.yml)"
+      while IFS= read -r st_item; do
+        [[ -n "$st_item" ]] && dist_items+=("$st_item")
+      done <<< "$dist_items_out"
+      for st_item in "${dist_items[@]+"${dist_items[@]}"}"; do
+        mkdir -p "$(dirname "${docker_dir}/${st_item}")" || return 1
         _dk_migrate_copy_missing_state_item "${HOME}/.cac-dist/docker/${st_item}" "${docker_dir}/${st_item}" || return 1
       done
       _ok "Migrated state from legacy ~/.cac-dist/docker"

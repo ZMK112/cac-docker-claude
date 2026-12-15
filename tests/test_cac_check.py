@@ -147,17 +147,17 @@ class YouTubePremiumCheckTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
 
             # Base workstation variant (no cac-cpp-check).
-            ver_file.write_text("v0.2.26\n", encoding="utf-8")
+            ver_file.write_text("v0.2.27\n", encoding="utf-8")
             res = run_img(ver_file, fake_cpp_check)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertEqual(res.stdout.strip(), "v0.2.26 (workstation)")
+            self.assertEqual(res.stdout.strip(), "v0.2.27 (workstation)")
 
             # Optional C++ workstation variant (executable cac-cpp-check present).
             fake_cpp_check.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             fake_cpp_check.chmod(fake_cpp_check.stat().st_mode | stat.S_IXUSR)
             res = run_img(ver_file, fake_cpp_check)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertEqual(res.stdout.strip(), "v0.2.26 (cpp)")
+            self.assertEqual(res.stdout.strip(), "v0.2.27 (cpp)")
 
     def test_workspace_write_check(self) -> None:
         ws_fn = extract_function(CAC_CHECK.read_text(encoding="utf-8"), "check_workspace_write")

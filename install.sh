@@ -201,8 +201,51 @@ harden_docker_state_perms() {
   fi
 }
 
+preserved_state_tool() {
+  local cand=""
+  for cand in \
+    "${SCRIPT_DIR}/docker/lib/preserved_state.py" \
+    "${SOURCE_DIR}/docker/lib/preserved_state.py" \
+    "${CAC_HOME}/docker/lib/preserved_state.py"
+  do
+    if [[ -f "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+plan_preserved_state() {
+  local out_dir="$1" tool="" primary_docker="${CAC_HOME}/docker"
+  tool="$(preserved_state_tool)" || {
+    red "error: docker/lib/preserved_state.py is required to safely preserve Docker state"
+    return 1
+  }
+  if [[ ! -e "$primary_docker" && ! -L "$primary_docker" ]]; then
+    primary_docker="${SOURCE_DIR}/docker"
+  fi
+  python3 "$tool" plan \
+    --source-dir "$SOURCE_DIR" \
+    --docker-dir "$primary_docker" \
+    --extra-docker-dir "${SOURCE_DIR}/docker" \
+    --incoming-src "$SCRIPT_DIR" \
+    --manifest-out "${out_dir}/manifest.json" \
+    --excludes-out "${out_dir}/excludes.txt" \
+    --docker-items-out "${out_dir}/docker-items.txt" \
+    --rsync-args-out "${out_dir}/rsync-args.txt" \
+    >/dev/null
+}
+
 docker_state_exists() {
-  local dir="$1" item
+  local dir="$1" items_file="${2:-}" item=""
+  if [[ -n "$items_file" && -f "$items_file" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] || continue
+      [[ -e "${dir}/${item}" || -L "${dir}/${item}" ]] && return 0
+    done < "$items_file"
+    return 1
+  fi
   for item in .env .secrets data mounts.json docker-compose.mounts.yml; do
     [[ -e "${dir}/${item}" || -L "${dir}/${item}" ]] && return 0
   done
@@ -210,7 +253,8 @@ docker_state_exists() {
 }
 
 install_source_tree() {
-  local src_real dst_real=""
+  local src_real dst_real="" plan_dir="" item="" tool="" in_place_existing=0
+  local -a rsync_preserved=() py_preserved=()
   src_real="$(cd "$SCRIPT_DIR" && pwd -P)"
   [[ -d "$SOURCE_DIR" ]] && dst_real="$(cd "$SOURCE_DIR" && pwd -P)"
   if [[ "$src_real" == "$dst_real" ]]; then
@@ -220,6 +264,27 @@ install_source_tree() {
   fi
 
   mkdir -p "$CAC_HOME"
+  plan_dir="$(mktemp -d "${CAC_HOME}/.install-plan.XXXXXX")" || return 1
+  if ! plan_preserved_state "$plan_dir"; then
+    red "error: refusing to sync source tree because existing CAC_DATA could not be safely preserved"
+    safe_rm_path "$plan_dir" || true
+    return 1
+  fi
+
+  if [[ -d "${SOURCE_DIR}/docker" && ( -e "${CAC_HOME}/docker" || -L "${CAC_HOME}/docker" ) ]]; then
+    local cur_src_docker="" cur_link_docker=""
+    cur_src_docker="$(cd "${SOURCE_DIR}/docker" && pwd -P)"
+    cur_link_docker="$(cd "${CAC_HOME}/docker" 2>/dev/null && pwd -P || true)"
+    [[ -n "$cur_link_docker" && "$cur_link_docker" == "$cur_src_docker" ]] && in_place_existing=1
+  fi
+
+  while IFS= read -r item; do
+    [[ -n "$item" ]] && rsync_preserved+=("$item")
+  done < "${plan_dir}/rsync-args.txt"
+  while IFS= read -r item; do
+    [[ -n "$item" ]] && py_preserved+=(--exclude-path "$item")
+  done < "${plan_dir}/excludes.txt"
+
   echo "Installing full source tree ..."
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --delete \
@@ -236,11 +301,7 @@ install_source_tree() {
       --exclude 'cac-ebpf/cac-ebpf' \
       --exclude 'dist/' \
       --exclude 'release/' \
-      --exclude 'docker/.env' \
-      --exclude 'docker/.secrets/' \
-      --exclude 'docker/mounts.json' \
-      --exclude 'docker/docker-compose.mounts.yml' \
-      --exclude 'docker/data/' \
+      ${rsync_preserved[@]+"${rsync_preserved[@]}"} \
       --exclude '__pycache__/' \
       --exclude '*.pyc' \
       --exclude '*.pyo' \
@@ -261,21 +322,33 @@ install_source_tree() {
       --exclude-path 'cac-ebpf/cac-ebpf' \
       --exclude-path 'dist' \
       --exclude-path 'release' \
-      --exclude-path 'docker/.env' \
-      --exclude-path 'docker/.secrets' \
-      --exclude-path 'docker/mounts.json' \
-      --exclude-path 'docker/docker-compose.mounts.yml' \
-      --exclude-path 'docker/data' \
+      ${py_preserved[@]+"${py_preserved[@]}"} \
       --exclude-name '__pycache__' \
       --exclude-name '*.pyc' \
       --exclude-name '*.pyo' \
       --exclude-name '.DS_Store' \
       "${SCRIPT_DIR}" "${SOURCE_DIR}" &
   else
+    safe_rm_path "$plan_dir" || true
     echo "error: rsync or python3 with docker/lib/sync_tree.py is required to install source tree" >&2
     return 1
   fi
-  wait_with_progress "Installing full source tree" "$!" || return 1
+  if ! wait_with_progress "Installing full source tree" "$!"; then
+    safe_rm_path "$plan_dir" || true
+    return 1
+  fi
+  if [[ "$in_place_existing" -eq 1 ]] && tool="$(preserved_state_tool)"; then
+    if ! python3 "$tool" verify \
+      --manifest "${plan_dir}/manifest.json" \
+      --source-dir "$SOURCE_DIR" \
+      --docker-dir "${CAC_HOME}/docker" \
+      --mode in-place; then
+      red "error: preserved Docker state verification failed after source sync"
+      safe_rm_path "$plan_dir" || true
+      return 1
+    fi
+  fi
+  safe_rm_path "$plan_dir" || true
   chmod +x "${SOURCE_DIR}/cac"
 }
 
@@ -333,6 +406,8 @@ install_prebuilt_clip_binary() {
 
 link_docker_resources() {
   local source_abs target_dir="${CAC_HOME}/docker" target_abs="" state_dir old_link_target="" old_backup=""
+  local tool="" item="" restore_ok=1
+  local -a docker_items=()
   mkdir -p "$CAC_HOME"
   source_abs="$(cd "${SOURCE_DIR}/docker" && pwd -P)"
   if [[ -e "$target_dir" || -L "$target_dir" ]]; then
@@ -343,14 +418,41 @@ link_docker_resources() {
     return 0
   fi
 
+  tool="$(preserved_state_tool)" || {
+    red "error: docker/lib/preserved_state.py is required to migrate Docker resources"
+    return 1
+  }
   state_dir="$(mktemp -d "${CAC_HOME}/.docker-state.XXXXXX")"
   if [[ -e "$target_dir" || -L "$target_dir" ]]; then
+    if ! python3 "$tool" plan \
+      --source-dir "$SOURCE_DIR" \
+      --docker-dir "$target_dir" \
+      --incoming-src "$SCRIPT_DIR" \
+      --manifest-out "${state_dir}/.manifest.json" \
+      --docker-items-out "${state_dir}/.docker-items.txt" \
+      >/dev/null; then
+      red "error: failed to plan Docker state migration from ${target_dir}"
+      cleanup_state_dir "$state_dir"
+      return 1
+    fi
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && docker_items+=("$item")
+    done < "${state_dir}/.docker-items.txt"
+
     [[ -L "$target_dir" ]] && old_link_target="$(readlink "$target_dir" || true)"
-    copy_if_present "${target_dir}/.env" "${state_dir}/.env"
-    copy_if_present "${target_dir}/.secrets" "${state_dir}/.secrets"
-    copy_if_present "${target_dir}/data" "${state_dir}/data" "Backing up Docker data"
-    copy_if_present "${target_dir}/mounts.json" "${state_dir}/mounts.json"
-    copy_if_present "${target_dir}/docker-compose.mounts.yml" "${state_dir}/docker-compose.mounts.yml"
+    for item in "${docker_items[@]+"${docker_items[@]}"}"; do
+      if [[ "$item" == "data" || ( "$item" != ".env" && "$item" != ".secrets" && "$item" != "mounts.json" && "$item" != "docker-compose.mounts.yml" ) ]]; then
+        copy_if_present "${target_dir}/${item}" "${state_dir}/${item}" "Backing up Docker state (${item})" || {
+          yellow "Preserved Docker state backup: ${state_dir}"
+          return 1
+        }
+      else
+        copy_if_present "${target_dir}/${item}" "${state_dir}/${item}" || {
+          yellow "Preserved Docker state backup: ${state_dir}"
+          return 1
+        }
+      fi
+    done
     old_backup="${target_dir}.old.$$"
     mv "$target_dir" "$old_backup"
   fi
@@ -362,23 +464,35 @@ link_docker_resources() {
     return 1
   fi
 
-  if ! {
-    copy_if_present "${state_dir}/.env" "${source_abs}/.env" &&
-    copy_if_present "${state_dir}/.secrets" "${source_abs}/.secrets" &&
-    copy_if_present "${state_dir}/data" "${source_abs}/data" "Restoring Docker data" &&
-    copy_if_present "${state_dir}/mounts.json" "${source_abs}/mounts.json" &&
-    copy_if_present "${state_dir}/docker-compose.mounts.yml" "${source_abs}/docker-compose.mounts.yml"
-  }; then
+  for item in "${docker_items[@]+"${docker_items[@]}"}"; do
+    if [[ "$item" == "data" || ( "$item" != ".env" && "$item" != ".secrets" && "$item" != "mounts.json" && "$item" != "docker-compose.mounts.yml" ) ]]; then
+      copy_if_present "${state_dir}/${item}" "${source_abs}/${item}" "Restoring Docker state (${item})" || { restore_ok=0; break; }
+    else
+      copy_if_present "${state_dir}/${item}" "${source_abs}/${item}" || { restore_ok=0; break; }
+    fi
+  done
+
+  if [[ "$restore_ok" -eq 1 && -f "${state_dir}/.manifest.json" ]]; then
+    if ! python3 "$tool" verify \
+      --manifest "${state_dir}/.manifest.json" \
+      --source-dir "$SOURCE_DIR" \
+      --docker-dir "$target_dir" \
+      --mode migrated; then
+      restore_ok=0
+    fi
+  fi
+
+  if [[ "$restore_ok" -ne 1 ]]; then
     if [[ -n "$old_backup" && ( -e "$old_backup" || -L "$old_backup" ) ]]; then
       rm -f "$target_dir"
       mv "$old_backup" "$target_dir"
-      yellow "Docker state restore failed; restored old ${target_dir}."
+      yellow "Docker state restore/verification failed; restored old ${target_dir}."
     fi
     yellow "Preserved Docker state backup: ${state_dir}"
     return 1
   fi
 
-  if docker_state_exists "$state_dir"; then
+  if docker_state_exists "$state_dir" "${state_dir}/.docker-items.txt"; then
     harden_docker_state_perms "$source_abs"
     cyan "Migrated existing Docker state into ${target_dir}"
     [[ -n "$old_link_target" ]] && cyan "Previous Docker resource link target: ${old_link_target}"

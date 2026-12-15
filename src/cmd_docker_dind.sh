@@ -75,6 +75,10 @@ _dk_default_dind_image_ref() {
 _dk_dind_image_ref() {
   local mode="" env_key="" raw=""
   mode="$(_dk_dind_mode)" || return 1
+  if declare -F _dk_resolved_dind_image_ref >/dev/null 2>&1; then
+    _dk_resolved_dind_image_ref "$mode"
+    return $?
+  fi
   if [[ "$mode" == "rootless" ]]; then
     env_key="CAC_DIND_ROOTLESS_IMAGE"
     raw="${CAC_DIND_ROOTLESS_IMAGE:-}"
@@ -316,6 +320,70 @@ Usage: cac docker dind <subcommand> [options]
 EOF
 }
 
+_dk_dind_volume_is_not_found() {
+  local msg=""
+  msg="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$msg" in
+    *"no such volume"*|*"not found"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_dk_dind_list_existing_data_volumes() {
+  local proj_name="$1" vol="" inspect_err=""
+  [[ -n "$proj_name" ]] || return 0
+  for vol in "${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data"; do
+    if inspect_err="$(_dk_host_docker volume inspect "$vol" 2>&1 >/dev/null)"; then
+      printf '%s\n' "$vol"
+    elif ! _dk_dind_volume_is_not_found "$inspect_err"; then
+      _err "Failed to inspect DinD data volume ${vol}: ${inspect_err:-unknown error}"
+      return 1
+    fi
+  done
+}
+
+_dk_dind_purge_data_volumes() {
+  local proj_name="$1"
+  shift
+  local vol="" inspect_err="" rm_err=""
+  local -a targets=() purged=() absent=() failed=()
+  if [[ "$#" -gt 0 ]]; then
+    targets=("$@")
+  else
+    [[ -n "$proj_name" ]] || return 0
+    targets=("${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data")
+  fi
+
+  for vol in "${targets[@]}"; do
+    [[ -n "$vol" ]] || continue
+    if inspect_err="$(_dk_host_docker volume inspect "$vol" 2>&1 >/dev/null)"; then
+      if rm_err="$(_dk_host_docker volume rm "$vol" 2>&1)"; then
+        purged+=("$vol")
+      else
+        failed+=("$vol")
+        _err "Failed to remove DinD data volume ${vol}: ${rm_err:-unknown error}"
+      fi
+    elif _dk_dind_volume_is_not_found "$inspect_err"; then
+      absent+=("$vol")
+    else
+      failed+=("$vol")
+      _err "Failed to inspect DinD data volume ${vol}: ${inspect_err:-unknown error}"
+    fi
+  done
+
+  if [[ "${#purged[@]}" -gt 0 ]]; then
+    _ok "Purged DinD data volume(s): ${purged[*]}"
+  fi
+  if [[ "${#absent[@]}" -gt 0 && "${#purged[@]}" -eq 0 && "${#failed[@]}" -eq 0 ]]; then
+    _info "No DinD data volumes present (already clean): ${absent[*]}"
+  fi
+  if [[ "${#failed[@]}" -gt 0 ]]; then
+    _err "Failed to purge ${#failed[@]} DinD data volume(s): ${failed[*]}"
+    return 1
+  fi
+  return 0
+}
+
 _dk_cmd_dind() {
   local subcmd="${1:-status}"
   shift 2>/dev/null || true
@@ -485,12 +553,19 @@ _dk_cmd_dind() {
         _dk_host_docker volume rm "${proj_name}_cac_dind_sock" >/dev/null 2>&1 || true
         _dk_host_docker network rm "${proj_name}_cac_dind_lan" >/dev/null 2>&1 || true
         if [[ "$purge_data" == "1" ]]; then
-          _dk_host_docker volume rm "${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data" >/dev/null 2>&1 || true
-          _ok "Isolated DinD disabled and image cache volume(s) purged."
+          _ok "Isolated DinD sidecar disabled."
+          if ! _dk_dind_purge_data_volumes "$proj_name"; then
+            return 1
+          fi
         else
           _ok "Isolated DinD disabled (workstation detached from DinD sidecar; DinD image cache volume preserved — use 'cac docker dind off --purge-data' to delete it)."
         fi
       else
+        if [[ "$purge_data" == "1" ]]; then
+          _ok "Isolated DinD sidecar disabled."
+          _err "Could not determine Compose project name to purge DinD data volumes."
+          return 1
+        fi
         _ok "Isolated DinD disabled."
       fi
       ;;

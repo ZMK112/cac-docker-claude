@@ -30,9 +30,86 @@ type Options struct {
 	MaxSessions      int
 	Guard            *policy.Guard
 	Engine           relay.Engine
-	Collector        *metrics.Collector
-	StatusFile       string
-	Logger           *log.Logger
+	Collector             *metrics.Collector
+	StatusFile            string
+	StatusRefreshInterval time.Duration
+	StatusLogInterval     time.Duration
+	Logger                *log.Logger
+}
+
+type statusFileReporter struct {
+	mu          sync.Mutex
+	path        string
+	collector   *metrics.Collector
+	logger      *log.Logger
+	logInterval time.Duration
+	failing     bool
+	lastErr     string
+	lastLogTime time.Time
+	suppressed  int
+}
+
+func newStatusFileReporter(collector *metrics.Collector, path string, logger *log.Logger, logInterval time.Duration) *statusFileReporter {
+	if logInterval <= 0 {
+		logInterval = 30 * time.Second
+	}
+	return &statusFileReporter{
+		path:        path,
+		collector:   collector,
+		logger:      logger,
+		logInterval: logInterval,
+	}
+}
+
+func (r *statusFileReporter) write(shutdown bool) {
+	if r == nil || r.collector == nil || r.path == "" {
+		return
+	}
+	err := r.collector.WriteStatusFile(r.path)
+	now := time.Now()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if shutdown {
+		if err != nil {
+			r.logger.Printf("WARN failed to write shutdown status file (%s): %v", r.path, err)
+			return
+		}
+		if r.failing {
+			r.logger.Printf("INFO status file write recovered on shutdown (%s, suppressed_errors=%d)", r.path, r.suppressed)
+			r.failing = false
+			r.lastErr = ""
+			r.suppressed = 0
+		}
+		return
+	}
+
+	if err != nil {
+		errText := err.Error()
+		if !r.failing {
+			r.logger.Printf("WARN status file write failed (%s): %v", r.path, err)
+			r.failing = true
+			r.lastErr = errText
+			r.lastLogTime = now
+			r.suppressed = 0
+		} else if errText != r.lastErr || now.Sub(r.lastLogTime) >= r.logInterval {
+			r.logger.Printf("WARN status file write still failing (%s, suppressed=%d): %v", r.path, r.suppressed, err)
+			r.lastErr = errText
+			r.lastLogTime = now
+			r.suppressed = 0
+		} else {
+			r.suppressed++
+		}
+		return
+	}
+
+	if r.failing {
+		r.logger.Printf("INFO status file write recovered (%s, suppressed_errors=%d)", r.path, r.suppressed)
+		r.failing = false
+		r.lastErr = ""
+		r.suppressed = 0
+	}
 }
 
 // Server accepts intercepted TCP connections and forwards them via upstream SOCKS5.
@@ -90,14 +167,15 @@ func New(opts Options) (*Server, error) {
 
 // Serve runs the accept loop on ln until ctx is cancelled, then waits for active sessions to drain.
 func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
+	statusReporter := newStatusFileReporter(s.opts.Collector, s.opts.StatusFile, s.logger, s.opts.StatusLogInterval)
 	if s.opts.Collector != nil {
 		s.opts.Collector.SetReady(true)
-		_ = s.opts.Collector.WriteStatusFile(s.opts.StatusFile)
+		statusReporter.write(false)
 	}
 	defer func() {
 		if s.opts.Collector != nil {
 			s.opts.Collector.SetReady(false)
-			_ = s.opts.Collector.WriteStatusFile(s.opts.StatusFile)
+			statusReporter.write(true)
 		}
 	}()
 
@@ -111,17 +189,21 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 
 	var statusDone chan struct{}
 	if s.opts.Collector != nil && s.opts.StatusFile != "" {
+		refreshInterval := s.opts.StatusRefreshInterval
+		if refreshInterval <= 0 {
+			refreshInterval = 2 * time.Second
+		}
 		statusDone = make(chan struct{})
 		go func() {
 			defer close(statusDone)
-			ticker := time.NewTicker(2 * time.Second)
+			ticker := time.NewTicker(refreshInterval)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-serveCtx.Done():
 					return
 				case <-ticker.C:
-					_ = s.opts.Collector.WriteStatusFile(s.opts.StatusFile)
+					statusReporter.write(false)
 				}
 			}
 		}()

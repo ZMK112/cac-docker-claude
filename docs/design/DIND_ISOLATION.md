@@ -97,7 +97,7 @@ flowchart TD
 - **启用后关闭（`cac docker dind off`）**：
   1. 先使用**包含 DinD override 的 Compose 文件列表**停止并删除 `boris-dind` 容器与临时 `cac_dind_sock` 卷（防止先改 `.env` 导致 `dind` 变成孤儿容器）；
   2. 再将 `.env` 设为 `CAC_ENABLE_DIND=0`；
-  3. 重建 `cac` 切回基础镜像，撤销执行端点；保留镜像缓存卷 `cac_dind_data` 并明确提示占用状态（需要彻底清除时执行 `cac docker dind prune --purge` 或 `cac docker destroy`）。
+  3. 重建 `cac` 切回基础镜像，撤销执行端点；保留镜像缓存卷 `cac_dind_data` / `cac_dind_rootless_data` 并明确提示占用状态（需要彻底清除时执行 `cac docker dind off --purge-data` 或 `cac docker destroy --purge-dind-data`）。
 
 ---
 
@@ -122,7 +122,7 @@ flowchart TD
 - `cac docker dind logs`
 - `cac docker dind prune [--all]`
 - `cac docker logs [main|net|dind]`
-- `cac docker status` / `cac docker check` / `cac docker destroy` 自动联动 `dind`
+- `cac docker status` / `cac docker check` / `cac docker destroy [--purge-dind-data]` 自动联动 `dind`（默认 `destroy` 保留 DinD 持久化数据卷，需显式 `--purge-dind-data` 并单独确认后删除）
 
 ---
 
