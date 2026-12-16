@@ -177,7 +177,8 @@ rm -f "${CAC_DIND_SOCK_DIR}/docker.sock"
 if [ "$CAC_DIND_MODE" = "rootless" ]; then
   # Align rootless primary GID with CAC_DIND_SOCK_GID so newuidmap pw_gid matches
   # and dockerd (--group="") creates /run/cac-dind/docker.sock owned by 1000:CAC_DIND_SOCK_GID (0660).
-  if [ "$CAC_DIND_SOCK_GID" != "1000" ]; then
+  cur_rootless_gid="$(awk -F: '$1=="rootless"{print $4; exit}' /etc/passwd 2>/dev/null || true)"
+  if [ "$cur_rootless_gid" != "$CAC_DIND_SOCK_GID" ]; then
     sed -i "s|^rootless:x:1000:[0-9]*:|rootless:x:1000:${CAC_DIND_SOCK_GID}:|" /etc/passwd
     if ! grep -qE "^[^:]+:x:${CAC_DIND_SOCK_GID}:" /etc/group; then
       sed -i "s|^rootless:x:[0-9]*:|rootless:x:${CAC_DIND_SOCK_GID}:|" /etc/group

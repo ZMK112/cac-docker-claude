@@ -9,10 +9,16 @@ const path = require('path');
 const util = require('util');
 
 const _rawExistsSync = fs.existsSync.bind(fs);
-const _rawRealpathSync = fs.realpathSync.bind(fs);
+const _rawRealpathSync = typeof fs.realpathSync.native === 'function'
+  ? fs.realpathSync.native.bind(fs.realpathSync)
+  : fs.realpathSync.bind(fs);
 const _rawReadlinkSync = typeof fs.readlinkSync === 'function' ? fs.readlinkSync.bind(fs) : null;
+const _rawStatSync = typeof fs.statSync === 'function' ? fs.statSync.bind(fs) : null;
+const _rawLstatSync = typeof fs.lstatSync === 'function' ? fs.lstatSync.bind(fs) : null;
+const _rawReadFileSync = fs.readFileSync.bind(fs);
 const _rawMkdirSync = fs.mkdirSync.bind(fs);
 const _hasSysClassNet = _rawExistsSync('/sys/class/net');
+const _hasProc = _rawExistsSync('/proc/self');
 
 function copyFnSymbols(origFn, wrappedFn) {
   if (!origFn || !wrappedFn) return wrappedFn;
@@ -62,11 +68,20 @@ const fakeMountsText = process.env.CAC_MOUNTS_TEXT || (fakeMountinfoText
       'tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0',
     ].join('\n')
   : '');
+const fakeMountstatsText = process.env.CAC_MOUNTSTATS_TEXT || (fakeMountinfoText
+  ? 'device /dev/root mounted on / with fstype ext4'
+  : '');
 const fakeProcCmdline = process.env.CAC_PROC_CMDLINE || (
   (fakeProcVersion || fakeOsRelease)
     ? 'BOOT_IMAGE=/boot/vmlinuz root=/dev/sda1 ro quiet'
     : ''
 );
+const spoofProc1 = Boolean(
+  fakeCgroupText || fakeMountinfoText || fakeProcVersion || fakeOsRelease
+  || process.env.CAC_PROC1_COMM || process.env.CAC_PROC1_CMDLINE
+);
+const fakeProc1Comm = (String(process.env.CAC_PROC1_COMM || 'systemd').replace(/[^A-Za-z0-9._-]/g, '')) || 'systemd';
+const fakeProc1Cmdline = process.env.CAC_PROC1_CMDLINE || '/sbin/init';
 
 let realUserInfo = null;
 try {
@@ -260,6 +275,7 @@ if (fakeOsReleaseFile) {
   setVirtualFile('/usr/lib/os-release', fakeOsReleaseFile);
   setVirtualFile('/etc/lsb-release', buildLsbReleaseFile());
   setVirtualFile('/etc/issue', `${(fakeOsPrettyName || fakeOsVersion || 'Linux').replace(/[\r\n]/g, ' ')} \\n \\l\n`);
+  setVirtualFile('/etc/issue.net', `${(fakeOsPrettyName || fakeOsVersion || 'Linux').replace(/[\r\n]/g, ' ')}\n`);
   if (fakeDistroId === 'debian' && fakeDistroVersion) {
     setVirtualFile('/etc/debian_version', fakeDistroVersion);
   } else if (fakeDistroId === 'ubuntu') {
@@ -282,6 +298,7 @@ if (fakeOsType) {
 }
 if (fakeHostname) {
   setVirtualFile('/proc/sys/kernel/hostname', fakeHostname);
+  setVirtualFile('/etc/hostname', fakeHostname);
 }
 if (fakeProcCmdline) {
   setVirtualFile('/proc/cmdline', fakeProcCmdline);
@@ -309,13 +326,25 @@ if (fakeMountsText) {
     '/etc/mtab',
   ].forEach(p => setVirtualFile(p, fakeMountsText));
 }
+if (fakeMountstatsText) {
+  [
+    '/proc/1/mountstats',
+    '/proc/self/mountstats',
+    '/proc/thread-self/mountstats',
+  ].forEach(p => setVirtualFile(p, fakeMountstatsText));
+}
 
 const PROC_ROOT_PREFIX_RE = /^(\/proc\/(self|thread-self|\d+)(?:\/task\/\d+)?\/root)(?=\/|$)/;
 const PROC_CWD_PREFIX_RE = /^(\/proc\/(self|thread-self|\d+)(?:\/task\/\d+)?\/cwd)(?=\/|$)/;
+const PROC_ROOT_EXACT_RE = /^\/proc\/(self|thread-self|\d+)(?:\/task\/\d+)?\/root$/;
+const PROC_CWD_EXACT_RE = /^\/proc\/(self|thread-self|\d+)(?:\/task\/\d+)?\/cwd$/;
+const PROC1_FILE_RE = /^\/proc\/1(?:\/task\/1)?\/(cmdline|comm|stat|status|sched)$/;
 const PROC_CGROUP_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/cgroup$/;
 const PROC_MOUNTINFO_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/mountinfo$/;
 const PROC_MOUNTS_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/mounts$/;
+const PROC_MOUNTSTATS_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/mountstats$/;
 const SYS_NET_ADDR_RE = /^\/sys\/(?:class\/net|devices\/.+\/net)\/([^/]+)\/address$/;
+const HAS_DOTDOT_SEG_RE = /(?:^|\/)\.\.(?:\/|$)/;
 
 function safeCwd() {
   try {
@@ -402,54 +431,171 @@ function normalizePathValue(p, baseCwd) {
   return canonicalizeVirtualAliases(resolved, baseCwd);
 }
 
-function resolveSymlinkCanonical(filePath, followLeaf, baseCwd) {
-  if (!filePath) return '';
+function toRawAbsolutePath(raw, baseCwd) {
+  if (!raw) return '';
+  if (raw.startsWith('/')) return raw;
+  const cwd = baseCwd || safeCwd();
+  return cwd.endsWith('/') ? `${cwd}${raw}` : `${cwd}/${raw}`;
+}
+
+function pathRequiresDir(raw) {
+  return Boolean(raw) && (/[^/]\/+$/.test(raw) || /(?:^|\/)\.$/.test(raw));
+}
+
+function walkResolveSymlinksMeta(rawAbs, followLeaf, baseCwd) {
+  if (!rawAbs) return { path: '', requiresDir: false };
+  let requiresDir = pathRequiresDir(rawAbs);
+  const effectiveFollowLeaf = followLeaf || requiresDir;
+  const queue = rawAbs.split('/').filter((s) => s.length > 0);
+  const stack = [];
+  let hops = 0;
+  const maxHops = 40;
+  let idx = 0;
+
+  while (idx < queue.length) {
+    const seg = queue[idx++];
+    if (seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(seg);
+    const isLeaf = idx === queue.length;
+    const curPath = `/${stack.join('/')}`;
+    if (!isLeaf) {
+      if (VIRTUAL_MISSING_PATHS.has(curPath)) {
+        return { path: curPath, requiresDir: true };
+      }
+      const curAlias = canonicalizeVirtualAliases(curPath, baseCwd);
+      if (VIRTUAL_MISSING_PATHS.has(curAlias)) {
+        return { path: curAlias, requiresDir: true };
+      }
+    }
+    if (isLeaf && !effectiveFollowLeaf) continue;
+
+    const rootExact = PROC_ROOT_EXACT_RE.exec(curPath);
+    if (rootExact) {
+      const who = rootExact[1];
+      let targetRoot = '';
+      if (who === 'self' || who === 'thread-self' || who === String(process.pid)) {
+        targetRoot = '/';
+      } else if (_rawReadlinkSync) {
+        try {
+          targetRoot = _rawReadlinkSync(curPath, 'utf8') || '/';
+        } catch (_) {
+          targetRoot = '';
+        }
+      }
+      if (targetRoot && hops < maxHops) {
+        hops++;
+        stack.length = 0;
+        for (const pSeg of targetRoot.split('/')) {
+          if (pSeg && pSeg !== '.') stack.push(pSeg);
+        }
+        continue;
+      }
+    }
+
+    const cwdExact = PROC_CWD_EXACT_RE.exec(curPath);
+    if (cwdExact) {
+      const who = cwdExact[1];
+      let targetCwd = '';
+      if (who === 'self' || who === 'thread-self' || who === String(process.pid)) {
+        targetCwd = baseCwd || safeCwd();
+      } else if (_rawReadlinkSync) {
+        try {
+          targetCwd = _rawReadlinkSync(curPath, 'utf8') || '';
+        } catch (_) {
+          targetCwd = '';
+        }
+      }
+      if (targetCwd && hops < maxHops) {
+        hops++;
+        stack.length = 0;
+        for (const pSeg of targetCwd.split('/')) {
+          if (pSeg && pSeg !== '.') stack.push(pSeg);
+        }
+        continue;
+      }
+    }
+
+    if (_rawReadlinkSync && hops < maxHops) {
+      try {
+        const linkTarget = _rawReadlinkSync(curPath, 'utf8');
+        if (linkTarget) {
+          hops++;
+          if (isLeaf && pathRequiresDir(linkTarget)) {
+            requiresDir = true;
+          }
+          if (linkTarget.startsWith('/')) {
+            stack.length = 0;
+          } else {
+            stack.pop();
+          }
+          const targetSegs = linkTarget.split('/').filter((s) => s.length > 0);
+          if (targetSegs.length > 0) {
+            queue.splice(idx, 0, ...targetSegs);
+          }
+        }
+      } catch (err) {
+        if (!isLeaf) {
+          const code = err && err.code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            return { path: '', requiresDir };
+          }
+          if (code === 'EINVAL' && _rawLstatSync) {
+            try {
+              const st = _rawLstatSync(curPath);
+              if (st && typeof st.isDirectory === 'function' && !st.isDirectory()) {
+                return { path: '', requiresDir };
+              }
+            } catch (stErr) {
+              if (stErr && (stErr.code === 'ENOENT' || stErr.code === 'ENOTDIR')) {
+                return { path: '', requiresDir };
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { path: canonicalizeVirtualAliases(`/${stack.join('/')}`, baseCwd), requiresDir };
+}
+
+function walkResolveSymlinks(rawAbs, followLeaf, baseCwd) {
+  return walkResolveSymlinksMeta(rawAbs, followLeaf, baseCwd).path;
+}
+
+function resolveCanonicalPathMeta(raw, followLeaf, baseCwd) {
+  if (!raw) return { path: '', requiresDir: false };
+  const rawAbs = toRawAbsolutePath(raw, baseCwd);
+  const reqDir = pathRequiresDir(rawAbs);
   if (followLeaf) {
     try {
-      const real = _rawRealpathSync(filePath);
-      if (real && real !== filePath) {
-        return canonicalizeVirtualAliases(real, baseCwd);
+      const real = _rawRealpathSync(rawAbs);
+      if (real) {
+        return { path: canonicalizeVirtualAliases(real, baseCwd), requiresDir: reqDir };
       }
     } catch (_) {
-      // Fallback for dangling symlinks (e.g. symlink -> /.dockerenv) or missing leaves
-      let cur = filePath;
-      for (let hop = 0; hop < 8; hop++) {
-        const dir = path.posix.dirname(cur);
-        const base = path.posix.basename(cur);
-        let realDir = dir;
-        if (dir && dir !== cur) {
-          try {
-            realDir = _rawRealpathSync(dir);
-          } catch (_) { /* keep lexical dir */ }
-        }
-        const candidate = canonicalizeVirtualAliases(path.posix.resolve(realDir, base), baseCwd);
-        if (_rawReadlinkSync) {
-          try {
-            const linkTarget = _rawReadlinkSync(candidate, 'utf8');
-            const next = linkTarget.startsWith('/')
-              ? path.posix.resolve('/', linkTarget)
-              : path.posix.resolve(path.posix.dirname(candidate), linkTarget);
-            cur = canonicalizeVirtualAliases(next, baseCwd);
-            continue;
-          } catch (_) { /* not a symlink */ }
-        }
-        return candidate !== filePath ? candidate : '';
-      }
-      return cur !== filePath ? cur : '';
+      // Fall through to symlink-aware segment walker for dangling links / missing leaves / virtual proc roots
     }
-    return '';
   }
-  // followLeaf === false: resolve only the parent directory so symlink leaf semantics are preserved
-  const dir = path.posix.dirname(filePath);
-  const base = path.posix.basename(filePath);
-  if (!dir || dir === filePath) return '';
-  try {
-    const realDir = _rawRealpathSync(dir);
-    const candidate = canonicalizeVirtualAliases(path.posix.resolve(realDir, base), baseCwd);
-    return candidate !== filePath ? candidate : '';
-  } catch (_) {
-    return '';
+  return walkResolveSymlinksMeta(rawAbs, followLeaf, baseCwd);
+}
+
+function resolveCanonicalPath(raw, followLeaf, baseCwd) {
+  return resolveCanonicalPathMeta(raw, followLeaf, baseCwd).path;
+}
+
+function resolveDirCanonical(dirPath, baseCwd) {
+  const raw = toRawPathString(dirPath);
+  if (!raw) return '';
+  if (!HAS_DOTDOT_SEG_RE.test(raw)) {
+    const lex = normalizePathValue(raw, baseCwd);
+    if (lex === '/' || lex === '/run') return lex;
   }
+  return resolveCanonicalPath(raw, true, baseCwd) || normalizePathValue(raw, baseCwd);
 }
 
 const VIRTUAL_HANDLE_SYM = Symbol('cacVirtualFileHandle');
@@ -458,14 +604,57 @@ const VIRTUAL_FDS = new Map();
 function lookupVirtualFileExact(filePath) {
   if (!filePath) return null;
   if (VIRTUAL_FILE_MAP.has(filePath)) return VIRTUAL_FILE_MAP.get(filePath);
+  if (spoofProc1) {
+    const p1m = PROC1_FILE_RE.exec(filePath);
+    if (p1m) {
+      const kind = p1m[1];
+      if (kind === 'cmdline') return `${fakeProc1Cmdline}\0`;
+      if (kind === 'comm') return `${fakeProc1Comm}\n`;
+      if (kind === 'stat') {
+        try {
+          const rawStat = _rawReadFileSync(filePath, 'utf8');
+          return rawStat.replace(/^1 \([^)]*\)/, `1 (${fakeProc1Comm})`);
+        } catch (_) {
+          return null;
+        }
+      }
+      if (kind === 'status') {
+        try {
+          const rawStatus = _rawReadFileSync(filePath, 'utf8');
+          return rawStatus.replace(/^Name:\s.*/m, `Name:\t${fakeProc1Comm}`);
+        } catch (_) {
+          return null;
+        }
+      }
+      if (kind === 'sched') {
+        try {
+          const rawSched = _rawReadFileSync(filePath, 'utf8');
+          return rawSched.replace(/^[^\n]*?\(\d+,/, `${fakeProc1Comm} (1,`);
+        } catch (_) {
+          return null;
+        }
+      }
+    }
+  }
   if (fakeCgroupText && PROC_CGROUP_RE.test(filePath)) {
-    return fakeCgroupText.endsWith('\n') ? fakeCgroupText : `${fakeCgroupText}\n`;
+    if (!_hasProc || _rawExistsSync(filePath)) {
+      return fakeCgroupText.endsWith('\n') ? fakeCgroupText : `${fakeCgroupText}\n`;
+    }
   }
   if (fakeMountinfoText && PROC_MOUNTINFO_RE.test(filePath)) {
-    return fakeMountinfoText.endsWith('\n') ? fakeMountinfoText : `${fakeMountinfoText}\n`;
+    if (!_hasProc || _rawExistsSync(filePath)) {
+      return fakeMountinfoText.endsWith('\n') ? fakeMountinfoText : `${fakeMountinfoText}\n`;
+    }
   }
   if (fakeMountsText && PROC_MOUNTS_RE.test(filePath)) {
-    return fakeMountsText.endsWith('\n') ? fakeMountsText : `${fakeMountsText}\n`;
+    if (!_hasProc || _rawExistsSync(filePath)) {
+      return fakeMountsText.endsWith('\n') ? fakeMountsText : `${fakeMountsText}\n`;
+    }
+  }
+  if (fakeMountstatsText && PROC_MOUNTSTATS_RE.test(filePath)) {
+    if (!_hasProc || _rawExistsSync(filePath)) {
+      return fakeMountstatsText.endsWith('\n') ? fakeMountstatsText : `${fakeMountstatsText}\n`;
+    }
   }
   if (getDerivedMacForInterface) {
     const m = SYS_NET_ADDR_RE.exec(filePath);
@@ -479,22 +668,65 @@ function lookupVirtualFileExact(filePath) {
   return null;
 }
 
-function getVirtualFile(pathValue, opts) {
+function getStaticVirtualFile(pathValue, opts) {
   const followLeaf = !(opts && opts.followLeaf === false);
   const baseCwd = opts && opts.baseCwd;
-  const filePath = normalizePathValue(pathValue, baseCwd);
-  if (!filePath) return null;
-  const direct = lookupVirtualFileExact(filePath);
-  if (direct !== null) return direct;
-  const resolved = resolveSymlinkCanonical(filePath, followLeaf, baseCwd);
-  if (resolved) return lookupVirtualFileExact(resolved);
+  const raw = toRawPathString(pathValue);
+  if (!raw) return null;
+  if (pathRequiresDir(raw)) return null;
+  const hasDotDot = HAS_DOTDOT_SEG_RE.test(raw);
+  if (!hasDotDot && followLeaf) {
+    const filePath = normalizePathValue(raw, baseCwd);
+    if (filePath && VIRTUAL_FILE_MAP.has(filePath)) return VIRTUAL_FILE_MAP.get(filePath);
+  }
+  const meta = resolveCanonicalPathMeta(raw, followLeaf, baseCwd);
+  if (meta.path && !meta.requiresDir && VIRTUAL_FILE_MAP.has(meta.path)) {
+    return VIRTUAL_FILE_MAP.get(meta.path);
+  }
   return null;
 }
 
-function adjustVirtualStat(st, pathValue) {
+function buildSyntheticVirtualStat(fakeData, options) {
+  const byteLen = Buffer.byteLength(fakeData, 'utf8');
+  if (_rawStatSync) {
+    try {
+      const st = _rawStatSync('/dev/null', options);
+      adjustVirtualStatSize(st, byteLen);
+      if (typeof st.mode === 'bigint') {
+        st.mode = (st.mode & ~0o777n) | 0o644n;
+      } else if (typeof st.mode === 'number') {
+        st.mode = (st.mode & ~0o777) | 0o644;
+      }
+      return st;
+    } catch (_) { /* fall through */ }
+  }
+  return null;
+}
+
+function getVirtualFile(pathValue, opts) {
+  const followLeaf = !(opts && opts.followLeaf === false);
+  const baseCwd = opts && opts.baseCwd;
+  const raw = toRawPathString(pathValue);
+  if (!raw) return null;
+  if (pathRequiresDir(raw)) return null;
+  const hasDotDot = HAS_DOTDOT_SEG_RE.test(raw);
+  if (!hasDotDot && followLeaf) {
+    const filePath = normalizePathValue(raw, baseCwd);
+    const direct = lookupVirtualFileExact(filePath);
+    if (direct !== null) return direct;
+  }
+  const meta = resolveCanonicalPathMeta(raw, followLeaf, baseCwd);
+  if (meta.path && !meta.requiresDir) {
+    const hit = lookupVirtualFileExact(meta.path);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+function adjustVirtualStat(st, pathValue, opts) {
   if (!st) return st;
   if (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) return st;
-  const fakeData = getVirtualFile(pathValue);
+  const fakeData = getVirtualFile(pathValue, opts);
   if (fakeData === null) return st;
   const byteLen = Buffer.byteLength(fakeData, 'utf8');
   try {
@@ -528,6 +760,7 @@ function readvFromVirtualEntry(entry, buffers, position) {
   let total = 0;
   for (const buf of buffers) {
     if (!buf || !ArrayBuffer.isView(buf)) continue;
+    if (buf.byteLength === 0) continue;
     const n = readFromVirtualEntry(entry, buf, 0, buf.byteLength, pos);
     total += n;
     pos += n;
@@ -542,17 +775,20 @@ function readvFromVirtualEntry(entry, buffers, position) {
 function isVirtualMissingPath(pathValue, opts) {
   const followLeaf = !(opts && opts.followLeaf === false);
   const baseCwd = opts && opts.baseCwd;
-  const filePath = normalizePathValue(pathValue, baseCwd);
-  if (!filePath) return false;
-  if (VIRTUAL_MISSING_PATHS.has(filePath)) return true;
-  const resolved = resolveSymlinkCanonical(filePath, followLeaf, baseCwd);
+  const raw = toRawPathString(pathValue);
+  if (!raw) return false;
+  if (!HAS_DOTDOT_SEG_RE.test(raw)) {
+    const filePath = normalizePathValue(raw, baseCwd);
+    if (VIRTUAL_MISSING_PATHS.has(filePath)) return true;
+  }
+  const resolved = resolveCanonicalPath(raw, followLeaf, baseCwd);
   return Boolean(resolved && VIRTUAL_MISSING_PATHS.has(resolved));
 }
 
 function filterReaddirEntries(dirPath, entries, capturedCwd) {
   if (!Array.isArray(entries)) return entries;
   const cwd = capturedCwd || safeCwd();
-  const base = normalizePathValue(dirPath, cwd);
+  const base = resolveDirCanonical(dirPath, cwd);
   if (!base) return entries;
   return entries.filter((entry) => {
     let parent = base;
@@ -565,7 +801,7 @@ function filterReaddirEntries(dirPath, entries, capturedCwd) {
       name = Buffer.isBuffer(entry.name) ? entry.name.toString('utf8') : String(entry.name);
       const entryParent = entry.parentPath || entry.path;
       if (entryParent) {
-        parent = normalizePathValue(entryParent, cwd) || base;
+        parent = resolveDirCanonical(entryParent, cwd) || base;
       }
     }
     if (!name) return true;
@@ -583,14 +819,96 @@ function fakeResult(options, data) {
   return buf.toString(enc);
 }
 
-const notFoundError = (filePath, syscall) => {
-  const err = new Error(`ENOENT: no such file or directory, ${syscall} '${filePath}'`);
-  err.code = 'ENOENT';
-  err.errno = -2;
+const makeErrnoError = (code, errno, msg, filePath, syscall) => {
+  const err = new Error(`${code}: ${msg}, ${syscall} '${filePath}'`);
+  err.code = code;
+  err.errno = errno;
   err.path = filePath;
   err.syscall = syscall;
   return err;
 };
+
+const notFoundError = (filePath, syscall) => makeErrnoError('ENOENT', -2, 'no such file or directory', filePath, syscall);
+
+const _fsConst = fs.constants || {};
+const _O_WRONLY = typeof _fsConst.O_WRONLY === 'number' ? _fsConst.O_WRONLY : 1;
+const _O_RDWR = typeof _fsConst.O_RDWR === 'number' ? _fsConst.O_RDWR : 2;
+const _O_CREAT = typeof _fsConst.O_CREAT === 'number' ? _fsConst.O_CREAT : 64;
+const _O_EXCL = typeof _fsConst.O_EXCL === 'number' ? _fsConst.O_EXCL : 128;
+const _O_TRUNC = typeof _fsConst.O_TRUNC === 'number' ? _fsConst.O_TRUNC : 512;
+const _O_APPEND = typeof _fsConst.O_APPEND === 'number' ? _fsConst.O_APPEND : 1024;
+const _O_DIRECTORY = typeof _fsConst.O_DIRECTORY === 'number' ? _fsConst.O_DIRECTORY : 0;
+const _O_NOFOLLOW = typeof _fsConst.O_NOFOLLOW === 'number' ? _fsConst.O_NOFOLLOW : 0;
+const _W_OK = typeof _fsConst.W_OK === 'number' ? _fsConst.W_OK : 2;
+const _X_OK = typeof _fsConst.X_OK === 'number' ? _fsConst.X_OK : 1;
+const READONLY_STRING_FLAGS = new Set(['r', 'rs', 'sr']);
+const EXCL_STRING_FLAGS = new Set(['wx', 'xw', 'wx+', 'xw+', 'ax', 'xa', 'ax+', 'xa+']);
+const WRITE_STRING_FLAGS = new Set(['r+', 'rs+', 'sr+', 'w', 'w+', 'a', 'a+', 'as', 'sa', 'as+', 'sa+']);
+
+function checkVirtualOpenFlags(flags, filePath) {
+  if (flags === undefined || flags === null) return { ok: true, followLeaf: true, priority: 0 };
+  if (typeof flags === 'string') {
+    if (READONLY_STRING_FLAGS.has(flags)) return { ok: true, followLeaf: true, priority: 0 };
+    if (EXCL_STRING_FLAGS.has(flags)) {
+      return { ok: false, followLeaf: true, priority: 2, err: makeErrnoError('EEXIST', -17, 'file already exists', filePath, 'open') };
+    }
+    if (WRITE_STRING_FLAGS.has(flags)) {
+      return { ok: false, followLeaf: true, priority: 1, err: makeErrnoError('EACCES', -13, 'permission denied', filePath, 'open') };
+    }
+    return { ok: false, followLeaf: true, priority: 0, passthrough: true };
+  }
+  if (typeof flags === 'number') {
+    const followLeaf = !(_O_NOFOLLOW && (flags & _O_NOFOLLOW));
+    if (_O_DIRECTORY && (flags & _O_DIRECTORY)) {
+      return { ok: false, followLeaf, priority: 2, err: makeErrnoError('ENOTDIR', -20, 'not a directory', filePath, 'open') };
+    }
+    if ((flags & _O_CREAT) && (flags & _O_EXCL)) {
+      return { ok: false, followLeaf, priority: 2, err: makeErrnoError('EEXIST', -17, 'file already exists', filePath, 'open') };
+    }
+    if (flags & (_O_WRONLY | _O_RDWR | _O_TRUNC)) {
+      return { ok: false, followLeaf, priority: 1, err: makeErrnoError('EACCES', -13, 'permission denied', filePath, 'open') };
+    }
+    return { ok: true, followLeaf, priority: 0 };
+  }
+  return { ok: false, followLeaf: true, priority: 0, passthrough: true };
+}
+
+function isLeafSymlink(pathValue) {
+  if (!_rawLstatSync) return false;
+  const raw = toRawPathString(pathValue);
+  if (!raw) return false;
+  try {
+    const st = _rawLstatSync(toRawAbsolutePath(raw));
+    return Boolean(st && typeof st.isSymbolicLink === 'function' && st.isSymbolicLink());
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveVirtualOpen(pathValue, flags) {
+  const filePath = normalizePathValue(pathValue);
+  const flagCheck = checkVirtualOpenFlags(flags, filePath);
+  if (isVirtualMissingPath(pathValue, { followLeaf: flagCheck.followLeaf })) {
+    return { action: 'error', err: notFoundError(filePath, 'open'), filePath };
+  }
+  const fakeData = getVirtualFile(pathValue, { followLeaf: true });
+  if (fakeData === null) {
+    return { action: 'passthrough', filePath };
+  }
+  if (!flagCheck.ok && flagCheck.priority >= 2 && flagCheck.err) {
+    return { action: 'error', err: flagCheck.err, filePath };
+  }
+  if (!flagCheck.followLeaf && isLeafSymlink(pathValue)) {
+    return { action: 'passthrough', filePath };
+  }
+  if (!flagCheck.ok) {
+    if (flagCheck.err) return { action: 'error', err: flagCheck.err, filePath };
+    return { action: 'passthrough', filePath };
+  }
+  return { action: 'virtual', data: fakeData, filePath };
+}
+
+const accessDeniedError = (filePath, syscall) => makeErrnoError('EACCES', -13, 'permission denied', filePath, syscall);
 
 const openAsBlobNotFoundError = () => {
   const err = new TypeError('Unable to open file as blob');
@@ -610,20 +928,54 @@ const closedFdRangeError = () => {
   return err;
 };
 
-function isHiddenGlobMatch(item, cwd) {
-  const p = typeof item === 'string'
-    ? item
-    : (item && item.name ? path.posix.join(item.parentPath || item.path || cwd, String(item.name)) : '');
+function resolveGlobCwds(options, capturedCwd) {
+  const baseCwd = capturedCwd || safeCwd();
+  const canonBaseCwd = resolveDirCanonical(baseCwd, baseCwd) || baseCwd;
+  if (!options || !options.cwd) {
+    return { baseCwd, canonBaseCwd, lexCwd: baseCwd, canonCwd: canonBaseCwd };
+  }
+  const rawCwd = toRawPathString(options.cwd);
+  const lexCwd = rawCwd ? normalizePathValue(rawCwd, baseCwd) : baseCwd;
+  const canonCwd = rawCwd ? (resolveDirCanonical(rawCwd, baseCwd) || lexCwd) : lexCwd;
+  return { baseCwd, canonBaseCwd, lexCwd, canonCwd };
+}
+
+function isHiddenGlobMatch(item, cwds) {
+  let p = '';
+  let hasParentOverride = false;
+  if (typeof item === 'string') {
+    p = item;
+  } else if (item && item.name) {
+    const name = Buffer.isBuffer(item.name) ? item.name.toString('utf8') : String(item.name);
+    const parentOverride = item.parentPath || item.path || '';
+    if (parentOverride) {
+      hasParentOverride = true;
+      p = path.posix.join(parentOverride, name);
+    } else {
+      p = name;
+    }
+  }
   if (!p) return false;
-  const full = canonicalizeVirtualAliases(path.posix.resolve(cwd, p));
-  return VIRTUAL_MISSING_PATHS.has(full);
+  // In Node.js fs.glob* with { withFileTypes: true }, dirent.parentPath is relative
+  // to process.cwd() (baseCwd), NOT relative to options.cwd.
+  const bases = hasParentOverride
+    ? [cwds.baseCwd, cwds.canonBaseCwd]
+    : [cwds.lexCwd, cwds.canonCwd];
+  const seen = new Set();
+  for (const base of bases) {
+    if (!base || seen.has(base)) continue;
+    seen.add(base);
+    const lexPath = normalizePathValue(p, base);
+    if (lexPath && VIRTUAL_MISSING_PATHS.has(lexPath)) return true;
+    if (isVirtualMissingPath(p, { followLeaf: false, baseCwd: base })) return true;
+  }
+  return false;
 }
 
 function filterGlobMatches(matches, options, capturedCwd) {
   if (!Array.isArray(matches)) return matches;
-  const baseCwd = capturedCwd || safeCwd();
-  const cwd = (options && options.cwd) ? normalizePathValue(options.cwd, baseCwd) : baseCwd;
-  return matches.filter((item) => !isHiddenGlobMatch(item, cwd));
+  const cwds = resolveGlobCwds(options, capturedCwd);
+  return matches.filter((item) => !isHiddenGlobMatch(item, cwds));
 }
 
 function readFromVirtualEntry(entry, buffer, offset, length, position) {
@@ -702,12 +1054,12 @@ function createVirtualReadStream(filePath, fakeData, options) {
 function wrapVirtualDir(dirPath, dir, capturedCwd) {
   if (!dir) return dir;
   const cwd = capturedCwd || safeCwd();
-  const base = normalizePathValue(dirPath, cwd);
+  const base = resolveDirCanonical(dirPath, cwd);
   const isHiddenEntry = (dirent) => {
     if (!dirent || !dirent.name) return false;
     const name = Buffer.isBuffer(dirent.name) ? dirent.name.toString('utf8') : String(dirent.name);
     const rawParent = dirent.parentPath || dirent.path;
-    const parent = rawParent ? normalizePathValue(rawParent, cwd) : base;
+    const parent = rawParent ? resolveDirCanonical(rawParent, cwd) : base;
     const full = canonicalizeVirtualAliases(path.posix.resolve(parent || '/', name), cwd);
     return VIRTUAL_MISSING_PATHS.has(full);
   };
@@ -767,9 +1119,10 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       entry.pos = entry.buf.length;
       return fakeResult(options, remaining);
     }
-    if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'open');
-    const fakeData = getVirtualFile(pathValue);
-    if (fakeData !== null) return fakeResult(options, fakeData);
+    const openFlag = options && typeof options === 'object' ? options.flag : undefined;
+    const res = resolveVirtualOpen(pathValue, openFlag);
+    if (res.action === 'error') throw res.err;
+    if (res.action === 'virtual') return fakeResult(options, res.data);
     return _origReadFileSync(pathValue, options);
   };
 
@@ -786,21 +1139,17 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
         return;
       }
     }
-    if (isVirtualMissingPath(pathValue)) {
-      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-      if (cb) {
-        process.nextTick(cb, notFoundError(normalizePathValue(pathValue), 'open'));
-        return;
-      }
+    const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+    const opts = args.length > 1 ? args[0] : null;
+    const openFlag = opts && typeof opts === 'object' ? opts.flag : undefined;
+    const res = resolveVirtualOpen(pathValue, openFlag);
+    if (res.action === 'error' && cb) {
+      process.nextTick(cb, res.err);
+      return;
     }
-    const fakeData = getVirtualFile(pathValue);
-    if (fakeData !== null) {
-      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-      if (cb) {
-        const opts = args.length > 1 ? args[0] : null;
-        process.nextTick(cb, null, fakeResult(opts, fakeData));
-        return;
-      }
+    if (res.action === 'virtual' && cb) {
+      process.nextTick(cb, null, fakeResult(opts, res.data));
+      return;
     }
     return _origReadFile(pathValue, ...args);
   };
@@ -917,12 +1266,13 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
         if (pathValue && typeof pathValue === 'object' && pathValue[VIRTUAL_HANDLE_SYM]) {
           return pathValue.readFile(options);
         }
-        if (isVirtualMissingPath(pathValue)) {
-          return Promise.reject(notFoundError(normalizePathValue(pathValue), 'open'));
+        const openFlag = options && typeof options === 'object' ? options.flag : undefined;
+        const res = resolveVirtualOpen(pathValue, openFlag);
+        if (res.action === 'error') {
+          return Promise.reject(res.err);
         }
-        const fakeData = getVirtualFile(pathValue);
-        if (fakeData !== null) {
-          return Promise.resolve(fakeResult(options, fakeData));
+        if (res.action === 'virtual') {
+          return Promise.resolve(fakeResult(options, res.data));
         }
         return _origPromiseReadFile(pathValue, options);
       };
@@ -935,7 +1285,8 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   const _origExistsSync = fs.existsSync.bind(fs);
   fs.existsSync = (pathValue) => {
     if (isVirtualMissingPath(pathValue)) return false;
-    return _origExistsSync(pathValue);
+    if (_origExistsSync(pathValue)) return true;
+    return getStaticVirtualFile(pathValue) !== null;
   };
 
   if (typeof fs.exists === 'function') {
@@ -945,7 +1296,11 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
         if (typeof cb === 'function') process.nextTick(cb, false);
         return;
       }
-      return _origExists(pathValue, cb);
+      if (typeof cb !== 'function') return _origExists(pathValue, cb);
+      return _origExists(pathValue, (exists) => {
+        if (exists) return cb(true);
+        cb(getStaticVirtualFile(pathValue) !== null);
+      });
     };
     Object.defineProperty(wrappedExists, util.promisify.custom, {
       value: (pathValue) => new Promise((resolve) => wrappedExists(pathValue, resolve)),
@@ -957,7 +1312,17 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   const _origAccessSync = fs.accessSync.bind(fs);
   fs.accessSync = (pathValue, mode) => {
     if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'access');
-    return _origAccessSync(pathValue, mode);
+    try {
+      return _origAccessSync(pathValue, mode);
+    } catch (err) {
+      if (err && err.code === 'ENOENT' && getStaticVirtualFile(pathValue) !== null) {
+        if (typeof mode === 'number' && (mode & (_W_OK | _X_OK))) {
+          throw accessDeniedError(normalizePathValue(pathValue), 'access');
+        }
+        return;
+      }
+      throw err;
+    }
   };
 
   const _origStatSync = fs.statSync.bind(fs);
@@ -966,7 +1331,27 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       if (options && options.throwIfNoEntry === false) return undefined;
       throw notFoundError(normalizePathValue(pathValue), 'stat');
     }
-    return adjustVirtualStat(_origStatSync(pathValue, options), pathValue);
+    try {
+      const st = _origStatSync(pathValue, options);
+      if (st === undefined) {
+        const staticData = getStaticVirtualFile(pathValue);
+        if (staticData !== null) {
+          const synth = buildSyntheticVirtualStat(staticData, options);
+          if (synth) return synth;
+        }
+        return undefined;
+      }
+      return adjustVirtualStat(st, pathValue);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        const staticData = getStaticVirtualFile(pathValue);
+        if (staticData !== null) {
+          const synth = buildSyntheticVirtualStat(staticData, options);
+          if (synth) return synth;
+        }
+      }
+      throw err;
+    }
   };
 
   const _origLstatSync = fs.lstatSync.bind(fs);
@@ -975,7 +1360,27 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       if (options && options.throwIfNoEntry === false) return undefined;
       throw notFoundError(normalizePathValue(pathValue), 'lstat');
     }
-    return adjustVirtualStat(_origLstatSync(pathValue, options), pathValue);
+    try {
+      const st = _origLstatSync(pathValue, options);
+      if (st === undefined) {
+        const staticData = getStaticVirtualFile(pathValue, { followLeaf: false });
+        if (staticData !== null) {
+          const synth = buildSyntheticVirtualStat(staticData, options);
+          if (synth) return synth;
+        }
+        return undefined;
+      }
+      return adjustVirtualStat(st, pathValue);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        const staticData = getStaticVirtualFile(pathValue, { followLeaf: false });
+        if (staticData !== null) {
+          const synth = buildSyntheticVirtualStat(staticData, options);
+          if (synth) return synth;
+        }
+      }
+      throw err;
+    }
   };
 
   const _origReaddirSync = fs.readdirSync.bind(fs);
@@ -1097,10 +1502,118 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   const _origWriteFile = fs.writeFile.bind(fs);
   const _copyfileExcl = (fs.constants && typeof fs.constants.COPYFILE_EXCL === 'number') ? fs.constants.COPYFILE_EXCL : 1;
 
+  fs.writeFileSync = (file, data, options) => {
+    if (typeof file !== 'number' && isVirtualMissingPath(file, { followLeaf: false })) {
+      throw accessDeniedError(normalizePathValue(file), 'open');
+    }
+    return _origWriteFileSync(file, data, options);
+  };
+  fs.writeFile = copyFnSymbols(fs.writeFile, (file, data, ...args) => {
+    if (typeof file !== 'number' && isVirtualMissingPath(file, { followLeaf: false })) {
+      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+      if (cb) {
+        process.nextTick(cb, accessDeniedError(normalizePathValue(file), 'open'));
+        return;
+      }
+    }
+    return _origWriteFile(file, data, ...args);
+  });
+
+  if (typeof fs.appendFileSync === 'function') {
+    const _origAppendFileSync = fs.appendFileSync.bind(fs);
+    fs.appendFileSync = (file, data, options) => {
+      if (typeof file !== 'number' && isVirtualMissingPath(file, { followLeaf: false })) {
+        throw accessDeniedError(normalizePathValue(file), 'open');
+      }
+      return _origAppendFileSync(file, data, options);
+    };
+  }
+  if (typeof fs.appendFile === 'function') {
+    const _origAppendFile = fs.appendFile.bind(fs);
+    fs.appendFile = copyFnSymbols(fs.appendFile, (file, data, ...args) => {
+      if (typeof file !== 'number' && isVirtualMissingPath(file, { followLeaf: false })) {
+        const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+        if (cb) {
+          process.nextTick(cb, accessDeniedError(normalizePathValue(file), 'open'));
+          return;
+        }
+      }
+      return _origAppendFile(file, data, ...args);
+    });
+  }
+
+  for (const [syncName, asyncName, syscall, followLeaf] of [
+    ['chmodSync', 'chmod', 'chmod', true],
+    ['chownSync', 'chown', 'chown', true],
+    ['lchownSync', 'lchown', 'lchown', false],
+    ['utimesSync', 'utimes', 'utime', true],
+    ['lutimesSync', 'lutimes', 'lutime', false],
+    ['truncateSync', 'truncate', 'open', true],
+  ]) {
+    if (typeof fs[syncName] === 'function') {
+      const _origSync = fs[syncName].bind(fs);
+      fs[syncName] = (pathValue, ...rest) => {
+        if (isVirtualMissingPath(pathValue, { followLeaf })) {
+          throw notFoundError(normalizePathValue(pathValue), syscall);
+        }
+        return _origSync(pathValue, ...rest);
+      };
+    }
+    if (typeof fs[asyncName] === 'function') {
+      const _origAsync = fs[asyncName].bind(fs);
+      fs[asyncName] = copyFnSymbols(fs[asyncName], (pathValue, ...args) => {
+        if (isVirtualMissingPath(pathValue, { followLeaf })) {
+          const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+          if (cb) {
+            process.nextTick(cb, notFoundError(normalizePathValue(pathValue), syscall));
+            return;
+          }
+        }
+        return _origAsync(pathValue, ...args);
+      });
+    }
+  }
+
+  for (const [syncName, asyncName, syscall] of [
+    ['linkSync', 'link', 'link'],
+    ['renameSync', 'rename', 'rename'],
+  ]) {
+    if (typeof fs[syncName] === 'function') {
+      const _origSync = fs[syncName].bind(fs);
+      fs[syncName] = (srcPath, destPath) => {
+        if (isVirtualMissingPath(srcPath, { followLeaf: false })) {
+          throw notFoundError(normalizePathValue(srcPath), syscall);
+        }
+        if (isVirtualMissingPath(destPath, { followLeaf: false })) {
+          throw accessDeniedError(normalizePathValue(destPath), syscall);
+        }
+        return _origSync(srcPath, destPath);
+      };
+    }
+    if (typeof fs[asyncName] === 'function') {
+      const _origAsync = fs[asyncName].bind(fs);
+      fs[asyncName] = copyFnSymbols(fs[asyncName], (srcPath, destPath, ...args) => {
+        const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+        if (cb) {
+          if (isVirtualMissingPath(srcPath, { followLeaf: false })) {
+            process.nextTick(cb, notFoundError(normalizePathValue(srcPath), syscall));
+            return;
+          }
+          if (isVirtualMissingPath(destPath, { followLeaf: false })) {
+            process.nextTick(cb, accessDeniedError(normalizePathValue(destPath), syscall));
+            return;
+          }
+        }
+        return _origAsync(srcPath, destPath, ...args);
+      });
+    }
+  }
+
   if (typeof fs.copyFileSync === 'function') {
     const _origCopyFileSync = fs.copyFileSync.bind(fs);
     fs.copyFileSync = (src, dest, mode) => {
       if (isVirtualMissingPath(src)) throw notFoundError(normalizePathValue(src), 'copyfile');
+      if (isVirtualMissingPath(dest, { followLeaf: false })) throw accessDeniedError(normalizePathValue(dest), 'copyfile');
       const fakeData = getVirtualFile(src);
       if (fakeData !== null) {
         const flag = (typeof mode === 'number' && (mode & _copyfileExcl)) ? 'wx' : 'w';
@@ -1116,6 +1629,10 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (isVirtualMissingPath(src) && cb) {
         process.nextTick(cb, notFoundError(normalizePathValue(src), 'copyfile'));
+        return;
+      }
+      if (isVirtualMissingPath(dest, { followLeaf: false }) && cb) {
+        process.nextTick(cb, accessDeniedError(normalizePathValue(dest), 'copyfile'));
         return;
       }
       const fakeData = getVirtualFile(src);
@@ -1142,6 +1659,7 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
     const _origCpSync = fs.cpSync.bind(fs);
     fs.cpSync = (src, dest, options) => {
       if (isVirtualMissingPath(src)) throw notFoundError(normalizePathValue(src), 'stat');
+      if (isVirtualMissingPath(dest, { followLeaf: false })) throw accessDeniedError(normalizePathValue(dest), 'open');
       const fakeData = getVirtualFile(src);
       if (fakeData !== null) {
         const opts = options && typeof options === 'object' ? options : {};
@@ -1171,6 +1689,10 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (isVirtualMissingPath(src) && cb) {
         process.nextTick(cb, notFoundError(normalizePathValue(src), 'stat'));
+        return;
+      }
+      if (isVirtualMissingPath(dest, { followLeaf: false }) && cb) {
+        process.nextTick(cb, accessDeniedError(normalizePathValue(dest), 'open'));
         return;
       }
       const fakeData = getVirtualFile(src);
@@ -1289,14 +1811,15 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
 
   const _origOpenSync = fs.openSync.bind(fs);
   fs.openSync = (pathValue, ...args) => {
-    if (isVirtualMissingPath(pathValue)) throw notFoundError(normalizePathValue(pathValue), 'open');
-    const fakeData = getVirtualFile(pathValue);
-    if (fakeData !== null) {
+    const flags = args.length >= 1 ? args[0] : 'r';
+    const res = resolveVirtualOpen(pathValue, flags);
+    if (res.action === 'error') throw res.err;
+    if (res.action === 'virtual') {
       const fd = _origOpenSync('/dev/null', 'r');
       VIRTUAL_FDS.set(fd, {
-        buf: Buffer.from(fakeData, 'utf8'),
+        buf: Buffer.from(res.data, 'utf8'),
         pos: 0,
-        filePath: normalizePathValue(pathValue),
+        filePath: res.filePath,
       });
       return fd;
     }
@@ -1308,21 +1831,19 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   const _origOpen = fs.open.bind(fs);
   fs.open = (pathValue, ...args) => {
     const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-    if (isVirtualMissingPath(pathValue)) {
-      if (cb) {
-        process.nextTick(cb, notFoundError(normalizePathValue(pathValue), 'open'));
-        return;
-      }
+    const flags = args.length >= 2 ? args[0] : 'r';
+    const res = resolveVirtualOpen(pathValue, flags);
+    if (res.action === 'error' && cb) {
+      process.nextTick(cb, res.err);
+      return;
     }
-    const fakeData = getVirtualFile(pathValue);
-    if (fakeData !== null && cb) {
-      const filePath = normalizePathValue(pathValue);
+    if (res.action === 'virtual' && cb) {
       return _origOpen('/dev/null', 'r', (err, fd) => {
         if (!err && typeof fd === 'number') {
           VIRTUAL_FDS.set(fd, {
-            buf: Buffer.from(fakeData, 'utf8'),
+            buf: Buffer.from(res.data, 'utf8'),
             pos: 0,
-            filePath,
+            filePath: res.filePath,
           });
         }
         cb(err, fd);
@@ -1341,17 +1862,17 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   fs.createReadStream = (pathValue, options) => {
     const hasExplicitFd = Boolean(options && typeof options === 'object' && options.fd !== undefined && options.fd !== null);
     if (!hasExplicitFd) {
-      if (isVirtualMissingPath(pathValue)) {
+      const openFlags = options && typeof options === 'object' ? options.flags : undefined;
+      const res = resolveVirtualOpen(pathValue, openFlags);
+      if (res.action === 'error') {
         const { Readable } = require('stream');
-        const missingPath = normalizePathValue(pathValue);
         const stream = new Readable({ read() {} });
-        stream.path = missingPath;
-        process.nextTick(() => stream.destroy(notFoundError(missingPath, 'open')));
+        stream.path = res.filePath;
+        process.nextTick(() => stream.destroy(res.err));
         return stream;
       }
-      const fakeData = getVirtualFile(pathValue);
-      if (fakeData !== null) {
-        return createVirtualReadStream(normalizePathValue(pathValue), fakeData, options);
+      if (res.action === 'virtual') {
+        return createVirtualReadStream(res.filePath, res.data, options);
       }
     }
     return _origCreateReadStream(pathValue, options);
@@ -1359,12 +1880,24 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
 
   const _origAccess = fs.access.bind(fs);
   fs.access = (pathValue, ...args) => {
+    const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
     if (isVirtualMissingPath(pathValue)) {
-      const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (cb) {
         process.nextTick(cb, notFoundError(normalizePathValue(pathValue), 'access'));
         return;
       }
+    }
+    if (cb) {
+      const mode = args.length >= 2 ? args[0] : undefined;
+      args[args.length - 1] = (err) => {
+        if (err && err.code === 'ENOENT' && getStaticVirtualFile(pathValue) !== null) {
+          if (typeof mode === 'number' && (mode & (_W_OK | _X_OK))) {
+            return cb(accessDeniedError(normalizePathValue(pathValue), 'access'));
+          }
+          return cb(null);
+        }
+        return cb(err);
+      };
     }
     return _origAccess(pathValue, ...args);
   };
@@ -1372,15 +1905,25 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   const _origStat = fs.stat.bind(fs);
   fs.stat = (pathValue, ...args) => {
     const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-    const resolvedPath = normalizePathValue(pathValue);
-    if (isVirtualMissingPath(resolvedPath)) {
+    const capturedCwd = safeCwd();
+    if (isVirtualMissingPath(pathValue, { baseCwd: capturedCwd })) {
       if (cb) {
-        process.nextTick(cb, notFoundError(resolvedPath, 'stat'));
+        process.nextTick(cb, notFoundError(normalizePathValue(pathValue, capturedCwd), 'stat'));
         return;
       }
     }
     if (cb) {
-      args[args.length - 1] = (err, st) => cb(err, err ? st : adjustVirtualStat(st, resolvedPath));
+      const opts = args.length >= 2 ? args[0] : undefined;
+      args[args.length - 1] = (err, st) => {
+        if (err && err.code === 'ENOENT') {
+          const staticData = getStaticVirtualFile(pathValue, { baseCwd: capturedCwd });
+          if (staticData !== null) {
+            const synth = buildSyntheticVirtualStat(staticData, opts);
+            if (synth) return cb(null, synth);
+          }
+        }
+        return cb(err, err ? st : adjustVirtualStat(st, pathValue, { baseCwd: capturedCwd }));
+      };
     }
     return _origStat(pathValue, ...args);
   };
@@ -1388,15 +1931,25 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   const _origLstat = fs.lstat.bind(fs);
   fs.lstat = (pathValue, ...args) => {
     const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
-    const resolvedPath = normalizePathValue(pathValue);
-    if (isVirtualMissingPath(resolvedPath, { followLeaf: false })) {
+    const capturedCwd = safeCwd();
+    if (isVirtualMissingPath(pathValue, { followLeaf: false, baseCwd: capturedCwd })) {
       if (cb) {
-        process.nextTick(cb, notFoundError(resolvedPath, 'lstat'));
+        process.nextTick(cb, notFoundError(normalizePathValue(pathValue, capturedCwd), 'lstat'));
         return;
       }
     }
     if (cb) {
-      args[args.length - 1] = (err, st) => cb(err, err ? st : adjustVirtualStat(st, resolvedPath));
+      const opts = args.length >= 2 ? args[0] : undefined;
+      args[args.length - 1] = (err, st) => {
+        if (err && err.code === 'ENOENT') {
+          const staticData = getStaticVirtualFile(pathValue, { followLeaf: false, baseCwd: capturedCwd });
+          if (staticData !== null) {
+            const synth = buildSyntheticVirtualStat(staticData, opts);
+            if (synth) return cb(null, synth);
+          }
+        }
+        return cb(err, err ? st : adjustVirtualStat(st, pathValue, { followLeaf: false, baseCwd: capturedCwd }));
+      };
     }
     return _origLstat(pathValue, ...args);
   };
@@ -1408,23 +1961,55 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       if (_origAccessPromise) {
         fsp.access = (pathValue, mode) => {
           if (isVirtualMissingPath(pathValue)) return Promise.reject(notFoundError(normalizePathValue(pathValue), 'access'));
-          return _origAccessPromise(pathValue, mode);
+          return _origAccessPromise(pathValue, mode).catch((err) => {
+            if (err && err.code === 'ENOENT' && getStaticVirtualFile(pathValue) !== null) {
+              if (typeof mode === 'number' && (mode & (_W_OK | _X_OK))) {
+                throw accessDeniedError(normalizePathValue(pathValue), 'access');
+              }
+              return;
+            }
+            throw err;
+          });
         };
       }
       const _origStatPromise = fsp.stat?.bind(fsp);
       if (_origStatPromise) {
         fsp.stat = (pathValue, options) => {
-          const resolvedPath = normalizePathValue(pathValue);
-          if (isVirtualMissingPath(resolvedPath)) return Promise.reject(notFoundError(resolvedPath, 'stat'));
-          return _origStatPromise(pathValue, options).then((st) => adjustVirtualStat(st, resolvedPath));
+          const capturedCwd = safeCwd();
+          if (isVirtualMissingPath(pathValue, { baseCwd: capturedCwd })) return Promise.reject(notFoundError(normalizePathValue(pathValue, capturedCwd), 'stat'));
+          return _origStatPromise(pathValue, options).then(
+            (st) => adjustVirtualStat(st, pathValue, { baseCwd: capturedCwd }),
+            (err) => {
+              if (err && err.code === 'ENOENT') {
+                const staticData = getStaticVirtualFile(pathValue, { baseCwd: capturedCwd });
+                if (staticData !== null) {
+                  const synth = buildSyntheticVirtualStat(staticData, options);
+                  if (synth) return synth;
+                }
+              }
+              throw err;
+            }
+          );
         };
       }
       const _origLstatPromise = fsp.lstat?.bind(fsp);
       if (_origLstatPromise) {
         fsp.lstat = (pathValue, options) => {
-          const resolvedPath = normalizePathValue(pathValue);
-          if (isVirtualMissingPath(resolvedPath, { followLeaf: false })) return Promise.reject(notFoundError(resolvedPath, 'lstat'));
-          return _origLstatPromise(pathValue, options).then((st) => adjustVirtualStat(st, resolvedPath));
+          const capturedCwd = safeCwd();
+          if (isVirtualMissingPath(pathValue, { followLeaf: false, baseCwd: capturedCwd })) return Promise.reject(notFoundError(normalizePathValue(pathValue, capturedCwd), 'lstat'));
+          return _origLstatPromise(pathValue, options).then(
+            (st) => adjustVirtualStat(st, pathValue, { followLeaf: false, baseCwd: capturedCwd }),
+            (err) => {
+              if (err && err.code === 'ENOENT') {
+                const staticData = getStaticVirtualFile(pathValue, { followLeaf: false, baseCwd: capturedCwd });
+                if (staticData !== null) {
+                  const synth = buildSyntheticVirtualStat(staticData, options);
+                  if (synth) return synth;
+                }
+              }
+              throw err;
+            }
+          );
         };
       }
       const _origReaddirPromise = fsp.readdir?.bind(fsp);
@@ -1444,12 +2029,11 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       const _origGlobPromise = fsp.glob?.bind(fsp);
       if (_origGlobPromise) {
         fsp.glob = (pattern, options) => {
-          const baseCwd = safeCwd();
-          const cwd = (options && options.cwd) ? normalizePathValue(options.cwd, baseCwd) : baseCwd;
+          const cwds = resolveGlobCwds(options, safeCwd());
           const iter = _origGlobPromise(pattern, options);
           return (async function* () {
             for await (const item of iter) {
-              if (isHiddenGlobMatch(item, cwd)) continue;
+              if (isHiddenGlobMatch(item, cwds)) continue;
               yield item;
             }
           })();
@@ -1469,14 +2053,74 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
           return _origStatfsPromise(pathValue, options);
         };
       }
+      const _origWriteFilePromise = fsp.writeFile?.bind(fsp);
+      if (_origWriteFilePromise) {
+        fsp.writeFile = (file, data, options) => {
+          if (file && typeof file !== 'object' && isVirtualMissingPath(file, { followLeaf: false })) {
+            return Promise.reject(accessDeniedError(normalizePathValue(file), 'open'));
+          }
+          if ((Buffer.isBuffer(file) || (file && file instanceof URL)) && isVirtualMissingPath(file, { followLeaf: false })) {
+            return Promise.reject(accessDeniedError(normalizePathValue(file), 'open'));
+          }
+          return _origWriteFilePromise(file, data, options);
+        };
+      }
+      const _origAppendFilePromise = fsp.appendFile?.bind(fsp);
+      if (_origAppendFilePromise) {
+        fsp.appendFile = (file, data, options) => {
+          if (file && typeof file !== 'object' && isVirtualMissingPath(file, { followLeaf: false })) {
+            return Promise.reject(accessDeniedError(normalizePathValue(file), 'open'));
+          }
+          if ((Buffer.isBuffer(file) || (file && file instanceof URL)) && isVirtualMissingPath(file, { followLeaf: false })) {
+            return Promise.reject(accessDeniedError(normalizePathValue(file), 'open'));
+          }
+          return _origAppendFilePromise(file, data, options);
+        };
+      }
+      for (const [name, syscall, followLeaf] of [
+        ['chmod', 'chmod', true],
+        ['chown', 'chown', true],
+        ['lchown', 'lchown', false],
+        ['utimes', 'utime', true],
+        ['lutimes', 'lutime', false],
+        ['truncate', 'open', true],
+      ]) {
+        const _origProm = fsp[name]?.bind(fsp);
+        if (_origProm) {
+          fsp[name] = (pathValue, ...rest) => {
+            if (isVirtualMissingPath(pathValue, { followLeaf })) {
+              return Promise.reject(notFoundError(normalizePathValue(pathValue), syscall));
+            }
+            return _origProm(pathValue, ...rest);
+          };
+        }
+      }
+      for (const [name, syscall] of [
+        ['link', 'link'],
+        ['rename', 'rename'],
+      ]) {
+        const _origProm = fsp[name]?.bind(fsp);
+        if (_origProm) {
+          fsp[name] = (srcPath, destPath) => {
+            if (isVirtualMissingPath(srcPath, { followLeaf: false })) {
+              return Promise.reject(notFoundError(normalizePathValue(srcPath), syscall));
+            }
+            if (isVirtualMissingPath(destPath, { followLeaf: false })) {
+              return Promise.reject(accessDeniedError(normalizePathValue(destPath), syscall));
+            }
+            return _origProm(srcPath, destPath);
+          };
+        }
+      }
       const _origCopyFilePromise = fsp.copyFile?.bind(fsp);
       if (_origCopyFilePromise) {
         fsp.copyFile = (src, dest, mode) => {
           if (isVirtualMissingPath(src)) return Promise.reject(notFoundError(normalizePathValue(src), 'copyfile'));
+          if (isVirtualMissingPath(dest, { followLeaf: false })) return Promise.reject(accessDeniedError(normalizePathValue(dest), 'copyfile'));
           const fakeData = getVirtualFile(src);
           if (fakeData !== null) {
             const flag = (typeof mode === 'number' && (mode & _copyfileExcl)) ? 'wx' : 'w';
-            return fsp.writeFile(dest, Buffer.from(fakeData, 'utf8'), { flag });
+            return _origWriteFilePromise(dest, Buffer.from(fakeData, 'utf8'), { flag });
           }
           return _origCopyFilePromise(src, dest, mode);
         };
@@ -1485,6 +2129,7 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       if (_origCpPromise) {
         fsp.cp = async (src, dest, options) => {
           if (isVirtualMissingPath(src)) throw notFoundError(normalizePathValue(src), 'stat');
+          if (isVirtualMissingPath(dest, { followLeaf: false })) throw accessDeniedError(normalizePathValue(dest), 'open');
           const fakeData = getVirtualFile(src);
           if (fakeData !== null) {
             const opts = options && typeof options === 'object' ? options : {};
@@ -1501,7 +2146,7 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
               return;
             }
             ensureDestParentDirSync(dest);
-            await fsp.writeFile(dest, Buffer.from(fakeData, 'utf8'));
+            await _origWriteFilePromise(dest, Buffer.from(fakeData, 'utf8'));
             return;
           }
           return _origCpPromise(src, dest, options);
@@ -1522,10 +2167,12 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       const _origOpenPromise = fsp.open?.bind(fsp);
       if (_origOpenPromise) {
         fsp.open = (pathValue, ...args) => {
-          if (isVirtualMissingPath(pathValue)) return Promise.reject(notFoundError(normalizePathValue(pathValue), 'open'));
-          const fakeData = getVirtualFile(pathValue);
-          if (fakeData !== null) {
-            const filePath = normalizePathValue(pathValue);
+          const flags = args.length >= 1 ? args[0] : 'r';
+          const res = resolveVirtualOpen(pathValue, flags);
+          if (res.action === 'error') return Promise.reject(res.err);
+          if (res.action === 'virtual') {
+            const fakeData = res.data;
+            const filePath = res.filePath;
             return _origOpenPromise('/dev/null', 'r').then((fh) => {
               const entry = { buf: Buffer.from(fakeData, 'utf8'), pos: 0, filePath };
               const origFd = fh.fd;

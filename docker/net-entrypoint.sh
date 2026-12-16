@@ -178,7 +178,9 @@ iface_for_ip() {
   [[ -n "$target_ip" ]] || return 0
   dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$target_ip" 'index($4, ip "/") == 1 {print $2; exit}' || true)"
   if [[ -z "$dev" && -n "$peer_ip" ]]; then
-    dev="$(ip -o -4 route get "$peer_ip" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i == "dev") {print $(i+1); exit}}' || true)"
+    # Only accept a direct on-link route to peer_ip; reject routed (`via`), local (`lo`), or tunnel (`tun0`)
+    # routes so an unresolved internal LAN/DinD IP never falls back to the default WAN interface.
+    dev="$(ip -o -4 route get "$peer_ip" 2>/dev/null | awk '!/^local / && !/ via / {for (i=1; i<NF; i++) if ($i == "dev") {d=$(i+1); if (d != "lo" && d != "tun0") {print d; exit}}}' || true)"
   fi
   printf '%s' "${dev%%@*}"
 }
@@ -528,7 +530,6 @@ PY
 }
 
 install_ssh_bypass_routes() {
-  [[ "$CAC_ENABLE_SSH" == "1" ]] || return 0
   local port="${CAC_SSH_CONTAINER_PORT:-22}"
   local spec dev ip_addr tid pref=85 used_sport_rule=0 chain_name
 
@@ -539,38 +540,48 @@ install_ssh_bypass_routes() {
       case "$chain_name" in
         *output*)
           matched_chains=$((matched_chains + 1))
-          for spec in "${_WAN_ROUTE_SPECS[@]}"; do
-            IFS='|' read -r dev ip_addr tid <<<"$spec"
-            [[ -n "$ip_addr" ]] || continue
-            nft insert rule inet sing-box "$chain_name" ip saddr "$ip_addr" tcp sport "$port" accept \
-              || { echo "Failed to insert sing-box SSH output bypass rule on ${chain_name}" >&2; return 1; }
-          done
+          if [[ "$CAC_ENABLE_SSH" == "1" ]]; then
+            for spec in "${_WAN_ROUTE_SPECS[@]}"; do
+              IFS='|' read -r dev ip_addr tid <<<"$spec"
+              [[ -n "$ip_addr" ]] || continue
+              nft insert rule inet sing-box "$chain_name" ip saddr "$ip_addr" tcp sport "$port" accept \
+                || { echo "Failed to insert sing-box SSH output bypass rule on ${chain_name}" >&2; return 1; }
+            done
+          fi
           nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept \
             || { echo "Failed to insert sing-box LAN output bypass rule on ${chain_name}" >&2; return 1; }
-          [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
-            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept
+          if [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]]; then
+            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept \
+              || { echo "Failed to insert sing-box DinD LAN output bypass rule on ${chain_name}" >&2; return 1; }
+          fi
           ;;
         *prerouting*|*input*)
           matched_chains=$((matched_chains + 1))
           # Scope inbound SSH bypass strictly to the gateway's own WAN IP(s) so outbound
           # SSH (e.g. git@github.com:22) from `cac`/`dind` still routes through sing-box.
-          for spec in "${_WAN_ROUTE_SPECS[@]}"; do
-            IFS='|' read -r dev ip_addr tid <<<"$spec"
-            [[ -n "$ip_addr" ]] || continue
-            nft insert rule inet sing-box "$chain_name" ip daddr "$ip_addr" tcp dport "$port" accept \
-              || { echo "Failed to insert sing-box SSH input bypass rule on ${chain_name}" >&2; return 1; }
-          done
+          if [[ "$CAC_ENABLE_SSH" == "1" ]]; then
+            for spec in "${_WAN_ROUTE_SPECS[@]}"; do
+              IFS='|' read -r dev ip_addr tid <<<"$spec"
+              [[ -n "$ip_addr" ]] || continue
+              nft insert rule inet sing-box "$chain_name" ip daddr "$ip_addr" tcp dport "$port" accept \
+                || { echo "Failed to insert sing-box SSH input bypass rule on ${chain_name}" >&2; return 1; }
+            done
+          fi
           nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_LAN_SUBNET" accept \
             || { echo "Failed to insert sing-box LAN input bypass rule on ${chain_name}" >&2; return 1; }
-          [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]] && \
-            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept
+          if [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_LAN_SUBNET" ]]; then
+            nft insert rule inet sing-box "$chain_name" ip daddr "$CAC_DIND_LAN_SUBNET" accept \
+              || { echo "Failed to insert sing-box DinD LAN input bypass rule on ${chain_name}" >&2; return 1; }
+          fi
           ;;
       esac
     done < <(nft list table inet sing-box 2>/dev/null | awk '/^[[:space:]]*chain[[:space:]]+/ {print $2}')
     if [[ "$matched_chains" -eq 0 ]]; then
-      echo "Warning: table inet sing-box has no output/prerouting/input chains for SSH bypass" >&2
+      echo "Warning: table inet sing-box has no output/prerouting/input chains for LAN/SSH bypass" >&2
     fi
   fi
+
+  [[ "$CAC_ENABLE_SSH" == "1" ]] || return 0
 
   for spec in "${_WAN_ROUTE_SPECS[@]}"; do
     IFS='|' read -r dev ip_addr tid <<<"$spec"
@@ -786,8 +797,14 @@ if [[ "$SINGBOX_ENABLE" == "1" ]]; then
   if [[ -z "$_orig_ns" || "$_orig_ns" == "$TUN_DNS" ]]; then
     _orig_ns="127.0.0.11"
   fi
-  if [[ -z "${CAC_DIRECT_DNS_SERVER:-}" || "${CAC_DIRECT_DNS_SERVER:-}" == "local" ]]; then
+  _direct_dns_norm="$(printf '%s' "${CAC_DIRECT_DNS_SERVER:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  if [[ -z "$_direct_dns_norm" || "$_direct_dns_norm" == "local" ]]; then
     export CAC_DIRECT_DNS_SERVER="$_orig_ns"
+  fi
+  _remote_dns_norm="$(printf '%s' "${DNS_SERVER:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  if [[ "$_remote_dns_norm" == "local" ]]; then
+    echo "Refusing DNS_SERVER=local: remote DNS must not use container /etc/resolv.conf (would bypass proxy or self-loop)" >&2
+    exit 1
   fi
   if [[ -n "$_NET_SINGBOX_B64" ]]; then
     python3 -c '
@@ -829,19 +846,21 @@ except Exception as exc:
     _sb_auto_redirect=1
   fi
   _sb_chains_ready=0
-  for _ in $(seq 1 160); do
-    if _sb_tbl="$(nft list table inet sing-box 2>/dev/null)" &&
-       printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*output' &&
-       printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*(prerouting|input)'; then
-      _sb_chains_ready=1
-      break
+  if [[ "$_sb_auto_redirect" == "1" ]]; then
+    for _ in $(seq 1 160); do
+      if _sb_tbl="$(nft list table inet sing-box 2>/dev/null)" &&
+         printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*output' &&
+         printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*(prerouting|input)'; then
+        _sb_chains_ready=1
+        break
+      fi
+      kill -0 "$_SINGBOX_PID" 2>/dev/null || { echo "sing-box exited while populating nftables chains" >&2; exit 1; }
+      sleep 0.05
+    done
+    if [[ "$_sb_chains_ready" != "1" ]]; then
+      echo "sing-box auto_redirect did not populate both output and prerouting/input chains in table inet sing-box within timeout" >&2
+      exit 1
     fi
-    kill -0 "$_SINGBOX_PID" 2>/dev/null || { echo "sing-box exited while populating nftables chains" >&2; exit 1; }
-    sleep 0.05
-  done
-  if [[ "$_sb_auto_redirect" == "1" && "$CAC_ENABLE_SSH" == "1" && "$_sb_chains_ready" != "1" ]]; then
-    echo "sing-box auto_redirect did not populate both output and prerouting/input chains in table inet sing-box within timeout" >&2
-    exit 1
   fi
 
   _NET_EFFECTIVE_MODE="sing-box"

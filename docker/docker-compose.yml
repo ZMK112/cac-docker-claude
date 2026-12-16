@@ -114,7 +114,7 @@ services:
       CAC_FAKE_OS_PRETTY_NAME: "${CAC_FAKE_OS_PRETTY_NAME:-Ubuntu 24.04 LTS}"
       CAC_FAKE_DISTRO_ID: ${CAC_FAKE_DISTRO_ID:-ubuntu}
       CAC_FAKE_DISTRO_VERSION: ${CAC_FAKE_DISTRO_VERSION:-24.04}
-      CAC_FAKE_PROC_VERSION: "${CAC_FAKE_PROC_VERSION:-Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC}"
+      CAC_FAKE_PROC_VERSION: "${CAC_FAKE_PROC_VERSION:-}"
       CAC_FAKE_CGROUP_TEXT: "${CAC_FAKE_CGROUP_TEXT:-0::/}"
       CAC_FAKE_MOUNTINFO_TEXT: "${CAC_FAKE_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
       HOME: ${CAC_FAKE_HOME:-/home/${CAC_FAKE_USER:-cherny}}
@@ -123,8 +123,8 @@ services:
       SHELL: ${CAC_FAKE_SHELL:-/bin/bash}
       TERM: ${CAC_FAKE_TERM:-xterm-256color}
     volumes:
-      - ${CAC_DATA:-./data}/root:/root
-      - ${CAC_DOCKER_SECRETS_DIR:-./.secrets}/cac.env:/root/.cac-auth.secret:ro
+      - ${CAC_DATA:-./data}/root:/var/lib/cac-root/data
+      - ${CAC_DOCKER_SECRETS_DIR:-./.secrets}/cac.env:/run/cac-secrets/cac.env:ro
       - ${CAC_DATA:-./data}/home:/home
       - ${CAC_WORKSPACE_HOST:?Set CAC_WORKSPACE_HOST in .env}:/workspace
     sysctls:

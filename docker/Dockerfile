@@ -480,7 +480,7 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_OS_PRETTY_NAME="Ubuntu 24.04 LTS" \
     CAC_FAKE_DISTRO_ID="ubuntu" \
     CAC_FAKE_DISTRO_VERSION="24.04" \
-    CAC_FAKE_PROC_VERSION="Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC" \
+    CAC_FAKE_PROC_VERSION="" \
     CAC_ENABLE_DESKTOP="1" \
     CAC_DISPLAY=":99" \
     CAC_SCREEN_RESOLUTION="1920x1080x24" \
@@ -507,7 +507,9 @@ RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check \
          sed -i -E 's/^[[:space:]]*(session[[:space:]]+.*pam_motd\.so)/# \1/' /etc/pam.d/sshd; \
          sed -i -E 's/(pam_env\.so[^#]*)user_readenv=1/\1user_readenv=0/' /etc/pam.d/sshd; \
        fi \
-    && mkdir -p /etc/cac \
+    && mkdir -p /etc/cac /run/cac-secrets /var/lib/cac-root \
+    && chown 0:0 /root /run/cac-secrets /var/lib/cac-root \
+    && chmod 0700 /root /run/cac-secrets /var/lib/cac-root \
     && printf '%s\n' "${CAC_IMAGE_VERSION}" > /etc/cac/image-version \
     && chmod 0644 /etc/cac/image-version
 
@@ -543,7 +545,7 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_OS_PRETTY_NAME="Ubuntu 24.04 LTS" \
     CAC_FAKE_DISTRO_ID="ubuntu" \
     CAC_FAKE_DISTRO_VERSION="24.04" \
-    CAC_FAKE_PROC_VERSION="Linux version 6.6.31-boris (builder@cherny) #1 SMP PREEMPT_DYNAMIC" \
+    CAC_FAKE_PROC_VERSION="" \
     CAC_ENABLE_DESKTOP="1" \
     CAC_DISPLAY=":99" \
     CAC_SCREEN_RESOLUTION="1920x1080x24" \
@@ -567,7 +569,9 @@ RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check \
          sed -i -E 's/^[[:space:]]*(session[[:space:]]+.*pam_motd\.so)/# \1/' /etc/pam.d/sshd; \
          sed -i -E 's/(pam_env\.so[^#]*)user_readenv=1/\1user_readenv=0/' /etc/pam.d/sshd; \
        fi \
-    && mkdir -p /etc/cac \
+    && mkdir -p /etc/cac /run/cac-secrets /var/lib/cac-root \
+    && chown 0:0 /root /run/cac-secrets /var/lib/cac-root \
+    && chmod 0700 /root /run/cac-secrets /var/lib/cac-root \
     && printf '%s\n' "${CAC_IMAGE_VERSION}" > /etc/cac/image-version \
     && chmod 0644 /etc/cac/image-version
 

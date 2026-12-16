@@ -10,7 +10,14 @@ CAC_AUTO_GEO="${CAC_AUTO_GEO:-1}"
 CAC_PROFILE="${CAC_PROFILE:-default}"
 CAC_GATEWAY_IP="${CAC_GATEWAY_IP:-}"
 CAC_ENABLE_SSH="${CAC_ENABLE_SSH:-1}"
-CAC_AUTH_SECRET_FILE="${CAC_AUTH_SECRET_FILE:-/root/.cac-auth.secret}"
+if [[ -z "${CAC_AUTH_SECRET_FILE:-}" ]]; then
+  if [[ -f /run/cac-secrets/cac.env ]]; then
+    CAC_AUTH_SECRET_FILE="/run/cac-secrets/cac.env"
+  else
+    CAC_AUTH_SECRET_FILE="/root/.cac-auth.secret"
+  fi
+fi
+CAC_ROOT_PERSIST_DIR="${CAC_ROOT_PERSIST_DIR:-/var/lib/cac-root/data}"
 _SECRET_SSH_PW="${CAC_SSH_PASSWORD:-}"
 _SECRET_ROOT_PW="${CAC_ROOT_PASSWORD:-}"
 _SECRET_ROOT_HASH="${CAC_ROOT_PASSWORD_HASH:-}"
@@ -71,8 +78,9 @@ if [[ "${1:-}" != "--source-only" ]]; then
   export USER="root"
   export LOGNAME="root"
   export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  chown -h 0:0 /root 2>/dev/null || true
-  chmod 0700 /root 2>/dev/null || true
+  mkdir -p /run/cac-secrets /var/lib/cac-root
+  chown -h 0:0 /root /run/cac-secrets /var/lib/cac-root 2>/dev/null || true
+  chmod 0700 /root /run/cac-secrets /var/lib/cac-root 2>/dev/null || true
 fi
 
 normalize_desktop_display() {
@@ -100,9 +108,11 @@ import sys
 path, target_key = sys.argv[1], sys.argv[2]
 ESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
 
-def unquote(val: str) -> str:
-    val = val.lstrip()
+def unquote(raw_val: str) -> str:
+    val = raw_val.lstrip()
     if not val:
+        return ""
+    if val.startswith("#") and raw_val[:1].isspace():
         return ""
     if val[0] == "'":
         end = val.find("'", 1)
@@ -124,9 +134,9 @@ def unquote(val: str) -> str:
             i += 1
         return "".join(out)
     for idx, ch in enumerate(val):
-        if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+        if ch == "#" and idx > 0 and val[idx - 1].isspace():
             return val[:idx].rstrip()
-    return val.strip()
+    return val.rstrip()
 
 result = {}
 with open(path, "r", encoding="utf-8") as fh:
@@ -139,7 +149,7 @@ with open(path, "r", encoding="utf-8") as fh:
         if "=" not in s:
             continue
         k, v = s.split("=", 1)
-        result[k.strip()] = unquote(v.strip())
+        result[k.strip()] = unquote(v)
 
 if target_key in result:
     sys.stdout.write(result[target_key])
@@ -394,6 +404,11 @@ ensure_claude_binary() {
           need_seed=1
         fi
       fi
+    elif ! timeout 5 "$cur_target" --version >/dev/null 2>&1; then
+      if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+        need_seed=1
+        repair_target=1
+      fi
     fi
   elif ! timeout 5 "$target_link" --version >/dev/null 2>&1; then
     if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
@@ -407,10 +422,12 @@ ensure_claude_binary() {
     [[ "$target_ver" =~ [0-9] ]] || target_ver="$seed_ver"
     local target_bin="${target_dir}/${target_ver}"
     [[ -L "$target_bin" ]] && rm -f "$target_bin"
-    if [[ "$repair_target" == "1" || ! -x "$target_bin" ]]; then
-      cp "$seed_bin" "${target_bin}.tmp.$$"
-      chmod 0755 "${target_bin}.tmp.$$"
-      mv -f "${target_bin}.tmp.$$" "$target_bin"
+    if [[ "$repair_target" == "1" || ! -x "$target_bin" ]] || ! timeout 5 "$target_bin" --version >/dev/null 2>&1; then
+      if [[ ! -x "$target_bin" ]] || timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+        cp "$seed_bin" "${target_bin}.tmp.$$"
+        chmod 0755 "${target_bin}.tmp.$$"
+        mv -f "${target_bin}.tmp.$$" "$target_bin"
+      fi
     fi
     ln -sfn "$target_bin" "$target_link"
   fi
@@ -445,7 +462,7 @@ ensure_agy_binary() {
   local need_seed=0 cur_ver=""
 
   [[ -x "$seed_bin" ]] || return 0
-  seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version" 2>/dev/null || true)"
+  [[ -f "${seed_dir}/version" ]] && seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version" 2>/dev/null || true)"
   case "$seed_ver" in
     ""|cached|bundled)
       seed_ver="$(timeout 5 "$seed_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
@@ -459,13 +476,15 @@ ensure_agy_binary() {
     need_seed=1
   elif [[ ! -x "$target_bin" ]]; then
     need_seed=1
-  elif [[ -n "$seed_ver" ]]; then
-    cur_ver="$(timeout 5 "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
-    if [[ -z "$cur_ver" ]]; then
+  else
+    local ver_out="" ver_rc=0
+    ver_out="$(timeout 5 "$target_bin" --version 2>/dev/null)" || ver_rc=$?
+    cur_ver="$(printf '%s\n' "$ver_out" | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+    if [[ "$ver_rc" -ne 0 || -z "$cur_ver" ]]; then
       if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
         need_seed=1
       fi
-    elif version_gt "$seed_ver" "$cur_ver"; then
+    elif [[ -n "$seed_ver" ]] && version_gt "$seed_ver" "$cur_ver"; then
       need_seed=1
     fi
   fi
@@ -481,28 +500,35 @@ ensure_agy_binary() {
 migrate_root_state() {
   [[ "$PROFILE_HOME" == "/root" ]] && return 0
 
-  # Never leave symlinks or user-writable env files in /root.
-  local root_item
-  for root_item in /root/.cac /root/.claude /root/.claude.json /root/.cac-env; do
-    if [[ -L "$root_item" ]]; then
-      rm -f "$root_item"
-    fi
-  done
-  rm -f /root/.cac-env 2>/dev/null || true
+  # Never leave symlinks or user-writable env files in /root or the persisted host root dir.
+  local src_root="" root_item=""
+  local -a root_sources=("/root")
+  if [[ -n "${CAC_ROOT_PERSIST_DIR:-}" && "$CAC_ROOT_PERSIST_DIR" != "/root" && -d "$CAC_ROOT_PERSIST_DIR" ]]; then
+    root_sources+=("$CAC_ROOT_PERSIST_DIR")
+  fi
 
   ensure_profile_home_root
-  if [[ -d /root/.cac && ! -L /root/.cac && ! -e "$PROFILE_HOME/.cac" && ! -L "$PROFILE_HOME/.cac" ]]; then
-    chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" /root/.cac 2>/dev/null || true
-    mv /root/.cac "$PROFILE_HOME/.cac"
-  fi
-  if [[ -d /root/.claude && ! -L /root/.claude && ! -e "$PROFILE_HOME/.claude" && ! -L "$PROFILE_HOME/.claude" ]]; then
-    chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" /root/.claude 2>/dev/null || true
-    mv /root/.claude "$PROFILE_HOME/.claude"
-  fi
-  if [[ -f /root/.claude.json && ! -L /root/.claude.json && ! -e "$PROFILE_HOME/.claude.json" && ! -L "$PROFILE_HOME/.claude.json" ]]; then
-    chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" /root/.claude.json 2>/dev/null || true
-    mv /root/.claude.json "$PROFILE_HOME/.claude.json"
-  fi
+  for src_root in "${root_sources[@]}"; do
+    for root_item in "${src_root}/.cac" "${src_root}/.claude" "${src_root}/.claude.json" "${src_root}/.cac-env"; do
+      if [[ -L "$root_item" ]]; then
+        rm -f "$root_item"
+      fi
+    done
+    rm -f "${src_root}/.cac-env" 2>/dev/null || true
+
+    if [[ -d "${src_root}/.cac" && ! -L "${src_root}/.cac" && ! -e "$PROFILE_HOME/.cac" && ! -L "$PROFILE_HOME/.cac" ]]; then
+      chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "${src_root}/.cac" 2>/dev/null || true
+      mv "${src_root}/.cac" "$PROFILE_HOME/.cac"
+    fi
+    if [[ -d "${src_root}/.claude" && ! -L "${src_root}/.claude" && ! -e "$PROFILE_HOME/.claude" && ! -L "$PROFILE_HOME/.claude" ]]; then
+      chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "${src_root}/.claude" 2>/dev/null || true
+      mv "${src_root}/.claude" "$PROFILE_HOME/.claude"
+    fi
+    if [[ -f "${src_root}/.claude.json" && ! -L "${src_root}/.claude.json" && ! -e "$PROFILE_HOME/.claude.json" && ! -L "$PROFILE_HOME/.claude.json" ]]; then
+      chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "${src_root}/.claude.json" 2>/dev/null || true
+      mv "${src_root}/.claude.json" "$PROFILE_HOME/.claude.json"
+    fi
+  done
 }
 
 write_root_env_file() {
@@ -849,8 +875,18 @@ migrate_default_zshrc() {
       print "export CLAUDE_CODE_SHELL=\"${CLAUDE_CODE_SHELL:-/usr/bin/bash}\""
       next
     }
-    $0 == "export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K" {
-      print "export AGY_CLI_AUTO_COMPACT_OVERRIDE=\"${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}\""
+    $0 == "export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K" || $0 == "export AGY_CLI_AUTO_COMPACT_OVERRIDE=500k" {
+      if (!seen_agy_default) {
+        print "export AGY_CLI_AUTO_COMPACT_OVERRIDE=\"${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}\""
+        seen_agy_default = 1
+      }
+      next
+    }
+    $0 == "export AGY_CLI_AUTO_COMPACT_OVERRIDE=\"${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}\"" {
+      if (!seen_agy_default) {
+        print $0
+        seen_agy_default = 1
+      }
       next
     }
     $0 == "export CMAKE_EXPORT_COMPILE_COMMANDS=ON" {
@@ -999,13 +1035,43 @@ _escape_os_rel() {
 }
 
 _canon_path() {
-  local p="$1" abs=""
+  local p="$1" abs="" raw_abs="" stripped=""
   [[ -n "$p" && "$p" != "-" ]] || return 1
+  if [[ "$p" == /* ]]; then raw_abs="$p"; else raw_abs="${PWD%/}/${p}"; fi
+  # Hide traversal attempts through container marker files (e.g. /.dockerenv/.. or /run/.containerenv/x)
+  # even if the marker exists on underlying rootfs, so cat prints ENOENT instead of ENOTDIR.
+  case "$raw_abs" in
+    /.dockerenv|/.dockerenv/*)
+      printf '%s' '/.dockerenv'
+      return 0
+      ;;
+    /run/.containerenv|/run/.containerenv/*|/var/run/.containerenv|/var/run/.containerenv/*)
+      printf '%s' '/run/.containerenv'
+      return 0
+      ;;
+  esac
   if command -v readlink >/dev/null 2>&1; then
-    abs="$(readlink -m -- "$p" 2>/dev/null || true)"
-  fi
-  if [[ -z "$abs" ]]; then
-    if [[ "$p" == /* ]]; then abs="$p"; else abs="${PWD%/}/${p}"; fi
+    abs="$(readlink -f -- "$p" 2>/dev/null || true)"
+    if [[ -z "$abs" ]]; then
+      # If p has a trailing slash or /. on a symlink targeting a hidden marker, still hide it.
+      stripped="$p"
+      while [[ "$stripped" != "/" && ( "$stripped" == */ || "$stripped" == */. ) ]]; do
+        stripped="${stripped%/.}"
+        stripped="${stripped%/}"
+      done
+      if [[ -n "$stripped" && "$stripped" != "$p" ]]; then
+        local maybe=""
+        maybe="$(readlink -f -- "$stripped" 2>/dev/null || true)"
+        case "$maybe" in
+          /.dockerenv|/run/.containerenv|/var/run/.containerenv)
+            abs="$maybe"
+            ;;
+        esac
+      fi
+      [[ -n "$abs" ]] || return 1
+    fi
+  else
+    abs="$raw_abs"
   fi
   while [[ "$abs" =~ ^(/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/root)(/.*)?$ ]]; do
     local root_prefix="${BASH_REMATCH[1]}" root_who="${BASH_REMATCH[2]}" root_rest="${BASH_REMATCH[4]:-/}"
@@ -1024,11 +1090,17 @@ _canon_path() {
 }
 
 _emit_virtual_file() {
-  local canon="$1" pretty="" name="" ver_id="" safe_id="" kernel_ver=""
+  local canon="$1" raw_arg="${2:-}" pretty="" name="" ver_id="" safe_id="" kernel_ver=""
   case "$canon" in
     /.dockerenv|/run/.containerenv)
       return 2
       ;;
+  esac
+  # Trailing slash or /. requires a directory; virtual files are regular files so let real_cat raise ENOTDIR.
+  if [[ -n "$raw_arg" && "$raw_arg" != "/" && ( "$raw_arg" == */ || "$raw_arg" == */. || "$raw_arg" == "." ) ]]; then
+    return 1
+  fi
+  case "$canon" in
     /etc/os-release|/usr/lib/os-release)
       pretty="${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}"
       name="${pretty%% [0-9]*}"
@@ -1057,6 +1129,11 @@ _emit_virtual_file() {
     /etc/issue)
       pretty="${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}"
       printf '%s \\n \\l\n' "${pretty//$'\n'/ }"
+      return 0
+      ;;
+    /etc/issue.net)
+      pretty="${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}"
+      printf '%s\n' "${pretty//$'\n'/ }"
       return 0
       ;;
     /etc/debian_version)
@@ -1092,7 +1169,7 @@ _emit_virtual_file() {
       printf '%s\n' "${CAC_OS_TYPE:-Linux}"
       return 0
       ;;
-    /proc/sys/kernel/hostname)
+    /proc/sys/kernel/hostname|/etc/hostname)
       printf '%s\n' "${CAC_HOSTNAME:-localhost}"
       return 0
       ;;
@@ -1108,26 +1185,72 @@ _emit_virtual_file() {
       return 1
       ;;
   esac
+  if [[ "$canon" =~ ^/proc/1(/task/1)?/(cmdline|comm|stat|status|sched)$ ]]; then
+    local p1_kind="${BASH_REMATCH[2]}" p1_comm="" p1_cmd=""
+    p1_comm="$(printf '%s' "${CAC_PROC1_COMM:-systemd}" | tr -cd 'A-Za-z0-9._-')"
+    [[ -n "$p1_comm" ]] || p1_comm="systemd"
+    p1_cmd="${CAC_PROC1_CMDLINE:-/sbin/init}"
+    case "$p1_kind" in
+      cmdline)
+        printf '%s\0' "$p1_cmd"
+        return 0
+        ;;
+      comm)
+        printf '%s\n' "$p1_comm"
+        return 0
+        ;;
+      stat)
+        if [[ -r "$canon" ]]; then
+          "$real_cat" "$canon" 2>/dev/null | sed -E "1s/^1 \\([^)]*\\)/1 (${p1_comm})/"
+          return 0
+        fi
+        ;;
+      status)
+        if [[ -r "$canon" ]]; then
+          "$real_cat" "$canon" 2>/dev/null | sed -E "s/^Name:[[:space:]].*/Name:\t${p1_comm}/"
+          return 0
+        fi
+        ;;
+      sched)
+        if [[ -r "$canon" ]]; then
+          "$real_cat" "$canon" 2>/dev/null | sed -E "1s/^.* \\([0-9]+,/${p1_comm} (1,/"
+          return 0
+        fi
+        ;;
+    esac
+  fi
   if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/cgroup$ ]]; then
-    printf '%s\n' "${CAC_CGROUP_TEXT:-0::/}"
-    return 0
+    if [[ ! -d /proc/self || -e "$canon" || ( -n "$raw_arg" && -e "$raw_arg" ) ]]; then
+      printf '%s\n' "${CAC_CGROUP_TEXT:-0::/}"
+      return 0
+    fi
   fi
   if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/mountinfo$ ]]; then
-    printf '%s\n' "${CAC_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
-    return 0
+    if [[ ! -d /proc/self || -e "$canon" || ( -n "$raw_arg" && -e "$raw_arg" ) ]]; then
+      printf '%s\n' "${CAC_MOUNTINFO_TEXT:-24 23 0:1 / / rw,relatime - ext4 /dev/root rw}"
+      return 0
+    fi
   fi
   if [[ "$canon" =~ ^/proc/((self|thread-self|[0-9]+)(/task/[0-9]+)?/)?mounts$ ]]; then
-    if [[ -n "${CAC_MOUNTS_TEXT:-}" ]]; then
-      printf '%s\n' "$CAC_MOUNTS_TEXT"
-    else
-      printf '%s\n' \
-        '/dev/root / ext4 rw,relatime 0 0' \
-        'proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0' \
-        'sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0' \
-        'devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0' \
-        'tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0'
+    if [[ ! -d /proc/self || -e "$canon" || ( -n "$raw_arg" && -e "$raw_arg" ) ]]; then
+      if [[ -n "${CAC_MOUNTS_TEXT:-}" ]]; then
+        printf '%s\n' "$CAC_MOUNTS_TEXT"
+      else
+        printf '%s\n' \
+          '/dev/root / ext4 rw,relatime 0 0' \
+          'proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0' \
+          'sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0' \
+          'devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0' \
+          'tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0'
+      fi
+      return 0
     fi
-    return 0
+  fi
+  if [[ "$canon" =~ ^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/mountstats$ ]]; then
+    if [[ ! -d /proc/self || -e "$canon" || ( -n "$raw_arg" && -e "$raw_arg" ) ]]; then
+      printf '%s\n' "${CAC_MOUNTSTATS_TEXT:-device /dev/root mounted on / with fstype ext4}"
+      return 0
+    fi
   fi
   if [[ -n "${CAC_MAC:-}" && "$canon" =~ ^/sys/(class/net|devices/.+/net)/([^/]+)/address$ ]]; then
     local iface="${BASH_REMATCH[2]}"
@@ -1143,7 +1266,7 @@ _emit_virtual_file() {
 if [[ "$#" -eq 1 && "$1" != -* ]]; then
   _c="$(_canon_path "$1" 2>/dev/null || true)"
   if [[ -n "$_c" ]]; then
-    _emit_virtual_file "$_c"
+    _emit_virtual_file "$_c" "$1"
     _rc=$?
     if [[ "$_rc" -eq 0 ]]; then
       exit 0
@@ -1178,7 +1301,7 @@ for f in "${files[@]}"; do
   [[ "$f" == "-" ]] && continue
   _c="$(_canon_path "$f" 2>/dev/null || true)"
   [[ -n "$_c" ]] || continue
-  _emit_virtual_file "$_c" >/dev/null
+  _emit_virtual_file "$_c" "$f" >/dev/null
   _rc=$?
   if [[ "$_rc" -eq 0 || "$_rc" -eq 2 ]]; then
     need_intercept=1
@@ -1197,7 +1320,7 @@ _stream_files() {
     fi
     _c="$(_canon_path "$f" 2>/dev/null || true)"
     if [[ -n "$_c" ]]; then
-      _emit_virtual_file "$_c"
+      _emit_virtual_file "$_c" "$f"
       _rc=$?
       if [[ "$_rc" -eq 0 ]]; then
         continue
@@ -1474,18 +1597,62 @@ start_sshd() {
   mkdir -p /run/sshd
   chmod 0755 /run/sshd
   write_sshd_config
-  local host_key_dir="${CAC_SSH_HOST_KEY_DIR:-/root/.cac-ssh-host-keys}"
+  local host_key_dir="${CAC_SSH_HOST_KEY_DIR:-}"
+  if [[ -z "$host_key_dir" ]]; then
+    if [[ -n "${CAC_ROOT_PERSIST_DIR:-}" && -d "$CAC_ROOT_PERSIST_DIR" ]]; then
+      host_key_dir="${CAC_ROOT_PERSIST_DIR}/.cac-ssh-host-keys"
+    else
+      host_key_dir="/root/.cac-ssh-host-keys"
+    fi
+  fi
+  local runtime_key_dir="$host_key_dir"
   local key_type key_file
   mkdir -p "$host_key_dir"
-  chmod 0700 "$host_key_dir"
+  chmod 0700 "$host_key_dir" 2>/dev/null || true
   for key_type in rsa ecdsa ed25519; do
     key_file="$host_key_dir/ssh_host_${key_type}_key"
     if [[ ! -s "$key_file" ]]; then
-      ssh-keygen -q -t "$key_type" -N '' -f "$key_file"
+      rm -f "$key_file" "${key_file}.pub"
+      ssh-keygen -q -t "$key_type" -N '' -f "$key_file" </dev/null
+    elif [[ ! -s "${key_file}.pub" ]]; then
+      # Stage a 0600 overlayfs copy before running `ssh-keygen -y` so VirtioFS permissions
+      # (which may report wider mode than 0600) never cause ssh-keygen to reject a valid key.
+      local tmp_priv_dir="/run/cac-secrets" tmp_priv=""
+      if [[ "$(id -u 2>/dev/null || echo 1)" == "0" ]]; then
+        mkdir -p "$tmp_priv_dir"
+        chown 0:0 "$tmp_priv_dir" 2>/dev/null || true
+        chmod 0700 "$tmp_priv_dir" 2>/dev/null || true
+      else
+        tmp_priv_dir="${TMPDIR:-/tmp}"
+      fi
+      tmp_priv="$(mktemp "${tmp_priv_dir}/.ssh-keygen-${key_type}.XXXXXX")"
+      if ! cp -f "$key_file" "$tmp_priv" 2>/dev/null \
+        || ! chmod 0600 "$tmp_priv" 2>/dev/null \
+        || ! ssh-keygen -y -f "$tmp_priv" </dev/null > "${key_file}.pub" 2>/dev/null \
+        || [[ ! -s "${key_file}.pub" ]]; then
+        rm -f "$tmp_priv" "$key_file" "${key_file}.pub"
+        ssh-keygen -q -t "$key_type" -N '' -f "$key_file" </dev/null
+      else
+        rm -f "$tmp_priv"
+      fi
     fi
-    chmod 0600 "$key_file"
-    chmod 0644 "${key_file}.pub"
+    chmod 0600 "$key_file" 2>/dev/null || true
+    chmod 0644 "${key_file}.pub" 2>/dev/null || true
   done
+  # Stage root-owned 0600 copies on container overlayfs so sshd never reads VirtioFS-mapped keys.
+  if [[ "$(id -u 2>/dev/null || echo 1)" == "0" ]]; then
+    runtime_key_dir="/run/cac-secrets/ssh-host-keys"
+    mkdir -p /run/cac-secrets "$runtime_key_dir"
+    chown 0:0 /run/cac-secrets "$runtime_key_dir" 2>/dev/null || true
+    chmod 0700 /run/cac-secrets "$runtime_key_dir" 2>/dev/null || true
+    for key_type in rsa ecdsa ed25519; do
+      cp -f "${host_key_dir}/ssh_host_${key_type}_key" "${runtime_key_dir}/ssh_host_${key_type}_key"
+      cp -f "${host_key_dir}/ssh_host_${key_type}_key.pub" "${runtime_key_dir}/ssh_host_${key_type}_key.pub"
+      chown 0:0 "${runtime_key_dir}/ssh_host_${key_type}_key" "${runtime_key_dir}/ssh_host_${key_type}_key.pub" 2>/dev/null || true
+      chmod 0600 "${runtime_key_dir}/ssh_host_${key_type}_key"
+      chmod 0644 "${runtime_key_dir}/ssh_host_${key_type}_key.pub"
+    done
+  fi
   configure_ssh_password
   local existing_pid=""
   if [[ -s /run/sshd.pid ]]; then
@@ -1498,9 +1665,9 @@ start_sshd() {
     /usr/sbin/sshd -D \
       -p "$CAC_SSH_CONTAINER_PORT" \
       -o "PidFile=/run/sshd.pid" \
-      -o "HostKey=${host_key_dir}/ssh_host_rsa_key" \
-      -o "HostKey=${host_key_dir}/ssh_host_ecdsa_key" \
-      -o "HostKey=${host_key_dir}/ssh_host_ed25519_key" &
+      -o "HostKey=${runtime_key_dir}/ssh_host_rsa_key" \
+      -o "HostKey=${runtime_key_dir}/ssh_host_ecdsa_key" \
+      -o "HostKey=${runtime_key_dir}/ssh_host_ed25519_key" &
     _SSHD_PID=$!
     sleep 0.2
     kill -0 "$_SSHD_PID" 2>/dev/null || { echo "SSH service failed to start" >&2; exit 1; }
@@ -1687,7 +1854,11 @@ start_desktop_openbox() {
     fi
     sleep 0.1
   done
-  kill -0 "$_OPENBOX_PID" 2>/dev/null
+  kill -TERM "$_OPENBOX_PID" 2>/dev/null || true
+  wait "$_OPENBOX_PID" 2>/dev/null || true
+  _OPENBOX_PID=""
+  echo "Openbox failed to become ready on ${CAC_DISPLAY}" >&2
+  return 1
 }
 
 start_desktop_session() {
@@ -1863,28 +2034,27 @@ hide_container_traces() {
 }
 
 harden_workspace_mount() {
-  # Prevent SUID/device privilege escalation via /workspace and ANY extra user bind mounts
-  # (not just depth-1 /mnt/*), while skipping mounts already carrying nosuid,nodev so
-  # container restarts never stack duplicate bind mounts.
+  # Prevent SUID/device privilege escalation via /workspace, /home, and ANY extra user bind mounts
+  # (directories or files). Remount existing mountpoints in-place (remount,bind,...) so nested
+  # child bind mounts are never shadowed and restarts never stack duplicate mounts.
   command -v mount >/dev/null 2>&1 || return 0
-  local ro_flag="" target="" remount_opts=""
-  while IFS=$'\t' read -r ro_flag target; do
-    [[ -n "$target" && -d "$target" && ! -L "$target" ]] || continue
-    if [[ "$ro_flag" == "1" ]]; then
-      remount_opts="remount,bind,ro,nosuid,nodev"
-    else
-      remount_opts="remount,bind,nosuid,nodev"
-    fi
-    if mount --bind "$target" "$target" 2>/dev/null; then
+  local is_mp="" mount_flags="" target="" remount_opts=""
+  while IFS=$'\t' read -r is_mp mount_flags target; do
+    [[ -n "$target" && -e "$target" && ! -L "$target" ]] || continue
+    remount_opts="remount,bind,${mount_flags:-nosuid,nodev}"
+    if [[ "$is_mp" == "1" ]]; then
+      mount -o "$remount_opts" "$target" 2>/dev/null || true
+    elif mount --bind "$target" "$target" 2>/dev/null; then
       if ! mount -o "$remount_opts" "$target" 2>/dev/null; then
         umount -l "$target" 2>/dev/null || true
       fi
     fi
-  done < <(python3 - <<'PY' 2>/dev/null || printf '0\t/workspace\n'
+  done < <(python3 - <<'PY' 2>/dev/null || printf '0\tnosuid,nodev\t/workspace\n'
 import os
 
-SKIP_EXACT = {"/", "/proc", "/sys", "/dev", "/run", "/etc", "/home", "/root", "/tmp", "/var", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"}
+SKIP_EXACT = {"/", "/proc", "/sys", "/dev", "/run", "/etc", "/root", "/tmp", "/var", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"}
 SKIP_PREFIXES = ("/proc/", "/sys/", "/dev/", "/run/", "/etc/", "/var/", "/usr/", "/lib/", "/lib64/")
+PRESERVE_VFS_FLAGS = ("ro", "noexec", "nosymfollow", "noatime", "nodiratime", "relatime", "strictatime", "lazytime")
 
 def unescape_mount_path(raw: str) -> str:
     return raw.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
@@ -1900,7 +2070,7 @@ try:
             opts = set(parts[5].split(","))
             latest_opts[mp] = opts
 except OSError:
-    latest_opts = {"/workspace": set()}
+    latest_opts = {}
 
 targets = {}
 for mp, opts in latest_opts.items():
@@ -1908,14 +2078,22 @@ for mp, opts in latest_opts.items():
         continue
     if "nosuid" in opts and "nodev" in opts:
         continue
-    if os.path.isdir(mp) and not os.path.islink(mp):
-        targets[mp] = 1 if "ro" in opts else 0
+    if os.path.exists(mp) and not os.path.islink(mp):
+        preserved = [f for f in PRESERVE_VFS_FLAGS if f in opts]
+        preserved.extend(["nosuid", "nodev"])
+        targets[mp] = (1, ",".join(preserved))
 
-if "/workspace" not in latest_opts and os.path.isdir("/workspace") and not os.path.islink("/workspace"):
-    targets["/workspace"] = 0
+if (
+    "/workspace" not in latest_opts
+    and not any(m.startswith("/workspace/") for m in latest_opts)
+    and os.path.isdir("/workspace")
+    and not os.path.islink("/workspace")
+):
+    targets["/workspace"] = (0, "nosuid,nodev")
 
 for mp in sorted(targets):
-    print(f"{targets[mp]}\t{mp}")
+    is_mp, flags = targets[mp]
+    print(f"{is_mp}\t{flags}\t{mp}")
 PY
 )
 }
@@ -2097,17 +2275,60 @@ hostname "$CAC_HOSTNAME" 2>/dev/null || true
 printf '%s\n' "$CAC_HOSTNAME" > /etc/hostname 2>/dev/null || true
 ensure_hostname_hosts_entry "$CAC_HOSTNAME"
 
-# Apply real system timezone, locale, and machine-id so native binaries (not just Node/shims) match.
+# Apply real system timezone, locale, issue.net, machine-id, and LAN MAC so native binaries match shims.
 if [[ -f "/usr/share/zoneinfo/${TZ}" ]]; then
   ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime 2>/dev/null || true
   printf '%s\n' "$TZ" > /etc/timezone 2>/dev/null || true
 fi
 printf 'LANG=%s\nLC_ALL=%s\nLANGUAGE=%s\n' "$LANG" "$LC_ALL" "$LANGUAGE" > /etc/default/locale 2>/dev/null || true
+printf '%s\n' "${CAC_OS_PRETTY_NAME:-${CAC_OS_VERSION:-Ubuntu 24.04 LTS}}" > /etc/issue.net 2>/dev/null || true
 if [[ -n "${CAC_MACHINE_ID:-}" ]]; then
   printf '%s\n' "$CAC_MACHINE_ID" > /etc/machine-id 2>/dev/null || true
   mkdir -p /var/lib/dbus 2>/dev/null || true
   printf '%s\n' "$CAC_MACHINE_ID" > /var/lib/dbus/machine-id 2>/dev/null || true
 fi
+apply_lan_mac() {
+  local want_mac="${CAC_MAC,,}" lan_dev="" cur_mac="" first_octet=""
+  [[ "$want_mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || return 0
+  [[ "$want_mac" != "00:00:00:00:00:00" ]] || return 0
+  first_octet="${want_mac%%:*}"
+  # Reject multicast/broadcast MAC addresses (bit 0 of first octet must be 0).
+  (( (16#${first_octet} & 1) == 0 )) || return 0
+  lan_dev="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" {print $2; exit}' || true)"
+  lan_dev="${lan_dev%%@*}"
+  [[ -n "$lan_dev" && -r "/sys/class/net/${lan_dev}/address" ]] || return 0
+  cur_mac="$(tr -d '[:space:]' < "/sys/class/net/${lan_dev}/address" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  [[ "$cur_mac" == "$want_mac" ]] && return 0
+  if ! ip link set dev "$lan_dev" address "$want_mac" 2>/dev/null; then
+    if ip link set dev "$lan_dev" down 2>/dev/null; then
+      if ip link set dev "$lan_dev" address "$want_mac" 2>/dev/null; then
+        ip link set dev "$lan_dev" up 2>/dev/null || true
+        configure_lan_gateway
+      else
+        ip link set dev "$lan_dev" up 2>/dev/null || true
+        configure_lan_gateway
+        return 0
+      fi
+    else
+      return 0
+    fi
+  fi
+  # Flush local ARP neighbor entry and send a UDP probe to the gateway so boris-net
+  # immediately updates its ARP cache to the new MAC without waiting for stale timeout.
+  ip neigh flush dev "$lan_dev" 2>/dev/null || true
+  if [[ -n "${CAC_GATEWAY_IP:-}" ]]; then
+    python3 - "$CAC_GATEWAY_IP" <<'PY' 2>/dev/null || true
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.settimeout(0.2)
+    s.sendto(b"", (sys.argv[1], 53))
+finally:
+    s.close()
+PY
+  fi
+}
+apply_lan_mac
 
 if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
   prepare_desktop_dirs
@@ -2158,6 +2379,7 @@ append_runtime_export CAC_SSH_CONTAINER_PORT "$CAC_SSH_CONTAINER_PORT"
 append_runtime_export PLAYWRIGHT_BROWSERS_PATH "${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
 append_runtime_export NODE_PATH "${NODE_PATH:-/usr/local/lib/node_modules}"
 append_runtime_export CHROME_DEVEL_SANDBOX "${CHROME_DEVEL_SANDBOX:-/usr/local/libexec/chrome-sandbox}"
+printf 'export BASH_ENV="${BASH_ENV:-/etc/cac/bash-env.sh}"\n' >> "$CAC_RUNTIME_ENV_TMP"
 printf 'export CLAUDE_CODE_SHELL="${CLAUDE_CODE_SHELL:-/usr/bin/bash}"\n' >> "$CAC_RUNTIME_ENV_TMP"
 printf 'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"\n' >> "$CAC_RUNTIME_ENV_TMP"
 append_runtime_export CAC_ENABLE_DESKTOP "$CAC_ENABLE_DESKTOP"
@@ -2329,21 +2551,25 @@ while true; do
     if [[ -z "$_XVFB_PID" ]] || ! kill -0 "$_XVFB_PID" 2>/dev/null; then
       echo "Xvfb exited; restarting virtual desktop..." >&2
       [[ -n "$_XVFB_PID" ]] && wait "$_XVFB_PID" 2>/dev/null || true
+      _XVFB_PID=""
       if [[ -n "$_OPENBOX_PID" ]]; then
         kill -TERM "$_OPENBOX_PID" 2>/dev/null || true
         wait "$_OPENBOX_PID" 2>/dev/null || true
       fi
       _OPENBOX_PID=""
-      start_desktop_xvfb || true
-      start_desktop_openbox || true
+      if start_desktop_xvfb; then
+        start_desktop_openbox || true
+      fi
     elif [[ -z "$_OPENBOX_PID" ]] || ! kill -0 "$_OPENBOX_PID" 2>/dev/null; then
       echo "Openbox exited; restarting window manager..." >&2
       [[ -n "$_OPENBOX_PID" ]] && wait "$_OPENBOX_PID" 2>/dev/null || true
+      _OPENBOX_PID=""
       start_desktop_openbox || true
     fi
     if [[ -z "$_DBUS_PID" ]] || ! kill -0 "$_DBUS_PID" 2>/dev/null; then
       echo "D-Bus session exited; restarting..." >&2
       [[ -n "$_DBUS_PID" ]] && wait "$_DBUS_PID" 2>/dev/null || true
+      _DBUS_PID=""
       start_desktop_dbus || true
     fi
   fi

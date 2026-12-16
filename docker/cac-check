@@ -507,6 +507,10 @@ check_distro_mask() {
   grep -q "^ID=${expected_id}$" <<<"$node_release_text" || return 1
   grep -q "^VERSION_ID=\"${expected_version}\"$" <<<"$node_release_text" || return 1
   [[ "$node_release_text" == "$os_release_text" ]] || return 1
+  local issue_net_cat="" issue_net_node=""
+  issue_net_cat="$(cat /etc/issue.net 2>/dev/null | tr -d '\r\n' || true)"
+  issue_net_node="$(node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/issue.net','utf8').trim())" 2>/dev/null || true)"
+  [[ -n "$issue_net_cat" && "$issue_net_cat" == "$issue_net_node" ]] || return 1
   echo "ID=${expected_id} VERSION_ID=${expected_version}"
 }
 
@@ -552,6 +556,24 @@ check_sudo_access() {
   if [[ -n "$cap_eff" && "$cap_eff" != "0000000000000000" ]]; then
     echo "non-zero runtime CapEff: ${cap_eff}"
     return 1
+  fi
+  if [[ "$(/usr/bin/id -u 2>/dev/null || echo 0)" != "0" ]]; then
+    if [[ -r /root || -w /root || -x /root ]]; then
+      echo "root home /root is accessible to runtime user (VirtioFS /root bind mount — run cac docker migrate --apply)"
+      return 1
+    fi
+    if [[ -w /root/.bashrc || -w /root/.profile ]]; then
+      echo "root shell rc files are writable by runtime user"
+      return 1
+    fi
+    if [[ -r /root/.cac-auth.secret || -r /run/cac-secrets/cac.env || -r /run/cac-secrets || -x /run/cac-secrets ]]; then
+      echo "root auth secret directory/file is accessible to runtime user"
+      return 1
+    fi
+    if [[ -r /var/lib/cac-root || -x /var/lib/cac-root || -r /var/lib/cac-root/data || -r /root/.cac-ssh-host-keys ]]; then
+      echo "root persistent data / SSH host keys are accessible to runtime user"
+      return 1
+    fi
   fi
   sudo_mode="$(cat /run/cac/sudo-mode 2>/dev/null || echo "password-protected")"
   echo "${sudo_mode} (passwordless sudo blocked, CapEff=0)"
@@ -685,28 +707,42 @@ check_unpriv_sandbox() {
 }
 
 check_container_traces() {
-  local cgroup_text mountinfo_text self_mountinfo mounts_text raw_cgroup raw_mountinfo shim_note=""
+  local cgroup_text mountinfo_text self_mountinfo mounts_text mountstats_text raw_cgroup raw_mountinfo shim_note=""
   [ ! -e /.dockerenv ] || return 1
   [ ! -e /run/.containerenv ] || return 1
   cgroup_text="$(cat /proc/1/cgroup 2>/dev/null || true)"
   mountinfo_text="$(cat /proc/1/mountinfo 2>/dev/null || true)"
   self_mountinfo="$(cat "/proc/$$/mountinfo" 2>/dev/null || true)"
   mounts_text="$(cat /proc/self/mounts 2>/dev/null || true)"
+  mountstats_text="$(cat /proc/self/mountstats 2>/dev/null || true)"
   ! grep -qiE 'docker|containerd|kubepods|libpod' <<<"$cgroup_text" || return 1
   ! grep -qiE 'docker|containerd|kubepods|libpod|overlay' <<<"$mountinfo_text" || return 1
   ! grep -qiE 'docker|containerd|kubepods|libpod|overlay' <<<"$self_mountinfo" || return 1
   ! grep -qiE 'docker|containerd|kubepods|libpod|overlay' <<<"$mounts_text" || return 1
+  ! grep -qiE 'docker|containerd|kubepods|libpod|overlay|virtiofs' <<<"$mountstats_text" || return 1
   if [ -r /etc/hosts ] && grep -q 'cac-dind-host' /etc/hosts 2>/dev/null; then
     echo "/etc/hosts contains container marker comment"
     return 1
   fi
   if [ -n "${CAC_MAC:-}" ] && [ -r /sys/class/net/eth0/address ]; then
-    local eth0_mac=""
+    local eth0_mac="" raw_eth0_mac=""
     eth0_mac="$(cat /sys/class/net/eth0/address 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
     if [[ "$eth0_mac" != "${CAC_MAC,,}" ]]; then
       echo "/sys/class/net/eth0/address leaked real MAC (${eth0_mac:-empty} != ${CAC_MAC,,})"
       return 1
     fi
+    raw_eth0_mac="$(/bin/cat /sys/class/net/eth0/address 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+    if [[ "$raw_eth0_mac" != "${CAC_MAC,,}" ]]; then
+      echo "raw kernel /sys/class/net/eth0/address differs from CAC_MAC (${raw_eth0_mac:-empty} != ${CAC_MAC,,})"
+      return 1
+    fi
+  fi
+  local proc1_cmd="" proc1_comm=""
+  proc1_cmd="$(cat /proc/1/cmdline 2>/dev/null | tr '\0' ' ' || true)"
+  proc1_comm="$(cat /proc/1/comm 2>/dev/null | tr -d '[:space:]' || true)"
+  if grep -qiE 'entrypoint\.sh|docker' <<<"$proc1_cmd" || [[ "$proc1_comm" == "bash" ]]; then
+    echo "/proc/1 exposed container entrypoint (${proc1_comm:-empty}: ${proc1_cmd:-empty})"
+    return 1
   fi
   node -e '
     const fs = require("fs");
@@ -715,13 +751,20 @@ check_container_traces() {
     if (fs.existsSync("/.dockerenv") || fs.existsSync("/var/run/.containerenv")) process.exit(3);
     const m = fs.readFileSync("/proc/self/mounts", "utf8");
     if (/docker|containerd|overlay/i.test(m)) process.exit(4);
+    const ms = fs.readFileSync("/proc/self/mountstats", "utf8");
+    if (/docker|containerd|overlay|virtiofs/i.test(ms)) process.exit(8);
+    const miBypass = fs.readFileSync("/proc/self/root/../proc/self/mountinfo", "utf8");
+    if (/docker|containerd|overlay/i.test(miBypass)) process.exit(6);
+    const p1cmd = fs.readFileSync("/proc/1/cmdline", "utf8");
+    if (/entrypoint\.sh/i.test(p1cmd)) process.exit(7);
     const fakeMac = (process.env.CAC_MAC || "").toLowerCase();
     if (fakeMac && fs.existsSync("/sys/class/net/eth0/address")) {
       const nics = os.networkInterfaces();
       const expectedMac = ((nics.eth0 && nics.eth0[0] && nics.eth0[0].mac) || fakeMac).toLowerCase();
       const directMac = fs.readFileSync("/sys/class/net/eth0/address", "utf8").trim().toLowerCase();
       const realMac = fs.readFileSync(fs.realpathSync("/sys/class/net/eth0/address"), "utf8").trim().toLowerCase();
-      if (directMac !== expectedMac || realMac !== expectedMac) process.exit(5);
+      const bypassMac = fs.readFileSync("/proc/self/root/../sys/class/net/eth0/address", "utf8").trim().toLowerCase();
+      if (directMac !== expectedMac || realMac !== expectedMac || bypassMac !== expectedMac) process.exit(5);
     }
   ' 2>/dev/null || return 1
   raw_cgroup="$(/bin/cat /proc/1/cgroup 2>/dev/null || true)"

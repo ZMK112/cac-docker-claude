@@ -429,6 +429,55 @@ install_ssh_bypass_routes
             res_ssh_only = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
             self.assertEqual(res_ssh_only.returncode, 0, res_ssh_only.stderr)
 
+    def test_iface_for_ip_rejects_default_wan_local_and_tun0(self) -> None:
+        ep = ROOT / "docker/net-entrypoint.sh"
+        fn_src = _extract_shell_func(ep, "iface_for_ip")
+
+        cases = [
+            ("onlink_lan", "192.168.188.2 dev eth1 src 192.168.188.254 uid 0\n", "eth1"),
+            ("default_wan_via", "192.168.188.2 via 172.18.0.1 dev eth0 src 172.18.0.2 uid 0\n", ""),
+            ("local_loopback", "local 192.168.188.254 dev lo table local src 192.168.188.254\n", ""),
+            ("tun0_route", "192.168.188.2 dev tun0 src 172.19.0.1 uid 0\n", ""),
+        ]
+        for name, mock_out, expected in cases:
+            with self.subTest(case=name):
+                script = (
+                    "set -euo pipefail\n"
+                    f"ip() {{ if [[ \"$*\" == *\"route get\"* ]]; then printf '%s' {mock_out!r}; fi; }}\n"
+                    f"{fn_src}\n"
+                    "iface_for_ip 192.168.188.254 192.168.188.2\n"
+                )
+                res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.strip(), expected)
+
+    def test_auto_redirect_false_skips_singbox_table_spin(self) -> None:
+        text = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")
+        # Item 24: The 160-iteration nft wait loop must be gated behind _sb_auto_redirect == "1".
+        self.assertIn('if [[ "$_sb_auto_redirect" == "1" ]]; then', text)
+        gate_idx = text.index('if [[ "$_sb_auto_redirect" == "1" ]]; then')
+        loop_idx = text.index("for _ in $(seq 1 160); do", gate_idx)
+        self.assertLess(loop_idx - gate_idx, 300)
+
+        # Verify python3 auto_redirect extraction returns 0 when auto_redirect is false, skipping nft wait.
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "sing-box.json"
+            cfg.write_text('{"inbounds":[{"type":"tun","auto_redirect":false}]}\n', encoding="utf-8")
+            script = (
+                "set -euo pipefail\n"
+                f"cfg={str(cfg)!r}\n"
+                "_sb_auto_redirect=\"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); "
+                "print(1 if any(isinstance(i,dict) and i.get(\"auto_redirect\") is True for i in (d.get(\"inbounds\") or [])) else 0)' "
+                "\"$cfg\" 2>/dev/null || echo 1)\"\n"
+                "nft_called=0\n"
+                "nft() { nft_called=1; return 1; }\n"
+                "if [[ \"$_sb_auto_redirect\" == \"1\" ]]; then\n"
+                "  nft list table inet sing-box || true\n"
+                "fi\n"
+                "echo \"auto_redirect=$_sb_auto_redirect nft_called=$nft_called\"\n"
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            self.assertEqual(res.stdout.strip(), "auto_redirect=0 nft_called=0")
+
 
 if __name__ == "__main__":
     unittest.main()

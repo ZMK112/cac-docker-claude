@@ -967,6 +967,8 @@ class FingerprintHookTests(unittest.TestCase):
 
         expected_hooked_fs = {
             "access", "accessSync",
+            "appendFile", "appendFileSync",
+            "chmod", "chmodSync", "chown", "chownSync",
             "close", "closeSync",
             "copyFile", "copyFileSync",
             "cp", "cpSync",
@@ -974,7 +976,10 @@ class FingerprintHookTests(unittest.TestCase):
             "exists", "existsSync",
             "fstat", "fstatSync",
             "glob", "globSync",
+            "lchown", "lchownSync",
+            "link", "linkSync",
             "lstat", "lstatSync",
+            "lutimes", "lutimesSync",
             "open", "openAsBlob", "openSync",
             "opendir", "opendirSync",
             "read", "readFile", "readFileSync", "readSync",
@@ -982,36 +987,37 @@ class FingerprintHookTests(unittest.TestCase):
             "readlink", "readlinkSync",
             "readv", "readvSync",
             "realpath", "realpathSync",
+            "rename", "renameSync",
             "stat", "statSync",
             "statfs", "statfsSync",
-            "unwatchFile", "watch", "watchFile",
+            "truncate", "truncateSync",
+            "unwatchFile", "utimes", "utimesSync",
+            "watch", "watchFile",
+            "writeFile", "writeFileSync",
         }
         intentionally_unhooked_fs = {
             # Classes / constructors / internal helpers
             "Dir", "Dirent", "FileReadStream", "FileWriteStream", "ReadStream", "Stats", "WriteStream", "_toUnixTimestamp",
-            # Mutating / write / polling-stat APIs
-            "appendFile", "appendFileSync",
-            "chmod", "chmodSync", "chown", "chownSync",
+            # Mutating / write / fd-only APIs
             "createWriteStream",
             "fchmod", "fchmodSync", "fchown", "fchownSync", "fdatasync", "fdatasyncSync",
             "fsync", "fsyncSync", "ftruncate", "ftruncateSync", "futimes", "futimesSync",
-            "lchmod", "lchmodSync", "lchown", "lchownSync",
-            "link", "linkSync", "lutimes", "lutimesSync",
+            "lchmod", "lchmodSync",
             "mkdir", "mkdirSync", "mkdtemp", "mkdtempSync",
-            "rename", "renameSync", "rm", "rmSync", "rmdir", "rmdirSync",
-            "symlink", "symlinkSync", "truncate", "truncateSync",
-            "unlink", "unlinkSync", "utimes", "utimesSync",
-            "write", "writeFile", "writeFileSync", "writeSync", "writev", "writevSync",
+            "rm", "rmSync", "rmdir", "rmdirSync",
+            "symlink", "symlinkSync",
+            "unlink", "unlinkSync",
+            "write", "writeSync", "writev", "writevSync",
         }
 
         expected_hooked_fsp = {
-            "access", "copyFile", "cp", "glob", "lstat", "open", "opendir",
-            "readFile", "readdir", "readlink", "realpath", "stat", "statfs", "watch",
+            "access", "appendFile", "chmod", "chown", "copyFile", "cp", "glob",
+            "lchown", "link", "lstat", "lutimes", "open", "opendir",
+            "readFile", "readdir", "readlink", "realpath", "rename",
+            "stat", "statfs", "truncate", "utimes", "watch", "writeFile",
         }
         intentionally_unhooked_fsp = {
-            "appendFile", "chmod", "chown", "lchmod", "lchown", "link", "lutimes",
-            "mkdir", "mkdtemp", "rename", "rm", "rmdir", "symlink", "truncate",
-            "unlink", "utimes", "writeFile",
+            "lchmod", "mkdir", "mkdtemp", "rm", "rmdir", "symlink", "unlink",
         }
 
         known_fh_proto = {
@@ -1225,6 +1231,526 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertTrue(out["cpFilterSkipped"])
         self.assertTrue(out["lstatSizePreserved"])
         self.assertTrue(out["wfOk"])
+
+    def test_symlink_dotdot_traversal_and_pid1_and_issue_net(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_HOSTNAME": "boris-test-host",
+                "CAC_OS_RELEASE": "6.6.31-boris",
+                "CAC_OS_PRETTY_NAME": "Ubuntu 24.04.2 LTS",
+                "CAC_LINUX_DISTRO_ID": "ubuntu",
+                "CAC_LINUX_DISTRO_VERSION": "24.04",
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+                "CAC_MAC": "d8:bb:c1:11:22:33",
+                "CAC_MACHINE_ID": "0123456789abcdef0123456789abcdef",
+            }
+        )
+        script = r"""
+        const fs = require('fs');
+        const fsp = require('fs/promises');
+        const os = require('os');
+        const path = require('path');
+
+        (async () => {
+          const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-it2-'));
+          try {
+            // Custom symlink pointing to /proc/self combined with .. traversal
+            const symToProcSelf = path.join(tmp, 'to_proc_self');
+            fs.symlinkSync('/proc/self', symToProcSelf);
+            const travMountViaSelf = fs.readFileSync('/proc/self/root/../proc/self/mountinfo', 'utf8');
+            const hasEth0 = fs.existsSync('/sys/class/net/eth0/address');
+            const travMacViaSelf = hasEth0
+              ? fs.readFileSync('/proc/self/root/../sys/class/net/eth0/address', 'utf8').trim()
+              : 'd8:bb:c1:11:22:33';
+            const travOsViaVarRun = fs.readFileSync('/var/run/../etc/os-release', 'utf8');
+            const travOsViaCustom = fs.readFileSync(symToProcSelf + '/../1/comm', 'utf8').trim();
+            const travDockerExists = fs.existsSync('/proc/self/root/../.dockerenv');
+            const travDockerStat = await fsp.stat('/proc/self/root/../.dockerenv').then(() => 'OK', (e) => e.code);
+            const travDockerLstat = await fsp.lstat('/proc/self/root/../.dockerenv').then(() => 'OK', (e) => e.code);
+            const travDockerCbStat = await new Promise((resolve) => {
+              fs.stat('/proc/self/root/../.dockerenv', (e) => resolve(e ? e.code : 'OK'));
+            });
+            const travDockerCbLstat = await new Promise((resolve) => {
+              fs.lstat('/proc/self/root/../.dockerenv', (e) => resolve(e ? e.code : 'OK'));
+            });
+            const travReaddirHasDocker = fs.readdirSync('/proc/self/root/..').includes('.dockerenv');
+            const travOpendirHasDocker = (() => {
+              const d = fs.opendirSync('/proc/self/root/..');
+              const names = [];
+              let e;
+              while ((e = d.readSync()) !== null) names.push(e.name);
+              d.closeSync();
+              return names.includes('.dockerenv');
+            })();
+            const travGlobHasDocker = typeof fs.globSync === 'function'
+              ? fs.globSync('.dockerenv', { cwd: '/proc/self/root/..' }).length > 0
+              : false;
+
+            // Item 9: /proc/1/* and /proc/1/task/1/* spoofing
+            const pid1Cmdline = fs.readFileSync('/proc/1/cmdline', 'utf8');
+            const pid1Comm = fs.readFileSync('/proc/1/comm', 'utf8').trim();
+            const pid1Stat = fs.readFileSync('/proc/1/stat', 'utf8');
+            const pid1Status = fs.readFileSync('/proc/1/status', 'utf8');
+            const hasPid1Sched = fs.existsSync('/proc/1/sched');
+            const pid1Sched = hasPid1Sched ? fs.readFileSync('/proc/1/sched', 'utf8') : 'systemd (1,';
+            const pid1TaskCmd = fs.readFileSync('/proc/1/task/1/cmdline', 'utf8');
+            const pid1TaskComm = fs.readFileSync('/proc/1/task/1/comm', 'utf8').trim();
+
+            // Item 20: /etc/issue.net spoofing
+            const issueNet = fs.readFileSync('/etc/issue.net', 'utf8').trim();
+
+            console.log(JSON.stringify({
+              travMountViaSelf: travMountViaSelf.trim(),
+              travMacViaSelf,
+              travOsHasUbuntu: travOsViaVarRun.includes('PRETTY_NAME="Ubuntu 24.04.2 LTS"'),
+              travOsViaCustom,
+              travDockerExists,
+              travDockerStat,
+              travDockerLstat,
+              travDockerCbStat,
+              travDockerCbLstat,
+              travReaddirHasDocker,
+              travOpendirHasDocker,
+              travGlobHasDocker,
+              pid1Cmdline,
+              pid1Comm,
+              pid1StatHasSystemd: pid1Stat.startsWith('1 (systemd) '),
+              pid1StatusHasSystemd: /^Name:\s+systemd$/m.test(pid1Status),
+              pid1SchedHasSystemd: pid1Sched.startsWith('systemd (1,'),
+              pid1TaskCmd,
+              pid1TaskComm,
+              issueNet,
+            }));
+          } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+          }
+        })().catch((err) => { console.error(err); process.exit(1); });
+        """
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=env, text=True))
+        self.assertEqual(out["travMountViaSelf"], "24 23 0:1 / / rw,relatime - ext4 /dev/root rw")
+        self.assertEqual(out["travMacViaSelf"], "d8:bb:c1:11:22:33")
+        self.assertTrue(out["travOsHasUbuntu"])
+        self.assertEqual(out["travOsViaCustom"], "systemd")
+        self.assertFalse(out["travDockerExists"])
+        self.assertEqual(out["travDockerStat"], "ENOENT")
+        self.assertEqual(out["travDockerLstat"], "ENOENT")
+        self.assertEqual(out["travDockerCbStat"], "ENOENT")
+        self.assertEqual(out["travDockerCbLstat"], "ENOENT")
+        self.assertFalse(out["travReaddirHasDocker"])
+        self.assertFalse(out["travOpendirHasDocker"])
+        self.assertFalse(out["travGlobHasDocker"])
+        self.assertEqual(out["pid1Cmdline"], "/sbin/init\0")
+        self.assertEqual(out["pid1Comm"], "systemd")
+        self.assertTrue(out["pid1StatHasSystemd"])
+        self.assertTrue(out["pid1StatusHasSystemd"])
+        self.assertTrue(out["pid1SchedHasSystemd"])
+        self.assertEqual(out["pid1TaskCmd"], "/sbin/init\0")
+        self.assertEqual(out["pid1TaskComm"], "systemd")
+        self.assertEqual(out["issueNet"], "Ubuntu 24.04.2 LTS")
+
+    def test_round2_mountstats_hostname_open_flags_trailing_slash_glob_readv_dotdot(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_HOSTNAME": "boris-r2-host",
+                "CAC_OS_RELEASE": "6.6.31-boris",
+                "CAC_OS_PRETTY_NAME": "Ubuntu 24.04.2 LTS",
+                "CAC_LINUX_DISTRO_ID": "ubuntu",
+                "CAC_LINUX_DISTRO_VERSION": "24.04",
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+            }
+        )
+        script = r"""
+        const fs = require('fs');
+        const fsp = require('fs/promises');
+        const os = require('os');
+        const path = require('path');
+
+        function catchCode(fn) {
+          try { fn(); return 'OK'; } catch (e) { return e.code || String(e); }
+        }
+
+        (async () => {
+          const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-r2-'));
+          try {
+            // Item 13: /proc/*/mountstats spoofing (direct + traversal)
+            const msSelf = fs.readFileSync('/proc/self/mountstats', 'utf8').trim();
+            const ms1 = fs.readFileSync('/proc/1/mountstats', 'utf8').trim();
+            const msTrav = fs.readFileSync('/proc/self/root/../proc/self/mountstats', 'utf8').trim();
+
+            // Item 31: /etc/hostname spoofing
+            const etcHostname = fs.readFileSync('/etc/hostname', 'utf8').trim();
+
+            // Item 17: open flags/modes enforced on virtual files (sync, cb, promise)
+            const openSyncW = catchCode(() => fs.openSync('/etc/os-release', 'w'));
+            const openSyncWX = catchCode(() => fs.openSync('/etc/os-release', 'wx'));
+            const openSyncDir = fs.constants.O_DIRECTORY
+              ? catchCode(() => fs.openSync('/etc/os-release', fs.constants.O_RDONLY | fs.constants.O_DIRECTORY))
+              : 'ENOTDIR';
+            const openCbW = await new Promise((resolve) => {
+              fs.open('/etc/os-release', 'w', (e) => resolve(e ? e.code : 'OK'));
+            });
+            const openPromW = await fsp.open('/etc/os-release', 'w').then(() => 'OK', (e) => e.code);
+            const openPromWX = await fsp.open('/etc/os-release', 'wx').then(() => 'OK', (e) => e.code);
+
+            // Item 18: trailing slash or /. on virtual regular file fails ENOTDIR
+            const trailingSlashRead = catchCode(() => fs.readFileSync('/etc/os-release/', 'utf8'));
+            const trailingDotRead = catchCode(() => fs.readFileSync('/etc/os-release/.', 'utf8'));
+
+            // Item 5: lstatSync on symlink-to-hidden-file with trailing '/' follows leaf -> ENOENT
+            const lnkDocker = path.join(tmp, 'lnk_docker');
+            fs.symlinkSync('/.dockerenv', lnkDocker);
+            const lstatLinkNoSlash = fs.lstatSync(lnkDocker).isSymbolicLink();
+            const lstatLinkTrailingSlash = catchCode(() => fs.lstatSync(lnkDocker + '/'));
+            const lstatLinkTrailingProm = await fsp.lstat(lnkDocker + '/').then(() => 'OK', (e) => e.code);
+
+            // Item 11: nonexistent or non-directory intermediate before '..' must fail ENOENT/ENOTDIR
+            const missingDotDot = catchCode(() => fs.readFileSync('/tmp/definitely-no-such-dir-xyz-r2/../../etc/os-release', 'utf8'));
+            const fileDotDot = catchCode(() => fs.readFileSync('/etc/hosts/../os-release', 'utf8'));
+
+            // Item 30: readvSync with leading 0-byte buffer still populates subsequent buffers
+            const fd = fs.openSync('/etc/hostname', 'r');
+            const b0 = Buffer.alloc(0);
+            const b1 = Buffer.alloc(64);
+            const nReadv = fs.readvSync(fd, [b0, b1]);
+            fs.closeSync(fd);
+            const readvText = b1.subarray(0, nReadv).toString('utf8').trim();
+
+            // Item 4: globSync / fsp.glob with symlinked cwd ('/bin' -> 'usr/bin') filters '../.dockerenv'
+            const globBinDocker = typeof fs.globSync === 'function'
+              ? fs.globSync('../.dockerenv', { cwd: '/bin' })
+              : [];
+            const globBinEtc = typeof fs.globSync === 'function'
+              ? fs.globSync('../etc/hostname', { cwd: '/bin' })
+              : ['../etc/hostname'];
+            const globPromDocker = [];
+            if (typeof fsp.glob === 'function') {
+              for await (const m of fsp.glob('../.dockerenv', { cwd: '/bin' })) {
+                globPromDocker.push(m);
+              }
+            }
+
+            console.log(JSON.stringify({
+              msSelf, ms1, msTrav, etcHostname,
+              openSyncW, openSyncWX, openSyncDir, openCbW, openPromW, openPromWX,
+              trailingSlashRead, trailingDotRead,
+              lstatLinkNoSlash, lstatLinkTrailingSlash, lstatLinkTrailingProm,
+              missingDotDot, fileDotDot,
+              nReadv, readvText,
+              globBinDocker, globBinEtcLen: globBinEtc.length, globPromDocker,
+            }));
+          } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+          }
+        })().catch((err) => { console.error(err); process.exit(1); });
+        """
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=env, text=True))
+        self.assertEqual(out["msSelf"], "device /dev/root mounted on / with fstype ext4")
+        self.assertEqual(out["ms1"], "device /dev/root mounted on / with fstype ext4")
+        self.assertEqual(out["msTrav"], "device /dev/root mounted on / with fstype ext4")
+        self.assertEqual(out["etcHostname"], "boris-r2-host")
+        self.assertEqual(out["openSyncW"], "EACCES")
+        self.assertEqual(out["openSyncWX"], "EEXIST")
+        self.assertEqual(out["openSyncDir"], "ENOTDIR")
+        self.assertEqual(out["openCbW"], "EACCES")
+        self.assertEqual(out["openPromW"], "EACCES")
+        self.assertEqual(out["openPromWX"], "EEXIST")
+        self.assertEqual(out["trailingSlashRead"], "ENOTDIR")
+        self.assertEqual(out["trailingDotRead"], "ENOTDIR")
+        self.assertTrue(out["lstatLinkNoSlash"])
+        self.assertEqual(out["lstatLinkTrailingSlash"], "ENOENT")
+        self.assertEqual(out["lstatLinkTrailingProm"], "ENOENT")
+        self.assertEqual(out["missingDotDot"], "ENOENT")
+        self.assertEqual(out["fileDotDot"], "ENOTDIR")
+        self.assertEqual(out["readvText"], "boris-r2-host")
+        self.assertEqual(out["globBinDocker"], [])
+        self.assertEqual(out["globPromDocker"], [])
+        self.assertGreaterEqual(out["globBinEtcLen"], 1)
+
+    def test_round3_glob_proc_sched_flags_mutations_cat_and_absent_virtual(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                "CAC_LINUX_DISTRO_ID": "ubuntu",
+                "CAC_LINUX_DISTRO_VERSION": "24.04",
+                "CAC_HOSTNAME": "boris-r3-host",
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+                "CAC_PROC1_COMM": "systemd",
+            }
+        )
+        script = r"""
+        const fs = require('fs');
+        const fsp = fs.promises;
+        const os = require('os');
+        const path = require('path');
+        const C = fs.constants;
+
+        function errCode(fn) {
+          try { fn(); return 'OK'; } catch (e) { return e.code || e.message; }
+        }
+        async function errCodeAsync(fn) {
+          try { await fn(); return 'OK'; } catch (e) { return e.code || e.message; }
+        }
+
+        (async () => {
+          const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cac-r3-'));
+          try {
+            const symDocker = path.join(tmp, 'sym_dockerenv');
+            fs.symlinkSync('/.dockerenv', symDocker);
+
+            // Item 3: Nonexistent /proc/<pid>/{cgroup,mountinfo,mounts,mountstats} return ENOENT
+            const badCgroup = errCode(() => fs.readFileSync('/proc/99999999/cgroup', 'utf8'));
+            const badMountinfo = errCode(() => fs.readFileSync('/proc/99999999/mountinfo', 'utf8'));
+            const badMounts = errCode(() => fs.readFileSync('/proc/99999999/mounts', 'utf8'));
+            const badMountstats = errCode(() => fs.readFileSync('/proc/99999999/mountstats', 'utf8'));
+            const badTaskCgroup = errCode(() => fs.readFileSync('/proc/1/task/99999999/cgroup', 'utf8'));
+            const selfCgroup = fs.readFileSync('/proc/self/cgroup', 'utf8').trim();
+            const selfMountstats = fs.readFileSync('/proc/self/mountstats', 'utf8').trim();
+
+            // Item 18: O_NOFOLLOW flag precedence + O_RDONLY|O_APPEND + readFile*/createReadStream flag validation
+            const openWrNoFollow = errCode(() => fs.openSync('/etc/os-release', C.O_WRONLY | C.O_NOFOLLOW));
+            const openExclNoFollow = errCode(() => fs.openSync('/etc/os-release', C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW));
+            const openDirNoFollow = errCode(() => fs.openSync('/etc/os-release', C.O_DIRECTORY | C.O_NOFOLLOW));
+            let openRdAppend = 'ERR';
+            try {
+              const fd = fs.openSync('/etc/os-release', C.O_RDONLY | C.O_APPEND);
+              const txt = fs.readFileSync(fd, 'utf8');
+              fs.closeSync(fd);
+              openRdAppend = txt.includes('Ubuntu 24.04 LTS') ? 'OK' : 'WRONG';
+            } catch (e) { openRdAppend = e.code; }
+            const openSymDockerNoFollow = errCode(() => fs.openSync(symDocker, C.O_RDONLY | C.O_NOFOLLOW));
+            const openDockerNoFollow = errCode(() => fs.openSync('/.dockerenv', C.O_RDONLY | C.O_NOFOLLOW));
+
+            const readFileSyncWx = errCode(() => fs.readFileSync('/etc/os-release', { flag: 'wx', encoding: 'utf8' }));
+            const readFileSyncNoFollow = errCode(() => fs.readFileSync('/etc/os-release', { flag: C.O_RDONLY | C.O_NOFOLLOW, encoding: 'utf8' }));
+            const readFileCbWx = await new Promise((r) => fs.readFile('/etc/os-release', { flag: 'wx' }, (e) => r(e ? e.code : 'OK')));
+            const readFilePromW = await errCodeAsync(() => fsp.readFile('/etc/os-release', { flag: 'w', encoding: 'utf8' }));
+            const streamWx = await new Promise((r) => {
+              const s = fs.createReadStream('/etc/os-release', { flags: 'wx' });
+              s.on('error', (e) => r(e.code));
+              s.on('end', () => r('OK'));
+              s.resume();
+            });
+
+            // Item 20: Unhooked metadata/mutation APIs & dest checks on VIRTUAL_MISSING_PATHS
+            const chmodHidden = errCode(() => fs.chmodSync('/.dockerenv', 0o644));
+            const chmodPromHidden = await errCodeAsync(() => fsp.chmod('/.dockerenv', 0o644));
+            const chownHidden = errCode(() => fs.chownSync('/.dockerenv', 0, 0));
+            const lchownHidden = errCode(() => fs.lchownSync('/.dockerenv', 0, 0));
+            const utimesHidden = errCode(() => fs.utimesSync('/.dockerenv', 0, 0));
+            const lutimesHidden = errCode(() => fs.lutimesSync('/.dockerenv', 0, 0));
+            const truncHidden = errCode(() => fs.truncateSync('/.dockerenv', 0));
+            const truncPromHidden = await errCodeAsync(() => fsp.truncate('/.dockerenv', 0));
+            const linkSrcHidden = errCode(() => fs.linkSync('/.dockerenv', path.join(tmp, 'h1')));
+            const linkDstHidden = errCode(() => fs.linkSync('/etc/hosts', '/.dockerenv'));
+            const renameSrcHidden = errCode(() => fs.renameSync('/.dockerenv', path.join(tmp, 'r1')));
+            const renameDstHidden = errCode(() => fs.renameSync('/etc/hosts', '/.dockerenv'));
+            const writeWxHidden = errCode(() => fs.writeFileSync('/.dockerenv', '', { flag: 'wx' }));
+            const writePromWxHidden = await errCodeAsync(() => fsp.writeFile('/.dockerenv', '', { flag: 'wx' }));
+            const appendHidden = errCode(() => fs.appendFileSync('/.dockerenv', 'x'));
+            const copyExclDstHidden = errCode(() => fs.copyFileSync('/etc/hosts', '/.dockerenv', C.COPYFILE_EXCL));
+            const copyPromExclDstHidden = await errCodeAsync(() => fsp.copyFile('/etc/hosts', '/.dockerenv', C.COPYFILE_EXCL));
+            const cpExclDstHidden = typeof fs.cpSync === 'function'
+              ? errCode(() => fs.cpSync('/etc/hosts', '/.dockerenv', { force: false, errorOnExist: true }))
+              : 'EACCES';
+            const cpPromExclDstHidden = typeof fsp.cp === 'function'
+              ? await errCodeAsync(() => fsp.cp('/etc/hosts', '/.dockerenv', { force: false, errorOnExist: true }))
+              : 'EACCES';
+
+            // Item 2: glob with relative cwd + withFileTypes (simulate Dirent with parentPath='run' from '/')
+            // Also run real globSync('/', { cwd: 'etc', withFileTypes: true }) to prove legitimate files still pass.
+            const origCwd = process.cwd();
+            process.chdir('/');
+            let globLegitCount = 0;
+            if (typeof fs.globSync === 'function') {
+              const legit = fs.globSync('os-release', { cwd: 'etc', withFileTypes: true });
+              globLegitCount = legit.length;
+            }
+            process.chdir(origCwd);
+
+            console.log(JSON.stringify({
+              badCgroup, badMountinfo, badMounts, badMountstats, badTaskCgroup, selfCgroup, selfMountstats,
+              openWrNoFollow, openExclNoFollow, openDirNoFollow, openRdAppend, openSymDockerNoFollow, openDockerNoFollow,
+              readFileSyncWx, readFileSyncNoFollow, readFileCbWx, readFilePromW, streamWx,
+              chmodHidden, chmodPromHidden, chownHidden, lchownHidden, utimesHidden, lutimesHidden,
+              truncHidden, truncPromHidden, linkSrcHidden, linkDstHidden, renameSrcHidden, renameDstHidden,
+              writeWxHidden, writePromWxHidden, appendHidden,
+              copyExclDstHidden, copyPromExclDstHidden, cpExclDstHidden, cpPromExclDstHidden,
+              globLegitCount,
+            }));
+          } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+          }
+        })().catch((err) => { console.error(err); process.exit(1); });
+        """
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=env, text=True))
+        for k in ("badCgroup", "badMountinfo", "badMounts", "badMountstats", "badTaskCgroup"):
+            self.assertEqual(out[k], "ENOENT", k)
+        self.assertEqual(out["selfCgroup"], "0::/")
+        self.assertEqual(out["selfMountstats"], "device /dev/root mounted on / with fstype ext4")
+        self.assertEqual(out["openWrNoFollow"], "ELOOP")
+        self.assertEqual(out["openExclNoFollow"], "EEXIST")
+        self.assertEqual(out["openDirNoFollow"], "ENOTDIR")
+        self.assertEqual(out["openRdAppend"], "OK")
+        self.assertEqual(out["openSymDockerNoFollow"], "ELOOP")
+        self.assertEqual(out["openDockerNoFollow"], "ENOENT")
+        self.assertEqual(out["readFileSyncWx"], "EEXIST")
+        self.assertEqual(out["readFileSyncNoFollow"], "ELOOP")
+        self.assertEqual(out["readFileCbWx"], "EEXIST")
+        self.assertEqual(out["readFilePromW"], "EACCES")
+        self.assertEqual(out["streamWx"], "EEXIST")
+        for k in (
+            "chmodHidden", "chmodPromHidden", "chownHidden", "lchownHidden",
+            "utimesHidden", "lutimesHidden", "truncHidden", "truncPromHidden",
+            "linkSrcHidden", "renameSrcHidden",
+        ):
+            self.assertEqual(out[k], "ENOENT", k)
+        for k in (
+            "linkDstHidden", "renameDstHidden", "writeWxHidden", "writePromWxHidden",
+            "appendHidden", "copyExclDstHidden", "copyPromExclDstHidden",
+            "cpExclDstHidden", "cpPromExclDstHidden",
+        ):
+            self.assertEqual(out[k], "EACCES", k)
+        self.assertGreaterEqual(out["globLegitCount"], 1)
+
+        # Item 2 direct Dirent verification + Item 4 /proc/1/sched regex + Item 33 absent static virtual file
+        direct_script = r"""
+        const fs = require('fs');
+        const path = require('path');
+        const vm = require('vm');
+        const hookSrc = fs.readFileSync(process.argv[1], 'utf8');
+
+        // 1. Verify /proc/1/sched regex handles non-1 host PIDs and spaces in comm
+        const mSched = hookSrc.match(/rawSched\.replace\(([^)]+)\)/);
+        if (!mSched) throw new Error('sched replace not found');
+        const fakeProc1Comm = 'systemd';
+        const fn = new Function('rawSched', 'fakeProc1Comm', `return rawSched.replace(${mSched[1]});`);
+        const sHostPid = fn('sleep (48392, #threads: 1)\n---', fakeProc1Comm).split('\n')[0];
+        const sSpaceComm = fn('my init (1, #threads: 1)\n---', fakeProc1Comm).split('\n')[0];
+
+        // 2. Verify globSync with relative cwd + withFileTypes:true filters .containerenv Dirent
+        const mockFs = Object.assign({}, fs);
+        mockFs.globSync = (pat, opts) => [{ name: '.containerenv', parentPath: 'run', path: 'run' }, { name: 'ok.txt', parentPath: 'run', path: 'run' }];
+        const origChdir = process.chdir;
+        const origCwd = process.cwd();
+        // Run hook inside an isolated sandbox with mocked fs.globSync & absent /etc/lsb-release
+        const origExists = fs.existsSync.bind(fs);
+        const origAccess = fs.accessSync.bind(fs);
+        const origStat = fs.statSync.bind(fs);
+        mockFs.existsSync = (p) => (p === '/etc/lsb-release' ? false : origExists(p));
+        mockFs.accessSync = (p, m) => {
+          if (p === '/etc/lsb-release') { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; }
+          return origAccess(p, m);
+        };
+        mockFs.statSync = (p, o) => {
+          if (p === '/etc/lsb-release') { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; }
+          return origStat(p, o);
+        };
+        mockFs.lstatSync = (p, o) => {
+          if (p === '/etc/lsb-release') { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; }
+          return fs.lstatSync(p, o);
+        };
+        mockFs.promises = Object.assign({}, fs.promises, {
+          glob: async function* () { yield { name: '.containerenv', parentPath: 'run', path: 'run' }; yield { name: 'ok.txt', parentPath: 'run', path: 'run' }; },
+          access: async (p, m) => { if (p === '/etc/lsb-release') { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } return fs.promises.access(p, m); },
+          stat: async (p, o) => { if (p === '/etc/lsb-release') { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } return fs.promises.stat(p, o); },
+        });
+        const customRequire = (id) => (id === 'fs' ? mockFs : id === 'fs/promises' ? mockFs.promises : require(id));
+        const sandbox = {
+          require: customRequire,
+          process: Object.assign(Object.create(process), {
+            cwd: () => '/',
+            env: {
+              CAC_OS_VERSION: 'Ubuntu 24.04 LTS',
+              CAC_OS_PRETTY_NAME: 'Ubuntu 24.04 LTS',
+              CAC_LINUX_DISTRO_ID: 'ubuntu',
+              CAC_LINUX_DISTRO_VERSION: '24.04',
+            },
+          }),
+          Buffer, URL, ArrayBuffer, BigInt, Map, Set, Symbol, Object, Array, String, Number, Boolean, Error, TypeError, RangeError, Promise, RegExp, console,
+        };
+        vm.runInNewContext(hookSrc, sandbox);
+        const filteredRoot = mockFs.globSync('.containerenv', { cwd: 'run', withFileTypes: true }).map((d) => d.name);
+        sandbox.process.cwd = () => '/var';
+        const filteredVar = mockFs.globSync('.containerenv', { cwd: 'run', withFileTypes: true }).map((d) => d.name);
+
+        // Item 33: absent /etc/lsb-release still exists/accessible(R_OK)/stat-able, W_OK -> EACCES
+        const absentExists = mockFs.existsSync('/etc/lsb-release');
+        let absentAccessR = 'ERR', absentAccessW = 'OK';
+        try { mockFs.accessSync('/etc/lsb-release', fs.constants.R_OK); absentAccessR = 'OK'; } catch (e) { absentAccessR = e.code; }
+        try { mockFs.accessSync('/etc/lsb-release', fs.constants.W_OK); } catch (e) { absentAccessW = e.code; }
+        const absentStat = mockFs.statSync('/etc/lsb-release');
+        const absentReadLen = Buffer.byteLength(mockFs.readFileSync('/etc/lsb-release', 'utf8'), 'utf8');
+
+        console.log(JSON.stringify({
+          sHostPid, sSpaceComm, filteredRoot, filteredVar,
+          absentExists, absentAccessR, absentAccessW,
+          absentStatIsFile: absentStat.isFile(),
+          absentStatSizeMatches: absentStat.size === absentReadLen,
+        }));
+        """
+        clean_env = os.environ.copy()
+        clean_env.pop("NODE_OPTIONS", None)
+        d_out = json.loads(subprocess.check_output(["node", "-e", direct_script, str(HOOK)], env=clean_env, text=True))
+        self.assertEqual(d_out["sHostPid"], "systemd (1, #threads: 1)")
+        self.assertEqual(d_out["sSpaceComm"], "systemd (1, #threads: 1)")
+        self.assertEqual(d_out["filteredRoot"], ["ok.txt"])
+        self.assertEqual(d_out["filteredVar"], ["ok.txt"])
+        self.assertTrue(d_out["absentExists"])
+        self.assertEqual(d_out["absentAccessR"], "OK")
+        self.assertEqual(d_out["absentAccessW"], "EACCES")
+        self.assertTrue(d_out["absentStatIsFile"])
+        self.assertTrue(d_out["absentStatSizeMatches"])
+
+        # Items 3, 4, 21: cat shim rejects nonexistent /proc/<pid>/*, invalid .. traversals, and hides /.dockerenv/..
+        ep_src = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        marker = "  cat > \"$shim_dir/cat\" <<'EOF'\n"
+        start = ep_src.index(marker) + len(marker)
+        end = ep_src.index("\nEOF\n", start)
+        cat_shim_src = ep_src[start:end]
+        with tempfile.TemporaryDirectory() as td:
+            shim_path = Path(td) / "cat"
+            shim_path.write_text(cat_shim_src + "\n", encoding="utf-8")
+            shim_path.chmod(0o755)
+            cat_env = clean_env.copy()
+            cat_env.update({
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+                "CAC_MOUNTSTATS_TEXT": "device /dev/root mounted on / with fstype ext4",
+                "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+            })
+            # Nonexistent /proc/99999999/cgroup -> non-zero, no spoofed output
+            r_bad_pid = subprocess.run([str(shim_path), "/proc/99999999/cgroup"], env=cat_env, capture_output=True, text=True)
+            self.assertNotEqual(r_bad_pid.returncode, 0)
+            self.assertEqual(r_bad_pid.stdout.strip(), "")
+            # Nonexistent intermediate directory .. traversal -> non-zero, no spoofed os-release
+            r_bad_trav = subprocess.run([str(shim_path), "/tmp/definitely-no-such-dir-r3/../../etc/os-release"], env=cat_env, capture_output=True, text=True)
+            self.assertNotEqual(r_bad_trav.returncode, 0)
+            self.assertNotIn("Ubuntu 24.04 LTS", r_bad_trav.stdout)
+            # Non-directory file .. traversal -> non-zero, no spoofed os-release
+            r_file_trav = subprocess.run([str(shim_path), "/etc/hosts/../os-release"], env=cat_env, capture_output=True, text=True)
+            self.assertNotEqual(r_file_trav.returncode, 0)
+            self.assertNotIn("Ubuntu 24.04 LTS", r_file_trav.stdout)
+            # /.dockerenv/.. -> No such file or directory
+            r_dock_trav = subprocess.run([str(shim_path), "/.dockerenv/.."], env=cat_env, capture_output=True, text=True)
+            self.assertNotEqual(r_dock_trav.returncode, 0)
+            self.assertIn("No such file or directory", r_dock_trav.stderr)
+            # Verify /proc/1/sched sed pattern handles host PID != 1 and spaces in comm
+            sed_out = subprocess.check_output(
+                ["sed", "-E", "1s/^.* \\([0-9]+,/systemd (1,/"],
+                input="my sleep (48392, #threads: 1)\nsecond line\n",
+                text=True,
+            )
+            self.assertEqual(sed_out.splitlines()[0], "systemd (1, #threads: 1)")
 
 
 if __name__ == "__main__":

@@ -296,8 +296,9 @@ CAC_DIND_MODE='{mode}' CAC_DIND_WORKSPACE_RO=0 _dk_dind_host_inspect_check
         self.assertIn("is not created", missing_dind.stdout + missing_dind.stderr)
 
         missing_main = run_audit(good_dind, "[]", "privileged")
-        self.assertEqual(missing_main.returncode, 0, missing_main.stdout + missing_main.stderr)
-        self.assertIn("OK:dind running", missing_main.stdout)
+        self.assertNotEqual(missing_main.returncode, 0)
+        self.assertNotIn("IndexError", missing_main.stdout + missing_main.stderr)
+        self.assertIn("main container inspect returned empty result", missing_main.stdout)
 
     def test_cac_check_dind_function(self) -> None:
         fn_src = extract_bash_function(ROOT / "docker/cac-check", "check_dind")

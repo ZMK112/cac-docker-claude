@@ -127,6 +127,22 @@ class YouTubePremiumCheckTests(unittest.TestCase):
         self.assertIn('run_check "SBOX"', text)
         self.assertIn('run_info_check "IMG"', text)
 
+        # Item 1: Root/secret isolation checks in check_sudo_access.
+        sudo_fn = extract_function(text, "check_sudo_access")
+        for protected in ("/root", "/root/.cac-auth.secret", "/run/cac-secrets", "/run/cac-secrets/cac.env", "/var/lib/cac-root", "/var/lib/cac-root/data"):
+            self.assertIn(protected, sudo_fn)
+
+        # Items 2, 8, 9, 20: Raw kernel MAC, /proc/1/*, symlink+.. traversal, and /etc/issue.net checks.
+        markers_fn = extract_function(text, "check_container_traces")
+        self.assertIn("/bin/cat /sys/class/net/eth0/address", markers_fn)
+        self.assertIn("/proc/1/cmdline", markers_fn)
+        self.assertIn("/proc/1/comm", markers_fn)
+        self.assertIn("/proc/self/root/../proc/self/mountinfo", markers_fn)
+        self.assertIn("/proc/self/root/../sys/class/net/eth0/address", markers_fn)
+
+        distro_fn = extract_function(text, "check_distro_mask")
+        self.assertIn("/etc/issue.net", distro_fn)
+
     def test_image_version_check(self) -> None:
         img_fn = extract_function(CAC_CHECK.read_text(encoding="utf-8"), "check_image_version")
 
