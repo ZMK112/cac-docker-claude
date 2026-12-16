@@ -360,6 +360,75 @@ install_ssh_bypass_routes
             self.assertIn("ip saddr 10.10.0.2 tcp sport 22 meta mark set 0x1022", fallback_nft)
             self.assertNotIn("\n    tcp sport 22 meta mark set 0x1022", fallback_nft)
 
+    def test_compute_tun_dns_handles_upper_30_and_31_peer_addresses(self) -> None:
+        ep = ROOT / "docker/net-entrypoint.sh"
+        fn_dns = _extract_shell_func(ep, "compute_tun_dns")
+        for cidr, want in (
+            ("172.19.0.1/30", "172.19.0.2"),
+            ("172.19.0.2/30", "172.19.0.1"),
+            ("172.19.0.0/31", "172.19.0.1"),
+            ("172.19.0.1/31", "172.19.0.0"),
+        ):
+            res = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail\nTUN_ADDRESS='{cidr}'\n{fn_dns}\ncompute_tun_dns\n"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.stdout.strip(), want, f"TUN_ADDRESS={cidr}")
+
+    def test_net_healthcheck_uses_unified_status_json_contract(self) -> None:
+        ep = ROOT / "docker/net-entrypoint.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_bin = tmp_path / "bin"
+            mock_bin.mkdir()
+            (mock_bin / "nft").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (mock_bin / "nft").chmod(0o755)
+            (mock_bin / "ip").write_text(
+                "#!/usr/bin/env bash\n"
+                "[[ \"$*\" == *\"tun0\"* ]] && exit 0\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "ip").chmod(0o755)
+
+            ready_file = tmp_path / "ready"
+            status_file = tmp_path / "status.json"
+            ready_file.write_text("99999\n", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+            env["CAC_NET_READY_FILE"] = str(ready_file)
+            env["CAC_NET_STATUS_FILE"] = str(status_file)
+            env["CAC_NET_TEST_INSTANCE_ID"] = "99999"
+
+            # 1) Non-tun0 backend (e.g. cac-ebpf with tun_dev="") passes healthcheck without tun0/sing-box.
+            status_file.write_text(
+                f'{{"schema_version":1,"instance_id":"99999","ready":true,"configured_mode":"cac-ebpf",'
+                f'"effective_mode":"cac-ebpf","backend":"cac-ebpf","backend_pid":{os.getpid()},'
+                f'"tun_dev":"","ssh_enabled":false,"ssh_pid":0,"ipv6_blocked":true}}\n',
+                encoding="utf-8",
+            )
+            res_ebpf = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
+            self.assertEqual(res_ebpf.returncode, 0, res_ebpf.stderr)
+
+            # 2) Stale instance_id fails healthcheck.
+            env_stale = env.copy()
+            env_stale["CAC_NET_TEST_INSTANCE_ID"] = "11111"
+            res_stale = subprocess.run(["bash", str(ep), "--healthcheck"], env=env_stale, capture_output=True, text=True)
+            self.assertNotEqual(res_stale.returncode, 0)
+
+            # 3) ssh-only mode (backend="none") passes without backend_pid or tun0.
+            status_file.write_text(
+                '{"schema_version":1,"instance_id":"99999","ready":true,"configured_mode":"ssh-only",'
+                '"effective_mode":"ssh-only","backend":"none","backend_pid":0,"tun_dev":"",'
+                '"ssh_enabled":false,"ssh_pid":0,"ipv6_blocked":false}\n',
+                encoding="utf-8",
+            )
+            res_ssh_only = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
+            self.assertEqual(res_ssh_only.returncode, 0, res_ssh_only.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,37 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     yaml = None
 
+if yaml is not None:
+
+    class _MihomoSafeLoader(yaml.SafeLoader):
+        """YAML 1.2-style SafeLoader avoiding YAML 1.1 octal/underscore int and yes/no bool coercions."""
+
+    _MihomoSafeLoader.yaml_implicit_resolvers = {
+        key: [
+            (tag, pattern)
+            for tag, pattern in resolvers
+            if tag not in {"tag:yaml.org,2002:int", "tag:yaml.org,2002:bool", "tag:yaml.org,2002:float"}
+        ]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    _MihomoSafeLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool",
+        re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+        list("tTfF"),
+    )
+    _MihomoSafeLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:int",
+        re.compile(r"^-?(?:0|[1-9][0-9]*)$"),
+        list("-0123456789"),
+    )
+    _MihomoSafeLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:float",
+        re.compile(r"^-?(?:0|[1-9][0-9]*)\.[0-9]+(?:[eE][-+]?[0-9]+)?$"),
+        list("-0123456789"),
+    )
+else:  # pragma: no cover - optional dependency
+    _MihomoSafeLoader = None
+
 
 DEFAULT_POLICY = "Claude-专用链路"
 TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -61,10 +92,10 @@ DEFAULT_INTERNAL_DOMAINS = [
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
-    if yaml is None:
+    if yaml is None or _MihomoSafeLoader is None:
         return load_mihomo_subset(path)
     with path.open("r", encoding="utf-8") as fh:
-        data = yaml.safe_load(fh)
+        data = yaml.load(fh, Loader=_MihomoSafeLoader)
     if not isinstance(data, dict):
         raise SystemExit(f"{path} is not a YAML mapping")
     return data
@@ -398,7 +429,7 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
         extra["security"] = "reality"
         if reality_opts.get("public-key"):
             extra["pbk"] = str(reality_opts["public-key"])
-        if reality_opts.get("short-id"):
+        if reality_opts.get("short-id") is not None and str(reality_opts.get("short-id")).strip() != "":
             extra["sid"] = str(reality_opts["short-id"])
     if proxy.get("flow"):
         extra["flow"] = str(proxy["flow"])

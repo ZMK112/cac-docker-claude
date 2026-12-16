@@ -63,7 +63,7 @@ services:
         ipv4_address: ${CAC_GATEWAY_IP:-192.168.188.2}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "test -f /run/cac-net/ready && test \"$$(cat /run/cac-net/ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && nft list chain inet cac_killswitch forward >/dev/null 2>&1 && nft list chain inet cac_killswitch input >/dev/null 2>&1 && { [ \"${DISABLE_IPV6:-1}\" != 1 ] || nft list table ip6 cac_block_v6 >/dev/null 2>&1; } && { [ \"${SINGBOX_ENABLE:-1}\" != 1 ] || { ip link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null; }; } && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -P 1 -x socat >/dev/null; }"]
+      test: ["CMD", "/usr/local/bin/net-entrypoint.sh", "--healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 6

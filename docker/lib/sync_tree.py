@@ -20,9 +20,37 @@ def _make_writable(path: str) -> None:
     try:
         st = os.lstat(path)
         if not stat.S_ISLNK(st.st_mode):
-            os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IWUSR | (stat.S_IXUSR if stat.S_ISDIR(st.st_mode) else 0))
+            extra = (stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR) if stat.S_ISDIR(st.st_mode) else stat.S_IWUSR
+            os.chmod(path, stat.S_IMODE(st.st_mode) | extra)
     except OSError:
         pass
+
+
+def _make_tree_removable(root: str) -> None:
+    _make_writable(root)
+    try:
+        st = os.lstat(root)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return
+    except OSError:
+        return
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        _make_writable(cur)
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            _make_writable(entry.path)
+                            stack.append(entry.path)
+                        else:
+                            _make_writable(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
 
 def _rmtree_onerror(func, path, _exc_info) -> None:
@@ -30,11 +58,19 @@ def _rmtree_onerror(func, path, _exc_info) -> None:
     if parent:
         _make_writable(parent)
     _make_writable(path)
-    func(path)
+    if func is os.open:
+        _make_tree_removable(path)
+        if os.path.lexists(path):
+            shutil.rmtree(path, onerror=_rmtree_onerror)
+        return
+    try:
+        func(path)
+    except FileNotFoundError:
+        pass
 
 
 def _safe_rmtree(path: str) -> None:
-    _make_writable(path)
+    _make_tree_removable(path)
     shutil.rmtree(path, onerror=_rmtree_onerror)
 
 

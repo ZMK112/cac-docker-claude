@@ -173,6 +173,27 @@ class SyncTreeTests(unittest.TestCase):
             finally:
                 dst.chmod(0o755)
 
+    def test_safe_rmtree_removes_unreadable_0000_and_0300_stale_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stale = root / "stale"
+            nested_zero = stale / "zero"
+            nested_wo = stale / "wo"
+            (nested_zero / "leaf").mkdir(parents=True)
+            (nested_zero / "leaf/f.txt").write_text("x\n", encoding="utf-8")
+            (nested_wo / "leaf").mkdir(parents=True)
+            (nested_wo / "leaf/g.txt").write_text("y\n", encoding="utf-8")
+            (nested_zero / "leaf/f.txt").chmod(0o000)
+            nested_zero.chmod(0o000)
+            nested_wo.chmod(0o300)
+            try:
+                sync_tree._safe_rmtree(str(stale))
+                self.assertFalse(stale.exists())
+            finally:
+                for p in (nested_zero, nested_wo, stale):
+                    if p.exists():
+                        p.chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

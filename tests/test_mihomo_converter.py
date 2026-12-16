@@ -529,6 +529,51 @@ patch_gateway_singbox_config '{cfg_path}'
         with self.assertRaises(SystemExit):
             mcs.proxy_to_outbound({"name": "bad-srv", "type": "socks5", "server": None, "port": 1080})
 
+    def test_load_yaml_preserves_leading_zeros_underscores_and_yaml11_keywords(self) -> None:
+        from docker.lib.mihomo import load_yaml, proxy_to_outbound
+
+        with tempfile.TemporaryDirectory() as td:
+            yaml_path = Path(td) / "reality.yaml"
+            yaml_path.write_text(
+                """proxies:
+  - name: reality-node
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: example.com
+    reality-opts:
+      public-key: PUBKEY
+      short-id: 01234567
+  - name: reality-zero
+    type: vless
+    server: 198.51.100.11
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: example.com
+    reality-opts:
+      public-key: PUBKEY
+      short-id: 00
+  - name: socks-creds
+    type: socks5
+    server: 198.51.100.12
+    port: 1080
+    username: no
+    password: 1234_5678
+""",
+                encoding="utf-8",
+            )
+            doc = load_yaml(yaml_path)
+            r1 = proxy_to_outbound(doc["proxies"][0])
+            r2 = proxy_to_outbound(doc["proxies"][1])
+            s5 = proxy_to_outbound(doc["proxies"][2])
+            self.assertEqual(r1["tls"]["reality"]["short_id"], "01234567")
+            self.assertEqual(r2["tls"]["reality"]["short_id"], "00")
+            self.assertEqual(s5["username"], "no")
+            self.assertEqual(s5["password"], "1234_5678")
+
 
 if __name__ == "__main__":
     unittest.main()

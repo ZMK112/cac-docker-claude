@@ -54,6 +54,8 @@ ALWAYS_MANAGED_SOURCE_PATHS: frozenset[str] = frozenset(
         "docker/Dockerfile.dind",
         "docker/docker-compose.yml",
         "docker/docker-compose.build.yml",
+        "docker/docker-compose.net-tuning.yml",
+        "docker/docker-compose.net-tuning-bbr.yml",
         "docker/docker-compose.seed-cache.yml",
         "docker/docker-compose.cpp.yml",
         "docker/docker-compose.cpp.build.yml",
@@ -66,6 +68,9 @@ ALWAYS_MANAGED_SOURCE_PATHS: frozenset[str] = frozenset(
         "docker/dind-entrypoint.sh",
         "docker/cac-check",
         "docker/cac-cpp-check",
+        "cac-clip",
+        "cac-ebpf",
+        "docs",
     }
 )
 

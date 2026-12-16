@@ -3,6 +3,66 @@
 # Keeps all proxy binaries, configs, TUN interfaces, and routing rules strictly isolated from the main container.
 set -euo pipefail
 
+CAC_NET_READY_FILE="${CAC_NET_READY_FILE:-/run/cac-net/ready}"
+CAC_NET_STATUS_FILE="${CAC_NET_STATUS_FILE:-/run/cac-net/status.json}"
+
+check_net_health() {
+  local expected_id="${CAC_NET_TEST_INSTANCE_ID:-$(awk '{print $22}' /proc/1/stat 2>/dev/null || true)}"
+  [[ -n "$expected_id" && -r "$CAC_NET_STATUS_FILE" && -r "$CAC_NET_READY_FILE" ]] || return 1
+  [[ "$(tr -d ' \t\r\n' < "$CAC_NET_READY_FILE" 2>/dev/null || true)" == "$expected_id" ]] || return 1
+
+  local parsed=""
+  parsed="$(
+    python3 - "$CAC_NET_STATUS_FILE" "$expected_id" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    raise SystemExit(1)
+if not isinstance(data, dict) or data.get("ready") is not True:
+    raise SystemExit(1)
+if str(data.get("instance_id", "")) != sys.argv[2]:
+    raise SystemExit(1)
+backend = str(data.get("backend") or "none")
+backend_pid = int(data.get("backend_pid") or 0)
+tun_dev = str(data.get("tun_dev") or "")
+ssh_enabled = 1 if data.get("ssh_enabled") else 0
+ssh_pid = int(data.get("ssh_pid") or 0)
+ipv6_blocked = 1 if data.get("ipv6_blocked") else 0
+print(f"{backend}|{backend_pid}|{tun_dev}|{ssh_enabled}|{ssh_pid}|{ipv6_blocked}")
+PY
+  )"
+  [[ -n "$parsed" ]] || return 1
+  local backend="" backend_pid="" tun_dev="" ssh_enabled="" ssh_pid="" ipv6_blocked=""
+  IFS='|' read -r backend backend_pid tun_dev ssh_enabled ssh_pid ipv6_blocked <<<"$parsed"
+
+  nft list chain inet cac_killswitch forward >/dev/null 2>&1 || return 1
+  nft list chain inet cac_killswitch input >/dev/null 2>&1 || return 1
+  if [[ "$ipv6_blocked" == "1" ]]; then
+    nft list table ip6 cac_block_v6 >/dev/null 2>&1 || return 1
+  fi
+  if [[ "$backend" != "none" ]]; then
+    [[ "$backend_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$backend_pid" 2>/dev/null || return 1
+    if [[ -n "$tun_dev" ]]; then
+      ip -o link show "$tun_dev" >/dev/null 2>&1 || return 1
+    fi
+  fi
+  if [[ "$ssh_enabled" == "1" ]]; then
+    if [[ "$ssh_pid" =~ ^[1-9][0-9]*$ ]]; then
+      kill -0 "$ssh_pid" 2>/dev/null || return 1
+    else
+      pgrep -P 1 -x socat >/dev/null 2>&1 || return 1
+    fi
+  fi
+  return 0
+}
+
+if [[ "${1:-}" == "--healthcheck" ]]; then
+  check_net_health
+  exit $?
+fi
+
 # Lock down IPv4 forwarding immediately at container start (closes the pre-killswitch
 # startup window when Docker pre-enables net.ipv4.ip_forward=1 on non-privileged net).
 if command -v nft >/dev/null 2>&1; then
@@ -26,8 +86,14 @@ CAC_DIND_GATEWAY_IP="${CAC_DIND_GATEWAY_IP:-}"
 CAC_DIND_LAN_SUBNET="${CAC_DIND_LAN_SUBNET:-}"
 CAC_DIND_IP="${CAC_DIND_IP:-}"
 CAC_NET_SECRET_FILE="${CAC_NET_SECRET_FILE:-/run/cac-secrets/net.env}"
-CAC_NET_READY_FILE="/run/cac-net/ready"
 CAC_NET_INSTANCE_ID="$(awk '{print $22}' /proc/1/stat)"
+_NET_CONFIGURED_MODE="sing-box"
+[[ "$SINGBOX_ENABLE" == "0" ]] && _NET_CONFIGURED_MODE="ssh-only"
+_NET_EFFECTIVE_MODE="$_NET_CONFIGURED_MODE"
+_NET_EFFECTIVE_BACKEND="none"
+_NET_BACKEND_PID=""
+_NET_TUN_DEV=""
+_NET_FALLBACK_REASON=""
 
 _SINGBOX_PID=""
 _SOCAT_PID=""
@@ -74,7 +140,7 @@ fi
 
 mkdir -p /run/cac-net /etc/sing-box
 chmod 0700 /etc/sing-box
-rm -f "$CAC_NET_READY_FILE"
+rm -f "$CAC_NET_READY_FILE" "$CAC_NET_STATUS_FILE"
 
 if ! command -v nft >/dev/null 2>&1; then
   echo "nftables binary is required in gateway container for fail-closed kill-switch" >&2
@@ -108,18 +174,21 @@ EOF
 fi
 
 iface_for_ip() {
-  local target_ip="${1:-}" dev=""
+  local target_ip="${1:-}" peer_ip="${2:-}" dev=""
   [[ -n "$target_ip" ]] || return 0
   dev="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$target_ip" 'index($4, ip "/") == 1 {print $2; exit}' || true)"
+  if [[ -z "$dev" && -n "$peer_ip" ]]; then
+    dev="$(ip -o -4 route get "$peer_ip" 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i == "dev") {print $(i+1); exit}}' || true)"
+  fi
   printf '%s' "${dev%%@*}"
 }
 
 # Install and verify hard kill-switch (fail-closed forward + internal SSH port guard) BEFORE any Python/proxy boot.
 install_killswitch() {
   local lan_dev="" dind_dev="" forward_extra="" input_rules="" ssh_port="${CAC_SSH_CONTAINER_PORT:-22}"
-  lan_dev="$(iface_for_ip "${CAC_GATEWAY_IP:-}")"
+  lan_dev="$(iface_for_ip "${CAC_GATEWAY_IP:-}" "${CAC_MAIN_IP:-}")"
   if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
-    dind_dev="$(iface_for_ip "${CAC_DIND_GATEWAY_IP:-}")"
+    dind_dev="$(iface_for_ip "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_IP:-}")"
   fi
 
   # When isolated DinD is enabled, permit strictly scoped one-way stateful traffic
@@ -146,12 +215,19 @@ install_killswitch() {
       input_rules+="    iifname \"${lan_dev}\" tcp dport ${ssh_port} drop"$'\n'
     elif [[ -n "${CAC_LAN_SUBNET:-}" ]]; then
       input_rules+="    ip saddr ${CAC_LAN_SUBNET} tcp dport ${ssh_port} drop"$'\n'
+      if [[ "$DISABLE_IPV6" == "0" ]]; then
+        input_rules+="    ip6 saddr fe80::/10 tcp dport ${ssh_port} drop"$'\n'
+        echo "Warning: LAN interface unresolved with DISABLE_IPV6=0; blocking link-local IPv6 access to SSH port ${ssh_port}" >&2
+      fi
     fi
     if [[ "$CAC_ENABLE_DIND" == "1" ]]; then
       if [[ -n "$dind_dev" ]]; then
         input_rules+="    iifname \"${dind_dev}\" tcp dport ${ssh_port} drop"$'\n'
       elif [[ -n "${CAC_DIND_LAN_SUBNET:-}" ]]; then
         input_rules+="    ip saddr ${CAC_DIND_LAN_SUBNET} tcp dport ${ssh_port} drop"$'\n'
+        if [[ "$DISABLE_IPV6" == "0" ]]; then
+          input_rules+="    ip6 saddr fe80::/10 tcp dport ${ssh_port} drop"$'\n'
+        fi
       fi
     fi
   fi
@@ -308,7 +384,7 @@ apply_net_tuning() {
     echo "Gateway TCP tuning active: ${_TUNING_ACTIVE[*]}"
   fi
   if (( ${#_TUNING_SKIPPED_RO[@]} > 0 )); then
-    echo "Warning: gateway TCP tuning skipped on read-only /proc/sys: ${_TUNING_SKIPPED_RO[*]} (apply via docker/docker-compose.net-tuning.yml or Compose sysctls)" >&2
+    echo "Warning: gateway TCP tuning skipped on read-only /proc/sys: ${_TUNING_SKIPPED_RO[*]} (apply via docker/docker-compose.net-tuning.yml, docker/docker-compose.net-tuning-bbr.yml, or Compose sysctls)" >&2
   fi
   if (( ${#_TUNING_FAILED[@]} > 0 )); then
     echo "Warning: gateway TCP tuning failed to apply: ${_TUNING_FAILED[*]}" >&2
@@ -659,7 +735,12 @@ net = iface.network
 if net.prefixlen <= 30:
     candidate = iface.ip + 1
     if candidate not in net or candidate == net.broadcast_address:
-        candidate = net.network_address + 2
+        candidate = net.network_address + 1
+        if candidate == iface.ip:
+            candidate = net.network_address + 2
+    print(str(candidate))
+elif net.prefixlen == 31:
+    candidate = net.network_address + 1 if iface.ip == net.network_address else net.network_address
     print(str(candidate))
 else:
     print(str(iface.ip))
@@ -741,15 +822,32 @@ except Exception as exc:
     exit 1
   fi
 
-  # Wait for sing-box auto_redirect to finish populating `table inet sing-box` chains before inserting SSH bypass rules.
+  # Wait for sing-box auto_redirect to finish populating BOTH output and prerouting/input
+  # chains in `table inet sing-box` before inserting SSH bypass rules.
+  _sb_auto_redirect=0
+  if grep -Eq '"auto_redirect"[[:space:]]*:[[:space:]]*true' /etc/sing-box/config.json 2>/dev/null; then
+    _sb_auto_redirect=1
+  fi
+  _sb_chains_ready=0
   for _ in $(seq 1 160); do
-    if _sb_tbl="$(nft list table inet sing-box 2>/dev/null)" && \
-       printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*(output|prerouting|input)'; then
+    if _sb_tbl="$(nft list table inet sing-box 2>/dev/null)" &&
+       printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*output' &&
+       printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*(prerouting|input)'; then
+      _sb_chains_ready=1
       break
     fi
-    kill -0 "$_SINGBOX_PID" 2>/dev/null || break
+    kill -0 "$_SINGBOX_PID" 2>/dev/null || { echo "sing-box exited while populating nftables chains" >&2; exit 1; }
     sleep 0.05
   done
+  if [[ "$_sb_auto_redirect" == "1" && "$CAC_ENABLE_SSH" == "1" && "$_sb_chains_ready" != "1" ]]; then
+    echo "sing-box auto_redirect did not populate both output and prerouting/input chains in table inet sing-box within timeout" >&2
+    exit 1
+  fi
+
+  _NET_EFFECTIVE_MODE="sing-box"
+  _NET_EFFECTIVE_BACKEND="sing-box"
+  _NET_BACKEND_PID="$_SINGBOX_PID"
+  _NET_TUN_DEV="tun0"
 
   printf 'nameserver %s\noptions ndots:0\n' "$TUN_DNS" > /etc/resolv.conf
 
@@ -759,6 +857,10 @@ except Exception as exc:
   install_ssh_bypass_routes || { echo "Failed to install SSH bypass routes" >&2; exit 1; }
   echo "Gateway sing-box TUN active (LAN gateway: ${CAC_GATEWAY_IP}, DNS: ${CAC_GATEWAY_IP}:53)"
 elif [[ "$SINGBOX_ENABLE" == "0" ]]; then
+  _NET_EFFECTIVE_MODE="ssh-only"
+  _NET_EFFECTIVE_BACKEND="none"
+  _NET_BACKEND_PID=""
+  _NET_TUN_DEV=""
   echo "Gateway running with SINGBOX_ENABLE=0 (SSH forwarding only; no internet routing)."
 fi
 
@@ -822,13 +924,80 @@ announce_gateway_arp() {
 
 announce_gateway_arp
 
+write_net_status() {
+  local ready_flag="${1:-1}" tmp_status=""
+  tmp_status="${CAC_NET_STATUS_FILE}.tmp.$$"
+  python3 - \
+    "$tmp_status" \
+    "$CAC_NET_INSTANCE_ID" \
+    "$ready_flag" \
+    "$_NET_CONFIGURED_MODE" \
+    "$_NET_EFFECTIVE_MODE" \
+    "$_NET_EFFECTIVE_BACKEND" \
+    "${_NET_BACKEND_PID:-0}" \
+    "$_NET_TUN_DEV" \
+    "$CAC_ENABLE_SSH" \
+    "${_SOCAT_PID:-0}" \
+    "$DISABLE_IPV6" \
+    "$_NET_FALLBACK_REASON" <<'PY'
+import json, os, sys, time
+
+(
+    out_path,
+    instance_id,
+    ready_flag,
+    configured_mode,
+    effective_mode,
+    backend,
+    backend_pid,
+    tun_dev,
+    ssh_enabled,
+    ssh_pid,
+    ipv6_blocked,
+    fallback_reason,
+) = sys.argv[1:13]
+
+payload = {
+    "schema_version": 1,
+    "instance_id": instance_id,
+    "ready": ready_flag == "1",
+    "configured_mode": configured_mode,
+    "effective_mode": effective_mode,
+    "backend": backend,
+    "backend_pid": int(backend_pid or 0),
+    "tun_dev": tun_dev,
+    "ssh_enabled": ssh_enabled == "1",
+    "ssh_pid": int(ssh_pid or 0),
+    "killswitch_active": True,
+    "ipv6_blocked": ipv6_blocked == "1",
+    "fallback_reason": fallback_reason,
+    "updated_at": int(time.time()),
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, sort_keys=True)
+    fh.write("\n")
+os.chmod(out_path, 0o644)
+PY
+  mv -f "$tmp_status" "$CAC_NET_STATUS_FILE"
+}
+
+verify_net_backend_alive() {
+  [[ "$_NET_EFFECTIVE_BACKEND" == "none" ]] && return 0
+  [[ "${_NET_BACKEND_PID:-}" =~ ^[1-9][0-9]*$ ]] && kill -0 "$_NET_BACKEND_PID" 2>/dev/null || return 1
+  if [[ -n "$_NET_TUN_DEV" ]]; then
+    ip -o link show "$_NET_TUN_DEV" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+write_net_status 1
 printf '%s\n' "$CAC_NET_INSTANCE_ID" > "$CAC_NET_READY_FILE"
 chmod 0644 "$CAC_NET_READY_FILE"
 
 _shutdown() {
   local status=$?
   trap - EXIT INT TERM
-  rm -f "$CAC_NET_READY_FILE"
+  rm -f "$CAC_NET_READY_FILE" "$CAC_NET_STATUS_FILE"
   [[ -n "$_KEEPALIVE_PID" ]] && kill -TERM "$_KEEPALIVE_PID" 2>/dev/null || true
   [[ -n "$_SOCAT_PID" ]] && kill -TERM "$_SOCAT_PID" 2>/dev/null || true
   [[ -n "$_SINGBOX_PID" ]] && kill -TERM "$_SINGBOX_PID" 2>/dev/null && wait "$_SINGBOX_PID" 2>/dev/null || true
@@ -836,6 +1005,7 @@ _shutdown() {
 }
 trap _shutdown EXIT INT TERM
 
+_status_tick=0
 while true; do
   if ! nft list chain inet cac_killswitch forward >/dev/null 2>&1 ||
      ! nft list chain inet cac_killswitch input >/dev/null 2>&1; then
@@ -846,13 +1016,18 @@ while true; do
     echo "Gateway IPv6 block nftables table missing; stopping gateway immediately" >&2
     exit 1
   fi
-  if [[ "$SINGBOX_ENABLE" == "1" ]] && { ! kill -0 "$_SINGBOX_PID" 2>/dev/null || ! ip -o link show tun0 >/dev/null 2>&1; }; then
-    echo "sing-box or tun0 unavailable; stopping gateway for automatic recovery" >&2
+  if ! verify_net_backend_alive; then
+    echo "Gateway backend (${_NET_EFFECTIVE_BACKEND}${_NET_TUN_DEV:+/${_NET_TUN_DEV}}) unavailable; stopping gateway for automatic recovery" >&2
     exit 1
   fi
   if [[ "$CAC_ENABLE_SSH" == "1" ]] && ! kill -0 "$_SOCAT_PID" 2>/dev/null; then
     echo "SSH forwarder exited; stopping gateway for automatic recovery" >&2
     exit 1
+  fi
+  _status_tick=$((_status_tick + 1))
+  if (( _status_tick >= 5 )); then
+    write_net_status 1 2>/dev/null || true
+    _status_tick=0
   fi
   sleep 2 &
   _KEEPALIVE_PID=$!
