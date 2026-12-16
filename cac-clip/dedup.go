@@ -206,7 +206,26 @@ func syncPNGWithDedup(
 
 	if !force && cache != nil {
 		if rec, ok := cache.Lookup(sender.Name(), rawSHA, compressThreshold); ok {
-			if checker, hasChecker := sender.(ClipboardChecker); hasChecker {
+			if splitChecker, hasSplit := sender.(SplitTimeoutClipboardChecker); hasSplit {
+				disp, hit, err := splitChecker.HasPNGWithTimeout(ctx, remoteVerifyCutoff, rec.SentSHA256)
+				if err == nil && hit {
+					if disp == "" {
+						disp = rec.Display
+					}
+					return syncOutcome{
+						Result: PushResult{
+							Display: disp,
+							Bytes:   rec.SentBytes,
+							SHA256:  rec.SentSHA256,
+						},
+						OrigBytes:    origBytes,
+						Deduplicated: true,
+					}, nil
+				}
+				if ctx.Err() != nil {
+					return syncOutcome{}, ctx.Err()
+				}
+			} else if checker, hasChecker := sender.(ClipboardChecker); hasChecker {
 				checkCtx, cancelCheck := context.WithTimeout(ctx, remoteVerifyCutoff)
 				disp, hit, err := checker.HasPNG(checkCtx, rec.SentSHA256)
 				cancelCheck()

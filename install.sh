@@ -9,7 +9,7 @@ LEGACY_BIN="${HOME}/bin/cac"
 LEGACY_DIST_DIR="${HOME}/.cac-dist"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P || pwd -P)"
 
-NONINTERACTIVE=1
+NONINTERACTIVE=0
 
 green()  { printf '\033[32m%s\033[0m\n' "$*"; }
 yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
@@ -30,8 +30,9 @@ wait_with_progress() {
   if wait "$pid"; then
     green "✓ ${label}"
     return 0
+  else
+    rc=$?
   fi
-  rc=$?
   red "✗ ${label}"
   return "$rc"
 }
@@ -44,7 +45,7 @@ Install cac-docker-claude from the current source tree.
 
 Options:
   --local    Accepted for compatibility (default)
-  --yes      Non-interactive install (default)
+  --yes      Non-interactive install (skip interactive prompts)
   -h, --help Show this help
 
 Install layout:

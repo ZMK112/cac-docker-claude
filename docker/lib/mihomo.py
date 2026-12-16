@@ -332,13 +332,19 @@ def _transport_extra(proxy: dict[str, Any]) -> dict[str, Any]:
     return extra
 
 
+def _opt_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    return str(value)
+
+
 def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
-    typ = str(proxy.get("type", "")).lower()
-    tag = str(proxy.get("name", "")).strip()
-    server = str(proxy.get("server", "")).strip()
+    typ = _opt_str(proxy.get("type")).lower()
+    tag = _opt_str(proxy.get("name")).strip()
+    server = _opt_str(proxy.get("server")).strip()
     port = int(proxy.get("port", 0) or 0)
-    detour = str(proxy["dialer-proxy"]) if proxy.get("dialer-proxy") else None
-    raw_ports = str(proxy.get("ports") or proxy.get("mport") or "").strip()
+    detour = _opt_str(proxy.get("dialer-proxy")).strip() or None
+    raw_ports = _opt_str(proxy.get("ports") if proxy.get("ports") is not None else proxy.get("mport")).strip()
     server_ports: list[str] = []
     if typ in {"hysteria2", "hy2"} and raw_ports:
         port, server_ports = normalize_hy2_ports(str(port) if port > 0 else "", raw_ports)
@@ -353,7 +359,7 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
         extra["insecure"] = True
     raw_alpn = proxy.get("alpn")
     if isinstance(raw_alpn, list):
-        alpn_items = [str(item).strip() for item in raw_alpn if str(item).strip()]
+        alpn_items = [_opt_str(item).strip() for item in raw_alpn if item is not None and _opt_str(item).strip()]
         if alpn_items:
             extra["alpn"] = alpn_items
     elif isinstance(raw_alpn, str) and raw_alpn.strip():
@@ -424,19 +430,24 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
         raise SystemExit(
             f"proxy {tag}: socks5 with tls: true is not supported by sing-box (refusing plaintext downgrade)"
         )
-    password = str(proxy.get("password", ""))
+    password = _opt_str(proxy.get("password"))
     if typ in {"hysteria2", "hy2"} and not password:
-        password = str(proxy.get("auth-str") or proxy.get("auth") or "")
+        raw_auth = proxy.get("auth-str") if proxy.get("auth-str") is not None else proxy.get("auth")
+        password = _opt_str(raw_auth)
+    raw_alter_id = proxy.get("alterId") if proxy.get("alterId") is not None else proxy.get("alter-id")
+    alter_id = int(raw_alter_id) if raw_alter_id is not None and str(raw_alter_id).strip() else 0
+    raw_sec = proxy.get("cipher") if proxy.get("cipher") is not None else proxy.get("security")
+    raw_method = proxy.get("cipher") if proxy.get("cipher") is not None else proxy.get("method")
     cfg = ProxyConfig(
         type=mapped,
         server=server,
         port=port,
-        username=str(proxy.get("username", "")),
+        username=_opt_str(proxy.get("username")),
         password=password,
-        uuid=str(proxy.get("uuid", "")),
-        alter_id=int(proxy.get("alterId", proxy.get("alter-id", 0)) or 0),
-        security=str(proxy.get("cipher", proxy.get("security", "auto")) or "auto"),
-        method=str(proxy.get("cipher", proxy.get("method", ""))),
+        uuid=_opt_str(proxy.get("uuid")),
+        alter_id=alter_id,
+        security=_opt_str(raw_sec).strip() or "auto",
+        method=_opt_str(raw_method).strip(),
         tls=tls_enabled,
         sni=sni if tls_enabled else "",
         extra=extra,
@@ -445,8 +456,8 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
 
 
 def group_to_selector(group: dict[str, Any], reachable: set[str]) -> dict[str, Any]:
-    tag = str(group.get("name", "")).strip()
-    members = [str(x) for x in group.get("proxies", []) if str(x) in reachable]
+    tag = _opt_str(group.get("name")).strip()
+    members = [_opt_str(x) for x in (group.get("proxies") or []) if x is not None and _opt_str(x) in reachable]
     if not tag or not members:
         raise SystemExit(f"group {tag or '<unnamed>'} has no reachable proxy members")
     return {

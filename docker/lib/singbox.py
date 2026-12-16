@@ -508,6 +508,8 @@ def _is_etc_hosts_alias(hostname: str) -> bool:
     try:
         with open("/etc/hosts", "r", encoding="utf-8") as fh:
             for line in fh:
+                if "# cac-pinned-proxy" in line:
+                    continue
                 line = line.split("#", 1)[0].strip()
                 if not line:
                     continue
@@ -591,29 +593,61 @@ def patch_gateway_config(
                 excludes.append(dind_lan_subnet)
             ib["route_exclude_address"] = excludes
 
-    if gateway_ip and not any(ib.get("tag") == "dns-in" for ib in inbounds):
-        inbounds.append(dns_inbound(gateway_ip, tag="dns-in"))
+    want_dind_dns = bool(dind_enabled and dind_gateway_ip and dind_gateway_ip != gateway_ip)
+    if gateway_ip:
+        existing_dns = next((ib for ib in inbounds if isinstance(ib, dict) and ib.get("tag") == "dns-in"), None)
+        if existing_dns is not None:
+            existing_dns["listen"] = gateway_ip
+            existing_dns["listen_port"] = 53
+        else:
+            inbounds.append(dns_inbound(gateway_ip, tag="dns-in"))
 
-    if (
-        dind_enabled
-        and dind_gateway_ip
-        and dind_gateway_ip != gateway_ip
-        and not any(ib.get("tag") == "dns-in-dind" for ib in inbounds)
-    ):
-        inbounds.append(dns_inbound(dind_gateway_ip, tag="dns-in-dind"))
+    if want_dind_dns:
+        existing_dind_dns = next((ib for ib in inbounds if isinstance(ib, dict) and ib.get("tag") == "dns-in-dind"), None)
+        if existing_dind_dns is not None:
+            existing_dind_dns["listen"] = dind_gateway_ip
+            existing_dind_dns["listen_port"] = 53
+        else:
+            inbounds.append(dns_inbound(dind_gateway_ip, tag="dns-in-dind"))
+    else:
+        inbounds[:] = [ib for ib in inbounds if not (isinstance(ib, dict) and ib.get("tag") == "dns-in-dind")]
 
     route = cfg.setdefault("route", {})
     rules = list(route.get("rules") or [])
+    if not want_dind_dns:
+        cleaned_rules = []
+        for r in rules:
+            if not isinstance(r, dict):
+                cleaned_rules.append(r)
+                continue
+            ib_val = r.get("inbound")
+            if ib_val == "dns-in-dind":
+                continue
+            if isinstance(ib_val, list) and "dns-in-dind" in ib_val:
+                remaining = [x for x in ib_val if x != "dns-in-dind"]
+                if not remaining:
+                    continue
+                r = dict(r)
+                r["inbound"] = remaining[0] if len(remaining) == 1 else remaining
+            cleaned_rules.append(r)
+        rules = cleaned_rules
+
     if gateway_ip and not any(
-        r.get("inbound") == "dns-in"
-        or (isinstance(r.get("inbound"), list) and "dns-in" in r.get("inbound"))
+        isinstance(r, dict)
+        and (
+            r.get("inbound") == "dns-in"
+            or (isinstance(r.get("inbound"), list) and "dns-in" in r.get("inbound"))
+        )
         for r in rules
     ):
         rules.insert(0, {"inbound": "dns-in", "action": "hijack-dns"})
-    if dind_enabled and dind_gateway_ip and dind_gateway_ip != gateway_ip:
+    if want_dind_dns:
         if not any(
-            r.get("inbound") == "dns-in-dind"
-            or (isinstance(r.get("inbound"), list) and "dns-in-dind" in r.get("inbound"))
+            isinstance(r, dict)
+            and (
+                r.get("inbound") == "dns-in-dind"
+                or (isinstance(r.get("inbound"), list) and "dns-in-dind" in r.get("inbound"))
+            )
             for r in rules
         ):
             rules.insert(1, {"inbound": "dns-in-dind", "action": "hijack-dns"})

@@ -282,8 +282,24 @@ _dk_cmd_mount() {
         return 1
       fi
 
+      local state_file="" backup_file="" had_state=0
+      state_file="$(_dk_mounts_state_file)"
+      if [[ -f "$state_file" ]]; then
+        had_state=1
+        backup_file="$(mktemp 2>/dev/null || true)"
+        [[ -n "$backup_file" ]] && cp -p "$state_file" "$backup_file" 2>/dev/null || true
+      fi
       _dk_mounts_upsert "$host_path" "$target_path"
-      _dk_mounts_refresh_compose
+      if ! _dk_mounts_refresh_compose; then
+        if [[ "$had_state" -eq 1 && -n "$backup_file" && -f "$backup_file" ]]; then
+          mv -f "$backup_file" "$state_file" 2>/dev/null || true
+        else
+          rm -f "$state_file" 2>/dev/null || true
+        fi
+        rm -f "$backup_file" 2>/dev/null || true
+        return 1
+      fi
+      [[ -n "$backup_file" ]] && rm -f "$backup_file" 2>/dev/null || true
       _ok "Mount saved"
 
       if [[ "$current_state" == "running" ]]; then
@@ -319,17 +335,27 @@ _dk_cmd_mount() {
       _dk_print_mounts
       ;;
     rm)
-      _dk_init || return 1
+      _dk_init_readonly || return 1
       local target_input="${1:-}" target_path="" host_path="" current_state recreate_workspace=""
       if [[ -z "$target_input" ]]; then
         _err "Usage: cac docker mount rm <container_path>"
         return 1
       fi
-      target_path="$(_dk_mount_target_normalize "$target_input" 2>/dev/null)" || {
-        _err "Container path must be an absolute path"
-        return 1
-      }
-      host_path="$(_dk_mounts_get_host_for_target "$target_path")"
+      if target_path="$(_dk_mount_target_normalize "$target_input" 2>/dev/null)"; then
+        host_path="$(_dk_mounts_get_host_for_target "$target_path")"
+      else
+        host_path="$(_dk_mounts_get_host_for_target "$target_input")"
+        if [[ -n "$host_path" ]]; then
+          target_path="$target_input"
+        else
+          _err "Container path must be an absolute path"
+          return 1
+        fi
+      fi
+      if [[ -z "$host_path" && "$target_input" != "$target_path" ]]; then
+        host_path="$(_dk_mounts_get_host_for_target "$target_input")"
+        [[ -n "$host_path" ]] && target_path="$target_input"
+      fi
       if [[ -z "$host_path" ]]; then
         _err "No mount is configured for ${target_path}"
         return 1
@@ -623,6 +649,7 @@ PY
       _err "Invalid SSH host bind address: ${ssh_bind} (expected IPv4 address or localhost)"
       return 1
     fi
+    [[ "$ssh_bind" == "localhost" ]] && ssh_bind="127.0.0.1"
     if [[ -n "$ssh_password" && "$ssh_password" != "cherny" ]]; then
       ssh_password_input="$(_dk_prompt_secret "SSH password (Enter to keep current)" 1)" || return 1
       [[ -n "$ssh_password_input" ]] && ssh_password="$ssh_password_input"

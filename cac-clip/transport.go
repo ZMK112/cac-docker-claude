@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // PushResult describes a verified image transfer to the remote X11 clipboard.
@@ -28,6 +29,12 @@ type Sender interface {
 // remote X11 clipboard already holds an image/png matching expectedSHA256.
 type ClipboardChecker interface {
 	HasPNG(ctx context.Context, expectedSHA256 string) (display string, match bool, err error)
+}
+
+// SplitTimeoutClipboardChecker is an optional ClipboardChecker extension that separates
+// connection/interactive-auth context from the bounded remote clipboard probe timeout.
+type SplitTimeoutClipboardChecker interface {
+	HasPNGWithTimeout(connectCtx context.Context, probeTimeout time.Duration, expectedSHA256 string) (display string, match bool, err error)
 }
 
 func sha256Hex(data []byte) string {

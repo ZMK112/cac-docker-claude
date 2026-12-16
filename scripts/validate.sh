@@ -2,6 +2,7 @@
 set -euo pipefail
 
 suite="fast"
+keep_workdir=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --suite)
@@ -18,6 +19,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --keep-workdir)
+      keep_workdir=1
       shift
       ;;
     -h|--help)
@@ -95,8 +97,9 @@ pass "modular-tests"
 
 awk '
   /apt-get install -y --no-install-recommends/ { in_install=1 }
+  in_install && /(^|[[:space:]])&&/ && !/apt-get install/ { in_install=0 }
   in_install && /(^|[[:space:]])bubblewrap([[:space:]\\]|$)/ { found=1 }
-  in_install && /rm -rf \/var\/lib\/apt\/lists/ { in_install=0 }
+  in_install && !/\\[[:space:]]*$/ { in_install=0 }
   END { exit(found ? 0 : 1) }
 ' docker/Dockerfile
 pass "dockerfile-bubblewrap"
@@ -145,7 +148,15 @@ fi
 pass "docker-only-cli"
 
 tmp_work="$(mktemp -d "${TMPDIR:-/tmp}/cac-validate.XXXXXX")"
-trap 'rm -rf "$tmp_work"' EXIT
+cleanup_tmp_work() {
+  if [[ "$keep_workdir" -eq 1 ]]; then
+    printf '[INFO] Keeping validation workdir: %s\n' "$tmp_work" >&2
+    return 0
+  fi
+  chmod -R u+rwX "$tmp_work" 2>/dev/null || true
+  rm -rf "$tmp_work"
+}
+trap cleanup_tmp_work EXIT
 
 # Direct CLI end-to-end
 mkdir -p "${tmp_work}/direct/docker/lib"

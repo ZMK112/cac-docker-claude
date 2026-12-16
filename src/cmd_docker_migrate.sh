@@ -1017,7 +1017,7 @@ _dk_cmd_migrate() {
     raw_dind_image="$(_dk_read_env CAC_DIND_IMAGE 2>/dev/null || true)"
     if [[ -n "$raw_dind_image" ]]; then
       if _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged" || ! _dk_is_pinned_image_ref "$raw_dind_image"; then
-        target_dind_image_env="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+        target_dind_image_env="$(_dk_default_dind_image_ref privileged)"
         need_dind_image_update=1
         actions+=("[env] Migrate CAC_DIND_IMAGE: ${raw_dind_image} -> ${target_dind_image_env}")
       fi
@@ -1026,7 +1026,7 @@ _dk_cmd_migrate() {
     raw_dind_rootless_image="$(_dk_read_env CAC_DIND_ROOTLESS_IMAGE 2>/dev/null || true)"
     if [[ -n "$raw_dind_rootless_image" ]]; then
       if _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless" || ! _dk_is_pinned_image_ref "$raw_dind_rootless_image"; then
-        target_dind_rootless_env="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+        target_dind_rootless_env="$(_dk_default_dind_image_ref rootless)"
         need_dind_rootless_update=1
         actions+=("[env] Migrate CAC_DIND_ROOTLESS_IMAGE: ${raw_dind_rootless_image} -> ${target_dind_rootless_env}")
       fi
@@ -1035,7 +1035,7 @@ _dk_cmd_migrate() {
     raw_cpp_image="$(_dk_read_env CAC_CPP_IMAGE 2>/dev/null || true)"
     if [[ -n "$raw_cpp_image" ]]; then
       if _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image" || ! _dk_is_pinned_image_ref "$raw_cpp_image"; then
-        target_cpp_image_env="${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+        target_cpp_image_env="$(_dk_default_cpp_image_ref)"
         need_cpp_image_update=1
         actions+=("[env] Migrate CAC_CPP_IMAGE: ${raw_cpp_image} -> ${target_cpp_image_env}")
       fi
@@ -1082,6 +1082,9 @@ _dk_cmd_migrate() {
         env_proxy_kind="uri"
       fi
       env_updates+=("CAC_PROXY_CONFIG_KIND=${env_proxy_kind}")
+    fi
+    if [[ "$(_dk_read_env CAC_HOST_SSH_BIND 2>/dev/null || true)" == "localhost" ]]; then
+      env_updates+=("CAC_HOST_SSH_BIND=127.0.0.1")
     fi
     if ! _dk_has_env CAC_DIRECT_DOMAIN_KEYWORDS; then
       env_updates+=("CAC_DIRECT_DOMAIN_KEYWORDS=akamai-access.com,timeresearch,rockbund")

@@ -28,8 +28,9 @@ wait_with_progress() {
   if wait "$pid"; then
     log "${label} complete"
     return 0
+  else
+    rc=$?
   fi
-  rc=$?
   log "${label} failed"
   return "$rc"
 }
@@ -359,6 +360,10 @@ with open(bin_path, "rb") as fh:
 raise SystemExit(0 if h.hexdigest().lower() == expected else 1)
 PY
   then
+    if [[ -n "$VERIFY_PUBKEY" ]]; then
+      curl_github "$sig_url" "${clip_dir}/${art}.sig" "application/octet-stream"
+      verify_ssh_signature "$existing_clip" "${clip_dir}/${art}.sig" "$VERIFY_PUBKEY" || die "signature verification failed for existing ${art}"
+    fi
     log "Reusing existing ${art} (SHA-256 matches)"
     mkdir -p "${install_dir}/dist/clip"
     cp "$existing_clip" "${install_dir}/dist/clip/${art}"

@@ -40,6 +40,8 @@ def _is_in_etc_hosts(hostname: str) -> bool:
     try:
         with open("/etc/hosts", "r", encoding="utf-8") as fh:
             for line in fh:
+                if "# cac-pinned-proxy" in line:
+                    continue
                 line = line.split("#", 1)[0].strip()
                 if not line:
                     continue

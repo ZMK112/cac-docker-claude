@@ -377,6 +377,84 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "direct"})
         self.assertLess(imds_idx, allow_idx)
 
+    def test_socks_encoded_colon_vmess_null_and_gateway_dns_repatch(self) -> None:
+        import base64
+        import json
+        import tempfile
+        from unittest import mock
+        from docker.lib import config as cfg_mod
+        from docker.lib.singbox import patch_gateway_config
+
+        # 1. socks:// with percent-encoded colon in username splits on ':' BEFORE unquoting.
+        s = parse("socks://user%3A1:p%3A2@198.51.100.5:1080")
+        self.assertEqual((s.username, s.password, s.server, s.port), ("user:1", "p:2", "198.51.100.5", 1080))
+
+        # 2. vmess:// with aid: null does not crash; add: null raises ValueError (never "None").
+        vm_ok = "vmess://" + base64.b64encode(json.dumps({
+            "add": "198.51.100.9", "port": 443, "id": "11111111-1111-1111-1111-111111111111", "aid": None, "tls": None
+        }).encode()).decode()
+        p_ok = parse(vm_ok)
+        self.assertEqual((p_ok.server, p_ok.port, p_ok.alter_id, p_ok.tls), ("198.51.100.9", 443, 0, False))
+
+        vm_bad = "vmess://" + base64.b64encode(json.dumps({
+            "add": None, "port": 443, "id": "11111111-1111-1111-1111-111111111111"
+        }).encode()).decode()
+        with self.assertRaises(ValueError):
+            parse(vm_bad)
+
+        # 3. patch_gateway_config updates stale dns-in / dns-in-dind listen IPs and strips dns-in-dind when DinD is off.
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = f"{td}/config.json"
+            base_cfg = {
+                "dns": {"servers": [{"tag": "direct-dns", "type": "udp", "server": "127.0.0.11"}]},
+                "inbounds": [
+                    {"type": "tun", "tag": "tun-in", "route_exclude_address": ["192.168.188.0/24"]},
+                    {"type": "direct", "tag": "dns-in", "listen": "192.168.100.2", "listen_port": 53},
+                    {"type": "direct", "tag": "dns-in-dind", "listen": "192.168.101.2", "listen_port": 53},
+                ],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {
+                    "rules": [
+                        {"inbound": "dns-in", "action": "hijack-dns"},
+                        {"inbound": "dns-in-dind", "action": "hijack-dns"},
+                    ]
+                },
+            }
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump(base_cfg, fh)
+
+            patch_gateway_config(
+                cfg_path,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                dind_enabled=True,
+                dind_gateway_ip="192.168.189.2",
+                dind_lan_subnet="192.168.189.0/24",
+            )
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                updated = json.load(fh)
+            inb_by_tag = {ib["tag"]: ib for ib in updated["inbounds"]}
+            self.assertEqual(inb_by_tag["dns-in"]["listen"], "192.168.188.2")
+            self.assertEqual(inb_by_tag["dns-in-dind"]["listen"], "192.168.189.2")
+
+            # Disable DinD -> dns-in-dind inbound & rule must be stripped.
+            patch_gateway_config(
+                cfg_path,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                dind_enabled=False,
+            )
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                no_dind = json.load(fh)
+            self.assertFalse(any(ib.get("tag") == "dns-in-dind" for ib in no_dind["inbounds"]))
+            self.assertFalse(any(r.get("inbound") == "dns-in-dind" for r in no_dind["route"]["rules"]))
+
+            # 4. # cac-pinned-proxy lines in /etc/hosts are ignored so external proxy domains keep domain_resolver.
+            fake_hosts = "127.0.0.1 localhost\n1.2.3.4 proxy.example.com # cac-pinned-proxy\n172.17.0.1 host.docker.internal\n"
+            with mock.patch("builtins.open", mock.mock_open(read_data=fake_hosts)):
+                self.assertFalse(cfg_mod._is_in_etc_hosts("proxy.example.com"))
+                self.assertTrue(cfg_mod._is_in_etc_hosts("host.docker.internal"))
+
 
 if __name__ == "__main__":
     unittest.main()

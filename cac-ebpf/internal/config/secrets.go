@@ -49,7 +49,11 @@ func LoadProxyURIFromFD(fd uintptr) (string, error) {
 func ParseProxyURIFromReader(r io.Reader) (string, error) {
 	limited := io.LimitReader(r, 64*1024)
 	scanner := bufio.NewScanner(limited)
-	var fallbackRaw string
+	var (
+		fallbackRaw   string
+		foundProxyKey bool
+		lastProxyVal  string
+	)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -62,11 +66,8 @@ func ParseProxyURIFromReader(r io.Reader) (string, error) {
 			key := strings.TrimSpace(k)
 			if isEnvKey(key) {
 				if key == "PROXY_URI" {
-					val := unquoteEnvValue(strings.TrimSpace(v))
-					if val == "" {
-						return "", errors.New("PROXY_URI is empty in secrets source")
-					}
-					return val, nil
+					foundProxyKey = true
+					lastProxyVal = unquoteEnvValue(strings.TrimSpace(v))
 				}
 				continue
 			}
@@ -77,6 +78,12 @@ func ParseProxyURIFromReader(r io.Reader) (string, error) {
 	}
 	if err := scanner.Err(); err != nil {
 		return "", fmt.Errorf("read secrets source: %w", err)
+	}
+	if foundProxyKey {
+		if lastProxyVal == "" {
+			return "", errors.New("PROXY_URI is empty in secrets source")
+		}
+		return lastProxyVal, nil
 	}
 	if fallbackRaw != "" {
 		return fallbackRaw, nil
@@ -103,17 +110,31 @@ func isEnvKey(s string) bool {
 }
 
 func unquoteEnvValue(v string) string {
-	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
-		return v[1 : len(v)-1]
+	if v == "" {
+		return ""
 	}
-	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
-		inner := v[1 : len(v)-1]
+	if v[0] == '\'' {
+		if end := strings.IndexByte(v[1:], '\''); end >= 0 {
+			rest := strings.TrimSpace(v[1+end+1:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return v[1 : 1+end]
+			}
+		}
+	}
+	if v[0] == '"' {
 		var out strings.Builder
-		out.Grow(len(inner))
-		for i := 0; i < len(inner); i++ {
-			if inner[i] == '\\' && i+1 < len(inner) {
+		out.Grow(len(v))
+		for i := 1; i < len(v); i++ {
+			if v[i] == '"' {
+				rest := strings.TrimSpace(v[i+1:])
+				if rest == "" || strings.HasPrefix(rest, "#") {
+					return out.String()
+				}
+				break
+			}
+			if v[i] == '\\' && i+1 < len(v) {
 				i++
-				switch inner[i] {
+				switch v[i] {
 				case 'n':
 					out.WriteByte('\n')
 				case 'r':
@@ -121,16 +142,18 @@ func unquoteEnvValue(v string) string {
 				case 't':
 					out.WriteByte('\t')
 				case '"', '$', '\\':
-					out.WriteByte(inner[i])
+					out.WriteByte(v[i])
 				default:
 					out.WriteByte('\\')
-					out.WriteByte(inner[i])
+					out.WriteByte(v[i])
 				}
 				continue
 			}
-			out.WriteByte(inner[i])
+			out.WriteByte(v[i])
 		}
-		return out.String()
+	}
+	if strings.HasPrefix(v, "#") {
+		return ""
 	}
 	// Strip unquoted trailing inline comment (" #...").
 	for i := 1; i < len(v); i++ {

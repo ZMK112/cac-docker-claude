@@ -490,7 +490,7 @@ if dry_run:
     )
     sys.exit(0)
 
-os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+os.makedirs(os.path.dirname(os.path.abspath(cfg_path)), exist_ok=True)
 backup_path = None
 if do_backup and os.path.exists(cfg_path):
     backup_path = f"{cfg_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"

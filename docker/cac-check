@@ -435,16 +435,16 @@ check_hostname() {
     echo "hostname not configured"
     return 1
   fi
-  if [ -n "$actual_hn" ] && [ "$actual_hn" != "$spoofed_hn" ]; then
-    echo "hostname mismatch: actual=$actual_hn expected=$spoofed_hn"
+  if [ "$actual_hn" != "$spoofed_hn" ]; then
+    echo "hostname mismatch: actual=${actual_hn:-<empty>} expected=$spoofed_hn"
     return 1
   fi
-  if [ -n "$etc_hn" ] && [ "$etc_hn" != "$spoofed_hn" ]; then
-    echo "/etc/hostname mismatch: $etc_hn (expected $spoofed_hn)"
+  if [ "$etc_hn" != "$spoofed_hn" ]; then
+    echo "/etc/hostname mismatch: ${etc_hn:-<empty>} (expected $spoofed_hn)"
     return 1
   fi
-  if [ -n "$node_hn" ] && [ "$node_hn" != "$spoofed_hn" ]; then
-    echo "Node os.hostname() mismatch: $node_hn (expected $spoofed_hn)"
+  if [ "$node_hn" != "$spoofed_hn" ]; then
+    echo "Node os.hostname() mismatch: ${node_hn:-<empty>} (expected $spoofed_hn)"
     return 1
   fi
   if [ -r /etc/hosts ] && ! grep -qw "$spoofed_hn" /etc/hosts 2>/dev/null; then

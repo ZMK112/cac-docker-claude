@@ -192,6 +192,20 @@ class DotenvTests(unittest.TestCase):
             exported = {tokens[i].decode("utf-8"): tokens[i + 1].decode("utf-8") for i in range(0, len(tokens), 2)}
             self.assertEqual(exported["CAC_SINGBOX_CONFIG_B64"], big_val)
 
+    def test_empty_assignment_with_inline_comment_parses_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text(
+                "CAC_FAKE_UID=   # auto UID\n"
+                "CAC_DIND_MODE=\t# auto mode\n"
+                "LITERAL_HASH=#ff0000\n",
+                encoding="utf-8",
+            )
+            parsed = dict(dotenv.parse(env_path))
+            self.assertEqual(parsed["CAC_FAKE_UID"], "")
+            self.assertEqual(parsed["CAC_DIND_MODE"], "")
+            self.assertEqual(parsed["LITERAL_HASH"], "#ff0000")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -600,46 +600,30 @@ capture_named_route() {
 pin_named_route() {
   local spec="$1"
   [[ -z "$spec" ]] && return 0
-  local line dst dev via src host
+  local line dst dev via src _host
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
-    IFS='|' read -r dst dev via src host <<<"$line"
+    IFS='|' read -r dst dev via src _host <<<"$line"
     [[ -z "$dst" || -z "$dev" ]] && continue
 
+    # Pin only the /32 kernel route for the current proxy IP(s).
+    # Do NOT write external proxy domains into /etc/hosts: Docker already manages
+    # static local aliases (e.g. host.docker.internal), while external domains must
+    # remain dynamically resolvable via sing-box domain_resolver across restarts.
     local cmd=(ip route replace "$dst" dev "$dev")
     [[ -n "$via" ]] && cmd+=(via "$via")
     [[ -n "$src" ]] && cmd+=(src "$src")
     "${cmd[@]}" 2>/dev/null || true
-    if [[ -n "$host" ]]; then
-      local ip_only="${dst%/32}" tmp_hosts=""
-      tmp_hosts="$(mktemp /tmp/cac-hosts.XXXXXX)"
-      awk -v h="$host" -v ip="$ip_only" '
-        BEGIN { updated = 0 }
-        {
-          line = $0
-          clean = line
-          sub(/#.*/, "", clean)
-          n = split(clean, f, /[[:space:]]+/)
-          matched = 0
-          for (i = 2; i <= n; i++) {
-            if (f[i] == h) { matched = 1; break }
-          }
-          if (matched && n == 2) {
-            if (!updated) {
-              print ip " " h
-              updated = 1
-            }
-            next
-          }
-          print line
-        }
-        END {
-          if (!updated) print ip " " h
-        }
-      ' /etc/hosts > "$tmp_hosts" 2>/dev/null && cat "$tmp_hosts" > /etc/hosts 2>/dev/null || true
-      rm -f "$tmp_hosts"
-    fi
   done <<<"$spec"
+}
+
+strip_pinned_proxy_hosts() {
+  [[ -w /etc/hosts ]] || return 0
+  grep -q '# cac-pinned-proxy' /etc/hosts 2>/dev/null || return 0
+  local tmp_hosts=""
+  tmp_hosts="$(mktemp /tmp/cac-hosts.XXXXXX)"
+  grep -v '# cac-pinned-proxy' /etc/hosts > "$tmp_hosts" 2>/dev/null && cat "$tmp_hosts" > /etc/hosts 2>/dev/null || true
+  rm -f "$tmp_hosts"
 }
 
 patch_gateway_singbox_config() {
@@ -702,6 +686,7 @@ restore_pre_tun_resolv_conf() {
 
 TUN_DNS="$(compute_tun_dns)"
 restore_pre_tun_resolv_conf "$TUN_DNS"
+strip_pinned_proxy_hosts
 
 capture_wan_routes
 apply_net_qos

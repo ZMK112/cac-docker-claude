@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"image/color"
@@ -14,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +25,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 type memHalf struct {
@@ -853,5 +858,92 @@ func TestLiveContainerSSHPersistentMultiPushAndReconnect(t *testing.T) {
 		if lastErr != nil {
 			t.Fatalf("failed to recover and push after gateway restart: %v", lastErr)
 		}
+	}
+}
+
+func TestKnownHostKeyAlgorithmsPrioritizesStoredKeyTypes(t *testing.T) {
+	dir := t.TempDir()
+	khPath := filepath.Join(dir, "known_hosts")
+
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa key: %v", err)
+	}
+	rsaPub, err := ssh.NewPublicKey(&rsaPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("rsa ssh pub: %v", err)
+	}
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa key: %v", err)
+	}
+	ecPub, err := ssh.NewPublicKey(&ecPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ecdsa ssh pub: %v", err)
+	}
+
+	lineRSA := knownhosts.Line([]string{"[10.1.2.3]:2222"}, rsaPub)
+	hashedHost := knownhosts.HashHostname("[10.1.2.4]:2222")
+	lineEC := knownhosts.Line([]string{hashedHost}, ecPub)
+	if err := os.WriteFile(khPath, []byte(lineRSA+"\n"+lineEC+"\n"), 0600); err != nil {
+		t.Fatalf("write known_hosts: %v", err)
+	}
+
+	rsaAlgos := knownHostKeyAlgorithmsForFile(khPath, "10.1.2.3", 2222)
+	if !slices.Contains(rsaAlgos, ssh.KeyAlgoRSASHA256) || !slices.Contains(rsaAlgos, ssh.KeyAlgoRSA) {
+		t.Fatalf("expected RSA algorithms for RSA known_hosts entry, got %v", rsaAlgos)
+	}
+	ecAlgos := knownHostKeyAlgorithmsForFile(khPath, "10.1.2.4", 2222)
+	if !slices.Contains(ecAlgos, ssh.KeyAlgoECDSA256) {
+		t.Fatalf("expected ECDSA-256 algorithm for hashed known_hosts entry, got %v", ecAlgos)
+	}
+	if unknownAlgos := knownHostKeyAlgorithmsForFile(khPath, "10.1.2.99", 2222); len(unknownAlgos) != 0 {
+		t.Fatalf("expected nil/empty algorithms for unknown host, got %v", unknownAlgos)
+	}
+}
+
+func TestCancelledPasswordPromptDoesNotLatchPasswordTried(t *testing.T) {
+	isolateSSHTestEnv(t)
+	srv := newMockSSHServer(t)
+	defer srv.closeAllActiveConns()
+
+	senderAny, err := NewSSHSender(SSHConfig{
+		Target:         "cherny@127.0.0.1:2222",
+		SSHConfigPath:  filepath.Join(t.TempDir(), "empty_ssh_config"),
+		KnownHostsPath: filepath.Join(t.TempDir(), "known_hosts"),
+		HostKeyMode:    HostKeyIgnore,
+		Display:        ":99",
+	})
+	if err != nil {
+		t.Fatalf("NewSSHSender: %v", err)
+	}
+	sender := senderAny.(*PersistentSSHSender)
+	defer sender.Close()
+
+	sender.dialTCPHook = srv.dialHook(2222)
+	sender.isInteractiveHook = func() bool { return true }
+	var promptCalls atomic.Int32
+	sender.promptSecretHook = func(ctx context.Context, _ string) (string, error) {
+		n := promptCalls.Add(1)
+		if n == 1 {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "secret", nil
+	}
+
+	// First attempt cancels while waiting on password prompt: must NOT latch passwordTried.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, _, err := sender.getOrDial(shortCtx); err == nil {
+		t.Fatalf("expected cancelled context error on first prompt")
+	}
+
+	// Second attempt must prompt again and authenticate cleanly.
+	if _, _, err := sender.getOrDial(context.Background()); err != nil {
+		t.Fatalf("expected second attempt to re-prompt and succeed, got: %v", err)
+	}
+	if promptCalls.Load() != 2 {
+		t.Fatalf("expected 2 prompt calls, got %d", promptCalls.Load())
 	}
 }

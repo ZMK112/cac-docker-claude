@@ -185,12 +185,15 @@ for base, desc in (
     ("/", "host filesystem root '/'"),
     ("/Users", "host /Users directory"),
     ("/home", "host /home directory"),
+    ("/root", "host /root directory"),
     ("/etc", "host /etc"),
     ("/proc", "host /proc"),
     ("/sys", "host /sys"),
     ("/dev", "host /dev"),
     ("/run", "host /run"),
+    ("/var", "host /var"),
     ("/var/run", "host /var/run"),
+    ("/var/lib/docker", "host /var/lib/docker"),
 ):
     blocked[base] = desc
     blocked[os.path.realpath(base)] = desc
@@ -221,7 +224,7 @@ if target in blocked:
     print(blocked[target])
     raise SystemExit(1)
 
-for sys_dir in ("/etc", "/proc", "/sys", "/dev", "/run", "/var/run"):
+for sys_dir in ("/root", "/etc", "/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker"):
     for prefix in {sys_dir, os.path.realpath(sys_dir)}:
         if target.startswith(prefix.rstrip("/") + "/"):
             print(f"path under {sys_dir}")
@@ -306,9 +309,12 @@ _dk_mount_target_normalize() {
   python3 - "$1" <<'PY'
 import posixpath, sys
 raw = sys.argv[1].strip()
-if not raw or not raw.startswith("/"):
+if not raw or not raw.startswith("/") or raw.startswith("//"):
     raise SystemExit(1)
-print(posixpath.normpath(raw))
+norm = posixpath.normpath(raw)
+if norm.startswith("//"):
+    raise SystemExit(1)
+print(norm)
 PY
 }
 
@@ -454,14 +460,18 @@ _dk_mounts_refresh_compose() {
 }
 
 _dk_secrets_dir() {
-  local docker_dir
+  local docker_dir raw=""
   docker_dir="$(_docker_dir)"
   [[ -n "$docker_dir" ]] || return 1
-  if [[ -n "${CAC_DOCKER_SECRETS_DIR:-}" ]]; then
-    if [[ "$CAC_DOCKER_SECRETS_DIR" == /* ]]; then
-      printf '%s\n' "$CAC_DOCKER_SECRETS_DIR"
+  raw="${CAC_DOCKER_SECRETS_DIR:-}"
+  if [[ -z "$raw" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]] && declare -F _dk_read_env >/dev/null 2>&1; then
+    raw="$(_dk_read_env CAC_DOCKER_SECRETS_DIR 2>/dev/null || true)"
+  fi
+  if [[ -n "$raw" ]]; then
+    if [[ "$raw" == /* ]]; then
+      printf '%s\n' "$raw"
     else
-      printf '%s/%s\n' "$docker_dir" "${CAC_DOCKER_SECRETS_DIR#./}"
+      printf '%s/%s\n' "$docker_dir" "${raw#./}"
     fi
   else
     printf '%s/.secrets\n' "$docker_dir"
@@ -658,15 +668,17 @@ _dk_claude_state_summary() {
 }
 
 _dk_gateway_publishes_ssh_port() {
-  local want_bind="$1" want_port="$2" net_name="" inspect_json=""
+  local want_bind="$1" want_port="$2" net_name="" ssh_cport="" inspect_json=""
   net_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || true)}"
   net_name="${net_name:-boris-net}"
+  ssh_cport="${CAC_SSH_CONTAINER_PORT:-$(_dk_read_env CAC_SSH_CONTAINER_PORT 2>/dev/null || true)}"
+  ssh_cport="${ssh_cport:-22}"
   inspect_json="$(_dk_host_docker inspect "$net_name" 2>/dev/null || true)"
   [[ -n "$inspect_json" ]] || return 1
-  python3 - "$want_bind" "$want_port" "$inspect_json" <<'PY'
+  python3 - "$want_bind" "$want_port" "$ssh_cport" "$inspect_json" <<'PY'
 import json, sys
 
-want_bind, want_port, raw = sys.argv[1:4]
+want_bind, want_port, ssh_cport, raw = sys.argv[1:5]
 
 def norm_ip(ip: str) -> str:
     ip = (ip or "").strip()
@@ -697,7 +709,7 @@ if not state.get("Running") and state.get("Status") != "running":
     raise SystemExit(1)
 
 ports = (obj.get("NetworkSettings") or {}).get("Ports") or {}
-bindings = ports.get("22/tcp") or []
+bindings = ports.get(f"{ssh_cport}/tcp") or []
 target_bind = norm_ip(want_bind)
 target_port = str(want_port).strip()
 

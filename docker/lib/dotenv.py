@@ -40,6 +40,8 @@ def _parse_value(raw: str) -> str:
             result.append(char)
             index += 1
         raise ValueError("unterminated quoted value")
+    if value.startswith("#") and raw[:1].isspace():
+        return ""
     return re.split(r"\s+#", value.rstrip(), maxsplit=1)[0].rstrip()
 
 

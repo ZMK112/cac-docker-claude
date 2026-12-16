@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -177,6 +178,33 @@ func (s *PersistentSSHSender) HasPNG(ctx context.Context, expectedSHA256 string)
 		return "", false, err
 	}
 	out, _, err := s.runRemoteScript(ctx, script, nil, true)
+	if err != nil {
+		return "", false, err
+	}
+	return parseRemoteHasPNGLine(out, expectedSHA256)
+}
+
+// HasPNGWithTimeout uses connectCtx for initial SSH connection/interactive auth so
+// password/passphrase prompts are never cut off by probeTimeout, then applies
+// probeTimeout strictly to the remote clipboard query.
+func (s *PersistentSSHSender) HasPNGWithTimeout(connectCtx context.Context, probeTimeout time.Duration, expectedSHA256 string) (string, bool, error) {
+	script, err := BuildRemoteHasPNGScript(s.cfg.Display, expectedSHA256)
+	if err != nil {
+		return "", false, err
+	}
+	opCtx, cancelOp := s.effectiveContext(connectCtx)
+	defer cancelOp()
+
+	if _, _, err := s.getOrDial(opCtx); err != nil {
+		return "", false, err
+	}
+	probeCtx := opCtx
+	var cancelProbe context.CancelFunc
+	if probeTimeout > 0 {
+		probeCtx, cancelProbe = context.WithTimeout(opCtx, probeTimeout)
+		defer cancelProbe()
+	}
+	out, _, err := s.runRemoteScript(probeCtx, script, nil, true)
 	if err != nil {
 		return "", false, err
 	}
@@ -428,18 +456,22 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 		s.mu.Lock()
 		var encPaths []string
 		if !s.encryptedKeysTried && !s.closed && len(s.encryptedKeyPaths) > 0 {
-			s.encryptedKeysTried = true
 			encPaths = append([]string(nil), s.encryptedKeyPaths...)
 		}
 		s.mu.Unlock()
 
 		if len(encPaths) > 0 {
 			decrypted := s.unlockEncryptedKeysInteractive(ctx, encPaths)
-			if len(decrypted) > 0 {
+			if ctx.Err() == nil {
 				s.mu.Lock()
-				s.signers = append(s.signers, decrypted...)
+				s.encryptedKeysTried = true
+				if len(decrypted) > 0 {
+					s.signers = append(s.signers, decrypted...)
+				}
 				s.mu.Unlock()
-				client, err = dialAttempt()
+				if len(decrypted) > 0 {
+					client, err = dialAttempt()
+				}
 			}
 		}
 
@@ -447,19 +479,24 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 		if err != nil && ctx.Err() == nil && isSSHAuthError(err) {
 			s.mu.Lock()
 			canPrompt := s.cachedPassword == "" && !s.passwordTried && !s.closed
-			if canPrompt {
-				s.passwordTried = true
-			}
 			s.mu.Unlock()
 			if canPrompt {
 				pw, perr := s.promptSecret(ctx, fmt.Sprintf("%s@%s password: ", s.resolved.User, s.resolved.Host))
 				if perr != nil {
+					if ctx.Err() == nil {
+						s.mu.Lock()
+						s.passwordTried = true
+						s.mu.Unlock()
+					}
 					return nil, false, perr
 				}
+				s.mu.Lock()
+				s.passwordTried = true
 				if pw != "" {
-					s.mu.Lock()
 					s.cachedPassword = pw
-					s.mu.Unlock()
+				}
+				s.mu.Unlock()
+				if pw != "" {
 					client, err = dialAttempt()
 				}
 			}
@@ -538,10 +575,11 @@ func (s *PersistentSSHSender) dialOnce(ctx context.Context, hkCallback ssh.HostK
 	}
 
 	sshCfg := &ssh.ClientConfig{
-		User:            s.resolved.User,
-		Auth:            authMethods,
-		HostKeyCallback: hkCallback,
-		Timeout:         handshakeDur,
+		User:              s.resolved.User,
+		Auth:              authMethods,
+		HostKeyCallback:   hkCallback,
+		HostKeyAlgorithms: s.preferredKnownHostKeyAlgorithms(),
+		Timeout:           handshakeDur,
 	}
 
 	addr := s.resolved.Addr()
@@ -845,6 +883,65 @@ func (s *PersistentSSHSender) hostKeyCallback() (ssh.HostKeyCallback, error) {
 	}, nil
 }
 
+var probeDummyHostPubKey = func() ssh.PublicKey {
+	var seed [ed25519.SeedSize]byte
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	pub, _ := ssh.NewPublicKey(priv.Public())
+	return pub
+}()
+
+// preferredKnownHostKeyAlgorithms inspects known_hosts for existing host key types
+// matching the target host (including hashed |1|... and [host]:port entries) and
+// returns matching wire algorithms so multi-key sshd servers negotiate the already
+// trusted key type instead of triggering false key-mismatch errors.
+func (s *PersistentSSHSender) preferredKnownHostKeyAlgorithms() []string {
+	if s.cfg.HostKeyMode == HostKeyIgnore || probeDummyHostPubKey == nil {
+		return nil
+	}
+	khPath := strings.TrimSpace(s.cfg.KnownHostsPath)
+	if khPath == "" {
+		return nil
+	}
+	return knownHostKeyAlgorithmsForFile(khPath, s.resolved.Host, s.resolved.Port)
+}
+
+func knownHostKeyAlgorithmsForFile(khPath, host string, port int) []string {
+	cb, err := knownhosts.New(khPath)
+	if err != nil {
+		return nil
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	var remote net.Addr = &net.TCPAddr{}
+	if ip := net.ParseIP(host); ip != nil {
+		remote = &net.TCPAddr{IP: ip, Port: port}
+	}
+	err = cb(addr, remote, probeDummyHostPubKey)
+	var keyErr *knownhosts.KeyError
+	if !errors.As(err, &keyErr) || len(keyErr.Want) == 0 {
+		return nil
+	}
+	var algos []string
+	addAlgo := func(a string) {
+		if a != "" && !slices.Contains(algos, a) {
+			algos = append(algos, a)
+		}
+	}
+	for _, want := range keyErr.Want {
+		if want.Key == nil {
+			continue
+		}
+		kt := want.Key.Type()
+		if kt == ssh.KeyAlgoRSA {
+			addAlgo(ssh.KeyAlgoRSASHA512)
+			addAlgo(ssh.KeyAlgoRSASHA256)
+			addAlgo(ssh.KeyAlgoRSA)
+		} else {
+			addAlgo(kt)
+		}
+	}
+	return algos
+}
+
 func formatChangedHostKeyError(hostname, khPath string, cause error) error {
 	return fmt.Errorf(
 		"REMOTE HOST IDENTIFICATION HAS CHANGED for %s (%s): %w\n"+
@@ -974,6 +1071,15 @@ func promptSecretContext(ctx context.Context, prompt string) (string, error) {
 	}
 	ch := make(chan res, 1)
 	go func() {
+		defer func() {
+			if oldState != nil && ctx.Err() != nil {
+				_ = term.Restore(fd, oldState)
+			}
+		}()
+		if ctx.Err() != nil {
+			ch <- res{err: ctx.Err()}
+			return
+		}
 		fmt.Fprint(os.Stderr, prompt)
 		b, err := term.ReadPassword(fd)
 		fmt.Fprintln(os.Stderr)

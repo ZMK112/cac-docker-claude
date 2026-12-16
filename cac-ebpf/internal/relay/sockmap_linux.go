@@ -188,15 +188,17 @@ func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn
 		return e.fallbackWithErr(ctx, client, upstream)
 	}
 
-	// Snapshot cumulative sent-byte baselines (TCP_INFO.Bytes_acked + TIOCOUTQ) BEFORE
-	// sock_hash/peer_map attach. Including TIOCOUTQ accounts for any unACKed pre-attach
-	// bytes written in Steps 1-2 so half-close teardown cannot CloseWrite() prematurely.
-	cBaseAcked, _ := tcpBytesAcked(client)
-	cBaseOutq, _ := tcpTiocoutq(client)
-	uBaseAcked, _ := tcpBytesAcked(upstream)
-	uBaseOutq, _ := tcpTiocoutq(upstream)
-	cBaseTarget := cBaseAcked + cBaseOutq
-	uBaseTarget := uBaseAcked + uBaseOutq
+	// Snapshot cumulative sent-byte baselines (TCP_INFO.Bytes_acked + TIOCOUTQ) atomically
+	// via a seqlock-style check BEFORE sock_hash/peer_map attach so concurrent ACKs for
+	// Steps 1-2 pre-attach writes can never under-count cBaseTarget/uBaseTarget.
+	cBaseTarget, err := snapshotTCPOutBaseline(client)
+	if err != nil {
+		return e.fallbackWithErr(ctx, client, upstream)
+	}
+	uBaseTarget, err := snapshotTCPOutBaseline(upstream)
+	if err != nil {
+		return e.fallbackWithErr(ctx, client, upstream)
+	}
 
 	// Step 5: Populate meta_map, insert BOTH sockets into sock_hash, then link peer_map.
 	// Ordering ensures no packet can hit a half-populated redirect target; any packet
@@ -229,31 +231,17 @@ func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn
 	}
 
 	// Step 6: Post-attach TOCTOU check. If bytes slipped into sk_receive_queue OR
-	// psock->ingress_msg (via SK_PASS before peer_map was populated), drain
-	// psock->ingress_msg BEFORE deleting sock_hash (SockHash.Delete zaps ingress_msg!)
-	// and fall back cleanly to C1 splice.
+	// psock->ingress_msg (via SK_PASS before peer_map was populated), keep both sockets
+	// attached in sock_hash while handing off to user-space CopyEngine so
+	// tcp_bpf_recvmsg_parser drains psock->ingress_msg + sk_receive_queue in strict
+	// TCP order with zero sk_psock_zap_ingress data loss.
 	cHasPost, err1 := tcpHasReadableData(client)
 	uHasPost, err2 := tcpHasReadableData(upstream)
 	if err1 != nil || err2 != nil || cHasPost || uHasPost || e.hasSKPassOrRedirectErr(cCookie, uCookie, true, true) {
-		cEOFPost, uEOFPost, drainErr := e.drainPsockIngressAndDetach(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget)
-		if drainErr != nil {
-			return drainErr
-		}
 		if e.collector != nil {
 			e.collector.SockmapFallbackRace.Add(1)
 		}
-		if cEOFPost && uEOFPost {
-			return nil
-		}
-		if cEOFPost {
-			_ = upstream.CloseWrite()
-			return spliceOneWayOnly(ctx, client, upstream, e.collector)
-		}
-		if uEOFPost {
-			_ = client.CloseWrite()
-			return spliceOneWayOnly(ctx, upstream, client, e.collector)
-		}
-		return e.fallback.Relay(ctx, client, upstream, nil)
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 
 	if e.collector != nil {
@@ -353,121 +341,85 @@ func (e *SockmapEngine) hasSKPassOrRedirectErr(cCookie, uCookie uint64, checkCli
 	return false
 }
 
-// drainPsockIngressAndDetach stops new BPF redirects (PeerMap.Delete) and flushes
-// any SK_PASS bytes sitting in psock->ingress_msg via userspace recv() BEFORE
-// calling SockHash.Delete, because SockHash.Delete invokes sk_psock_zap_ingress()
-// and would otherwise drop unread psock->ingress_msg bytes.
-func (e *SockmapEngine) drainPsockIngressAndDetach(
+// snapshotTCPOutBaseline atomically samples TCP_INFO.Bytes_acked + TIOCOUTQ using
+// a bounded seqlock-style loop. Because user-space is not writing during Step 4 and
+// Bytes_acked is monotonically non-decreasing, acked1 == acked2 guarantees no peer
+// ACK arrived between reading Bytes_acked and TIOCOUTQ.
+func snapshotTCPOutBaseline(conn *net.TCPConn) (uint64, error) {
+	return snapshotTCPOutBaselineWith(
+		func() (uint64, error) { return tcpBytesAcked(conn) },
+		func() (uint64, error) { return tcpTiocoutq(conn) },
+	)
+}
+
+func snapshotTCPOutBaselineWith(
+	readAcked func() (uint64, error),
+	readOutq func() (uint64, error),
+) (uint64, error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		acked1, err := readAcked()
+		if err != nil {
+			return 0, err
+		}
+		outq, err := readOutq()
+		if err != nil {
+			return 0, err
+		}
+		acked2, err := readAcked()
+		if err != nil {
+			return 0, err
+		}
+		if acked1 == acked2 {
+			return acked1 + outq, nil
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+	return 0, errors.New("tcp baseline unstable across concurrent ACKs")
+}
+
+// handoffToCopyWhileAttached stops new BPF redirects (PeerMap.Delete), waits for any
+// already-redirected BPF egress skbs to flush in-order, and then completes the session
+// via concurrent user-space Read/Write (CopyEngine) WHILE keeping both sockets in
+// SockHash until teardown. Because tcp_bpf_recvmsg_parser drains psock->ingress_msg
+// followed by sk_receive_queue in strict TCP order, this eliminates sk_psock_zap_ingress
+// data loss, removes the 4 MiB drain abort cap, avoids bidirectional full-window deadlock,
+// and honors ctx cancellation cleanly.
+func (e *SockmapEngine) handoffToCopyWhileAttached(
 	ctx context.Context,
 	client, upstream *net.TCPConn,
 	cCookie, uCookie uint64,
 	cBaseTarget, uBaseTarget uint64,
-) (cEOF, uEOF bool, err error) {
+	clientEOF, upstreamEOF bool,
+) error {
+	defer e.collectAndDetach(cCookie, uCookie)
+
 	_ = e.objs.PeerMap.Delete(&cCookie)
 	_ = e.objs.PeerMap.Delete(&uCookie)
 
-	// Flush any already-redirected egress skbs before SockHash.Delete so
-	// sk_psock_drop never zaps in-flight redirected data.
 	var cMeta, uMeta bpfSockMeta
 	_ = e.objs.MetaMap.Lookup(&cCookie, &cMeta)
 	_ = e.objs.MetaMap.Lookup(&uCookie, &uMeta)
-	if cMeta.RedirectedBytes > 0 {
-		_ = e.waitDirectionDrain(ctx, client, upstream, cCookie, uBaseTarget)
-	}
-	if uMeta.RedirectedBytes > 0 {
-		_ = e.waitDirectionDrain(ctx, upstream, client, uCookie, cBaseTarget)
-	}
-
-	// If BPF logged SK_PASS on another CPU just before PeerMap.Delete, give
-	// sk_psock_skb_ingress_self up to 2ms to publish the skb to ingress_msg.
-	if cMeta.SkPassCount > 0 {
-		for dl := time.Now().Add(2 * time.Millisecond); time.Now().Before(dl); {
-			if ok, _ := tcpHasReadableData(client); ok {
-				break
-			}
-			time.Sleep(100 * time.Microsecond)
+	if !clientEOF && cMeta.RedirectedBytes > 0 {
+		if err := e.waitDirectionDrain(ctx, client, upstream, cCookie, uBaseTarget); err != nil {
+			return err
 		}
 	}
-	if uMeta.SkPassCount > 0 {
-		for dl := time.Now().Add(2 * time.Millisecond); time.Now().Before(dl); {
-			if ok, _ := tcpHasReadableData(upstream); ok {
-				break
-			}
-			time.Sleep(100 * time.Microsecond)
+	if !upstreamEOF && uMeta.RedirectedBytes > 0 {
+		if err := e.waitDirectionDrain(ctx, upstream, client, uCookie, cBaseTarget); err != nil {
+			return err
 		}
 	}
 
-	// Read any SK_PASS bytes sitting in psock->ingress_msg into memory BEFORE
-	// removing each socket from sock_hash, and ONLY write those buffered bytes
-	// to the peer AFTER BOTH sockets are detached from sock_hash. Writing to the
-	// peer while the peer is still in sock_hash (with peer_map deleted) would let
-	// the peer's reply land in peer->psock->ingress_msg and get zapped by
-	// SockHash.Delete().
-	const maxDrainBytes = 4 * 1024 * 1024
-	readPending := func(src *net.TCPConn) ([]byte, bool, error) {
-		var pending []byte
-		buf := make([]byte, 32*1024)
-		for {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return pending, false, ctxErr
-			}
-			hasData, herr := tcpHasReadableData(src)
-			if herr != nil || !hasData {
-				return pending, false, nil
-			}
-			if len(pending) >= maxDrainBytes {
-				return pending, false, fmt.Errorf("psock ingress drain exceeded %d bytes", maxDrainBytes)
-			}
-			_ = src.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-			nr, rErr := src.Read(buf)
-			_ = src.SetReadDeadline(time.Time{})
-			if nr > 0 {
-				pending = append(pending, buf[:nr]...)
-			}
-			if rErr != nil {
-				if errors.Is(rErr, io.EOF) {
-					return pending, true, nil
-				}
-				var ne net.Error
-				if errors.As(rErr, &ne) && ne.Timeout() {
-					return pending, false, nil
-				}
-				return pending, false, rErr
-			}
-		}
+	if clientEOF && upstreamEOF {
+		return nil
 	}
-
-	var (
-		pendingC2U []byte
-		pendingU2C []byte
-	)
-	pendingC2U, cEOF, err = readPending(client)
-	if err == nil {
-		pendingU2C, uEOF, err = readPending(upstream)
+	if clientEOF {
+		return e.drainPostFinSKPass(ctx, client, upstream)
 	}
-	e.collectAndDetach(cCookie, uCookie)
-	if err != nil {
-		return cEOF, uEOF, err
+	if upstreamEOF {
+		return e.drainPostFinSKPass(ctx, upstream, client)
 	}
-	if len(pendingC2U) > 0 {
-		nw, wErr := writeAllTCP(upstream, pendingC2U)
-		if e.collector != nil && nw > 0 {
-			e.collector.BytesSplice.Add(uint64(nw))
-		}
-		if wErr != nil {
-			return cEOF, uEOF, wErr
-		}
-	}
-	if len(pendingU2C) > 0 {
-		nw, wErr := writeAllTCP(client, pendingU2C)
-		if e.collector != nil && nw > 0 {
-			e.collector.BytesSplice.Add(uint64(nw))
-		}
-		if wErr != nil {
-			return cEOF, uEOF, wErr
-		}
-	}
-	return cEOF, uEOF, nil
+	return NewCopyEngine(e.collector).Relay(ctx, client, upstream, nil)
 }
 
 func (e *SockmapEngine) detachPair(cCookie, uCookie uint64) {
@@ -495,17 +447,21 @@ func (e *SockmapEngine) waitEpollAndFinish(
 
 	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 	if err != nil {
-		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithErr(ctx, client, upstream)
+		if e.collector != nil {
+			e.collector.SockmapFallbackErr.Add(1)
+		}
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 	defer unix.Close(epfd)
 
 	evfd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
-		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithErr(ctx, client, upstream)
+		if e.collector != nil {
+			e.collector.SockmapFallbackErr.Add(1)
+		}
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 	defer unix.Close(evfd)
 
@@ -519,9 +475,11 @@ func (e *SockmapEngine) waitEpollAndFinish(
 		Events: unix.EPOLLIN,
 		Fd:     int32(tagCancel),
 	}); err != nil {
-		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithErr(ctx, client, upstream)
+		if e.collector != nil {
+			e.collector.SockmapFallbackErr.Add(1)
+		}
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 
 	// Do NOT watch EPOLLIN: on Linux 6.x/7.x, tcp_poll can transiently report EPOLLIN
@@ -531,14 +489,18 @@ func (e *SockmapEngine) waitEpollAndFinish(
 	// catches BPF SK_PASS redirect errors cleanly without deadlock.
 	watchEvents := uint32(unix.EPOLLRDHUP | unix.EPOLLHUP | unix.EPOLLERR)
 	if err := epollAddTCP(epfd, client, int32(tagClient), watchEvents); err != nil {
-		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithErr(ctx, client, upstream)
+		if e.collector != nil {
+			e.collector.SockmapFallbackErr.Add(1)
+		}
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 	if err := epollAddTCP(epfd, upstream, int32(tagUpstream), watchEvents); err != nil {
-		e.collectAndDetach(cCookie, uCookie)
 		detached = true
-		return e.fallbackWithErr(ctx, client, upstream)
+		if e.collector != nil {
+			e.collector.SockmapFallbackErr.Add(1)
+		}
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 
 	// Wait for any in-flight AfterFunc callback before defer unix.Close(evfd) runs
@@ -572,23 +534,11 @@ func (e *SockmapEngine) waitEpollAndFinish(
 		}
 		if n == 0 {
 			if e.hasSKPassOrRedirectErr(cCookie, uCookie, !clientEOF, !upstreamEOF) {
-				cEOFDrain, uEOFDrain, drainErr := e.drainPsockIngressAndDetach(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget)
 				detached = true
-				if drainErr != nil {
-					return drainErr
+				if e.collector != nil {
+					e.collector.SockmapFallbackErr.Add(1)
 				}
-				if cEOFDrain && uEOFDrain {
-					return nil
-				}
-				if cEOFDrain {
-					_ = upstream.CloseWrite()
-					return spliceOneWayOnly(ctx, client, upstream, e.collector)
-				}
-				if uEOFDrain {
-					_ = client.CloseWrite()
-					return spliceOneWayOnly(ctx, upstream, client, e.collector)
-				}
-				return e.fallbackWithErr(ctx, client, upstream)
+				return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, clientEOF, upstreamEOF)
 			}
 			continue
 		}

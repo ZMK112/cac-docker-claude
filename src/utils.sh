@@ -254,8 +254,9 @@ _wait_with_progress() {
   if wait "$pid"; then
     echo "$(_green "✓ ${label}")" >&2
     return 0
+  else
+    rc=$?
   fi
-  rc=$?
   echo "$(_red "✗ ${label}")" >&2
   return "$rc"
 }

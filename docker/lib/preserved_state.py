@@ -274,7 +274,7 @@ def _rsync_args_for_excludes(source_excludes: list[str]) -> list[str]:
             anc = "/".join(parts[:i])
             if anc != "docker" and anc not in protected_ancestors:
                 protected_ancestors.add(anc)
-                args.append(f"--filter=P /{_escape_rsync_glob(anc)}/")
+                args.append(f"--filter=P /{_escape_rsync_glob(anc)}")
     return args
 
 

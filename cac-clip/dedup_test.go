@@ -188,3 +188,38 @@ func TestParseRemoteHasPNGLineAndScript(t *testing.T) {
 		t.Fatalf("expected mismatched SHA HIT to return hit=false, got hit=%v err=%v", hit, err)
 	}
 }
+
+type splitTimeoutMockSender struct {
+	dedupMockSender
+	connectHadDeadline bool
+	probeTimeout       time.Duration
+}
+
+func (s *splitTimeoutMockSender) HasPNGWithTimeout(connectCtx context.Context, probeTimeout time.Duration, expectedSHA256 string) (string, bool, error) {
+	_, s.connectHadDeadline = connectCtx.Deadline()
+	s.probeTimeout = probeTimeout
+	return s.HasPNG(connectCtx, expectedSHA256)
+}
+
+func TestSyncPNGWithDedup_UsesSplitTimeoutForInteractiveSSH(t *testing.T) {
+	img := makeTestPNG(8, 8, color.RGBA{R: 50, G: 100, B: 150, A: 255})
+	sender := &splitTimeoutMockSender{}
+	cache := loadDedupCache(filepath.Join(t.TempDir(), "last-sync.json"))
+
+	// Populate cache on first push.
+	if _, err := syncPNGWithDedup(context.Background(), sender, img, false, DefaultCompressThresholdBytes, MaxImageBytes, false, cache); err != nil {
+		t.Fatalf("first push failed: %v", err)
+	}
+	// Second push with deadline-free outer connectCtx (interactive push mode):
+	// SplitTimeoutClipboardChecker must receive the outer ctx without a premature 10s cutoff.
+	out, err := syncPNGWithDedup(context.Background(), sender, img, false, DefaultCompressThresholdBytes, MaxImageBytes, false, cache)
+	if err != nil || !out.Deduplicated {
+		t.Fatalf("expected deduplicated hit, got out=%+v err=%v", out, err)
+	}
+	if sender.connectHadDeadline {
+		t.Fatalf("expected outer connectCtx without deadline during interactive auth phase")
+	}
+	if sender.probeTimeout != remoteVerifyCutoff {
+		t.Fatalf("expected probeTimeout=%v, got %v", remoteVerifyCutoff, sender.probeTimeout)
+	}
+}

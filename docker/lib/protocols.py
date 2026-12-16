@@ -139,26 +139,32 @@ def _parse_socks(uri: str) -> ProxyConfig:
 
     if "@" in body:
         userinfo, hostport = body.rsplit("@", 1)
-        decoded = _try_b64decode_userinfo(userinfo)
+        if ":" in userinfo:
+            raw_u, raw_p = userinfo.split(":", 1)
+            username, password = unquote(raw_u), unquote(raw_p)
+        else:
+            decoded = _try_b64decode_userinfo(userinfo)
+            if ":" in decoded:
+                username, password = decoded.split(":", 1)
+            else:
+                username, password = decoded, ""
     elif ":" in body and not body.startswith("[") and body.rsplit(":", 1)[1].isdigit():
-        decoded = ""
+        username, password = "", ""
         hostport = body
     elif body.startswith("[") and "]:" in body:
-        decoded = ""
+        username, password = "", ""
         hostport = body
     else:
         decoded = _b64decode(body)
         if "@" in decoded:
             userinfo, hostport = decoded.rsplit("@", 1)
-            decoded = userinfo
+            if ":" in userinfo:
+                username, password = userinfo.split(":", 1)
+            else:
+                username, password = userinfo, ""
         else:
             hostport = decoded
-            decoded = ""
-
-    if ":" in decoded:
-        username, password = decoded.split(":", 1)
-    else:
-        username, password = decoded, ""
+            username, password = "", ""
 
     host, port = _split_host_port(hostport)
     return ProxyConfig(
@@ -275,11 +281,14 @@ def _parse_vmess(uri: str) -> ProxyConfig:
     if not isinstance(data, dict):
         raise ValueError("Invalid vmess JSON payload (expected object)")
     raw_aid = data.get("aid", 0)
-    alter_id = int(raw_aid) if str(raw_aid).strip() else 0
-    raw_port = str(data.get("port", "")).strip()
+    alter_id = int(raw_aid) if raw_aid is not None and str(raw_aid).strip() else 0
+    raw_port = "" if data.get("port") is None else str(data.get("port")).strip()
     if not raw_port:
         raise ValueError("Missing port in vmess URI")
     port = int(raw_port)
+    raw_server = "" if data.get("add") is None else str(data.get("add")).strip()
+    if not raw_server:
+        raise ValueError("Missing server in vmess URI")
     sni = str(data.get("sni") or data.get("host") or "")
     transport = str(data.get("net") or "tcp").lower()
     if transport == "h2":
@@ -298,12 +307,12 @@ def _parse_vmess(uri: str) -> ProxyConfig:
         extra["alpn"] = alpn
     return ProxyConfig(
         type="vmess",
-        server=str(data.get("add", "")).strip(),
+        server=raw_server,
         port=port,
-        uuid=str(data.get("id", "")),
+        uuid="" if data.get("id") is None else str(data.get("id")),
         alter_id=alter_id,
         security=str(data.get("scy") or "auto"),
-        tls=str(data.get("tls", "")).lower() == "tls",
+        tls=("" if data.get("tls") is None else str(data.get("tls"))).lower() == "tls",
         sni=sni,
         extra=extra,
     )

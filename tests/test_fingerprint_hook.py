@@ -468,6 +468,54 @@ class FingerprintHookTests(unittest.TestCase):
                     env=env, text=True, capture_output=True,
                 )
                 self.assertNotEqual(missing_nic.returncode, 0)
+            # Multi-file cat with -n / -b / -s / stdin (-) / hidden files / invalid flags
+            env["CAC_MACHINE_ID"] = "0123456789abcdef0123456789abcdef"
+            multi_n = subprocess.check_output(
+                [str(shims / "cat"), "-n", "/proc/1/cgroup", "/etc/machine-id"],
+                env=env, text=True,
+            )
+            self.assertEqual(
+                multi_n,
+                "     1\t0::/\n     2\t0123456789abcdef0123456789abcdef\n",
+            )
+            # Mixing virtual file, stdin (-), and real file without trailing newline
+            no_nl = Path(tmp) / "no_nl.txt"
+            no_nl.write_text("prefix-", encoding="utf-8")
+            mixed = subprocess.run(
+                [str(shims / "cat"), "-n", "/proc/1/cgroup", "-", str(no_nl), "/etc/machine-id"],
+                input="from-stdin\n",
+                env=env, text=True, capture_output=True, check=True,
+            )
+            self.assertEqual(
+                mixed.stdout,
+                "     1\t0::/\n     2\tfrom-stdin\n     3\tprefix-0123456789abcdef0123456789abcdef\n",
+            )
+            # Cross-file -s (squeeze blank lines) with virtual file
+            blank_a = Path(tmp) / "blank_a.txt"
+            blank_b = Path(tmp) / "blank_b.txt"
+            blank_a.write_text("top\n\n", encoding="utf-8")
+            blank_b.write_text("\n\nbottom\n", encoding="utf-8")
+            squeezed = subprocess.check_output(
+                [str(shims / "cat"), "-s", str(blank_a), str(blank_b), "/proc/1/cgroup"],
+                env=env, text=True,
+            )
+            self.assertEqual(squeezed, "top\n\nbottom\n0::/\n")
+            # Hidden file + virtual file with -n: stderr ENOENT, exit 1, virtual file still numbered
+            hidden_mix = subprocess.run(
+                [str(shims / "cat"), "-n", "/.dockerenv", "/proc/1/cgroup"],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(hidden_mix.returncode, 1)
+            self.assertIn("No such file or directory", hidden_mix.stderr)
+            self.assertEqual(hidden_mix.stdout, "     1\t0::/\n")
+            # Invalid flag with virtual file fails cleanly with GNU cat error (no hang/extra stderr)
+            bad_flag = subprocess.run(
+                [str(shims / "cat"), "-Z", "/proc/1/cgroup"],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertNotEqual(bad_flag.returncode, 0)
+            self.assertEqual(bad_flag.stdout, "")
+            self.assertIn("invalid option", bad_flag.stderr)
 
     def test_promisify_readv_fstat_is_file_proc_task_and_fh_autoclose(self) -> None:
         env = os.environ.copy()
@@ -936,7 +984,7 @@ class FingerprintHookTests(unittest.TestCase):
             "realpath", "realpathSync",
             "stat", "statSync",
             "statfs", "statfsSync",
-            "watch",
+            "unwatchFile", "watch", "watchFile",
         }
         intentionally_unhooked_fs = {
             # Classes / constructors / internal helpers
@@ -952,7 +1000,7 @@ class FingerprintHookTests(unittest.TestCase):
             "mkdir", "mkdirSync", "mkdtemp", "mkdtempSync",
             "rename", "renameSync", "rm", "rmSync", "rmdir", "rmdirSync",
             "symlink", "symlinkSync", "truncate", "truncateSync",
-            "unlink", "unlinkSync", "unwatchFile", "utimes", "utimesSync", "watchFile",
+            "unlink", "unlinkSync", "utimes", "utimesSync",
             "write", "writeFile", "writeFileSync", "writeSync", "writev", "writevSync",
         }
 
@@ -995,6 +1043,188 @@ class FingerprintHookTests(unittest.TestCase):
 
         # 3. No hooked fs function may drop own Symbol properties (e.g. util.promisify.custom / customPromisifyArgs)
         self.assertEqual(inv["lostSymbols"], {}, f"Hooked fs functions lost Symbol properties: {inv['lostSymbols']}")
+
+    def test_proc_cwd_symlink_gc_fd_readv_bounds_chdir_cp_lstat_watchfile(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_OS_VERSION": "Ubuntu 24.04 LTS",
+                "CAC_OS_PRETTY_NAME": "Ubuntu 24.04 LTS",
+                "CAC_LINUX_DISTRO_ID": "ubuntu",
+                "CAC_LINUX_DISTRO_VERSION": "24.04",
+                "CAC_MAC": "d8:bb:c1:aa:bb:cc",
+                "CAC_CGROUP_TEXT": "0::/",
+                "CAC_MOUNTINFO_TEXT": "24 23 0:1 / / rw,relatime - ext4 /dev/root rw",
+            }
+        )
+        script = r"""
+        const fs = require('fs');
+        const fsp = require('fs/promises');
+        const os = require('os');
+        const path = require('path');
+
+        (async () => {
+          const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cac-fh-deep-'));
+          const origCwd = process.cwd();
+          try {
+            // 1. /proc/self/cwd/* bypass closed
+            process.chdir('/proc/1');
+            const cwdMountinfo = fs.readFileSync('/proc/self/cwd/mountinfo', 'utf8').trim();
+            process.chdir('/etc');
+            const cwdOsRel = fs.readFileSync('/proc/self/cwd/os-release', 'utf8').split('\n')[0];
+            process.chdir('/sys/class/net/eth0');
+            const cwdMac = fs.readFileSync('/proc/self/cwd/address', 'utf8').trim();
+            process.chdir('/');
+            const cwdDockerenvExists = fs.existsSync('/proc/self/cwd/.dockerenv');
+            let cwdLstatDockerenv = 'NO_ERROR';
+            try { fs.lstatSync('/proc/self/cwd/.dockerenv'); } catch (e) { cwdLstatDockerenv = e.code; }
+            process.chdir(origCwd);
+
+            // 2. Symlink aliases to virtual & hidden files
+            const linkMount = path.join(tmp, 'link-mountinfo');
+            const linkOsRel = path.join(tmp, 'link-os-release');
+            const linkDocker = path.join(tmp, 'link-dockerenv');
+            fs.symlinkSync('/proc/1/mountinfo', linkMount);
+            fs.symlinkSync('/etc/os-release', linkOsRel);
+            fs.symlinkSync('/.dockerenv', linkDocker);
+            const symMount = fs.readFileSync(linkMount, 'utf8').trim();
+            const symOsRel = fs.readFileSync(linkOsRel, 'utf8').split('\n')[0];
+            const symDockerExists = fs.existsSync(linkDocker);
+            let symDockerStat = 'NO_ERROR';
+            try { fs.statSync(linkDocker); } catch (e) { symDockerStat = e.code; }
+            let symDockerRealpath = 'NO_ERROR';
+            try { fs.realpathSync(linkDocker); } catch (e) { symDockerRealpath = e.code; }
+            // POSIX: lstat on symlink itself succeeds even when target is hidden/dangling
+            const symDockerLstatIsLink = fs.lstatSync(linkDocker).isSymbolicLink();
+
+            // 3. GC'd FileHandle without explicit close() must NOT poison reused real OS fd
+            const realFile = path.join(tmp, 'real.txt');
+            fs.writeFileSync(realFile, 'REAL_PAYLOAD_OK\n');
+            let leakedFd = -1;
+            {
+              let fh = await fsp.open('/etc/os-release', 'r');
+              leakedFd = fh.fd;
+              fh = null;
+            }
+            if (typeof global.gc === 'function') {
+              for (let i = 0; i < 6; i++) {
+                global.gc();
+                await new Promise((r) => setTimeout(r, 15));
+              }
+            }
+            const realFd = fs.openSync(realFile, 'r');
+            const realRead = fs.readFileSync(realFd, 'utf8').trim();
+            fs.closeSync(realFd);
+
+            // 4. readvSync with position = -1 and readSync length overflow ERR_OUT_OF_RANGE
+            const vfd = fs.openSync('/etc/os-release', 'r');
+            const b1 = Buffer.alloc(10);
+            const b2 = Buffer.alloc(10);
+            const rvBytes = fs.readvSync(vfd, [b1, b2], -1);
+            const rvConcat = b1.toString('utf8') + b2.toString('utf8');
+            const rvNext = Buffer.alloc(4);
+            fs.readSync(vfd, rvNext, 0, 4, null);
+            let oobCode = 'NO_ERROR';
+            try { fs.readSync(vfd, Buffer.alloc(10), 5, 10, 0); } catch (e) { oobCode = e.code; }
+            fs.closeSync(vfd);
+
+            // 5. opendir / readdir relative path captured synchronously before chdir()
+            const fakeRoot = path.join(tmp, 'root');
+            fs.mkdirSync(fakeRoot);
+            process.chdir('/');
+            const dirH = fs.opendirSync('.');
+            const readdirP = fsp.readdir('.');
+            process.chdir(tmp);
+            const opendirNames = [];
+            let ent;
+            while ((ent = dirH.readSync()) !== null) opendirNames.push(ent.name);
+            dirH.closeSync();
+            const readdirNames = await readdirP;
+            process.chdir(origCwd);
+
+            // 6. cpSync / cp / fsp.cp auto-creates parent dirs & honors options.filter
+            const cpNested1 = path.join(tmp, 'n1', 'sub', 'os-release');
+            const cpNested2 = path.join(tmp, 'n2', 'sub', 'os-release');
+            const cpFiltered = path.join(tmp, 'n3', 'filtered-os-release');
+            fs.cpSync('/etc/os-release', cpNested1);
+            await fsp.cp('/etc/os-release', cpNested2);
+            fs.cpSync('/etc/os-release', cpFiltered, { filter: () => false });
+            const cpSyncOk = fs.readFileSync(cpNested1, 'utf8').startsWith('PRETTY_NAME="Ubuntu 24.04 LTS"');
+            const cpPromiseOk = fs.readFileSync(cpNested2, 'utf8').startsWith('PRETTY_NAME="Ubuntu 24.04 LTS"');
+            const cpFilterSkipped = !fs.existsSync(cpFiltered);
+
+            // 7. lstatSync on symlink /etc/os-release preserves symlink size (not overwritten to spoofed content size)
+            const lstatOs = fs.lstatSync('/etc/os-release');
+            const statOs = fs.statSync('/etc/os-release');
+            const lstatSizePreserved = !lstatOs.isSymbolicLink() || lstatOs.size !== statOs.size;
+
+            // 8. watchFile / unwatchFile on /.dockerenv does not crash or leak real stat
+            let wfOk = false;
+            await new Promise((resolve) => {
+              const fn = () => {};
+              fs.watchFile('/.dockerenv', { interval: 50 }, fn);
+              fs.unwatchFile('/.dockerenv', fn);
+              wfOk = true;
+              resolve();
+            });
+
+            console.log(JSON.stringify({
+              cwdMountinfo,
+              cwdOsRel,
+              cwdMac,
+              cwdDockerenvExists,
+              cwdLstatDockerenv,
+              symMount,
+              symOsRel,
+              symDockerExists,
+              symDockerStat,
+              symDockerRealpath,
+              symDockerLstatIsLink,
+              leakedFd,
+              realRead,
+              rvBytes,
+              rvConcat,
+              rvNext: rvNext.toString('utf8'),
+              oobCode,
+              opendirHasDockerenv: opendirNames.includes('.dockerenv'),
+              readdirHasDockerenv: readdirNames.includes('.dockerenv'),
+              cpSyncOk,
+              cpPromiseOk,
+              cpFilterSkipped,
+              lstatSizePreserved,
+              wfOk,
+            }));
+          } finally {
+            try { process.chdir(origCwd); } catch {}
+            fs.rmSync(tmp, { recursive: true, force: true });
+          }
+        })().catch((err) => { console.error(err); process.exit(1); });
+        """
+        out = json.loads(subprocess.check_output(["node", "--expose-gc", "-e", script], env=env, text=True))
+        self.assertEqual(out["cwdMountinfo"], "24 23 0:1 / / rw,relatime - ext4 /dev/root rw")
+        self.assertEqual(out["cwdOsRel"], 'PRETTY_NAME="Ubuntu 24.04 LTS"')
+        self.assertEqual(out["cwdMac"], "d8:bb:c1:aa:bb:cc")
+        self.assertFalse(out["cwdDockerenvExists"])
+        self.assertEqual(out["cwdLstatDockerenv"], "ENOENT")
+        self.assertEqual(out["symMount"], "24 23 0:1 / / rw,relatime - ext4 /dev/root rw")
+        self.assertEqual(out["symOsRel"], 'PRETTY_NAME="Ubuntu 24.04 LTS"')
+        self.assertFalse(out["symDockerExists"])
+        self.assertEqual(out["symDockerStat"], "ENOENT")
+        self.assertEqual(out["symDockerRealpath"], "ENOENT")
+        self.assertTrue(out["symDockerLstatIsLink"])
+        self.assertEqual(out["realRead"], "REAL_PAYLOAD_OK")
+        self.assertEqual(out["rvBytes"], 20)
+        self.assertEqual(out["rvConcat"], 'PRETTY_NAME="Ubuntu ')
+        self.assertEqual(out["rvNext"], "24.0")
+        self.assertEqual(out["oobCode"], "ERR_OUT_OF_RANGE")
+        self.assertFalse(out["opendirHasDockerenv"])
+        self.assertFalse(out["readdirHasDockerenv"])
+        self.assertTrue(out["cpSyncOk"])
+        self.assertTrue(out["cpPromiseOk"])
+        self.assertTrue(out["cpFilterSkipped"])
+        self.assertTrue(out["lstatSizePreserved"])
+        self.assertTrue(out["wfOk"])
 
 
 if __name__ == "__main__":

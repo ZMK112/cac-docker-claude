@@ -58,7 +58,7 @@ class PreservedStateTests(unittest.TestCase):
             self.assertIn("docker/custom/state-local", plan["source_excludes"])
             self.assertIn("custom/state-local", plan["docker_items"])
             self.assertIn("--exclude=/docker/custom/state-local", plan["rsync_args"])
-            self.assertIn("--filter=P /docker/custom/", plan["rsync_args"])
+            self.assertIn("--filter=P /docker/custom", plan["rsync_args"])
 
             # In-place verification passes when untouched.
             ver_ok = self._run(
@@ -212,7 +212,8 @@ class PreservedStateTests(unittest.TestCase):
         # Glob metacharacters in CAC_DATA exclude paths must be escaped for rsync.
         rsync_args = preserved_state._rsync_args_for_excludes(["docker/data[1]/sub*dir"])
         self.assertIn("--exclude=/docker/data\\[1\\]/sub\\*dir", rsync_args)
-        self.assertIn("--filter=P /docker/data\\[1\\]/", rsync_args)
+        self.assertIn("--filter=P /docker/data\\[1\\]", rsync_args)
+        self.assertNotIn("--filter=P /docker/data\\[1\\]/", rsync_args)
 
         # sync_tree --delete must preserve a symlink ancestor of an excluded path.
         with tempfile.TemporaryDirectory() as td:

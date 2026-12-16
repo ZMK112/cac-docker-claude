@@ -58,17 +58,9 @@ RUN --mount=type=bind,from=seed-cache,source=/,target=/seed-cache \
         [ -n "$cached_bin" ] && cached_ver="$(basename "$cached_bin")"; \
       fi; \
       if [ -n "$cached_bin" ] && check_elf_arch "$cached_bin" "$arch"; then \
+        cached_ver="${cached_ver:-bundled}"; \
         cp "$cached_bin" "/out/cac-claude-seed/versions/${cached_ver}"; \
         chmod 0755 "/out/cac-claude-seed/versions/${cached_ver}"; \
-        case "$cached_ver" in \
-          ""|cached|bundled) \
-            probed_ver="$(timeout 5 "/out/cac-claude-seed/versions/${cached_ver}" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-' || true)"; \
-            if [ -n "$probed_ver" ] && [ "$probed_ver" != "$cached_ver" ]; then \
-              mv -f "/out/cac-claude-seed/versions/${cached_ver}" "/out/cac-claude-seed/versions/${probed_ver}"; \
-              cached_ver="$probed_ver"; \
-            fi; \
-            ;; \
-        esac; \
         echo "Claude Code: reusing local seed cache (${cached_ver}, ${arch}) — 0 MB downloaded"; \
         printf '%s\n' "$cached_ver" > /out/cac-claude-seed/version; \
         chmod -R a+rX /out/cac-claude-seed; \
@@ -134,12 +126,6 @@ RUN --mount=type=bind,from=seed-cache,source=/,target=/seed-cache \
         fi; \
         cp /seed-cache/agy/agy /out/cac-agy-seed/agy; \
         chmod 0755 /out/cac-agy-seed/agy; \
-        case "$cached_ver" in \
-          ""|cached|bundled) \
-            probed_ver="$(timeout 5 /out/cac-agy-seed/agy --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"; \
-            [ -n "$probed_ver" ] && cached_ver="$probed_ver"; \
-            ;; \
-        esac; \
         cached_ver="${cached_ver:-bundled}"; \
         echo "Antigravity CLI: reusing local seed cache (${cached_ver}, ${arch}) — 0 MB downloaded"; \
         printf '%s\n' "$cached_ver" > /out/cac-agy-seed/version; \

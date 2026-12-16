@@ -63,12 +63,28 @@ _dk_dind_container_name() {
 }
 
 _dk_default_dind_image_ref() {
-  local mode="${1:-}"
+  local mode="${1:-}" reg="" tag=""
   [[ -n "$mode" ]] || mode="$(_dk_dind_mode)" || return 1
-  if [[ "$mode" == "rootless" ]]; then
-    printf '%s\n' "${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  if declare -F _dk_effective_image_registry >/dev/null 2>&1; then
+    reg="$(_dk_effective_image_registry)"
+    tag="$(_dk_effective_image_tag)"
   else
-    printf '%s\n' "${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    reg="${CAC_IMAGE_REGISTRY:-ghcr.io/zmk112}"
+    reg="${reg%/}"
+    tag="${CAC_DOCKER_IMAGE_TAG}"
+  fi
+  if [[ "$mode" == "rootless" ]]; then
+    if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+      printf '%s/cac-docker-claude-dind-rootless:%s\n' "$reg" "$tag"
+    else
+      printf '%s:%s\n' "${CAC_DIND_ROOTLESS_IMAGE_REPO}" "$tag"
+    fi
+  else
+    if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+      printf '%s/cac-docker-claude-dind:%s\n' "$reg" "$tag"
+    else
+      printf '%s:%s\n' "${CAC_DIND_IMAGE_REPO}" "$tag"
+    fi
   fi
 }
 

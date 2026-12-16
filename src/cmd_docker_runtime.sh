@@ -207,17 +207,23 @@ _dk_resolved_net_image_ref() {
 }
 
 _dk_resolved_cpp_image_ref() {
-  local default_ref=""
+  local default_ref="" reg="" tag=""
   if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
     default_ref="$(_dk_default_cpp_image_ref)"
   else
-    default_ref="${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    reg="$(_dk_effective_image_registry)"
+    tag="$(_dk_effective_image_tag)"
+    if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+      default_ref="${reg}/cac-docker-claude-cpp:${tag}"
+    else
+      default_ref="${CAC_CPP_IMAGE_REPO}:${tag}"
+    fi
   fi
   _dk_resolve_service_image_ref CAC_CPP_IMAGE "$default_ref"
 }
 
 _dk_resolved_dind_image_ref() {
-  local mode="${1:-}" env_key="" default_ref=""
+  local mode="${1:-}" env_key="" default_ref="" reg="" tag=""
   if [[ -z "$mode" ]]; then
     if declare -F _dk_dind_mode >/dev/null 2>&1; then
       mode="$(_dk_dind_mode)" || return 1
@@ -227,10 +233,27 @@ _dk_resolved_dind_image_ref() {
   fi
   if [[ "$mode" == "rootless" ]]; then
     env_key="CAC_DIND_ROOTLESS_IMAGE"
-    default_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
   else
     env_key="CAC_DIND_IMAGE"
-    default_ref="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  fi
+  if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
+    default_ref="$(_dk_default_dind_image_ref "$mode")"
+  else
+    reg="$(_dk_effective_image_registry)"
+    tag="$(_dk_effective_image_tag)"
+    if [[ "$mode" == "rootless" ]]; then
+      if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+        default_ref="${reg}/cac-docker-claude-dind-rootless:${tag}"
+      else
+        default_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${tag}"
+      fi
+    else
+      if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+        default_ref="${reg}/cac-docker-claude-dind:${tag}"
+      else
+        default_ref="${CAC_DIND_IMAGE_REPO}:${tag}"
+      fi
+    fi
   fi
   _dk_resolve_service_image_ref "$env_key" "$default_ref"
 }
@@ -305,19 +328,31 @@ _dk_refresh_image_ref() {
   fi
   raw_dind_image="${CAC_DIND_IMAGE:-$(_dk_read_env CAC_DIND_IMAGE)}"
   if [[ -z "${CAC_DIND_IMAGE:-}" && -n "$raw_dind_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged"; then
-    target_ref="${CAC_DIND_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
+      target_ref="$(_dk_default_dind_image_ref privileged)"
+    else
+      target_ref="$(_dk_effective_image_registry)/cac-docker-claude-dind:$(_dk_effective_image_tag)"
+    fi
     _warn "Migrating old default DinD image ref '$raw_dind_image' to '$target_ref'"
     migrate_ops+=(set CAC_DIND_IMAGE "$target_ref")
   fi
   raw_dind_rootless_image="${CAC_DIND_ROOTLESS_IMAGE:-$(_dk_read_env CAC_DIND_ROOTLESS_IMAGE)}"
   if [[ -z "${CAC_DIND_ROOTLESS_IMAGE:-}" && -n "$raw_dind_rootless_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless"; then
-    target_ref="${CAC_DIND_ROOTLESS_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
+      target_ref="$(_dk_default_dind_image_ref rootless)"
+    else
+      target_ref="$(_dk_effective_image_registry)/cac-docker-claude-dind-rootless:$(_dk_effective_image_tag)"
+    fi
     _warn "Migrating old default rootless DinD image ref '$raw_dind_rootless_image' to '$target_ref'"
     migrate_ops+=(set CAC_DIND_ROOTLESS_IMAGE "$target_ref")
   fi
   raw_cpp_image="${CAC_CPP_IMAGE:-$(_dk_read_env CAC_CPP_IMAGE)}"
   if [[ -z "${CAC_CPP_IMAGE:-}" && -n "$raw_cpp_image" ]] && _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image"; then
-    target_ref="${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+    if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
+      target_ref="$(_dk_default_cpp_image_ref)"
+    else
+      target_ref="$(_dk_effective_image_registry)/cac-docker-claude-cpp:$(_dk_effective_image_tag)"
+    fi
     _warn "Migrating old default C++ image ref '$raw_cpp_image' to '$target_ref'"
     migrate_ops+=(set CAC_CPP_IMAGE "$target_ref")
   fi
@@ -537,18 +572,22 @@ _dk_seed_cache_dir_for_platform() {
 # Docker rebuilds reuse existing 320 MB Claude Code & 317 MB Agy binaries with 0 MB
 # external download unless explicit --refresh-* flags are passed.
 _dk_prepare_seed_cache() {
-  local platform="${1:-linux/amd64}" arch="" cache_dir="" data_dir="" runtime_user="" summary=""
+  local platform="${1:-linux/amd64}" arch="" cache_dir="" data_dir="" runtime_user="" harvest_home="" summary=""
   [[ "${CAC_DISABLE_SEED_CACHE:-0}" == "1" ]] && return 1
   arch="$(_dk_seed_cache_arch_for_platform "$platform")"
   cache_dir="$(_dk_seed_cache_dir_for_platform "$platform")"
   mkdir -p "${cache_dir}/claude/versions" "${cache_dir}/agy" 2>/dev/null || return 1
-  data_dir="$(_dk_data_dir_abs 2>/dev/null || true)"
+  harvest_home="${CAC_SEED_CACHE_HARVEST_HOME:-0}"
+  if [[ "$harvest_home" == "1" ]]; then
+    data_dir="$(_dk_data_dir_abs 2>/dev/null || true)"
+  fi
   runtime_user="$(_dk_runtime_user_name 2>/dev/null || echo cherny)"
 
-  summary="$(python3 - "$cache_dir" "$arch" "$data_dir" "$runtime_user" <<'PY' 2>/dev/null || true
+  summary="$(python3 - "$cache_dir" "$arch" "$data_dir" "$runtime_user" "$harvest_home" <<'PY' 2>/dev/null || true
 import os, re, shutil, subprocess, sys
 
-cache_dir, arch, data_dir, runtime_user = sys.argv[1:5]
+cache_dir, arch, data_dir, runtime_user, harvest_home = sys.argv[1:6]
+allow_home_harvest = harvest_home == "1" and bool(data_dir)
 expected_machine = {
     "amd64": b"\x3e\x00",
     "arm64": b"\xb7\x00",
@@ -616,14 +655,16 @@ claude_cache_vers = os.path.join(cache_dir, "claude", "versions")
 claude_ver_file = os.path.join(cache_dir, "claude", "version")
 os.makedirs(claude_cache_vers, exist_ok=True)
 
-# Discover newest matching-arch Claude binary from existing persisted data/home if available.
+# Only harvest binaries from untrusted container data/home when explicitly opted in
+# (CAC_SEED_CACHE_HARVEST_HOME=1). By default, seed-cache is populated solely from
+# verified image build outputs via _dk_export_image_seeds_to_cache.
 candidates = []
 for name in os.listdir(claude_cache_vers):
     p = os.path.join(claude_cache_vers, name)
     if not name.endswith(".tmp") and is_matching_elf(p):
         candidates.append((ver_key(name), name, p, True))
 
-if data_dir:
+if allow_home_harvest:
     home_vers = os.path.join(data_dir, "home", runtime_user, ".local", "share", "claude", "versions")
     if os.path.isdir(home_vers):
         for name in os.listdir(home_vers):
@@ -662,7 +703,7 @@ agy_cache_bin = os.path.join(agy_cache_dir, "agy")
 agy_ver_file = os.path.join(agy_cache_dir, "version")
 os.makedirs(agy_cache_dir, exist_ok=True)
 agy_ver = ""
-if data_dir:
+if allow_home_harvest:
     home_agy = os.path.join(data_dir, "home", runtime_user, ".local", "bin", "agy")
     if is_matching_elf(home_agy):
         refresh_from_home = not is_matching_elf(agy_cache_bin)
@@ -1240,13 +1281,14 @@ _dk_compose_prepare_context() {
   _dk_prepared_cpp_image="$(_dk_resolved_cpp_image_ref)"
   _dk_prepared_dind_image="$(_dk_resolved_dind_image_ref privileged)"
   _dk_prepared_dind_rootless_image="$(_dk_resolved_dind_image_ref rootless)"
+  _dk_prepared_ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND 2>/dev/null || true)}"
 }
 
 _dk_compose() {
   local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
-  local runtime_uid runtime_gid
+  local runtime_uid runtime_gid ssh_bind_raw=""
   local resolved_base_img="" resolved_net_img="" resolved_cpp_img="" resolved_dind_img="" resolved_dind_rl_img=""
-  local -a files=()
+  local -a files=() compose_extra_env=()
   if [[ "${_dk_compose_prepared:-0}" == "1" ]]; then
     files=("${_dk_prepared_compose_files[@]}")
     workspace_host="$_dk_prepared_workspace_host"
@@ -1260,6 +1302,7 @@ _dk_compose() {
     resolved_cpp_img="${_dk_prepared_cpp_image:-$(_dk_resolved_cpp_image_ref)}"
     resolved_dind_img="${_dk_prepared_dind_image:-$(_dk_resolved_dind_image_ref privileged)}"
     resolved_dind_rl_img="${_dk_prepared_dind_rootless_image:-$(_dk_resolved_dind_image_ref rootless)}"
+    ssh_bind_raw="${_dk_prepared_ssh_bind:-}"
   else
     case "$subcmd" in
       up|create|run|restart)
@@ -1291,6 +1334,7 @@ _dk_compose() {
     resolved_cpp_img="$(_dk_resolved_cpp_image_ref)"
     resolved_dind_img="$(_dk_resolved_dind_image_ref privileged)"
     resolved_dind_rl_img="$(_dk_resolved_dind_image_ref rootless)"
+    ssh_bind_raw="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND 2>/dev/null || true)}"
   fi
   case "$subcmd" in
     up|create|run)
@@ -1307,6 +1351,9 @@ _dk_compose() {
       mkdir -p "${data_dir_abs}/root" "${data_dir_abs}/home" 2>/dev/null || true
       ;;
   esac
+  if [[ "$ssh_bind_raw" == "localhost" ]]; then
+    compose_extra_env+=(CAC_HOST_SSH_BIND=127.0.0.1)
+  fi
   env -u DOCKER_HOST -u DOCKER_CONTEXT \
     -u PROXY_URI -u CAC_SINGBOX_CONFIG_B64 \
     -u CAC_SSH_PASSWORD -u CAC_ROOT_PASSWORD -u CAC_ROOT_PASSWORD_HASH \
@@ -1325,13 +1372,14 @@ _dk_compose() {
     CAC_FAKE_GID="$runtime_gid" \
     CAC_DIND_MODE="$dind_mode" \
     CAC_DIND_WORKSPACE_MODE="$dind_ws_mode" \
+    ${compose_extra_env[@]+"${compose_extra_env[@]}"} \
     docker compose "${files[@]}" "$@"
 }
 
 _dk_wait_runtime_ready() {
   local net_state="" dind_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail="" dind_on=0
   local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
-  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform=""
+  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
   local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image=""
   local -a _dk_prepared_compose_files=()
@@ -1401,7 +1449,7 @@ _dk_wait_runtime_ready() {
 
 _dk_wait_net_ready() {
   local net_state="" ready_rc="" singbox_enabled="" ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
-  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform=""
+  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
   local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image=""
   local -a _dk_prepared_compose_files=()

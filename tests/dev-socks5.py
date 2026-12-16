@@ -11,7 +11,6 @@ Supports:
 from __future__ import annotations
 
 import argparse
-import select
 import socket
 import struct
 import threading
@@ -29,31 +28,42 @@ def recv_exact(sock: socket.socket, size: int) -> bytes:
     return bytes(data)
 
 
-def pump(a: socket.socket, b: socket.socket) -> None:
-    open_readers = [a, b]
+def _relay_one_way(src: socket.socket, dst: socket.socket) -> None:
     try:
-        while open_readers:
-            readable, _, _ = select.select(open_readers, [], [], 30)
-            if not readable:
-                continue
-            for src in list(readable):
-                dst = b if src is a else a
-                data = src.recv(65536)
-                if not data:
-                    open_readers.remove(src)
-                    try:
-                        dst.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-                    continue
-                dst.sendall(data)
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def pump(a: socket.socket, b: socket.socket) -> None:
+    try:
+        a.settimeout(None)
+        b.settimeout(None)
+        t1 = threading.Thread(target=_relay_one_way, args=(a, b), daemon=True)
+        t2 = threading.Thread(target=_relay_one_way, args=(b, a), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
     finally:
         for sock in (a, b):
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            sock.close()
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def read_target(client: socket.socket) -> tuple[str, int]:
@@ -124,28 +134,35 @@ def connect_via_upstream(host: str, port: int, upstream: str) -> socket.socket:
     password = unquote(parsed.password or "")
 
     sock = socket.create_connection((upstream_host, upstream_port), timeout=15)
-    if username:
-        sock.sendall(b"\x05\x01\x02")
-    else:
-        sock.sendall(b"\x05\x01\x00")
+    try:
+        if username:
+            sock.sendall(b"\x05\x01\x02")
+        else:
+            sock.sendall(b"\x05\x01\x00")
 
-    version, method = recv_exact(sock, 2)
-    if version != 5 or method == 0xFF:
-        raise ConnectionError("upstream SOCKS5 auth negotiation failed")
+        version, method = recv_exact(sock, 2)
+        if version != 5 or method == 0xFF:
+            raise ConnectionError("upstream SOCKS5 auth negotiation failed")
 
-    if method == 0x02:
-        user_bytes = username.encode("utf-8")
-        pass_bytes = password.encode("utf-8")
-        sock.sendall(b"\x01" + bytes([len(user_bytes)]) + user_bytes + bytes([len(pass_bytes)]) + pass_bytes)
-        auth_version, auth_status = recv_exact(sock, 2)
-        if auth_version != 1 or auth_status != 0:
-            raise ConnectionError("upstream SOCKS5 auth rejected")
-    elif method != 0x00:
-        raise ConnectionError(f"unsupported upstream SOCKS5 auth method: {method}")
+        if method == 0x02:
+            user_bytes = username.encode("utf-8")
+            pass_bytes = password.encode("utf-8")
+            sock.sendall(b"\x01" + bytes([len(user_bytes)]) + user_bytes + bytes([len(pass_bytes)]) + pass_bytes)
+            auth_version, auth_status = recv_exact(sock, 2)
+            if auth_version != 1 or auth_status != 0:
+                raise ConnectionError("upstream SOCKS5 auth rejected")
+        elif method != 0x00:
+            raise ConnectionError(f"unsupported upstream SOCKS5 auth method: {method}")
 
-    send_connect_request(sock, host, port)
-    recv_reply(sock)
-    return sock
+        send_connect_request(sock, host, port)
+        recv_reply(sock)
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
 
 
 def handle_client(
@@ -154,6 +171,9 @@ def handle_client(
     username: str = "",
     password: str = "",
 ) -> None:
+    upstream: socket.socket | None = None
+    auth_done = False
+    reply_sent = False
     try:
         version, methods_len = recv_exact(client, 2)
         methods = recv_exact(client, methods_len)
@@ -178,6 +198,7 @@ def handle_client(
                 client.sendall(b"\x05\xff")
                 return
             client.sendall(b"\x05\x00")
+        auth_done = True
 
         host, port = read_target(client)
         print(f"CONNECT {host}:{port}", flush=True)
@@ -194,14 +215,22 @@ def handle_client(
             reply = b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00"
 
         client.sendall(reply)
+        reply_sent = True
+        upstream.settimeout(None)
         pump(client, upstream)
     except Exception:
         traceback.print_exc()
-        try:
-            client.sendall(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
-        except OSError:
-            pass
+        if auth_done and not reply_sent:
+            try:
+                client.sendall(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+            except OSError:
+                pass
     finally:
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
         try:
             client.close()
         except OSError:

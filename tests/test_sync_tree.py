@@ -158,6 +158,21 @@ class SyncTreeTests(unittest.TestCase):
             self.assertFalse((dst / "stale_dir").exists())
             self.assertEqual((dst / "docker" / "data" / "secret.txt").read_text(encoding="utf-8"), "preserve\n")
 
+    def test_sync_into_existing_readonly_dst_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            dst = root / "dst"
+            src.mkdir()
+            (src / "new.txt").write_text("hello\n", encoding="utf-8")
+            dst.mkdir()
+            dst.chmod(0o555)
+            try:
+                sync_tree.sync_tree(str(src), str(dst), exclude_paths=set(), exclude_names=(), delete=False)
+                self.assertEqual((dst / "new.txt").read_text(encoding="utf-8"), "hello\n")
+            finally:
+                dst.chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

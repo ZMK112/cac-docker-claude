@@ -197,4 +197,18 @@ func TestParseSOCKS5URI_UrlEncodedBase64PaddingAndDotenvEscapes(t *testing.T) {
 	if err != nil || parsed2 != "socks5://198.51.100.5:1080" {
 		t.Fatalf("inline comment stripping failed: got %q, err=%v", parsed2, err)
 	}
+
+	// Quoted values with trailing inline comments and last-wins duplicate keys.
+	envQuotedComment := "PROXY_URI='socks5://198.51.100.5:1080' # first comment\n" +
+		"PROXY_URI=\"socks5://u:p\\$1@198.51.100.6:1080\" # overriding value\n"
+	parsed3, err := ParseProxyURIFromReader(strings.NewReader(envQuotedComment))
+	if err != nil || parsed3 != "socks5://u:p$1@198.51.100.6:1080" {
+		t.Fatalf("quoted inline comment / last-wins failed: got %q, err=%v", parsed3, err)
+	}
+
+	envSingleQuotedComment := "PROXY_URI='socks5://198.51.100.7:1080' # single quoted\n"
+	parsed4, err := ParseProxyURIFromReader(strings.NewReader(envSingleQuotedComment))
+	if err != nil || parsed4 != "socks5://198.51.100.7:1080" {
+		t.Fatalf("single-quoted inline comment failed: got %q, err=%v", parsed4, err)
+	}
 }

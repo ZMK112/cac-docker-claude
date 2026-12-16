@@ -3524,8 +3524,25 @@ with open(agy_path, "wb") as fh:
     fh.write(elf_arm64)
 os.chmod(agy_path, 0o755)
 PY
+  # Default _dk_prepare_seed_cache must NOT harvest untrusted container data/home binaries.
   CAC_DATA="$sc_root/data" \
   CAC_SEED_CACHE_ROOT="$sc_root/cache" \
+  CAC_FAKE_USER="cherny" \
+  bash -euo pipefail -c "
+    export CAC_ROOT=\"$repo_root\"
+    source \"\$CAC_ROOT/src/utils.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_common.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_env.sh\"
+    source \"\$CAC_ROOT/src/cmd_docker_runtime.sh\"
+    _dk_prepare_seed_cache linux/arm64 >/dev/null
+    [[ \"\$CAC_SEED_CACHE_DIR\" == \"$sc_root/cache/arm64\" ]]
+    [[ ! -f \"$sc_root/cache/arm64/claude/versions/2.1.347\" ]]
+    [[ ! -f \"$sc_root/cache/arm64/agy/agy\" ]]
+  "
+  # Explicit opt-in CAC_SEED_CACHE_HARVEST_HOME=1 selects newest matching-arch ELF cleanly.
+  CAC_DATA="$sc_root/data" \
+  CAC_SEED_CACHE_ROOT="$sc_root/cache" \
+  CAC_SEED_CACHE_HARVEST_HOME=1 \
   CAC_FAKE_USER="cherny" \
   bash -euo pipefail -c "
     export CAC_ROOT=\"$repo_root\"
@@ -3769,7 +3786,7 @@ with open(sys.argv[1], "wb") as fh:
     fh.write(elf_arm64)
 os.chmod(sys.argv[1], 0o700)
 PY
-  CAC_DATA="$iso_root/data" CAC_SEED_CACHE_ROOT="$iso_root/cache" CAC_FAKE_USER="cherny" \
+  CAC_DATA="$iso_root/data" CAC_SEED_CACHE_ROOT="$iso_root/cache" CAC_SEED_CACHE_HARVEST_HOME=1 CAC_FAKE_USER="cherny" \
   bash -euo pipefail -c "
     export CAC_ROOT=\"$repo_root\"
     source \"\$CAC_ROOT/src/utils.sh\"
@@ -3947,6 +3964,163 @@ EOF
     migrate_default_zshrc "$2"
   ' _ "$repo_root/docker/entrypoint.sh" "$z_dir/custom/.zshrc"
   grep -Fxq 'export CLAUDE_CODE_SHELL=/usr/bin/bash' "$z_dir/custom/.zshrc"
+)
+
+# 51. Deep audit regressions: wait_with_progress exit codes, seed-cache Dockerfile safety,
+#     install-stable reuse sig check, mount blocklist/rollback/rm, localhost SSH bind,
+#     registry/tag propagation, custom SSH container port, secrets dir fallback,
+#     net-entrypoint /etc/hosts, harden_workspace_mount :ro, cac-check hostname, setup-agy bare path, install.sh interactive default.
+(
+  d51="$tmp_dir/audit51"
+  mkdir -p "$d51/docker/lib" "$d51/mockbin" "$d51/bare"
+  cp "$repo_root/docker/lib/dotenv.py" "$d51/docker/lib/dotenv.py"
+  cp "$repo_root/docker/lib/mounts.py" "$d51/docker/lib/mounts.py"
+
+  # 51a (#1). _wait_with_progress / wait_with_progress propagate non-zero child exit codes.
+  rc_utils=0
+  bash -euo pipefail -c "
+    source '$repo_root/src/utils.sh'
+    (exit 42) &
+    _wait_with_progress 'failing-job' \"\$!\"
+  " >/dev/null 2>&1 || rc_utils=$?
+  [[ "$rc_utils" -eq 42 ]]
+
+  rc_inst=0
+  bash -euo pipefail -c "
+    eval \"\$(awk '/^green\\(\\)/,/^}/' '$repo_root/install.sh')\"
+    eval \"\$(awk '/^yellow\\(\\)/,/^}/' '$repo_root/install.sh')\"
+    eval \"\$(awk '/^red\\(\\)/,/^}/' '$repo_root/install.sh')\"
+    eval \"\$(awk '/^cyan\\(\\)/,/^}/' '$repo_root/install.sh')\"
+    eval \"\$(awk '/^wait_with_progress\\(\\)/,/^}/' '$repo_root/install.sh')\"
+    (exit 19) &
+    wait_with_progress 'inst-job' \"\$!\"
+  " >/dev/null 2>&1 || rc_inst=$?
+  [[ "$rc_inst" -eq 19 ]]
+
+  rc_stab=0
+  bash -euo pipefail -c "
+    log() { :; }
+    eval \"\$(awk '/^wait_with_progress\\(\\)/,/^}/' '$repo_root/scripts/install-stable.sh')\"
+    (exit 23) &
+    wait_with_progress 'stab-job' \"\$!\"
+  " >/dev/null 2>&1 || rc_stab=$?
+  [[ "$rc_stab" -eq 23 ]]
+
+  # 51b (#2). Dockerfile seed reuse stages never execute untrusted cached binaries.
+  ! grep -Eq 'timeout 5 .*/cac-(claude|agy)-seed/' "$repo_root/docker/Dockerfile"
+
+  # 51c (#3). install-stable.sh verifies SSH signature before reusing existing cac-clip.
+  awk '/Reusing existing/,/return 0/' "$repo_root/scripts/install-stable.sh" | grep -q 'existing'
+  grep -B6 'Reusing existing' "$repo_root/scripts/install-stable.sh" | grep -q 'verify_ssh_signature "\$existing_clip"'
+
+  # 51d (#4). Host mount blocklist blocks /root, /var, /var/lib/docker; // targets rejected; mount rm uses readonly init.
+  bash -euo pipefail -c "
+    export CAC_ROOT='$repo_root'
+    source '$repo_root/src/utils.sh'
+    source '$repo_root/src/cmd_docker_common.sh'
+    ! _dk_validate_host_path mount /root CAC_ALLOW_RISKY_MOUNT >/dev/null 2>&1
+    ! _dk_validate_host_path mount /var CAC_ALLOW_RISKY_MOUNT >/dev/null 2>&1
+    ! _dk_validate_host_path mount /var/lib/docker CAC_ALLOW_RISKY_MOUNT >/dev/null 2>&1
+    ! _dk_validate_host_path mount /root/subdir CAC_ALLOW_RISKY_MOUNT >/dev/null 2>&1
+    ! _dk_validate_host_path mount /var/lib/docker/volumes CAC_ALLOW_RISKY_MOUNT >/dev/null 2>&1
+    ! _dk_mount_target_normalize '//etc' >/dev/null 2>&1
+    ! _dk_mount_target_normalize '//mnt/data' >/dev/null 2>&1
+    [[ \"\$(_dk_mount_target_normalize '/mnt/data/')\" == '/mnt/data' ]]
+  "
+  # mount rm must work even when mounts.json contains a rejected entry (no self-lockout).
+  printf '[{"host_path": "/var/lib/docker", "container_path": "//etc", "mode": "rw"}]\n' > "$d51/docker/mounts.json"
+  touch "$d51/docker/.env" "$d51/docker/docker-compose.yml"
+  CAC_DOCKER_DIR="$d51/docker" CAC_NONINTERACTIVE=1 bash -euo pipefail -c "
+    export CAC_ROOT='$repo_root'
+    source '$repo_root/src/utils.sh'
+    source '$repo_root/src/cmd_docker_common.sh'
+    source '$repo_root/src/cmd_docker_env.sh'
+    source '$repo_root/src/cmd_docker_runtime.sh'
+    source '$repo_root/src/cmd_docker.sh'
+    _dk_container_state() { echo missing; }
+    _dk_prompt_yes_no() { return 0; }
+    _dk_cmd_mount rm '//etc' >/dev/null
+    [[ ! -f '$d51/docker/mounts.json' ]]
+  "
+
+  # 51e (#5, #12, #13, #14). Registry/tag propagation to cpp/dind, custom SSH container port, secrets dir from .env, localhost SSH bind.
+  cat > "$d51/docker/.env" <<EOF
+CAC_IMAGE_REGISTRY=gitea.lan/org
+CAC_DOCKER_IMAGE_TAG=v9.8.7
+CAC_DOCKER_SECRETS_DIR=$d51/custom-secrets
+CAC_SSH_CONTAINER_PORT=2200
+CAC_HOST_SSH_BIND=localhost
+CAC_HOST_SSH_PORT=2229
+EOF
+  cat > "$d51/mockbin/docker" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "$1" == "inspect" ]]; then
+  cat <<'JSON'
+[{"State":{"Running":true,"Status":"running"},"NetworkSettings":{"Ports":{"2200/tcp":[{"HostIp":"127.0.0.1","HostPort":"2229"}]}}}]
+JSON
+  exit 0
+fi
+if [[ "$1" == "compose" ]]; then
+  printf 'BIND=%s\n' "${CAC_HOST_SSH_BIND:-unset}"
+  exit 0
+fi
+exit 0
+MOCK
+  chmod 0755 "$d51/mockbin/docker"
+  PATH="$d51/mockbin:$PATH" CAC_DOCKER_DIR="$d51/docker" bash -euo pipefail -c "
+    unset CAC_IMAGE_REGISTRY CAC_DOCKER_IMAGE_TAG CAC_DOCKER_SECRETS_DIR CAC_SSH_CONTAINER_PORT CAC_HOST_SSH_BIND CAC_HOST_SSH_PORT CAC_NET_CONTAINER_NAME CAC_ENABLE_CPP CAC_ENABLE_DIND
+    export CAC_ROOT='$repo_root'
+    source '$repo_root/src/utils.sh'
+    source '$repo_root/src/cmd_docker_common.sh'
+    source '$repo_root/src/cmd_docker_env.sh'
+    source '$repo_root/src/cmd_docker_runtime.sh'
+    source '$repo_root/src/cmd_docker_dind.sh'
+    source '$repo_root/src/cmd_docker_cpp.sh'
+    _dk_init_readonly >/dev/null 2>&1
+    [[ \"\$(_dk_default_cpp_image_ref)\" == 'gitea.lan/org/cac-docker-claude-cpp:v9.8.7' ]]
+    [[ \"\$(_dk_default_dind_image_ref privileged)\" == 'gitea.lan/org/cac-docker-claude-dind:v9.8.7' ]]
+    [[ \"\$(_dk_default_dind_image_ref rootless)\" == 'gitea.lan/org/cac-docker-claude-dind-rootless:v9.8.7' ]]
+    [[ \"\$(_dk_resolved_cpp_image_ref)\" == 'gitea.lan/org/cac-docker-claude-cpp:v9.8.7' ]]
+    [[ \"\$(_dk_resolved_dind_image_ref rootless)\" == 'gitea.lan/org/cac-docker-claude-dind-rootless:v9.8.7' ]]
+    [[ \"\$(_dk_secrets_dir)\" == '$d51/custom-secrets' ]]
+    _dk_gateway_publishes_ssh_port localhost 2229
+    out=\"\$(_dk_compose config 2>/dev/null)\"
+    [[ \"\$out\" == 'BIND=127.0.0.1' ]]
+  "
+
+  # 51f (#6). net-entrypoint.sh pin_named_route never writes external proxy domains to /etc/hosts.
+  ! awk '/^pin_named_route\(\)/,/^}/' "$repo_root/docker/net-entrypoint.sh" | grep -q '/etc/hosts'
+  grep -q 'strip_pinned_proxy_hosts' "$repo_root/docker/net-entrypoint.sh"
+
+  # 51g (#21, #27, #28). validate.sh bubblewrap awk block termination, setup-agy bare relative --config, install.sh NONINTERACTIVE=0 default.
+  ! awk '
+    /apt-get install -y --no-install-recommends/ { in_install=1 }
+    in_install && /(^|[[:space:]])&&/ && !/apt-get install/ { in_install=0 }
+    in_install && /(^|[[:space:]])bubblewrap([[:space:]\\]|$)/ { found=1 }
+    in_install && !/\\[[:space:]]*$/ { in_install=0 }
+    END { exit(found ? 0 : 1) }
+  ' <<'FAKE_DF'
+RUN apt-get install -y --no-install-recommends curl
+# bubblewrap mentioned only in a comment later
+FAKE_DF
+  (cd "$d51/bare" && bash "$repo_root/scripts/setup-agy-permissions.sh" --config bare-settings.json --no-backup >/dev/null 2>&1 && [[ -f "$d51/bare/bare-settings.json" ]])
+  grep -q '^NONINTERACTIVE=0$' "$repo_root/install.sh"
+  grep -q -- '--yes) NONINTERACTIVE=1;' "$repo_root/install.sh"
+
+  # 51h (#23, #24). harden_workspace_mount preserves ro on remount; cac-check check_hostname fails on empty outputs.
+  grep -q 'remount,bind,ro,nosuid,nodev' "$repo_root/docker/entrypoint.sh"
+  cat > "$d51/mockbin/hostname" <<'MOCK'
+#!/usr/bin/env bash
+exit 1
+MOCK
+  chmod 0755 "$d51/mockbin/hostname"
+  hn_out=""
+  hn_rc=0
+  hn_out="$(PATH="$d51/mockbin:$PATH" CAC_HOSTNAME="boris-expected" bash -euo pipefail -c "
+    eval \"\$(awk '/^check_hostname\\(\\)/,/^}/' '$repo_root/docker/cac-check')\"
+    check_hostname
+  " 2>&1)" || hn_rc=$?
+  [[ "$hn_rc" -ne 0 && "$hn_out" == *"actual=<empty>"* ]]
 )
 
 

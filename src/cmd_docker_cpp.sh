@@ -17,7 +17,20 @@ _dk_cpp_enabled() {
 }
 
 _dk_default_cpp_image_ref() {
-  printf '%s\n' "${CAC_CPP_IMAGE_REPO}:${CAC_DOCKER_IMAGE_TAG}"
+  local reg="" tag=""
+  if declare -F _dk_effective_image_registry >/dev/null 2>&1; then
+    reg="$(_dk_effective_image_registry)"
+    tag="$(_dk_effective_image_tag)"
+  else
+    reg="${CAC_IMAGE_REGISTRY:-ghcr.io/zmk112}"
+    reg="${reg%/}"
+    tag="${CAC_DOCKER_IMAGE_TAG}"
+  fi
+  if [[ "$reg" != "${_CAC_DEFAULT_IMAGE_REGISTRY:-ghcr.io/zmk112}" ]]; then
+    printf '%s/cac-docker-claude-cpp:%s\n' "$reg" "$tag"
+  else
+    printf '%s:%s\n' "${CAC_CPP_IMAGE_REPO}" "$tag"
+  fi
 }
 
 _dk_cpp_image_ref() {

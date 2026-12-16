@@ -100,6 +100,75 @@ class TestDevSocks5(unittest.TestCase):
             self.assertEqual(dev_socks5.recv_exact(s, 2), b"\x01\x01")
         proxy_t.join(timeout=3)
 
+    def test_simultaneous_bidirectional_bulk_transfer_does_not_deadlock(self):
+        payload_c2s = b"A" * (1024 * 1024)
+        payload_s2c = b"B" * (1024 * 1024)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        echo_port = srv.getsockname()[1]
+        got_c2s = bytearray()
+
+        def peer():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    def send_back():
+                        conn.sendall(payload_s2c)
+                        conn.shutdown(socket.SHUT_WR)
+                    st = threading.Thread(target=send_back, daemon=True)
+                    st.start()
+                    while True:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        got_c2s.extend(chunk)
+                    st.join(timeout=5)
+            finally:
+                srv.close()
+
+        peer_t = threading.Thread(target=peer, daemon=True)
+        peer_t.start()
+        proxy_port, proxy_t = self._start_proxy()
+
+        got_s2c = bytearray()
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as s:
+            s.settimeout(10)
+            s.sendall(b"\x05\x01\x00")
+            self.assertEqual(dev_socks5.recv_exact(s, 2), b"\x05\x00")
+            s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", echo_port))
+            dev_socks5.recv_reply(s)
+
+            def send_up():
+                s.sendall(payload_c2s)
+                s.shutdown(socket.SHUT_WR)
+            ut = threading.Thread(target=send_up, daemon=True)
+            ut.start()
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                got_s2c.extend(chunk)
+            ut.join(timeout=5)
+
+        peer_t.join(timeout=5)
+        proxy_t.join(timeout=5)
+        self.assertEqual(len(got_c2s), len(payload_c2s))
+        self.assertEqual(len(got_s2c), len(payload_s2c))
+
+    def test_pre_auth_eof_does_not_emit_connect_error_reply(self):
+        proxy_port, proxy_t = self._start_proxy("alice", "s3cr3t")
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as s:
+            s.settimeout(3)
+            # Truncated method handshake: server must close without writing a 10-byte CONNECT reply.
+            s.sendall(b"\x05")
+            s.shutdown(socket.SHUT_WR)
+            resp = s.recv(64)
+            self.assertEqual(resp, b"")
+        proxy_t.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

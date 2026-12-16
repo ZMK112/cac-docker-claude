@@ -588,14 +588,18 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=%s (image-only mode)", sender.Name(), disp, spec.FormatForOS(runtime.GOOS)))
 		}, onHotkey)
 		if errors.Is(hkErr, errWaylandNoX11) {
-			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (Wayland socket mode)", sender.Name(), disp))
 			if opts.socketPath != "" {
+				initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (Wayland socket mode)", sender.Name(), disp))
 				logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac clip push` (socket %s)", opts.socketPath)
+				<-daemonCtx.Done()
+				hkErr = nil
 			} else {
-				logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac-clip push --ssh %s`", opts.sshTarget)
+				pushHint := fmt.Sprintf("cac-clip push --ssh %s", opts.sshTarget)
+				if opts.dockerContainer != "" {
+					pushHint = fmt.Sprintf("cac-clip push --docker %s", opts.dockerContainer)
+				}
+				hkErr = fmt.Errorf("Wayland session detected without X11 DISPLAY: global hotkey is unavailable; pass --socket <path> --no-hotkey for socket mode, or bind your desktop shortcut to `%s`", pushHint)
 			}
-			<-daemonCtx.Done()
-			hkErr = nil
 		} else if errors.Is(hkErr, errHeadlessNoX11) {
 			if opts.socketPath != "" {
 				initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (headless socket mode)", sender.Name(), disp))

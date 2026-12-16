@@ -1163,33 +1163,49 @@ done
 
 [[ "$need_intercept" -eq 1 ]] || exec "$real_cat" "$@"
 
-status=0
-for f in "${files[@]}"; do
-  if [[ "$f" == "-" ]]; then
-    "$real_cat" "${flags[@]}" - || status=1
-    continue
-  fi
-  _c="$(_canon_path "$f" 2>/dev/null || true)"
-  if [[ -n "$_c" ]]; then
-    if _out="$(_emit_virtual_file "$_c")"; then
-      if [[ "${#flags[@]}" -gt 0 ]]; then
-        printf '%s\n' "$_out" | "$real_cat" "${flags[@]}" - || status=1
-      else
-        printf '%s\n' "$_out"
-      fi
+_stream_files() {
+  local status=0 f="" _c="" _rc=0
+  for f in "${files[@]}"; do
+    if [[ "$f" == "-" ]]; then
+      "$real_cat" - || status=1
       continue
-    else
+    fi
+    _c="$(_canon_path "$f" 2>/dev/null || true)"
+    if [[ -n "$_c" ]]; then
+      _emit_virtual_file "$_c"
       _rc=$?
-      if [[ "$_rc" -eq 2 ]]; then
+      if [[ "$_rc" -eq 0 ]]; then
+        continue
+      elif [[ "$_rc" -eq 2 ]]; then
         printf 'cat: %s: No such file or directory\n' "$f" >&2
         status=1
         continue
       fi
     fi
-  fi
-  "$real_cat" "${flags[@]}" -- "$f" || status=1
-done
-exit "$status"
+    "$real_cat" -- "$f" || status=1
+  done
+  return "$status"
+}
+
+if [[ "${#flags[@]}" -eq 0 ]]; then
+  _stream_files
+  exit $?
+fi
+
+_flag_out="$("$real_cat" "${flags[@]}" /dev/null)" || exit $?
+if [[ -n "$_flag_out" ]]; then
+  printf '%s\n' "$_flag_out"
+  exit 0
+fi
+
+_stream_files | "$real_cat" "${flags[@]}" -
+_ps=("${PIPESTATUS[@]}")
+_rc_stream="${_ps[0]:-0}"
+_rc_cat="${_ps[1]:-0}"
+if [[ "$_rc_cat" -ne 0 ]]; then
+  exit "$_rc_cat"
+fi
+exit "$_rc_stream"
 EOF
 
   cat > "$shim_dir/hostname" <<'EOF'
@@ -1826,12 +1842,20 @@ harden_workspace_mount() {
   # (not just depth-1 /mnt/*), while skipping mounts already carrying nosuid,nodev so
   # container restarts never stack duplicate bind mounts.
   command -v mount >/dev/null 2>&1 || return 0
-  local target=""
-  while IFS= read -r target; do
+  local ro_flag="" target="" remount_opts=""
+  while IFS=$'\t' read -r ro_flag target; do
     [[ -n "$target" && -d "$target" && ! -L "$target" ]] || continue
-    mount --bind "$target" "$target" 2>/dev/null || true
-    mount -o remount,bind,nosuid,nodev "$target" 2>/dev/null || true
-  done < <(python3 - <<'PY' 2>/dev/null || printf '/workspace\n'
+    if [[ "$ro_flag" == "1" ]]; then
+      remount_opts="remount,bind,ro,nosuid,nodev"
+    else
+      remount_opts="remount,bind,nosuid,nodev"
+    fi
+    if mount --bind "$target" "$target" 2>/dev/null; then
+      if ! mount -o "$remount_opts" "$target" 2>/dev/null; then
+        umount -l "$target" 2>/dev/null || true
+      fi
+    fi
+  done < <(python3 - <<'PY' 2>/dev/null || printf '0\t/workspace\n'
 import os
 
 SKIP_EXACT = {"/", "/proc", "/sys", "/dev", "/run", "/etc", "/home", "/root", "/tmp", "/var", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"}
@@ -1853,20 +1877,20 @@ try:
 except OSError:
     latest_opts = {"/workspace": set()}
 
-targets = []
+targets = {}
 for mp, opts in latest_opts.items():
     if mp in SKIP_EXACT or any(mp.startswith(p) for p in SKIP_PREFIXES):
         continue
     if "nosuid" in opts and "nodev" in opts:
         continue
     if os.path.isdir(mp) and not os.path.islink(mp):
-        targets.append(mp)
+        targets[mp] = 1 if "ro" in opts else 0
 
 if "/workspace" not in latest_opts and os.path.isdir("/workspace") and not os.path.islink("/workspace"):
-    targets.append("/workspace")
+    targets["/workspace"] = 0
 
-for mp in sorted(set(targets)):
-    print(mp)
+for mp in sorted(targets):
+    print(f"{targets[mp]}\t{mp}")
 PY
 )
 }

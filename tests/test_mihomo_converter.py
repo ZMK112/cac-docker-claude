@@ -483,6 +483,52 @@ patch_gateway_singbox_config '{cfg_path}'
         self.assertEqual(headers["Host"], "cdn.example.com")
         self.assertEqual(headers["X-Multi"], ["a", "b"])
 
+    def test_mihomo_null_fields_never_stringify_to_none(self) -> None:
+        # Null username/password on socks5 must not emit literal "None".
+        s5 = mcs.proxy_to_outbound(
+            {
+                "name": "s5-null",
+                "type": "socks5",
+                "server": "198.51.100.5",
+                "port": 1080,
+                "username": None,
+                "password": None,
+            }
+        )
+        self.assertNotIn("username", s5)
+        self.assertNotIn("password", s5)
+
+        # Hysteria2 password: null must fall back to auth-str.
+        hy2 = mcs.proxy_to_outbound(
+            {
+                "name": "hy2-null-pw",
+                "type": "hysteria2",
+                "server": "198.51.100.5",
+                "port": 443,
+                "password": None,
+                "auth-str": "real-secret",
+            }
+        )
+        self.assertEqual(hy2["password"], "real-secret")
+
+        # Shadowsocks cipher: null must fall back to method.
+        ss = mcs.proxy_to_outbound(
+            {
+                "name": "ss-null-cipher",
+                "type": "ss",
+                "server": "198.51.100.5",
+                "port": 8388,
+                "cipher": None,
+                "method": "aes-256-gcm",
+                "password": "pw",
+            }
+        )
+        self.assertEqual(ss["method"], "aes-256-gcm")
+
+        # server: null must fail validation instead of becoming "None".
+        with self.assertRaises(SystemExit):
+            mcs.proxy_to_outbound({"name": "bad-srv", "type": "socks5", "server": None, "port": 1080})
+
 
 if __name__ == "__main__":
     unittest.main()

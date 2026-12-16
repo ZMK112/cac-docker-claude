@@ -144,6 +144,7 @@ def sync_tree(
 
     # Phase 2: Create directories, symlinks, and copy files. Any failure aborts before --delete.
     os.makedirs(dst_root, exist_ok=True)
+    _make_writable(dst_root)
     for _src_d, dst_d in dirs_to_sync:
         if os.path.islink(dst_d) or (os.path.exists(dst_d) and not os.path.isdir(dst_d)):
             _safe_unlink(dst_d)
