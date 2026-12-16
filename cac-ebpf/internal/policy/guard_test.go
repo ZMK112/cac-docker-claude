@@ -17,6 +17,9 @@ func TestGuardDenyListAndAntiLoop(t *testing.T) {
 			netip.MustParseAddr("192.168.189.2"),
 			netip.MustParseAddr("192.168.97.2"),
 		},
+		LocalBroadcasts: []netip.Addr{
+			netip.MustParseAddr("192.168.31.255"),
+		},
 		UpstreamAddrs: []netip.AddrPort{
 			netip.MustParseAddrPort("203.0.113.50:1080"),
 			netip.MustParseAddrPort("192.168.31.10:1080"),
@@ -43,6 +46,8 @@ func TestGuardDenyListAndAntiLoop(t *testing.T) {
 		{"100.64.0.1:443", true, ""},                   // Tailscale/CGNAT allowed by AllowPrivateCIDRs
 		{"224.0.0.1:80", false, RejectMulticast},
 		{"255.255.255.255:80", false, RejectBroadcast},
+		{"192.168.31.255:80", false, RejectBroadcast}, // local subnet broadcast blocked even when 192.168.31.0/24 allowed
+		{"240.0.0.1:80", false, RejectReserved},       // Class E reserved 240.0.0.0/4 blocked
 		{"10.0.0.5:443", false, RejectPrivateDisallowed},
 		{"172.16.0.5:443", false, RejectPrivateDisallowed},
 		{"192.168.1.5:443", false, RejectPrivateDisallowed},

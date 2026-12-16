@@ -197,7 +197,7 @@ func (s *PersistentSSHSender) HasPNGWithTimeout(connectCtx context.Context, prob
 	defer cancelOp()
 
 	if _, _, err := s.getOrDial(opCtx); err != nil {
-		return "", false, err
+		return "", false, &fatalConnectError{err: err}
 	}
 	probeCtx := opCtx
 	var cancelProbe context.CancelFunc
@@ -1008,6 +1008,10 @@ func knownHostKeyAlgorithmsForFile(khPath, host string, port int) []string {
 	if !errors.As(err, &keyErr) || len(keyErr.Want) == 0 {
 		return nil
 	}
+	var khLines []string
+	if rawKH, rerr := os.ReadFile(khPath); rerr == nil {
+		khLines = strings.Split(string(rawKH), "\n")
+	}
 	var algos []string
 	addAlgo := func(a string) {
 		if a != "" && !slices.Contains(algos, a) {
@@ -1016,6 +1020,31 @@ func knownHostKeyAlgorithmsForFile(khPath, host string, port int) []string {
 	}
 	for _, want := range keyErr.Want {
 		if want.Key == nil {
+			continue
+		}
+		isCertAuth := false
+		if want.Line > 0 && want.Line <= len(khLines) {
+			line := strings.TrimSpace(khLines[want.Line-1])
+			if strings.HasPrefix(line, "@cert-authority") &&
+				(len(line) == len("@cert-authority") || line[len("@cert-authority")] == ' ' || line[len("@cert-authority")] == '\t') {
+				isCertAuth = true
+			}
+		}
+		if isCertAuth {
+			// A @cert-authority CA key can sign host certificates of any subject key type.
+			for _, certAlgo := range []string{
+				ssh.CertAlgoED25519v01,
+				ssh.CertAlgoECDSA256v01,
+				ssh.CertAlgoECDSA384v01,
+				ssh.CertAlgoECDSA521v01,
+				ssh.CertAlgoRSASHA512v01,
+				ssh.CertAlgoRSASHA256v01,
+				ssh.CertAlgoRSAv01,
+				ssh.CertAlgoSKED25519v01,
+				ssh.CertAlgoSKECDSA256v01,
+			} {
+				addAlgo(certAlgo)
+			}
 			continue
 		}
 		kt := want.Key.Type()

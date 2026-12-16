@@ -396,3 +396,25 @@ func TestServerStatusFileWriteFailureThrottleRecoveryAndShutdownWarn(t *testing.
 		t.Fatalf("expected dedicated shutdown status write warning, got:\n%s", finalLogs)
 	}
 }
+
+func TestNormalizeDNSServer(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"127.0.0.11", "127.0.0.11:53"},
+		{"1.1.1.1:5353", "1.1.1.1:5353"},
+		{"dns.internal:53", "dns.internal:53"},
+	} {
+		got, err := NormalizeDNSServer(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeDNSServer(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"dns.internal", ":53", "127.0.0.11:0", "127.0.0.11:99999", "127.0.0.11:abc"} {
+		if _, err := NormalizeDNSServer(bad); err == nil {
+			t.Fatalf("NormalizeDNSServer(%q) unexpectedly succeeded", bad)
+		}
+	}
+}

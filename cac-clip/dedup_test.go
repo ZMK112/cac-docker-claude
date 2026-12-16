@@ -223,3 +223,39 @@ func TestSyncPNGWithDedup_UsesSplitTimeoutForInteractiveSSH(t *testing.T) {
 		t.Fatalf("expected probeTimeout=%v, got %v", remoteVerifyCutoff, sender.probeTimeout)
 	}
 }
+
+func TestSyncPNGWithDedup_AbortsOnFatalConnectErrorWithoutRedial(t *testing.T) {
+	img := makeTestPNG(8, 8, color.RGBA{R: 20, G: 80, B: 140, A: 255})
+	sender := &splitTimeoutMockSender{}
+	cache := newMemoryDedupCache()
+
+	if _, err := syncPNGWithDedup(context.Background(), sender, img, false, DefaultCompressThresholdBytes, MaxImageBytes, false, cache); err != nil {
+		t.Fatalf("first push failed: %v", err)
+	}
+	sender.hasErr = &fatalConnectError{err: errors.New("dial tcp 10.0.0.2:2222: i/o timeout")}
+	_, err := syncPNGWithDedup(context.Background(), sender, img, false, DefaultCompressThresholdBytes, MaxImageBytes, false, cache)
+	if err == nil || !strings.Contains(err.Error(), "i/o timeout") {
+		t.Fatalf("expected fatal connect error to propagate, got %v", err)
+	}
+	if sender.pushCount != 1 {
+		t.Fatalf("expected PushPNG not to redial after fatal HasPNG connect error, got pushCount=%d", sender.pushCount)
+	}
+}
+
+func TestSyncPNGWithDedup_CompressesRawImageExceedingWireMaxBytes(t *testing.T) {
+	noisy := makeTestNoisyPNG(240, 240)
+	if len(noisy) < 40000 {
+		t.Fatalf("expected noisy test PNG >= 40KB, got %d", len(noisy))
+	}
+	// Wire maxBytes is smaller than raw PNG, but adaptive compression can shrink it below maxBytes.
+	wireMax := len(noisy) - 10000
+	sender := &dedupMockSender{}
+	cache := newMemoryDedupCache()
+	out, err := syncPNGWithDedup(context.Background(), sender, noisy, true, 16*1024, wireMax, false, cache)
+	if err != nil {
+		t.Fatalf("expected adaptive compression to shrink raw PNG below wire maxBytes=%d (raw=%d): %v", wireMax, len(noisy), err)
+	}
+	if out.Result.Bytes > wireMax {
+		t.Fatalf("expected compressed output <= %d, got %d", wireMax, out.Result.Bytes)
+	}
+}

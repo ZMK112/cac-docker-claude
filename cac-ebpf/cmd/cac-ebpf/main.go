@@ -39,7 +39,9 @@ func main() {
 		secretsFile       = flag.String("secrets-file", "/run/cac-secrets/net.env", "0600 file containing PROXY_URI")
 		secretsFD         = flag.Int("secrets-fd", -1, "optional inherited file descriptor containing PROXY_URI (overrides --secrets-file)")
 		allowPrivateCIDRs = flag.String("allow-private-cidrs", "", "comma-separated private IPv4 CIDRs allowed through guard")
-		upstreamDNS       = flag.String("dns-server", "", "explicit DNS server (host:port) for resolving upstream proxy hostname")
+		upstreamDNS       = flag.String("dns-server", "", "explicit DNS server (host:port or bare IP defaulting to :53) for resolving upstream proxy hostname")
+		outboundMarkFlag  = flag.String("outbound-mark", "0", "optional Linux SO_MARK (e.g. 0x2081) applied to outbound upstream/DNS sockets")
+		outboundIface     = flag.String("outbound-interface", "", "optional Linux SO_BINDTODEVICE interface for outbound upstream/DNS sockets")
 		maxSessions       = flag.Int("max-sessions", 512, "maximum concurrent active sessions (bounded by RLIMIT_NOFILE)")
 		statusFile        = flag.String("status-file", "", "optional path to write JSON runtime status")
 		allowCoexist      = flag.Bool("allow-coexist", false, "allow pre-existing table inet sing-box during preflight conflict check")
@@ -70,6 +72,14 @@ func main() {
 	fwmark64, err := strconv.ParseUint(strings.TrimSpace(*fwmarkFlag), 0, 32)
 	if err != nil {
 		logger.Fatalf("invalid --fwmark %q: %v", *fwmarkFlag, err)
+	}
+	outboundMark64, err := strconv.ParseUint(strings.TrimSpace(*outboundMarkFlag), 0, 32)
+	if err != nil {
+		logger.Fatalf("invalid --outbound-mark %q: %v", *outboundMarkFlag, err)
+	}
+	normDNS, err := server.NormalizeDNSServer(*upstreamDNS)
+	if err != nil {
+		logger.Fatalf("%v", err)
 	}
 	conflictCfg := tproxy.ConflictCheckConfig{
 		FWMark:       uint32(fwmark64),
@@ -153,7 +163,11 @@ func main() {
 	if err != nil {
 		logger.Fatalf("discover local gateway IPv4 addresses: %v", err)
 	}
-	upstreamAddrs, err := server.ResolveUpstreamEndpoints(ctx, upstream, *upstreamDNS)
+	localBcasts, err := policy.DiscoverLocalIPv4Broadcasts()
+	if err != nil {
+		logger.Printf("warning: failed to discover local subnet broadcasts: %v", err)
+	}
+	upstreamAddrs, err := server.ResolveUpstreamEndpoints(ctx, upstream, normDNS)
 	if err != nil {
 		logger.Printf("warning: failed to pre-resolve upstream host %q (%v); anti-loop IP check limited to literal IP", upstream.Host, err)
 	}
@@ -184,16 +198,19 @@ func main() {
 
 	guard := policy.NewGuard(policy.GuardConfig{
 		GatewayIPs:        localIPs,
+		LocalBroadcasts:   localBcasts,
 		UpstreamAddrs:     upstreamAddrs,
 		AllowPrivateCIDRs: allowCIDRs,
 	})
 
 	srv, err := server.New(server.Options{
-		InterceptMode: imode,
-		DirectTarget:  dTarget,
-		Upstream:      upstream,
-		UpstreamDNS:   *upstreamDNS,
-		DialTimeout:   5 * time.Second,
+		InterceptMode:     imode,
+		DirectTarget:      dTarget,
+		Upstream:          upstream,
+		UpstreamDNS:       normDNS,
+		OutboundMark:      uint32(outboundMark64),
+		OutboundInterface: strings.TrimSpace(*outboundIface),
+		DialTimeout:       5 * time.Second,
 		HandshakeTimeout: socks5.HandshakeTimeouts{
 			Stage: 3 * time.Second,
 			Total: 8 * time.Second,

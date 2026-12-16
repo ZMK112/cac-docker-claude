@@ -154,6 +154,8 @@ func splitHotkeyTokens(spec string) []string {
 	var raw []string
 	if strings.Contains(spec, "+") {
 		raw = strings.Split(spec, "+")
+	} else if strings.HasSuffix(spec, "--") {
+		raw = append(strings.Split(spec[:len(spec)-2], "-"), "-")
 	} else {
 		raw = strings.Split(spec, "-")
 	}

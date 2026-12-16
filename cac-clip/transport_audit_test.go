@@ -885,7 +885,8 @@ func TestKnownHostKeyAlgorithmsPrioritizesStoredKeyTypes(t *testing.T) {
 	lineRSA := knownhosts.Line([]string{"[10.1.2.3]:2222"}, rsaPub)
 	hashedHost := knownhosts.HashHostname("[10.1.2.4]:2222")
 	lineEC := knownhosts.Line([]string{hashedHost}, ecPub)
-	if err := os.WriteFile(khPath, []byte(lineRSA+"\n"+lineEC+"\n"), 0600); err != nil {
+	lineCA := "@cert-authority [10.1.2.5]:2222 " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(ecPub)))
+	if err := os.WriteFile(khPath, []byte(lineRSA+"\n"+lineEC+"\n"+lineCA+"\n"), 0600); err != nil {
 		t.Fatalf("write known_hosts: %v", err)
 	}
 
@@ -896,6 +897,14 @@ func TestKnownHostKeyAlgorithmsPrioritizesStoredKeyTypes(t *testing.T) {
 	ecAlgos := knownHostKeyAlgorithmsForFile(khPath, "10.1.2.4", 2222)
 	if !slices.Contains(ecAlgos, ssh.KeyAlgoECDSA256) {
 		t.Fatalf("expected ECDSA-256 algorithm for hashed known_hosts entry, got %v", ecAlgos)
+	}
+	caAlgos := knownHostKeyAlgorithmsForFile(khPath, "10.1.2.5", 2222)
+	if !slices.Contains(caAlgos, ssh.CertAlgoED25519v01) || !slices.Contains(caAlgos, ssh.CertAlgoECDSA256v01) {
+		t.Fatalf("expected OpenSSH cert algorithms for @cert-authority entry, got %v", caAlgos)
+	}
+	t.Setenv("CAC_CLIP_COMPRESS_THRESHOLD", "invalid-threshold")
+	if _, err := parseFlags("version", []string{"--short"}); err != nil {
+		t.Fatalf("version subcommand must ignore invalid CAC_CLIP_COMPRESS_THRESHOLD: %v", err)
 	}
 	if unknownAlgos := knownHostKeyAlgorithmsForFile(khPath, "10.1.2.99", 2222); len(unknownAlgos) != 0 {
 		t.Fatalf("expected nil/empty algorithms for unknown host, got %v", unknownAlgos)

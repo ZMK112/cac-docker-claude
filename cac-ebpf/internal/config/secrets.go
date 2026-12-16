@@ -45,39 +45,47 @@ func LoadProxyURIFromFD(fd uintptr) (string, error) {
 	return ParseProxyURIFromReader(f)
 }
 
+// maxSecretsBytes bounds secrets file parsing while still comfortably accommodating
+// large base64-encoded Mihomo/sing-box configs co-located in /run/cac-secrets/net.env.
+const maxSecretsBytes = 4 * 1024 * 1024
+
 // ParseProxyURIFromReader extracts PROXY_URI from KEY=VALUE lines or a single raw URI line.
 func ParseProxyURIFromReader(r io.Reader) (string, error) {
-	limited := io.LimitReader(r, 64*1024)
-	scanner := bufio.NewScanner(limited)
+	limited := io.LimitReader(r, maxSecretsBytes)
+	br := bufio.NewReaderSize(limited, 64*1024)
 	var (
 		fallbackRaw   string
 		foundProxyKey bool
 		lastProxyVal  string
 	)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	for {
+		rawLine, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("read secrets source: %w", err)
 		}
-		if strings.HasPrefix(line, "export ") {
-			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			key := strings.TrimSpace(k)
-			if isEnvKey(key) {
-				if key == "PROXY_URI" {
-					foundProxyKey = true
-					lastProxyVal = unquoteEnvValue(strings.TrimSpace(v))
+		line := strings.TrimSpace(rawLine)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			if strings.HasPrefix(line, "export ") {
+				line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+			}
+			if k, v, ok := strings.Cut(line, "="); ok {
+				key := strings.TrimSpace(k)
+				if isEnvKey(key) {
+					if key == "PROXY_URI" {
+						foundProxyKey = true
+						lastProxyVal = unquoteEnvValue(strings.TrimSpace(v))
+					}
+					goto nextLine
 				}
-				continue
+			}
+			if fallbackRaw == "" {
+				fallbackRaw = line
 			}
 		}
-		if fallbackRaw == "" {
-			fallbackRaw = line
+	nextLine:
+		if errors.Is(err, io.EOF) {
+			break
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("read secrets source: %w", err)
 	}
 	if foundProxyKey {
 		if lastProxyVal == "" {

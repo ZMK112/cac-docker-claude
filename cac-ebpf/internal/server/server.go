@@ -7,6 +7,8 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -23,9 +25,11 @@ import (
 type Options struct {
 	InterceptMode    tproxy.InterceptMode
 	DirectTarget     netip.AddrPort // Used ONLY when InterceptMode == InterceptDirect (testing)
-	Upstream         config.UpstreamSOCKS5
-	UpstreamDNS      string // Optional explicit DNS server (host:port) for upstream hostname resolution
-	DialTimeout      time.Duration
+	Upstream          config.UpstreamSOCKS5
+	UpstreamDNS       string // Optional explicit DNS server (host or host:port; bare IP defaults to :53)
+	OutboundMark      uint32 // Optional Linux SO_MARK applied to outbound upstream & DNS sockets (anti-loop)
+	OutboundInterface string // Optional Linux SO_BINDTODEVICE applied to outbound upstream & DNS sockets
+	DialTimeout       time.Duration
 	HandshakeTimeout socks5.HandshakeTimeouts
 	MaxSessions      int
 	Guard            *policy.Guard
@@ -121,6 +125,30 @@ type Server struct {
 	wg        sync.WaitGroup
 }
 
+// NormalizeDNSServer validates an optional explicit DNS server specification,
+// defaulting bare IPs (e.g. "127.0.0.11") to port 53 while rejecting invalid host:port strings.
+func NormalizeDNSServer(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return net.JoinHostPort(ip.Unmap().String(), "53"), nil
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid dns-server %q (expected host:port or bare IP): %w", raw, err)
+	}
+	if strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("invalid dns-server %q: empty host", raw)
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return "", fmt.Errorf("invalid dns-server %q: invalid port %q", raw, portStr)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(p)), nil
+}
+
 func New(opts Options) (*Server, error) {
 	if opts.Engine == nil {
 		return nil, errors.New("relay engine is required")
@@ -131,6 +159,11 @@ func New(opts Options) (*Server, error) {
 	if err := opts.Upstream.Validate(); err != nil {
 		return nil, err
 	}
+	normDNS, err := NormalizeDNSServer(opts.UpstreamDNS)
+	if err != nil {
+		return nil, err
+	}
+	opts.UpstreamDNS = normDNS
 	if opts.MaxSessions <= 0 {
 		opts.MaxSessions = 512
 	}
@@ -142,16 +175,21 @@ func New(opts Options) (*Server, error) {
 		logger = log.Default()
 	}
 
+	sockCtrl := outboundSocketControl(opts.OutboundMark, opts.OutboundInterface)
 	dialer := &net.Dialer{
 		Timeout:   opts.DialTimeout,
 		KeepAlive: 30 * time.Second,
+		Control:   sockCtrl,
 	}
 	if opts.UpstreamDNS != "" {
 		dnsAddr := opts.UpstreamDNS
 		dialer.Resolver = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				d := net.Dialer{Timeout: 3 * time.Second}
+				d := net.Dialer{
+					Timeout: 3 * time.Second,
+					Control: sockCtrl,
+				}
 				return d.DialContext(ctx, network, dnsAddr)
 			},
 		}
@@ -317,6 +355,7 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 
 	rawUp, err := s.dialer.DialContext(ctx, "tcp4", s.opts.Upstream.Address())
 	if err != nil {
+		s.logger.Printf("upstream dial failed (%s): %v", s.opts.Upstream.Address(), err)
 		if s.opts.Collector != nil {
 			s.opts.Collector.TotalHandshakeErrors.Add(1)
 		}
@@ -387,13 +426,17 @@ func ResolveUpstreamEndpoints(ctx context.Context, upstream config.UpstreamSOCKS
 	if ip, err := netip.ParseAddr(upstream.Host); err == nil {
 		return []netip.AddrPort{netip.AddrPortFrom(ip.Unmap(), uint16(upstream.Port))}, nil
 	}
+	normDNS, err := NormalizeDNSServer(dnsServer)
+	if err != nil {
+		return nil, err
+	}
 	resolver := net.DefaultResolver
-	if dnsServer != "" {
+	if normDNS != "" {
 		resolver = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				d := net.Dialer{Timeout: 3 * time.Second}
-				return d.DialContext(ctx, network, dnsServer)
+				return d.DialContext(ctx, network, normDNS)
 			},
 		}
 	}

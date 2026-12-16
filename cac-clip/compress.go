@@ -77,7 +77,18 @@ func ParseByteSize(spec string) (int, error) {
 // If thresholdBytes <= 0, compression is disabled and pngBytes is returned unchanged.
 // It never returns an output larger than pngBytes.
 func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]byte, bool, error) {
-	if thresholdBytes <= 0 || len(pngBytes) <= thresholdBytes {
+	effLimit := effectiveMaxPNGBytes(maxBytes)
+	if thresholdBytes <= 0 {
+		if len(pngBytes) > effLimit {
+			return nil, false, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(pngBytes), effLimit)
+		}
+		return pngBytes, false, nil
+	}
+	targetThreshold := thresholdBytes
+	if targetThreshold > effLimit {
+		targetThreshold = effLimit
+	}
+	if len(pngBytes) <= targetThreshold {
 		return pngBytes, false, nil
 	}
 
@@ -98,7 +109,6 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 		return nil, false, err
 	}
 
-	effLimit := effectiveMaxPNGBytes(maxBytes)
 	best := pngBytes
 	hasAlpha := imageHasTransparency(srcImg)
 
@@ -114,7 +124,7 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 		{maxLongEdge: 1600, bitMask: 0x00, level: png.DefaultCompression},
 		{maxLongEdge: 1280, bitMask: 0x00, level: png.DefaultCompression},
 	}
-	if thresholdBytes < 400*1024 {
+	if targetThreshold < 400*1024 {
 		stages = append(stages, stage{maxLongEdge: 960, bitMask: 0x00, level: png.DefaultCompression})
 	}
 
@@ -173,32 +183,35 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 			if len(encoded) < len(best) {
 				best = encoded
 			}
-			if len(best) <= thresholdBytes {
+			if len(best) <= targetThreshold {
 				return best, len(best) < len(pngBytes), nil
 			}
-			if i == 0 && len(encoded) > thresholdBytes*2 {
+			if i == 0 && len(encoded) > targetThreshold*2 {
 				skip24BitSub = true
 				continue
 			}
 		}
 
 		isLastStage := i == len(stages)-1
-		if encErr != nil || len(encoded) <= (thresholdBytes*3)/2 || isLastStage {
+		if encErr != nil || len(encoded) <= (targetThreshold*3)/2 || isLastStage {
 			defEncoded, defErr := encodePNGBounded(candidateImg, st.level, effLimit)
 			if defErr == nil {
 				if len(defEncoded) < len(best) {
 					best = defEncoded
 				}
-				if len(best) <= thresholdBytes {
+				if len(best) <= targetThreshold {
 					return best, len(best) < len(pngBytes), nil
 				}
-				if i == 0 && len(defEncoded) > thresholdBytes*2 {
+				if i == 0 && len(defEncoded) > targetThreshold*2 {
 					skip24BitSub = true
 				}
 			}
 		}
 	}
 
+	if len(best) > effLimit {
+		return nil, false, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(best), effLimit)
+	}
 	return best, len(best) < len(pngBytes), nil
 }
 

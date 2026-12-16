@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -352,6 +353,8 @@ func snapshotTCPOutBaseline(conn *net.TCPConn) (uint64, error) {
 	)
 }
 
+var errTCPBaselineUnstable = errors.New("tcp baseline unstable across concurrent ACKs")
+
 func snapshotTCPOutBaselineWith(
 	readAcked func() (uint64, error),
 	readOutq func() (uint64, error),
@@ -374,16 +377,15 @@ func snapshotTCPOutBaselineWith(
 		}
 		time.Sleep(50 * time.Microsecond)
 	}
-	return 0, errors.New("tcp baseline unstable across concurrent ACKs")
+	return 0, errTCPBaselineUnstable
 }
 
-// handoffToCopyWhileAttached stops new BPF redirects (PeerMap.Delete), waits for any
-// already-redirected BPF egress skbs to flush in-order, and then completes the session
-// via concurrent user-space Read/Write (CopyEngine) WHILE keeping both sockets in
-// SockHash until teardown. Because tcp_bpf_recvmsg_parser drains psock->ingress_msg
-// followed by sk_receive_queue in strict TCP order, this eliminates sk_psock_zap_ingress
-// data loss, removes the 4 MiB drain abort cap, avoids bidirectional full-window deadlock,
-// and honors ctx cancellation cleanly.
+// handoffToCopyWhileAttached stops new BPF redirects (PeerMap.Delete), and then
+// drains each active direction CONCURRENTLY (waiting for already-redirected BPF
+// egress skbs to enqueue into dst's TCP write queue via Bytes_acked+TIOCOUTQ before
+// running CopyEngine one-way copy) WHILE keeping both sockets in SockHash until
+// teardown. Running both directions concurrently prevents bidirectional full-window
+// deadlocks where one peer is blocked writing back into a full receive window.
 func (e *SockmapEngine) handoffToCopyWhileAttached(
 	ctx context.Context,
 	client, upstream *net.TCPConn,
@@ -396,30 +398,65 @@ func (e *SockmapEngine) handoffToCopyWhileAttached(
 	_ = e.objs.PeerMap.Delete(&cCookie)
 	_ = e.objs.PeerMap.Delete(&uCookie)
 
-	var cMeta, uMeta bpfSockMeta
-	_ = e.objs.MetaMap.Lookup(&cCookie, &cMeta)
-	_ = e.objs.MetaMap.Lookup(&uCookie, &uMeta)
-	if !clientEOF && cMeta.RedirectedBytes > 0 {
-		if err := e.waitDirectionDrain(ctx, client, upstream, cCookie, uBaseTarget); err != nil {
-			return err
-		}
-	}
-	if !upstreamEOF && uMeta.RedirectedBytes > 0 {
-		if err := e.waitDirectionDrain(ctx, upstream, client, uCookie, cBaseTarget); err != nil {
-			return err
-		}
-	}
-
 	if clientEOF && upstreamEOF {
 		return nil
 	}
+
+	var cMeta, uMeta bpfSockMeta
+	_ = e.objs.MetaMap.Lookup(&cCookie, &cMeta)
+	_ = e.objs.MetaMap.Lookup(&uCookie, &uMeta)
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		past := time.Now().Add(-time.Second)
+		_ = client.SetDeadline(past)
+		_ = upstream.SetDeadline(past)
+	})
+	defer func() {
+		stopCancel()
+		_ = client.SetDeadline(time.Time{})
+		_ = upstream.SetDeadline(time.Time{})
+	}()
+
+	runDir := func(src, dst *net.TCPConn, srcCookie uint64, dstBaseTarget uint64, redirectedBytes uint64) error {
+		if redirectedBytes > 0 {
+			if err := e.waitDirectionDrain(ctx, src, dst, srcCookie, dstBaseTarget); err != nil {
+				return err
+			}
+		}
+		return copyOneWayOnly(dst, src, e.collector)
+	}
+
 	if clientEOF {
-		return e.drainPostFinSKPass(ctx, client, upstream)
+		return runDir(upstream, client, uCookie, cBaseTarget, uMeta.RedirectedBytes)
 	}
 	if upstreamEOF {
-		return e.drainPostFinSKPass(ctx, upstream, client)
+		return runDir(client, upstream, cCookie, uBaseTarget, cMeta.RedirectedBytes)
 	}
-	return NewCopyEngine(e.collector).Relay(ctx, client, upstream, nil)
+
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errCh <- runDir(client, upstream, cCookie, uBaseTarget, cMeta.RedirectedBytes)
+	}()
+	go func() {
+		defer wg.Done()
+		errCh <- runDir(upstream, client, uCookie, cBaseTarget, uMeta.RedirectedBytes)
+	}()
+	wg.Wait()
+	close(errCh)
+
+	var firstErr error
+	for err := range errCh {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return firstErr
 }
 
 func (e *SockmapEngine) detachPair(cCookie, uCookie uint64) {
@@ -682,12 +719,45 @@ func (e *SockmapEngine) waitDirectionDrain(
 
 	var srcMeta bpfSockMeta
 	_ = e.objs.MetaMap.Lookup(&srcCookie, &srcMeta)
-	wantDstAcked := dstBaseTarget + srcMeta.RedirectedBytes
+	wantDstEnqueued := dstBaseTarget + srcMeta.RedirectedBytes
 
-	// Phase B: Wait until dst's TCP_INFO.Bytes_acked catches up to the exact
-	// pre-attach + BPF-redirected byte count, with progressive backoff and a
-	// stall deadline so a blackholed/wedged peer cannot spin forever.
-	var lastAcked uint64
+	// Phase B: Wait until dst's total kernel-enqueued byte count (TCP_INFO.Bytes_acked + TIOCOUTQ)
+	// reaches dstBaseTarget + RedirectedBytes. Once sk_psock has pushed all redirected skbs into
+	// dst's TCP sk_write_queue, subsequent userspace Write() or CloseWrite() (SHUT_WR) is strictly
+	// FIFO-ordered behind them without waiting for remote peer ACKs (avoiding slow-reader 10s aborts
+	// and bidirectional full-window deadlocks).
+	return waitDirectionDrainWith(
+		ctx,
+		wantDstEnqueued,
+		psockDrainStall,
+		func() (uint64, bool, error) {
+			enq, err := snapshotTCPOutBaseline(dst)
+			if err != nil {
+				// Unstable baseline across concurrent ACKs means TCP send progress is actively advancing.
+				if errors.Is(err, errTCPBaselineUnstable) {
+					return 0, true, nil
+				}
+				return 0, false, err
+			}
+			return enq, false, nil
+		},
+		func() (int, error) {
+			return tcpSoErrorPeek(dst)
+		},
+	)
+}
+
+func waitDirectionDrainWith(
+	ctx context.Context,
+	wantDstEnqueued uint64,
+	stallLimit time.Duration,
+	readEnqueued func() (enqueued uint64, transientProgress bool, err error),
+	readSoErr func() (int, error),
+) error {
+	if stallLimit <= 0 {
+		stallLimit = psockDrainStall
+	}
+	var lastEnqueued uint64
 	lastProgress := time.Now()
 	sleepDur := 1 * time.Millisecond
 	timer := time.NewTimer(sleepDur)
@@ -697,26 +767,28 @@ func (e *SockmapEngine) waitDirectionDrain(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		dstAcked, err := tcpBytesAcked(dst)
+		dstEnqueued, transientProgress, err := readEnqueued()
 		if err != nil {
 			return err
 		}
-		if dstAcked >= wantDstAcked {
+		if !transientProgress && dstEnqueued >= wantDstEnqueued {
 			return nil
 		}
-		if revents, _ := tcpSoErrorPeek(dst); revents != 0 {
-			// Re-check Bytes_acked once in case the final ACK arrived concurrently with POLLHUP.
-			if finalAcked, ferr := tcpBytesAcked(dst); ferr == nil && finalAcked >= wantDstAcked {
+		if revents, _ := readSoErr(); revents != 0 {
+			// Re-check once in case final skb enqueue completed concurrently with POLLHUP.
+			if finalEnq, tProg, ferr := readEnqueued(); ferr == nil && !tProg && finalEnq >= wantDstEnqueued {
 				return nil
 			}
-			return fmt.Errorf("sockmap dst error before drain completed (acked=%d want=%d revents=0x%x)", dstAcked, wantDstAcked, revents)
+			return fmt.Errorf("sockmap dst error before drain completed (enqueued=%d want=%d revents=0x%x)", dstEnqueued, wantDstEnqueued, revents)
 		}
-		if dstAcked > lastAcked {
-			lastAcked = dstAcked
+		if transientProgress || dstEnqueued > lastEnqueued {
+			if !transientProgress {
+				lastEnqueued = dstEnqueued
+			}
 			lastProgress = time.Now()
 			sleepDur = 1 * time.Millisecond
-		} else if time.Since(lastProgress) >= psockDrainStall {
-			return fmt.Errorf("sockmap dst drain stalled (acked=%d want=%d)", dstAcked, wantDstAcked)
+		} else if time.Since(lastProgress) >= stallLimit {
+			return fmt.Errorf("sockmap dst drain stalled (enqueued=%d want=%d)", dstEnqueued, wantDstEnqueued)
 		} else if sleepDur < 10*time.Millisecond {
 			sleepDur *= 2
 			if sleepDur > 10*time.Millisecond {

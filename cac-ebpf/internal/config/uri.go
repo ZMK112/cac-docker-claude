@@ -164,11 +164,24 @@ func parseSocksScheme(uri string) (UpstreamSOCKS5, error) {
 	}
 	body = strings.TrimRight(body, "/")
 
-	var decoded, hostport string
+	var user, pass, hostport string
 	if idx := strings.LastIndexByte(body, '@'); idx != -1 {
 		userinfo := body[:idx]
 		hostport = body[idx+1:]
-		decoded = tryB64DecodeUserinfo(userinfo)
+		if colon := strings.IndexByte(userinfo, ':'); colon != -1 {
+			// Split raw userinfo on ':' BEFORE percent-unescaping (parity with docker/lib/protocols.py)
+			// so percent-encoded colons (%3A) in username or literal '%' in password stay intact.
+			user = unescapeUserinfoPart(userinfo[:colon])
+			pass = unescapeUserinfoPart(userinfo[colon+1:])
+		} else {
+			decoded := tryB64DecodeUserinfo(userinfo)
+			if colon := strings.IndexByte(decoded, ':'); colon != -1 {
+				user = decoded[:colon]
+				pass = decoded[colon+1:]
+			} else {
+				user = decoded
+			}
+		}
 	} else if !strings.HasPrefix(body, "[") && isPlainHostPort(body) {
 		hostport = body
 	} else if strings.HasPrefix(body, "[") && strings.Contains(body, "]:") {
@@ -179,19 +192,17 @@ func parseSocksScheme(uri string) (UpstreamSOCKS5, error) {
 			return UpstreamSOCKS5{}, fmt.Errorf("invalid base64 in socks:// URI: %w", err)
 		}
 		if idx := strings.LastIndexByte(raw, '@'); idx != -1 {
-			decoded = raw[:idx]
+			decoded := raw[:idx]
 			hostport = raw[idx+1:]
+			if colon := strings.IndexByte(decoded, ':'); colon != -1 {
+				user = decoded[:colon]
+				pass = decoded[colon+1:]
+			} else {
+				user = decoded
+			}
 		} else {
 			hostport = raw
 		}
-	}
-
-	var user, pass string
-	if idx := strings.IndexByte(decoded, ':'); idx != -1 {
-		user = decoded[:idx]
-		pass = decoded[idx+1:]
-	} else {
-		user = decoded
 	}
 
 	host, port, err := splitHostPort(hostport)
@@ -204,6 +215,16 @@ func parseSocksScheme(uri string) (UpstreamSOCKS5, error) {
 		Username: user,
 		Password: pass,
 	}, nil
+}
+
+func unescapeUserinfoPart(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	if u, err := url.PathUnescape(s); err == nil {
+		return u
+	}
+	return s
 }
 
 func isPlainHostPort(s string) bool {

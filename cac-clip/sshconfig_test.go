@@ -264,3 +264,29 @@ func TestSplitSSHConfigWords_QuotedSpaces(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveSSHConfig_StripsInlineCommentsPreservingQuotes(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config")
+	content := strings.Join([]string{
+		"Host devbox # alias comment",
+		"  HostName 192.168.31.100 # LAN host",
+		"  User cherny # container user",
+		"  Port 2222 # ssh port",
+		`  IdentityFile "/tmp/keys/my#key" # trailing comment`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfgPath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ResolveSSHTarget("devbox", "", 0, "", cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveSSHTarget failed: %v", err)
+	}
+	if res.Host != "192.168.31.100" || res.User != "cherny" || res.Port != 2222 {
+		t.Fatalf("unexpected resolved target: host=%q user=%q port=%d", res.Host, res.User, res.Port)
+	}
+	if len(res.IdentityFiles) != 1 || res.IdentityFiles[0] != "/tmp/keys/my#key" {
+		t.Fatalf("expected quoted '#' preserved in IdentityFile, got %q", res.IdentityFiles)
+	}
+}

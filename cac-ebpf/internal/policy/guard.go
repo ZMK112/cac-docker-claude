@@ -16,8 +16,9 @@ const (
 	RejectLoopback        RejectReason = "loopback"
 	RejectUnspecified     RejectReason = "unspecified"
 	RejectMulticast       RejectReason = "multicast"
-	RejectBroadcast       RejectReason = "broadcast"
-	RejectLinkLocal       RejectReason = "link_local_metadata"
+	RejectBroadcast         RejectReason = "broadcast"
+	RejectReserved          RejectReason = "reserved_class_e"
+	RejectLinkLocal         RejectReason = "link_local_metadata"
 	RejectGatewaySelf     RejectReason = "gateway_self"
 	RejectUpstreamLoop    RejectReason = "upstream_proxy_loop"
 	RejectPrivateDisallowed RejectReason = "private_disallowed"
@@ -29,6 +30,9 @@ type GuardConfig struct {
 	// GatewayIPs are all IPv4 addresses owned by the gateway container
 	// (e.g., CAC_GATEWAY_IP, CAC_DIND_GATEWAY_IP, WAN IP).
 	GatewayIPs []netip.Addr
+	// LocalBroadcasts are subnet-directed broadcast IPv4 addresses for local NICs
+	// (e.g., 192.168.188.255 for 192.168.188.2/24), always denied even if AllowPrivateCIDRs permits the subnet.
+	LocalBroadcasts []netip.Addr
 	// UpstreamAddrs are resolved IP:Port endpoints of the upstream SOCKS5 proxy
 	// (preventing proxy-to-self forwarding loops / FD+CPU DoS).
 	UpstreamAddrs []netip.AddrPort
@@ -42,16 +46,18 @@ type GuardConfig struct {
 
 // Guard validates every accepted TPROXY original destination before dialing upstream.
 type Guard struct {
-	gatewayIPs       map[netip.Addr]struct{}
-	upstreamAddrs    map[netip.AddrPort]struct{}
-	allowPrivate     []netip.Prefix
-	allowLoopback    bool
-	privateNetworks  []netip.Prefix
-	zeroNet          netip.Prefix
-	linkLocalNet     netip.Prefix
-	aliIMDSIP        netip.Addr
-	cgnatNet         netip.Prefix
-	broadcastIP      netip.Addr
+	gatewayIPs      map[netip.Addr]struct{}
+	localBroadcasts map[netip.Addr]struct{}
+	upstreamAddrs   map[netip.AddrPort]struct{}
+	allowPrivate    []netip.Prefix
+	allowLoopback   bool
+	privateNetworks []netip.Prefix
+	zeroNet         netip.Prefix
+	linkLocalNet    netip.Prefix
+	aliIMDSIP       netip.Addr
+	cgnatNet        netip.Prefix
+	broadcastIP     netip.Addr
+	reservedNet     netip.Prefix
 }
 
 // NewGuard builds an immutable target policy guard.
@@ -62,6 +68,12 @@ func NewGuard(cfg GuardConfig) *Guard {
 			gw[ip.Unmap()] = struct{}{}
 		}
 	}
+	bcasts := make(map[netip.Addr]struct{}, len(cfg.LocalBroadcasts))
+	for _, ip := range cfg.LocalBroadcasts {
+		if ip.IsValid() {
+			bcasts[ip.Unmap()] = struct{}{}
+		}
+	}
 	up := make(map[netip.AddrPort]struct{}, len(cfg.UpstreamAddrs))
 	for _, ap := range cfg.UpstreamAddrs {
 		if ap.IsValid() {
@@ -69,10 +81,11 @@ func NewGuard(cfg GuardConfig) *Guard {
 		}
 	}
 	return &Guard{
-		gatewayIPs:    gw,
-		upstreamAddrs: up,
-		allowPrivate:  append([]netip.Prefix(nil), cfg.AllowPrivateCIDRs...),
-		allowLoopback: cfg.AllowLoopbackForTest,
+		gatewayIPs:      gw,
+		localBroadcasts: bcasts,
+		upstreamAddrs:   up,
+		allowPrivate:    append([]netip.Prefix(nil), cfg.AllowPrivateCIDRs...),
+		allowLoopback:   cfg.AllowLoopbackForTest,
 		privateNetworks: []netip.Prefix{
 			netip.MustParsePrefix("10.0.0.0/8"),
 			netip.MustParsePrefix("172.16.0.0/12"),
@@ -83,7 +96,38 @@ func NewGuard(cfg GuardConfig) *Guard {
 		aliIMDSIP:    netip.MustParseAddr("100.100.100.200"),
 		cgnatNet:     netip.MustParsePrefix("100.64.0.0/10"),
 		broadcastIP:  netip.MustParseAddr("255.255.255.255"),
+		reservedNet:  netip.MustParsePrefix("240.0.0.0/4"),
 	}
+}
+
+// DiscoverLocalIPv4Broadcasts computes subnet-directed broadcast addresses for
+// all non-loopback local IPv4 interfaces with prefix length <= 30.
+func DiscoverLocalIPv4Broadcasts() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil || len(ipNet.Mask) == 0 {
+			continue
+		}
+		v4 := ipNet.IP.To4()
+		if v4 == nil || v4.IsLoopback() {
+			continue
+		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 32 || ones < 1 || ones > 30 {
+			continue
+		}
+		var bcast [4]byte
+		for i := 0; i < 4; i++ {
+			bcast[i] = v4[i] | ^ipNet.Mask[i]
+		}
+		out = append(out, netip.AddrFrom4(bcast))
+	}
+	return out, nil
 }
 
 // DiscoverLocalIPv4s collects all IPv4 addresses on local interfaces (including
@@ -159,6 +203,12 @@ func (g *Guard) Check(dst netip.AddrPort) (RejectReason, bool) {
 	}
 	if ip == g.broadcastIP {
 		return RejectBroadcast, false
+	}
+	if _, isLocalBcast := g.localBroadcasts[ip]; isLocalBcast {
+		return RejectBroadcast, false
+	}
+	if g.reservedNet.Contains(ip) {
+		return RejectReserved, false
 	}
 
 	// 4. Link-local / cloud metadata (169.254.0.0/16 and Alibaba IMDS 100.100.100.200) are NEVER allowed.

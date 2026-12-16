@@ -210,7 +210,7 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := stripSSHConfigInlineComment(strings.TrimSpace(scanner.Text()))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -278,6 +278,26 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 		}
 	}
 	return blocks, scanner.Err()
+}
+
+func stripSSHConfigInlineComment(line string) string {
+	var quote rune
+	for i, r := range line {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			}
+			continue
+		}
+		if r == '"' || r == '\'' {
+			quote = r
+			continue
+		}
+		if r == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return line
 }
 
 func splitSSHConfigDirective(line string) (string, string, bool) {

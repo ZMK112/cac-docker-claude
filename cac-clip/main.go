@@ -331,6 +331,9 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
+	if subcmd == "version" {
+		return opts, nil
+	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "host-key-mode", "insecure-ignore-host-key":
@@ -547,51 +550,60 @@ func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloaded 
 	}
 }
 
+func preCompressImageCap(opts cliOptions) int {
+	if opts.compressThreshold > 0 {
+		return int(rawInputCapBytes(opts.maxBytes))
+	}
+	return opts.maxBytes
+}
+
 func readPayloadForPush(opts cliOptions) (ClipboardPayload, error) {
 	rawLimit := rawInputCapBytes(opts.maxBytes)
+	imgCap := preCompressImageCap(opts)
 	switch {
 	case opts.useStdin:
 		raw, rerr := readAllBounded(os.Stdin, rawLimit)
 		if rerr != nil {
 			return ClipboardPayload{}, rerr
 		}
-		pngBytes, err := NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		pngBytes, err := NormalizeToPNGWithLimit(raw, imgCap)
 		if err != nil {
 			return ClipboardPayload{}, err
 		}
 		return ClipboardPayload{Kind: ClipboardKindImage, PNGData: pngBytes}, nil
 	case len(opts.filePaths) > 0:
-		return preparePayloadFromPaths(opts.filePaths, opts.maxBytes, opts.maxFileBytes)
+		return preparePayloadFromPaths(opts.filePaths, imgCap, opts.maxFileBytes)
 	case opts.filePath != "":
-		return preparePayloadFromPaths([]string{opts.filePath}, opts.maxBytes, opts.maxFileBytes)
+		return preparePayloadFromPaths([]string{opts.filePath}, imgCap, opts.maxFileBytes)
 	default:
-		return ReadClipboardPayload(opts.maxBytes, opts.maxFileBytes)
+		return ReadClipboardPayload(imgCap, opts.maxFileBytes)
 	}
 }
 
 func readRawPNGForPush(opts cliOptions) ([]byte, error) {
 	rawLimit := rawInputCapBytes(opts.maxBytes)
+	imgCap := preCompressImageCap(opts)
 	switch {
 	case opts.filePath != "":
 		raw, rerr := readFileBounded(opts.filePath, rawLimit)
 		if rerr != nil {
 			return nil, rerr
 		}
-		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		return NormalizeToPNGWithLimit(raw, imgCap)
 	case len(opts.filePaths) == 1:
 		raw, rerr := readFileBounded(opts.filePaths[0], rawLimit)
 		if rerr != nil {
 			return nil, rerr
 		}
-		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		return NormalizeToPNGWithLimit(raw, imgCap)
 	case opts.useStdin:
 		raw, rerr := readAllBounded(os.Stdin, rawLimit)
 		if rerr != nil {
 			return nil, rerr
 		}
-		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		return NormalizeToPNGWithLimit(raw, imgCap)
 	default:
-		return ReadClipboardImagePNG(opts.maxBytes)
+		return ReadClipboardImagePNG(imgCap)
 	}
 }
 
@@ -780,7 +792,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 
 	syncClipboardNow := func(remoteDirOverride string, force bool) string {
 		start := time.Now()
-		payload, err := ReadClipboardPayload(opts.maxBytes, opts.maxFileBytes)
+		payload, err := ReadClipboardPayload(preCompressImageCap(opts), opts.maxFileBytes)
 		return handlePayloadNow(payload, err, remoteDirOverride, force, start)
 	}
 
@@ -789,7 +801,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			return syncClipboardNow(req.RemoteDir, req.Force)
 		}
 		start := time.Now()
-		payload, err := preparePayloadFromPaths(req.Paths, opts.maxBytes, opts.maxFileBytes)
+		payload, err := preparePayloadFromPaths(req.Paths, preCompressImageCap(opts), opts.maxFileBytes)
 		return handlePayloadNow(payload, err, req.RemoteDir, req.Force, start)
 	}
 

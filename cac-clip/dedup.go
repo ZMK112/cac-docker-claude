@@ -361,6 +361,31 @@ func writeDedupCacheFile(path string, records map[string]dedupRecord) error {
 	return nil
 }
 
+// fatalConnectError marks transport-level dial/auth/host-key failures returned during
+// remote dedup probes so callers abort immediately instead of redialing on PushPNG.
+type fatalConnectError struct {
+	err error
+}
+
+func (e *fatalConnectError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *fatalConnectError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func isFatalConnectError(err error) bool {
+	var fe *fatalConnectError
+	return errors.As(err, &fe)
+}
+
 type syncOutcome struct {
 	Result       PushResult
 	OrigBytes    int
@@ -394,7 +419,11 @@ func syncPNGWithDedup(
 ) (syncOutcome, error) {
 	pngData := rawPNG
 	if needNormalize {
-		normalized, err := NormalizeToPNGWithLimit(pngData, maxBytes)
+		normLimit := maxBytes
+		if compressThreshold > 0 {
+			normLimit = int(rawInputCapBytes(maxBytes))
+		}
+		normalized, err := NormalizeToPNGWithLimit(pngData, normLimit)
 		if err != nil {
 			return syncOutcome{}, err
 		}
@@ -425,6 +454,9 @@ func syncPNGWithDedup(
 				}
 				if ctx.Err() != nil {
 					return syncOutcome{}, ctx.Err()
+				}
+				if err != nil && isFatalConnectError(err) {
+					return syncOutcome{}, err
 				}
 			}
 		}

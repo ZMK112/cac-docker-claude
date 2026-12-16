@@ -211,4 +211,30 @@ func TestParseSOCKS5URI_UrlEncodedBase64PaddingAndDotenvEscapes(t *testing.T) {
 	if err != nil || parsed4 != "socks5://198.51.100.7:1080" {
 		t.Fatalf("single-quoted inline comment failed: got %q, err=%v", parsed4, err)
 	}
+
+	// Split socks:// userinfo on ':' BEFORE percent-unescaping (parity with docker/lib/protocols.py).
+	encColon, err := ParseSOCKS5URI("socks://alice%3Aops:sec%25ret@198.51.100.10:1080")
+	if err != nil {
+		t.Fatalf("ParseSOCKS5URI percent-encoded colon failed: %v", err)
+	}
+	if encColon.Username != "alice:ops" || encColon.Password != "sec%ret" {
+		t.Fatalf("got (%q,%q), want (alice:ops,sec%%ret)", encColon.Username, encColon.Password)
+	}
+
+	// Literal unescaped '%' in password must not prevent %XX decoding in username.
+	litPct, err := ParseSOCKS5URI("socks://alice%3Aops:100%pass@198.51.100.10:1080")
+	if err != nil {
+		t.Fatalf("ParseSOCKS5URI literal percent failed: %v", err)
+	}
+	if litPct.Username != "alice:ops" || litPct.Password != "100%pass" {
+		t.Fatalf("got (%q,%q), want (alice:ops,100%%pass)", litPct.Username, litPct.Password)
+	}
+
+	// Large CAC_SINGBOX_CONFIG_B64 (>64 KiB) preceding PROXY_URI must not truncate PROXY_URI.
+	bigB64 := strings.Repeat("A", 128*1024)
+	largeSecrets := "CAC_SINGBOX_CONFIG_B64=" + bigB64 + "\nPROXY_URI=socks5://u:p@198.51.100.11:1080\n"
+	parsedLarge, err := ParseProxyURIFromReader(strings.NewReader(largeSecrets))
+	if err != nil || parsedLarge != "socks5://u:p@198.51.100.11:1080" {
+		t.Fatalf("large secrets parse failed: got %q, err=%v", parsedLarge, err)
+	}
 }

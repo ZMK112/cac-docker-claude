@@ -27,6 +27,8 @@ func TestParseHotkey_Valid(t *testing.T) {
 		{"ctrl-alt-9", "linux", "ctrl+alt+9"},
 		{"f9", "linux", "f9"},
 		{"ctrl+alt+-", "linux", "ctrl+alt+-"},
+		{"ctrl--", "linux", "ctrl+-"},
+		{"ctrl-shift--", "linux", "ctrl+shift+-"},
 	}
 
 	for _, tc := range cases {
