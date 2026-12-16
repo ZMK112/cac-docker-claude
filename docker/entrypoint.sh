@@ -340,7 +340,7 @@ PY
 ensure_claude_binary() {
   local seed_dir="/usr/local/share/cac-claude-seed"
   local seed_ver="" seed_bin="" target_dir="$PROFILE_HOME/.local/share/claude/versions" target_link="$PROFILE_HOME/.local/bin/claude"
-  local need_seed=0 cur_target="" cur_ver=""
+  local need_seed=0 repair_target=0 cur_target="" cur_ver=""
 
   [[ -f "${seed_dir}/version" ]] || return 0
   seed_ver="$(tr -d '[:space:]' < "${seed_dir}/version")"
@@ -376,12 +376,29 @@ ensure_claude_binary() {
       need_seed=1
     elif [[ "$cur_target" == "${target_dir}/"* || "$cur_target" == "${target_dir_real}/"* ]]; then
       cur_ver="$(basename "$cur_target")"
-      if [[ ! "$cur_ver" =~ [0-9] ]]; then
-        cur_ver="$(timeout 5 "$cur_target" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-' || true)"
+      if ! timeout 5 "$cur_target" --version >/dev/null 2>&1; then
+        if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+          need_seed=1
+          repair_target=1
+        fi
+      else
+        if [[ ! "$cur_ver" =~ [0-9] ]]; then
+          cur_ver="$(timeout 5 "$cur_target" --version 2>/dev/null | awk '{print $1}' | tr -cd '0-9A-Za-z._-' || true)"
+        fi
+        if [[ -z "$cur_ver" ]]; then
+          if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+            need_seed=1
+            repair_target=1
+          fi
+        elif version_gt "$effective_seed_ver" "$cur_ver"; then
+          need_seed=1
+        fi
       fi
-      if [[ -n "$cur_ver" ]] && version_gt "$effective_seed_ver" "$cur_ver"; then
-        need_seed=1
-      fi
+    fi
+  elif ! timeout 5 "$target_link" --version >/dev/null 2>&1; then
+    if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+      need_seed=1
+      repair_target=1
     fi
   fi
 
@@ -390,7 +407,7 @@ ensure_claude_binary() {
     [[ "$target_ver" =~ [0-9] ]] || target_ver="$seed_ver"
     local target_bin="${target_dir}/${target_ver}"
     [[ -L "$target_bin" ]] && rm -f "$target_bin"
-    if [[ ! -x "$target_bin" ]]; then
+    if [[ "$repair_target" == "1" || ! -x "$target_bin" ]]; then
       cp "$seed_bin" "${target_bin}.tmp.$$"
       chmod 0755 "${target_bin}.tmp.$$"
       mv -f "${target_bin}.tmp.$$" "$target_bin"
@@ -444,7 +461,11 @@ ensure_agy_binary() {
     need_seed=1
   elif [[ -n "$seed_ver" ]]; then
     cur_ver="$(timeout 5 "$target_bin" --version 2>/dev/null | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
-    if [[ -n "$cur_ver" ]] && version_gt "$seed_ver" "$cur_ver"; then
+    if [[ -z "$cur_ver" ]]; then
+      if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+        need_seed=1
+      fi
+    elif version_gt "$seed_ver" "$cur_ver"; then
       need_seed=1
     fi
   fi
@@ -986,8 +1007,12 @@ _canon_path() {
   if [[ -z "$abs" ]]; then
     if [[ "$p" == /* ]]; then abs="$p"; else abs="${PWD%/}/${p}"; fi
   fi
-  while [[ "$abs" =~ ^/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/root(/.*)?$ ]]; do
-    abs="${BASH_REMATCH[3]:-/}"
+  while [[ "$abs" =~ ^(/proc/(self|thread-self|[0-9]+)(/task/[0-9]+)?/root)(/.*)?$ ]]; do
+    local root_prefix="${BASH_REMATCH[1]}" root_who="${BASH_REMATCH[2]}" root_rest="${BASH_REMATCH[4]:-/}"
+    if [[ "$root_who" != "self" && "$root_who" != "thread-self" && "$root_who" != "$$" ]]; then
+      readlink "$root_prefix" >/dev/null 2>&1 || break
+    fi
+    abs="$root_rest"
   done
   case "$abs" in
     /lib/os-release) abs="/usr/lib/os-release" ;;
@@ -2233,7 +2258,16 @@ append_runtime_export CAC_EFFECTIVE_UID "$CURRENT_RUNTIME_UID"
 append_runtime_export CAC_EFFECTIVE_GID "$CURRENT_RUNTIME_GID"
 append_runtime_export CAC_RUNTIME_USER "$CAC_FAKE_USER"
 append_runtime_export WORKSPACES_ROOT "/workspace"
-append_runtime_export NODE_OPTIONS "${NODE_OPTIONS:-}"
+if [[ -f /usr/local/bin/fingerprint-hook.js ]]; then
+  cat <<'EOF' >> "$CAC_RUNTIME_ENV_TMP"
+case " ${NODE_OPTIONS:-} " in
+  *" --require /usr/local/bin/fingerprint-hook.js "*) ;;
+  *) export NODE_OPTIONS="--require /usr/local/bin/fingerprint-hook.js${NODE_OPTIONS:+ ${NODE_OPTIONS}}" ;;
+esac
+EOF
+elif [[ -n "${NODE_OPTIONS:-}" ]]; then
+  append_runtime_export NODE_OPTIONS "$NODE_OPTIONS"
+fi
 
 chown root:root "$CAC_RUNTIME_ENV_TMP"
 chmod 0644 "$CAC_RUNTIME_ENV_TMP"

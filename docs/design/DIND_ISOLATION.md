@@ -1,7 +1,7 @@
 # 设计方案：工作站内 Agent 安全使用 Docker（隔离 DinD Sidecar · v2 修订版）
 
-> 状态：**已按 Codex 审计修订，进入实施（Approved / Implementing）**
-> 适用范围：`cac-docker-claude` 双容器硬隔离运行时（`net` + `cac`）
+> 状态：**已实施（v0.2.26+ 默认启用 `CAC_ENABLE_DIND=1`；v0.2.31 合并为多阶段 `docker/Dockerfile`）**
+> 适用范围：`cac-docker-claude` 硬隔离运行时（`net` + `cac` + 默认开启的隔离 `dind` Sidecar）
 > 相关文档：[项目总览](../../README.md) · [Codex 审计报告](../audits/DIND_DESIGN_REVIEW.md) · [安全代码审计](../audits/SECURITY_REVIEW.md)
 
 ---
@@ -10,11 +10,11 @@
 
 在 `cac-docker-claude` 工作站内，AI Agent（Claude Code / Codex / agy）需要执行 `docker build`、`docker run`、`docker compose up`、Testcontainers 及容器集成测试。
 
-直接挂载宿主机 `/var/run/docker.sock` 等同于将宿主机 root 权限交给容器内 Agent，因此本方案采用**默认关闭、按需启用的隔离第三容器 DinD Sidecar**，并吸收了 [Codex 架构安全审计](../audits/DIND_DESIGN_REVIEW.md) 的全部核心改进建议：
+直接挂载宿主机 `/var/run/docker.sock` 等同于将宿主机 root 权限交给容器内 Agent，因此本方案采用**隔离第三容器 DinD Sidecar**（自 v0.2.26 起默认启用 `CAC_ENABLE_DIND=1`，可随时执行 `cac docker dind off` 关闭），并吸收了 [Codex 架构安全审计](../audits/DIND_DESIGN_REVIEW.md) 的全部核心改进建议：
 
 1. **宿主机 Docker 与代理网关彻底不可见**：Agent 仅连接专属于当前工作站的独立 `dockerd`，与宿主机 `/var/run/docker.sock` 物理断开，无法看到宿主机容器或 `boris-net`。
 2. **专用 Unix socket 目录卷（替代 mTLS 证书卷）**：`cac` 与 `dind` 之间通过仅承载 `docker.sock` 的独立目录卷（`/run/cac-dind`，`0750`、`root:<CAC_FAKE_GID>`，`docker.sock` 为 `0660`）通信；消除 mTLS 卷根路径错误、CA/Server 私钥泄露风险、重启 inode 失效及主容器 `/etc/resolv.conf` 覆写导致 DNS 解析失败的问题。
-3. **受信内置只读 CLI（替代共享卷分发 CLI）**：基础工作站镜像（`docker/Dockerfile`）直接内置固定版本的官方静态 `docker:27-cli`（含 `docker-compose`、`docker-buildx` 插件，关闭 DinD 时无 daemon 也无 socket），选装 C++ 镜像（`Dockerfile.cpp`）自动继承，彻底阻断 `dind` 执行端篡改客户端二进制的反向提权路径，且避免镜像组合爆炸。
+3. **受信内置只读 CLI（替代共享卷分发 CLI）**：基础工作站镜像（`docker/Dockerfile` 的 `base-system` 阶段）直接内置固定版本的官方静态 `docker:27.5.1-cli`（含 `docker-compose`、`docker-buildx` 插件，关闭 DinD 时无 daemon 也无 socket），选装 C++ 目标阶段（`docker/Dockerfile` 的 `workstation-cpp`）自动继承，彻底阻断 `dind` 执行端篡改客户端二进制的反向提权路径，且避免镜像组合爆炸。
 4. **独立 `internal: true` 内网 `cac_dind_lan`（替代与 `cac` 共用 `cac_lan`）**：`dind` 接入独立隔离网段 `cac_dind_lan`（默认 `192.168.189.0/24`，仅对接 `net` 网关 `192.168.189.2`），不与 `cac` 共用二层网桥；所有 `docker pull` / `docker build` / 子容器流量经由 `net` 网关的 `sing-box` TUN 路由并受 `nftables` kill-switch 约束。
 5. **最小宿主机文件边界**：`dind` **仅挂载 `${CAC_WORKSPACE_HOST}:/workspace`**（支持可选只读模式 `CAC_DIND_WORKSPACE_RO=1`），不挂载宿主机 `/`、`$HOME`、容器 `/home`、`/root`、`.secrets` 或 `cac docker mount` 额外目录；启动时额外检查并警告工作区内可见敏感目录（如 `docker/.secrets`）。
 6. **双模式明确边界 + 宿主侧真实校验**：支持 `privileged`（macOS 默认，借助 OrbStack / Docker Desktop 外层 Linux VM 隔离）与 `rootless`（非特权 user namespace；原生 Linux 宿主机需显式确认才允许 `privileged`）；`cac docker check` 拆分「宿主侧 `docker inspect` 强校验 + 容器内 CLI 可用性检查」。
@@ -37,7 +37,7 @@ flowchart TD
     Net["net (boris-net 代理网关)\ncac_lan: 192.168.188.2\ncac_dind_lan: 192.168.189.2\nsing-box TUN + 双 LAN DNS + Kill-Switch"]
     LanMain["cac_lan (internal: true, IPv6 off)\n192.168.188.0/24"]
     LanDind["cac_dind_lan (internal: true, IPv6 off)\n192.168.189.0/24"]
-    Main["cac (boris-main 工作站)\n192.168.188.10\n- 受信镜像变体预装 docker/compose/buildx CLI\n- DOCKER_HOST=unix:///run/cac-dind/docker.sock\n- /etc/hosts 写入 192.168.189.20 dind"]
+    Main["cac (boris-main 工作站)\n192.168.188.10\n- 基础镜像预装只读 docker/compose/buildx CLI\n- DOCKER_HOST=unix:///run/cac-dind/docker.sock\n- /etc/hosts 写入 192.168.189.20 dind"]
     Sock["专用 Unix socket 目录卷\ncac_dind_sock -> /run/cac-dind\n(0750, docker.sock 0660 GID=CAC_FAKE_GID)"]
     DinD["dind (boris-dind 独立引擎)\n192.168.189.20\n- 独立 dockerd + 内部子网 172.26.0.0/16\n- 仅挂 /workspace + 独立缓存卷\n- 默认路由与 DNS -> 192.168.189.2"]
     Sub["Agent 启动的子容器\n172.26.x.x -> MASQUERADE -> 192.168.189.20"]
@@ -69,7 +69,7 @@ flowchart TD
 
 ### 3.1 运行模式对比（`CAC_DIND_MODE`）
 
-| 维度 | `privileged`（macOS 默认） | `rootless`（可选 / Linux 推荐） |
+| 维度 | `privileged`（macOS 默认） | `rootless`（原生 Linux 默认） |
 | --- | --- | --- |
 | 基础镜像 | `docker:27-dind` | `docker:27-dind-rootless` |
 | 权限边界 | `dind` 容器 `privileged: true`（`cac` 与 `net` 不加特权）；**macOS（OrbStack / Docker Desktop）** 具备外层 Linux VM 边界（同 VM 隔离，非独立 VM）；**原生 Linux** 共享宿主机内核，CLI 强制提示并要求显式确认（`--allow-linux-privileged` 或 `CAC_DIND_ALLOW_LINUX_PRIVILEGED=1`） | 非特权 user namespace（需宿主机支持 unprivileged userns + `seccomp=unconfined` + `apparmor=unconfined` + `/dev/fuse`；由短时 root init 配置路由后通过 `su-exec` 降权至 `rootless` UID `1000` 运行） |
@@ -104,8 +104,8 @@ flowchart TD
 ## 5. CLI 命令与配置项
 
 ### `.env` 配置项
-- `CAC_ENABLE_DIND=0`（默认关闭）
-- `CAC_DIND_MODE=privileged`（`privileged` | `rootless`）
+- `CAC_ENABLE_DIND=1`（默认启用；设 `0` 或运行 `cac docker dind off` 关闭）
+- `CAC_DIND_MODE=`（留空按宿主机自动选择：macOS VM 默认 `privileged`，原生 Linux 默认 `rootless`；可显式设为 `privileged` | `rootless`）
 - `CAC_DIND_ALLOW_LINUX_PRIVILEGED=0`（原生 Linux 使用 `privileged` 需显式置 `1` 或传 `--allow-linux-privileged`）
 - `CAC_DIND_WORKSPACE_RO=0`（设 `1` 使 `/workspace` 以只读挂入 `dind`）
 - `CAC_DIND_CONTAINER_NAME=boris-dind`
@@ -116,7 +116,7 @@ flowchart TD
 - `CAC_DIND_BIP=172.26.0.1/16`、`CAC_DIND_POOL_BASE=172.27.0.0/16`
 
 ### CLI 子命令（`src/cmd_docker_dind.sh`）
-- `cac docker dind on [--mode privileged|rootless] [--ro] [--allow-linux-privileged]`
+- `cac docker dind on [--mode privileged|rootless] [--ro|--rw] [--allow-linux-privileged]`
 - `cac docker dind off [--purge-data]`
 - `cac docker dind status`
 - `cac docker dind logs`

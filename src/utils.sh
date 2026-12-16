@@ -15,6 +15,9 @@ CAC_DIND_ROOTLESS_IMAGE_REPO="${CAC_DIND_ROOTLESS_IMAGE_REPO:-${_CAC_DEFAULT_IMA
 # shellcheck disable=SC2034
 CAC_CPP_IMAGE_REPO="${CAC_CPP_IMAGE_REPO:-${_CAC_DEFAULT_IMAGE_REGISTRY}/cac-docker-claude-cpp}"
 # shellcheck disable=SC2034
+_CAC_CALLER_SET_IMAGE_TAG=0
+[[ -n "${CAC_DOCKER_IMAGE_TAG:-}" ]] && _CAC_CALLER_SET_IMAGE_TAG=1
+# shellcheck disable=SC2034
 CAC_DOCKER_IMAGE_TAG="${CAC_DOCKER_IMAGE_TAG:-v0.2.32}"
 
 _die()        { printf '%s %s\n' "$(_red "error:")" "$*" >&2; exit 1; }

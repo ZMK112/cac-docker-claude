@@ -59,7 +59,7 @@ const fakeMountsText = process.env.CAC_MOUNTS_TEXT || (fakeMountinfoText
       'proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0',
       'sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0',
       'devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0',
-      'tmpfs /run tmpfs rw,nosuid,nodev,relatime 0 0',
+      'tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0',
     ].join('\n')
   : '');
 const fakeProcCmdline = process.env.CAC_PROC_CMDLINE || (
@@ -310,7 +310,7 @@ if (fakeMountsText) {
   ].forEach(p => setVirtualFile(p, fakeMountsText));
 }
 
-const PROC_ROOT_PREFIX_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/root(?=\/|$)/;
+const PROC_ROOT_PREFIX_RE = /^(\/proc\/(self|thread-self|\d+)(?:\/task\/\d+)?\/root)(?=\/|$)/;
 const PROC_CWD_PREFIX_RE = /^(\/proc\/(self|thread-self|\d+)(?:\/task\/\d+)?\/cwd)(?=\/|$)/;
 const PROC_CGROUP_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/cgroup$/;
 const PROC_MOUNTINFO_RE = /^\/proc\/(?:self|thread-self|\d+)(?:\/task\/\d+)?\/mountinfo$/;
@@ -329,9 +329,23 @@ function canonicalizeVirtualAliases(resolved, cwdOverride) {
   let cur = resolved;
   // Unwrap repeated /proc/<pid|self|thread-self>/root and /cwd prefixes
   for (let i = 0; i < 8; i++) {
-    if (PROC_ROOT_PREFIX_RE.test(cur)) {
-      cur = cur.replace(PROC_ROOT_PREFIX_RE, '') || '/';
-      cur = path.posix.resolve('/', cur);
+    const rootMatch = PROC_ROOT_PREFIX_RE.exec(cur);
+    if (rootMatch) {
+      const prefix = rootMatch[1];
+      const who = rootMatch[2];
+      let targetRoot = '';
+      if (who === 'self' || who === 'thread-self' || who === String(process.pid)) {
+        targetRoot = '/';
+      } else if (_rawReadlinkSync) {
+        try {
+          targetRoot = _rawReadlinkSync(prefix, 'utf8') || '/';
+        } catch (_) {
+          targetRoot = '';
+        }
+      }
+      if (!targetRoot) break;
+      const rest = cur.slice(prefix.length).replace(/^\/+/, '');
+      cur = rest ? path.posix.resolve(targetRoot, rest) : path.posix.resolve('/', targetRoot);
       continue;
     }
     const cwdMatch = PROC_CWD_PREFIX_RE.exec(cur);

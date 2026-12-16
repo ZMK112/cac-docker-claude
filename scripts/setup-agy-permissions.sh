@@ -490,19 +490,20 @@ if dry_run:
     )
     sys.exit(0)
 
-os.makedirs(os.path.dirname(os.path.abspath(cfg_path)), exist_ok=True)
+target_path = os.path.realpath(cfg_path) if os.path.islink(cfg_path) else cfg_path
+os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
 backup_path = None
-if do_backup and os.path.exists(cfg_path):
-    backup_path = f"{cfg_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
-    shutil.copy2(cfg_path, backup_path)
+if do_backup and os.path.exists(target_path):
+    backup_path = f"{target_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(target_path, backup_path)
     os.chmod(backup_path, 0o600)
 
-tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
+tmp_path = f"{target_path}.tmp.{os.getpid()}"
 try:
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(rendered)
     os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, cfg_path)
+    os.replace(tmp_path, target_path)
 finally:
     if os.path.exists(tmp_path):
         os.unlink(tmp_path)

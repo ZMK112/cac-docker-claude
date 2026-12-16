@@ -42,9 +42,13 @@ Usage: bash install-stable.sh [options]
 Download and install the latest stable cac-docker-claude source release.
 
 Options:
-  --repo owner/repo   GitHub release repo (default: ZMK112/cac-docker-claude)
-  --yes               Non-interactive install (default)
-  -h, --help          Show this help
+  --repo owner/repo       GitHub release repo (default: ZMK112/cac-docker-claude)
+  --verify-pubkey <spec>  SSH signing public key (file path or inline key) to verify .sig assets
+  --yes                   Non-interactive install (default)
+  -h, --help              Show this help
+
+Environment overrides:
+  CAC_VERIFY_PUBKEY       Same as --verify-pubkey
 EOF
 }
 

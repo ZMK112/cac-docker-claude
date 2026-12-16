@@ -416,6 +416,76 @@ verify_downloaded_archive() {
   fi
 }
 
+host_clip_artifact_name() {
+  local os="" arch=""
+  case "$(uname -s 2>/dev/null || true)" in
+    Darwin) os="darwin" ;;
+    Linux)  os="linux" ;;
+    *)      return 1 ;;
+  esac
+  case "$(uname -m 2>/dev/null || true)" in
+    x86_64|amd64)  arch="amd64" ;;
+    arm64|aarch64) arch="arm64" ;;
+    *)             return 1 ;;
+  esac
+  printf 'cac-clip-%s-%s\n' "$os" "$arch"
+}
+
+stage_lan_release_clip_binary() {
+  local rel_json="$1" src_root="$2" auth_header="${3:-}"
+  local art="" clip_info="${TMP_DIR}/lan-clip-info" clip_dl="${TMP_DIR}/lan-clip-dl"
+  local bin_url="" sha_url="" sig_url=""
+  [[ -f "$rel_json" && -d "$src_root" ]] || return 0
+  art="$(host_clip_artifact_name 2>/dev/null || true)"
+  [[ -n "$art" ]] || return 0
+
+  if ! python3 - "$rel_json" "$art" > "$clip_info" <<'PY' 2>/dev/null
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+want = sys.argv[2]
+assets = data.get("assets") or []
+b = next((a for a in assets if a.get("name") == want), None)
+if not b:
+    raise SystemExit(1)
+s = next((a for a in assets if a.get("name") == want + ".sha256"), None)
+g = next((a for a in assets if a.get("name") == want + ".sig"), None)
+print(b.get("browser_download_url") or b.get("url") or "")
+print((s.get("browser_download_url") or s.get("url") or "") if s else "")
+print((g.get("browser_download_url") or g.get("url") or "") if g else "")
+PY
+  then
+    return 0
+  fi
+
+  bin_url="$(sed -n '1p' "$clip_info")"
+  sha_url="$(sed -n '2p' "$clip_info")"
+  sig_url="$(sed -n '3p' "$clip_info")"
+  [[ -n "$bin_url" ]] || return 0
+  if [[ -z "$sha_url" ]]; then
+    log "error: LAN release is missing required ${art}.sha256 checksum asset"
+    return 2
+  fi
+  if [[ -n "$VERIFY_PUBKEY" && -z "$sig_url" ]]; then
+    log "error: LAN release is missing required ${art}.sig signature asset"
+    return 2
+  fi
+
+  rm -rf "$clip_dl"
+  mkdir -p "$clip_dl" || return 2
+  _secure_https_download "$sha_url" "${clip_dl}/${art}.sha256" "$auth_header" "$CA_BUNDLE" "1" || return 2
+  log "Downloading LAN release asset: ${art}"
+  _secure_https_download "$bin_url" "${clip_dl}/${art}" "$auth_header" "$CA_BUNDLE" "1" || return 2
+  _verify_sha256_file "$clip_dl" "${art}.sha256" "$art" || return 2
+  if [[ -n "$VERIFY_PUBKEY" ]]; then
+    _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$CA_BUNDLE" "1" || return 2
+    _verify_ssh_signature "${clip_dl}/${art}" "${clip_dl}/${art}.sig" "$VERIFY_PUBKEY" || return 2
+  fi
+  mkdir -p "${src_root}/dist/clip" || return 2
+  cp "${clip_dl}/${art}" "${src_root}/dist/clip/${art}" || return 2
+  chmod 0755 "${src_root}/dist/clip/${art}" || return 2
+  return 0
+}
+
 fetch_via_https_release_or_archive() {
   local base_url="$1" unpack_dir="$2"
   reject_plaintext_http "$base_url"
@@ -480,7 +550,10 @@ PY
             unzip -q "$z_path" -d "$unpack_dir" || return 2
             install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
             [[ -n "$install_file" ]] || return 2
-            (cd "$(dirname "$install_file")" && pwd -P)
+            local src_root=""
+            src_root="$(cd "$(dirname "$install_file")" && pwd -P)"
+            stage_lan_release_clip_binary "$rel_json" "$src_root" "$auth_header" || return 2
+            printf '%s\n' "$src_root"
             return 0
           fi
         fi

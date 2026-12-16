@@ -31,7 +31,8 @@ _dk_effective_image_registry() {
 
 _dk_effective_image_tag() {
   local tag=""
-  if [[ -n "${CAC_DOCKER_IMAGE_TAG:-}" ]] && [[ "$CAC_DOCKER_IMAGE_TAG" != "v${CAC_VERSION}" ]]; then
+  if { [[ "${_CAC_CALLER_SET_IMAGE_TAG:-0}" == "1" ]] && [[ -n "${CAC_DOCKER_IMAGE_TAG:-}" ]]; } ||
+     { [[ -n "${CAC_DOCKER_IMAGE_TAG:-}" ]] && [[ "$CAC_DOCKER_IMAGE_TAG" != "v${CAC_VERSION}" ]]; }; then
     tag="$CAC_DOCKER_IMAGE_TAG"
   elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
     tag="$(_dk_read_env CAC_DOCKER_IMAGE_TAG 2>/dev/null || true)"
@@ -661,7 +662,7 @@ os.makedirs(claude_cache_vers, exist_ok=True)
 candidates = []
 for name in os.listdir(claude_cache_vers):
     p = os.path.join(claude_cache_vers, name)
-    if not name.endswith(".tmp") and is_matching_elf(p):
+    if ".tmp." not in name and not name.endswith(".tmp") and is_matching_elf(p):
         candidates.append((ver_key(name), name, p, True))
 
 if allow_home_harvest:
@@ -738,11 +739,17 @@ PY
   return 0
 }
 
+_dk_codex_bust_file() {
+  local platform="${1:-linux/amd64}" cache_dir=""
+  cache_dir="$(_dk_seed_cache_dir_for_platform "$platform")"
+  printf '%s/codex.bust\n' "$cache_dir"
+}
+
 # Export freshly built Claude & Agy seeds from a built image back into the host
 # seed cache so subsequent rebuilds/prunes reuse them with 0 MB external traffic.
 _dk_export_image_seeds_to_cache() {
   local image_ref="$1" platform="${2:-linux/amd64}" cache_dir="" cid="" tmp_dir="" ver=""
-  [[ "${CAC_DISABLE_SEED_CACHE:-0}" == "1" ]] && return 0
+  [[ "${CAC_SKIP_SEED_CACHE_EXPORT:-0}" == "1" ]] && return 0
   [[ -n "$image_ref" ]] || return 0
   cache_dir="$(_dk_seed_cache_dir_for_platform "$platform")"
   mkdir -p "${cache_dir}/claude/versions" "${cache_dir}/agy" 2>/dev/null || return 0
@@ -784,8 +791,21 @@ _dk_build_runtime_image_locally() {
   local claude_bust="${CAC_CLAUDE_CACHE_BUST:-0}"
   local codex_bust="${CAC_CODEX_CACHE_BUST:-0}"
   local agy_bust="${CAC_AGY_CACHE_BUST:-0}"
-  local seed_cache_dir=""
+  local seed_cache_dir="" codex_bust_file="" saved_codex_bust=""
   platform="$(_dk_docker_platform)" || return 1
+  if [[ "$agent_bust" != "0" ]]; then
+    [[ "$claude_bust" == "0" ]] && claude_bust="$agent_bust"
+    [[ "$codex_bust" == "0" ]] && codex_bust="$agent_bust"
+    [[ "$agy_bust" == "0" ]] && agy_bust="$agent_bust"
+    agent_bust="0"
+  fi
+  codex_bust_file="$(_dk_codex_bust_file "$platform")"
+  if [[ "$codex_bust" == "0" && "${CAC_DISABLE_SEED_CACHE:-0}" != "1" && -r "$codex_bust_file" ]]; then
+    saved_codex_bust="$(tr -d ' \t\r\n' < "$codex_bust_file" 2>/dev/null || true)"
+    if [[ "$saved_codex_bust" =~ ^[0-9A-Za-z._-]+$ ]]; then
+      codex_bust="$saved_codex_bust"
+    fi
+  fi
   proxy_uri="${PROXY_URI:-$(_dk_read_env PROXY_URI)}"
   _dk_image="$(_dk_resolved_base_image_ref)" || return 1
   _dk_net_image="$(_dk_resolved_net_image_ref)" || return 1
@@ -871,6 +891,10 @@ _dk_build_runtime_image_locally() {
       return 1
     fi
     _dk_export_image_seeds_to_cache "$target_ws_img" "$platform"
+    if [[ "$codex_bust" != "0" && "${CAC_SKIP_SEED_CACHE_EXPORT:-0}" != "1" ]]; then
+      mkdir -p "$(dirname "$codex_bust_file")" 2>/dev/null || true
+      printf '%s\n' "$codex_bust" > "$codex_bust_file" 2>/dev/null || true
+    fi
   fi
 
   if [[ "$need_dind_build" -eq 1 ]]; then
@@ -1183,6 +1207,31 @@ _dk_net_tuning_enabled() {
   esac
 }
 
+_dk_probe_docker_daemon_bbr() {
+  if [[ -n "${_dk_docker_kernel_bbr_cached+x}" ]]; then
+    return "$_dk_docker_kernel_bbr_cached"
+  fi
+  _dk_docker_kernel_bbr_cached=1
+  command -v docker >/dev/null 2>&1 || return 1
+  local net_name="" avail="" probe_img=""
+  net_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || true)}"
+  net_name="${net_name:-boris-net}"
+  avail="$(_dk_host_docker exec "$net_name" cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+  if [[ -z "$avail" ]]; then
+    for probe_img in "$(_dk_resolved_net_image_ref 2>/dev/null || true)" "$(_dk_resolved_base_image_ref 2>/dev/null || true)"; do
+      [[ -n "$probe_img" ]] || continue
+      if _dk_host_docker image inspect "$probe_img" >/dev/null 2>&1; then
+        avail="$(_dk_host_docker run --rm --entrypoint cat "$probe_img" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+        [[ -n "$avail" ]] && break
+      fi
+    done
+  fi
+  if grep -qw bbr <<<"$avail"; then
+    _dk_docker_kernel_bbr_cached=0
+  fi
+  return "$_dk_docker_kernel_bbr_cached"
+}
+
 _dk_net_tuning_bbr_enabled() {
   local val="" avail_file="${CAC_HOST_TCP_CC_FILE:-/proc/sys/net/ipv4/tcp_available_congestion_control}"
   if [[ -n "${CAC_NET_TUNING_BBR+x}" ]]; then
@@ -1194,7 +1243,13 @@ _dk_net_tuning_bbr_enabled() {
     0|false|False|FALSE|off|OFF) return 1 ;;
     1|true|True|TRUE|on|ON) return 0 ;;
     auto|"")
-      [[ -r "$avail_file" ]] && grep -qw bbr "$avail_file" 2>/dev/null
+      if [[ -n "${CAC_HOST_TCP_CC_FILE+x}" ]]; then
+        [[ -r "$avail_file" ]] && grep -qw bbr "$avail_file" 2>/dev/null
+      elif [[ -r "$avail_file" ]]; then
+        grep -qw bbr "$avail_file" 2>/dev/null
+      else
+        _dk_probe_docker_daemon_bbr
+      fi
       ;;
     *) return 1 ;;
   esac
@@ -1264,7 +1319,7 @@ _dk_compose_files() {
 _dk_compose_prepare_context() {
   _dk_compose_files || return 1
   _dk_prepared_compose_files=("${_dk_compose_files_result[@]}")
-  _dk_prepared_workspace_host="$(_dk_workspace_host_abs)" || return 1
+  _dk_prepared_workspace_host="$(_dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
   _dk_prepared_platform="$(_dk_docker_platform)" || return 1
   _dk_prepared_uid="$(_dk_runtime_uid)"
   _dk_prepared_gid="$(_dk_runtime_gid)"
@@ -1281,13 +1336,14 @@ _dk_compose_prepare_context() {
   _dk_prepared_cpp_image="$(_dk_resolved_cpp_image_ref)"
   _dk_prepared_dind_image="$(_dk_resolved_dind_image_ref privileged)"
   _dk_prepared_dind_rootless_image="$(_dk_resolved_dind_image_ref rootless)"
+  _dk_prepared_image_version="${CAC_IMAGE_VERSION:-$(_dk_effective_image_tag)}"
   _dk_prepared_ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND 2>/dev/null || true)}"
 }
 
 _dk_compose() {
   local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
   local runtime_uid runtime_gid ssh_bind_raw=""
-  local resolved_base_img="" resolved_net_img="" resolved_cpp_img="" resolved_dind_img="" resolved_dind_rl_img=""
+  local resolved_base_img="" resolved_net_img="" resolved_cpp_img="" resolved_dind_img="" resolved_dind_rl_img="" resolved_image_ver=""
   local -a files=() compose_extra_env=()
   if [[ "${_dk_compose_prepared:-0}" == "1" ]]; then
     files=("${_dk_prepared_compose_files[@]}")
@@ -1302,6 +1358,7 @@ _dk_compose() {
     resolved_cpp_img="${_dk_prepared_cpp_image:-$(_dk_resolved_cpp_image_ref)}"
     resolved_dind_img="${_dk_prepared_dind_image:-$(_dk_resolved_dind_image_ref privileged)}"
     resolved_dind_rl_img="${_dk_prepared_dind_rootless_image:-$(_dk_resolved_dind_image_ref rootless)}"
+    resolved_image_ver="${_dk_prepared_image_version:-v${CAC_VERSION:-dev}}"
     ssh_bind_raw="${_dk_prepared_ssh_bind:-}"
   else
     case "$subcmd" in
@@ -1334,6 +1391,7 @@ _dk_compose() {
     resolved_cpp_img="$(_dk_resolved_cpp_image_ref)"
     resolved_dind_img="$(_dk_resolved_dind_image_ref privileged)"
     resolved_dind_rl_img="$(_dk_resolved_dind_image_ref rootless)"
+    resolved_image_ver="${CAC_IMAGE_VERSION:-$(_dk_effective_image_tag)}"
     ssh_bind_raw="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND 2>/dev/null || true)}"
   fi
   case "$subcmd" in
@@ -1361,7 +1419,7 @@ _dk_compose() {
     COMPOSE_PROGRESS="${COMPOSE_PROGRESS:-plain}" \
     CAC_DOCKER_PLATFORM="$platform" \
     DOCKER_DEFAULT_PLATFORM="$platform" \
-    CAC_IMAGE_VERSION="${CAC_IMAGE_VERSION:-${CAC_DOCKER_IMAGE_TAG:-v${CAC_VERSION:-dev}}}" \
+    CAC_IMAGE_VERSION="$resolved_image_ver" \
     CAC_DOCKER_IMAGE="$resolved_base_img" \
     CAC_NET_IMAGE="$resolved_net_img" \
     CAC_CPP_IMAGE="$resolved_cpp_img" \
@@ -1381,7 +1439,7 @@ _dk_wait_runtime_ready() {
   local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
   local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
-  local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image=""
+  local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image="" _dk_prepared_image_version=""
   local -a _dk_prepared_compose_files=()
 
   runtime_user="$(_dk_runtime_user_name)"
@@ -1421,7 +1479,7 @@ _dk_wait_runtime_ready() {
       detail="${state:-starting}"
     else
       runtime_rc="$(
-        _dk_compose exec -T -u "$runtime_user" -e CAC_RUNTIME_HOME="$runtime_home" "$_dk_service" sh -lc \
+        _dk_compose exec -T -u "$runtime_user" -e CAC_RUNTIME_HOME="$runtime_home" "$_dk_service" sh -c \
           'test "$(id -u)" != "0" && test -f /run/cac/runtime-ready && test "$(cat /run/cac/runtime-ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && test -f "$CAC_RUNTIME_HOME/.cac-env" && test -d "$CAC_RUNTIME_HOME/.cac/shim-bin"; printf "%s" $?' \
           2>/dev/null | tr -d '\r\n'
       )"
@@ -1451,7 +1509,7 @@ _dk_wait_net_ready() {
   local net_state="" ready_rc="" singbox_enabled="" ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
   local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
-  local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image=""
+  local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image="" _dk_prepared_image_version=""
   local -a _dk_prepared_compose_files=()
 
   singbox_enabled="${SINGBOX_ENABLE:-$(_dk_read_env SINGBOX_ENABLE)}"
@@ -1477,8 +1535,8 @@ _dk_wait_net_ready() {
     done <<<"$ps_out"
     if [[ "$net_state" == "running" ]]; then
       ready_rc="$(
-        _dk_compose exec -T -e SINGBOX_ENABLE="$singbox_enabled" "$_dk_net_service" sh -lc \
-          'test -f /run/cac-net/ready && test "$(cat /run/cac-net/ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && { [ "$SINGBOX_ENABLE" != "1" ] || { ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; }; }; printf "%s" $?' \
+        _dk_compose exec -T -e SINGBOX_ENABLE="$singbox_enabled" "$_dk_net_service" sh -c \
+          'if [ -x /usr/local/bin/net-entrypoint.sh ] && grep -q -- "--healthcheck" /usr/local/bin/net-entrypoint.sh 2>/dev/null; then /usr/local/bin/net-entrypoint.sh --healthcheck; else test -f /run/cac-net/ready && test "$(cat /run/cac-net/ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && { [ "$SINGBOX_ENABLE" != "1" ] || { ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; }; }; fi; printf "%s" $?' \
           2>/dev/null | tr -d '\r\n'
       )"
       [[ "$ready_rc" == "0" ]] && return 0

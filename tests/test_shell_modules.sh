@@ -3434,7 +3434,7 @@ EOF
   log_legacy="$tmp_dir/test46-legacy.log"
   out_legacy="$(run_cpp_dedup_case 1 0 1 "$log_legacy")"
   [[ "$(wc -l < "$log_legacy" | tr -d '[:space:]')" == "1" ]]
-  grep -q "All 20 pinned C++ development tools verified" <<<"$out_legacy"
+  grep -q "All 21 pinned C++ development tools verified" <<<"$out_legacy"
 
   # Drift case (CAC_ENABLE_CPP=1 in .env, container lacks cac-cpp-check): fails with actionable error.
   log_drift="$tmp_dir/test46-drift.log"

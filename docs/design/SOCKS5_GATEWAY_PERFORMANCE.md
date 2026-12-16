@@ -20,7 +20,7 @@
 - `net` 已在 v0.2.5 安全加固后移除 `privileged: true`，仅保留 `NET_ADMIN`、`NET_RAW`、`/dev/net/tun` 与 Docker 默认 seccomp（[docker-compose.yml](../../docker/docker-compose.yml#L11-L19)）。
 - 资源硬上限为 `mem_limit: 512m`、`pids_limit: 512`（[docker-compose.yml](../../docker/docker-compose.yml#L9-L10)）。
 - 网关通过 `table inet cac_killswitch`（`forward` 链默认 drop，仅放行 `tun0`）和 `table ip6 cac_block_v6` 维持 fail-closed，但注意 `cac_killswitch` **不覆盖网关本机 `output` 流量**（[net-entrypoint.sh](../../docker/net-entrypoint.sh#L90-L103)）。
-- Compose 健康检查、`_dk_wait_net_ready` 和入口 watchdog 当前均硬编码检测 `tun0` 与 `pgrep -x sing-box`（[docker-compose.yml](../../docker/docker-compose.yml#L60-L65)、[cmd_docker_runtime.sh](../../src/cmd_docker_runtime.sh#L740-L757)、[net-entrypoint.sh](../../docker/net-entrypoint.sh#L561-L581)）。
+- Compose 健康检查、`_dk_wait_net_ready`、`cac docker net status`/`check` 和入口 watchdog 现已解耦为统一运行态状态契约（`/run/cac-net/status.json` + `/usr/local/bin/net-entrypoint.sh --healthcheck`），不再硬编码强依赖 `tun0` 与 `pgrep -x sing-box`（同时保留 `/run/cac-net/ready` 与旧版镜像回退兼容；见 [docker-compose.yml](../../docker/docker-compose.yml#L65-L70)、[cmd_docker_runtime.sh](../../src/cmd_docker_runtime.sh#L1480-L1500)、[net-entrypoint.sh](../../docker/net-entrypoint.sh#L6-L65)）。
 
 ### 2026-12-11 既有回环基准验证（历史记录）
 
@@ -149,8 +149,9 @@
 2. **路径 B（独立 Go 透明后端，可选模式）**：
    - **严格策略等价约束**：由于默认配置 `CAC_DIRECT_DOMAIN_KEYWORDS` 非空（[docker-compose.yml](../../docker/docker-compose.yml#L25)），独立 Go 透明后端只有在**能证明与当前生效策略完全等价**的配置下才允许启用（若启用域名分流，需在独立后端实现等价 SNI/Host 路由且不破坏 2.4 节交接正确性；否则整机自动回退 `sing-box`，禁止仅按 TCP 443 抢流量）。
    - **明文协议限定**：仅当上游为明文 SOCKS5 且非 Mihomo 复杂链时可启用；其他协议自动回退 `sing-box`。
-3. **健康检查与运行态契约解耦**：
-   - 同步改造 [docker-compose.yml](../../docker/docker-compose.yml#L60-L65) 健康检查、[cmd_docker_runtime.sh](../../src/cmd_docker_runtime.sh#L740-L757) `_dk_wait_net_ready` 与 [net-entrypoint.sh](../../docker/net-entrypoint.sh#L561-L581) watchdog，由统一的网关运行态状态文件（记录配置模式、实际生效模式、活跃会话数、累计重定向/splice 字节、降级原因）驱动就绪判断，解除对 `tun0` 与 `pgrep -x sing-box` 的硬编码耦合。
+3. **健康检查与运行态契约解耦（已落地）**：
+   - 已改造 [docker-compose.yml](../../docker/docker-compose.yml#L65-L70) 健康检查、[cmd_docker_runtime.sh](../../src/cmd_docker_runtime.sh#L1480-L1500) `_dk_wait_net_ready`、[cmd_docker.sh](../../src/cmd_docker.sh#L1228-L1242) 与 [net-entrypoint.sh](../../docker/net-entrypoint.sh#L6-L65) watchdog，由统一状态文件 `/run/cac-net/status.json`（记录 `configured_mode`、`effective_mode`、`backend`、`backend_pid`、`tun_dev`、`killswitch_active`、`ipv6_blocked`、`fallback_reason`、`updated_at`）驱动就绪判断，解除了对 `tun0` 与 `pgrep -x sing-box` 的硬编码耦合。
+   - 线二 `cac-ebpf/` 原型已补齐 `--outbound-mark`（`SO_MARK`）/`--outbound-interface`（`SO_BINDTODEVICE`）与 `internal/tproxy/installer.go`（共存 `nftables` TPROXY 安装与原子回滚）；路径 B 正式接入生产 `Dockerfile.net` 仍严格受 3.1 节多容器压测收益与安全威胁模型门禁约束。
    - 启动顺序固定为：先验证 `cac_killswitch`（及 `cac_block_v6`）→ 验证主后端与可选加速自检 → 写入 `/run/cac-net/ready`。加速初始化失败但主后端健康时自动降级并报告原因；出口策略或主后端失效时立即撤销 ready 并退出触发恢复。
    - 严格保持 `SINGBOX_ENABLE=0` 的 SSH-only 语义不变。
    - 回滚演练：关闭加速并执行 `cac docker net restart` 仅重建 `net`，验证 `cac` 保持运行、新连接恢复、旧连接中断可观测且全程受 kill-switch 约束。

@@ -442,9 +442,7 @@ _dk_migrate_inspect_stack() {
 
   main_json="$(_dk_host_docker inspect "$main_name" 2>/dev/null)" || main_json=""
   net_json="$(_dk_host_docker inspect "$net_name" 2>/dev/null)" || net_json=""
-  if [[ "$dind_on" == "1" ]]; then
-    dind_json="$(_dk_host_docker inspect "$dind_name" 2>/dev/null)" || dind_json=""
-  fi
+  dind_json="$(_dk_host_docker inspect "$dind_name" 2>/dev/null)" || dind_json=""
 
   target_main_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$target_main_img" 2>/dev/null || true)"
   target_net_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$target_net_img" 2>/dev/null || true)"
@@ -547,6 +545,9 @@ else:
     if dind_on:
         if "/run/cac-dind" not in mount_dsts or env_map.get("DOCKER_HOST") != "unix:///run/cac-dind/docker.sock":
             reasons.append("workstation missing isolated DinD client socket/DOCKER_HOST")
+    else:
+        if "/run/cac-dind" in mount_dsts or env_map.get("DOCKER_HOST") == "unix:///run/cac-dind/docker.sock":
+            reasons.append("workstation still mounts DinD socket/DOCKER_HOST while CAC_ENABLE_DIND=0")
 
 if net is None:
     reasons.append("gateway container missing (legacy single-container architecture)")
@@ -571,6 +572,10 @@ else:
         net_nets = sorted(((net.get("NetworkSettings") or {}).get("Networks") or {}).keys())
         if not any(n.endswith("cac_dind_lan") for n in net_nets) or env_map.get("CAC_ENABLE_DIND") != "1":
             reasons.append("gateway missing isolated cac_dind_lan network or DinD configuration")
+    else:
+        net_nets = sorted(((net.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+        if any(n.endswith("cac_dind_lan") for n in net_nets) or env_map.get("CAC_ENABLE_DIND") == "1":
+            reasons.append("gateway still attached to cac_dind_lan or CAC_ENABLE_DIND=1 while DinD is disabled")
 
 if dind_on:
     if dind is None:
@@ -592,6 +597,8 @@ if dind_on:
             dind_devs = [d.get("PathOnHost") or d.get("PathInContainer") or "" for d in (hc.get("Devices") or [])]
             if "/dev/net/tun" not in dind_devs:
                 reasons.append("rootless DinD sidecar missing /dev/net/tun device (required by rootlesskit vpnkit)")
+elif dind is not None:
+    reasons.append("isolated DinD sidecar container still exists while CAC_ENABLE_DIND=0")
 
 for r in reasons:
     print(f"REASON={r}")
@@ -1114,10 +1121,10 @@ _dk_cmd_migrate() {
     local file_dind_flag="" file_dind_mode="" file_dind_allow=""
     file_dind_flag="$(_dk_read_env CAC_ENABLE_DIND 2>/dev/null || true)"
     [[ -z "$file_dind_flag" ]] && file_dind_flag="1"
+    env_dind_name="$(_dk_read_env CAC_DIND_CONTAINER_NAME 2>/dev/null || true)"
+    env_dind_name="${env_dind_name:-boris-dind}"
     if [[ "$file_dind_flag" == "1" || "$file_dind_flag" == "true" ]]; then
       env_dind_on=1
-      env_dind_name="$(_dk_read_env CAC_DIND_CONTAINER_NAME 2>/dev/null || true)"
-      env_dind_name="${env_dind_name:-boris-dind}"
       env_dind_subnet="$(_dk_read_env CAC_DIND_LAN_SUBNET 2>/dev/null || true)"
       env_dind_subnet="${env_dind_subnet:-192.168.189.0/24}"
       file_dind_mode="$(_dk_read_env CAC_DIND_MODE 2>/dev/null || true)"

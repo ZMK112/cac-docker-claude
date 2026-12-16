@@ -17,21 +17,22 @@ Hard-isolated dual-container Docker runtime for Claude Code workspaces.
 [Internet / Proxy Exit]
           ▲
           │ (URI / Mihomo chain via sing-box TUN)
-┌─────────┴──────────────────────────────────────────────┐
-│ net (gateway container — Dockerfile.net)               │
-│ - Owns sing-box, tun0, /dev/net/tun, PROXY_URI         │
-│ - Serves LAN DNS on 192.168.188.2:53 (DoH / direct)    │
-│ - Publishes host SSH (0.0.0.0:2222) -> main:22         │
-└───────────────────────────┬────────────────────────────┘
-                            │ internal: true LAN (192.168.188.0/24)
-                            ▼
-┌────────────────────────────────────────────────────────┐
-│ cac (workstation container — Dockerfile)               │
-│ - Single clean eth0 (192.168.188.10) -> gw 192.168.188.2│
-│ - No tun0, no sing-box, no /dev/net/tun, no proxy env  │
-│ - Virtual desktop (Xvfb :99 + Openbox + D-Bus + xclip) │
-│ - Non-privileged (Claude + Codex + agy + Playwright)   │
-└────────────────────────────────────────────────────────┘
+┌─────────┴─────────────────────────────────────────────────────────────┐
+│ net (gateway container — Dockerfile.net)                              │
+│ - Owns sing-box, tun0, /dev/net/tun, PROXY_URI, kill-switch           │
+│ - Serves LAN DNS on 192.168.188.2:53 & DinD DNS on 192.168.189.2:53   │
+│ - Publishes host SSH (0.0.0.0:2222) -> main:22                        │
+└───────────────┬───────────────────────────────────┬───────────────────┘
+                │ internal: true cac_lan            │ internal: true cac_dind_lan
+                │ (192.168.188.0/24)                │ (192.168.189.0/24, default on)
+                ▼                                   ▼
+┌────────────────────────────────────┐  ┌──────────────────────────────────┐
+│ cac (workstation — Dockerfile)     │  │ dind (isolated sidecar, default) │
+│ - eth0 192.168.188.10 -> gw .188.2 │  │ - 192.168.189.20 -> gw .189.2    │
+│ - No tun0 / sing-box / proxy env   │  │ - Dedicated dockerd (no host     │
+│ - Virtual desktop (:99, Playwright)│  │   docker.sock, /workspace only)  │
+│ - Claude + Codex + agy + Docker CLI├──┘   Unix socket /run/cac-dind      │
+└────────────────────────────────────┘  └──────────────────────────────────┘
 ```
 
 ## Platform Support
@@ -196,7 +197,7 @@ IPv6 is disabled on `all`/`default`/`lo` in both containers, on both Compose net
 
 - **Password-protected `root` / `sudo` & isolated root shell environment**: Passwordless `sudo` (`NOPASSWD:ALL`) is disabled so in-container agents cannot escalate privileges. Interactive `sudo` / `sudo -i` prompts for the container `root` password (`Defaults rootpw`, `Defaults timestamp_timeout=0`, never cached and never exposed in container env). Root login shells load only root-owned `/etc/cac/root.env` (never user dotfiles or `~/.cac-env`), user home initialization executes with dropped runtime-user privileges, and Compose healthchecks run non-login `--noprofile --norc` checks.
 - **Private X11 `XAUTHORITY`**: `Xvfb` enforces cookie authentication (`-auth /run/user/<uid>/Xauthority`, `-nolisten tcp`, no `-ac`) so other local UIDs cannot snoop or overwrite the X11 clipboard.
-- **Minimal SUID/SGID surface**: Unnecessary SUID/SGID bits (`su`, `mount`, `umount`, `passwd`, etc.) are stripped at build time; only `bwrap`, `chrome-sandbox`, and `sudo` retain SUID root.
+- **Minimal SUID/SGID surface**: Unnecessary SUID/SGID bits (`su`, `mount`, `umount`, `passwd`, etc.) are stripped at build time; only `bwrap`, `chrome-sandbox`, and `sudo` retain SUID root (plus SGID `shadow` on `/usr/sbin/unix_chkpwd` for PAM password verification).
 - **Capability & PID limits**: Workstation drops `MKNOD`, `NET_RAW`, and `SETFCAP`, and sets `pids_limit: 2048` (`CAC_PIDS_LIMIT`). It sets `security_opt: systempaths=unconfined` so Linux kernel `fs_fully_visible()` allows non-root unprivileged `user+pid+mount-proc` sandboxes (such as `agy` auto mode), while the runtime user remains non-root (`CapEff=0`) with root-only kernel `/proc/sys*` and `/proc/sysrq-trigger` protections intact. On native Ubuntu 24.04+ Linux hosts with `kernel.apparmor_restrict_unprivileged_userns=1` (which blocks both `rootless` DinD and in-container `agy` auto mode), persist the override on the host (`echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-cac-userns.conf && sudo sysctl -p /etc/sysctl.d/99-cac-userns.conf`) — `install.sh`, `cac docker start/restart`, `cac docker dind on`, and `cac migrate` detect this automatically.
 - **Host mount guardrails**: `cac docker start`, `restart`, and `mount add` refuse to mount `/` or `$HOME` (or sensitive paths like `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.cac`, `/etc`) into the container unless explicitly overridden with `CAC_ALLOW_UNSAFE_WORKSPACE=1` / `CAC_ALLOW_UNSAFE_MOUNT=1`.
 
@@ -243,8 +244,9 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 
 - [Documentation Index](docs/README.md)
 - [Isolated DinD Sidecar Design](docs/design/DIND_ISOLATION.md)
+- [SOCKS5 Gateway Performance Plan](docs/design/SOCKS5_GATEWAY_PERFORMANCE.md)
 - [`cac-clip` Image & File Clipboard Sync](cac-clip/README.md)
-- Audit Reports: [v0.2.22 Code Audit](docs/audits/CODE_REVIEW_v0.2.22.md) · [DinD Design Audit](docs/audits/DIND_DESIGN_REVIEW.md) · [v0.2.5 Security Audit](docs/audits/SECURITY_REVIEW.md) · [v0.2.3 Code Audit](docs/audits/CODEX_REVIEW.md)
+- Audit Reports: [v0.2.31 Code & Runtime Audit](docs/audits/CODE_REVIEW_v0.2.31.md) · [SOCKS5 Gateway Design Audit](docs/audits/SOCKS5_GATEWAY_DESIGN_REVIEW.md) · [v0.2.22 Code Audit](docs/audits/CODE_REVIEW_v0.2.22.md) · [DinD Design Audit](docs/audits/DIND_DESIGN_REVIEW.md) · [v0.2.5 Security Audit](docs/audits/SECURITY_REVIEW.md) · [v0.2.3 Code Audit](docs/audits/CODEX_REVIEW.md)
 
 ## Release
 

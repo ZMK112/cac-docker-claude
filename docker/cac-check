@@ -15,8 +15,10 @@ done
 
 # Snapshot caller env BEFORE sourcing /etc/cac/runtime.env so env-leak checks
 # genuinely detect variables leaked into the calling shell.
+# Note: CAC_GATEWAY_IP is legitimately set in container Config.Env for PID 1 boot
+# and stripped by /etc/cac/runtime.env, so it is verified post-source in check_isolation().
 _CALLER_ENV_LEAKS=()
-for _v in PROXY_URI HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD CAC_GATEWAY_IP; do
+for _v in PROXY_URI HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy CAC_SINGBOX_CONFIG_B64 SINGBOX_ENABLE CAC_SSH_PASSWORD; do
   [[ -n "${!_v:-}" ]] && _CALLER_ENV_LEAKS+=("env:${_v}")
 done
 _CALLER_AUTH_LEAKS="${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}"
@@ -650,7 +652,7 @@ check_cpp_toolchain() {
     echo "C++ toolchain check failed (${failed_tools:-exit $rc}; run cac-cpp-check for details)"
     return 1
   fi
-  echo "${ok_count:-20} pinned C++ tools verified (cac-cpp-check ok)"
+  echo "${ok_count:-21} pinned C++ tools verified (cac-cpp-check ok)"
 }
 
 check_image_version() {

@@ -5,40 +5,40 @@ _dk_run_cac_check() {
   local quick_flag="${1:-}" runtime_user work_dir="" out="" rc="" status="" printed_lines=0 line_count=""
   runtime_user="$(_dk_runtime_user_name)"
   work_dir="$(
-    _dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -lc 'umask 077 && mktemp -d /tmp/cac-docker-check.XXXXXX' 2>/dev/null |
+    _dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -c 'umask 077 && mktemp -d /tmp/cac-docker-check.XXXXXX' 2>/dev/null |
       tr -d '\r\n'
   )"
   [[ -n "$work_dir" ]] || { _err "Failed to initialize temporary check directory inside container"; return 1; }
   out="${work_dir}/out"
   rc="${work_dir}/rc"
 
-  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_RC="$rc" -e CAC_CHK_ARGS="$quick_flag" "$_dk_service" sh -lc \
-    '(cac-check $CAC_CHK_ARGS >"$CAC_CHK_OUT" 2>&1; printf "%s" $? >"$CAC_CHK_RC") &' >/dev/null
+  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_RC="$rc" -e CAC_CHK_ARGS="$quick_flag" "$_dk_service" sh -c \
+    '(/usr/local/bin/cac-check $CAC_CHK_ARGS >"$CAC_CHK_OUT" 2>&1; printf "%s" $? >"$CAC_CHK_RC") &' >/dev/null
 
   for _ in $(seq 1 90); do
     line_count="$(
-      _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" "$_dk_service" sh -lc 'test -f "$CAC_CHK_OUT" && wc -l < "$CAC_CHK_OUT"' 2>/dev/null |
+      _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" "$_dk_service" sh -c 'test -f "$CAC_CHK_OUT" && wc -l < "$CAC_CHK_OUT"' 2>/dev/null |
         tr -d '\r\n'
     )"
     if [[ "$line_count" =~ ^[0-9]+$ ]] && (( line_count > printed_lines )); then
-      _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_START="$((printed_lines + 1))" -e CAC_CHK_END="$line_count" "$_dk_service" sh -lc \
+      _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_START="$((printed_lines + 1))" -e CAC_CHK_END="$line_count" "$_dk_service" sh -c \
         'sed -n "${CAC_CHK_START},${CAC_CHK_END}p" "$CAC_CHK_OUT"' 2>/dev/null || true
       printed_lines=$line_count
     fi
-    status=$(_dk_compose exec -T -u "$runtime_user" -e CAC_CHK_RC="$rc" "$_dk_service" sh -lc 'test -f "$CAC_CHK_RC" && cat "$CAC_CHK_RC"' 2>/dev/null || true)
+    status=$(_dk_compose exec -T -u "$runtime_user" -e CAC_CHK_RC="$rc" "$_dk_service" sh -c 'test -f "$CAC_CHK_RC" && cat "$CAC_CHK_RC"' 2>/dev/null || true)
     [[ -n "$status" ]] && break
     sleep 1
   done
 
   line_count="$(
-    _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" "$_dk_service" sh -lc 'test -f "$CAC_CHK_OUT" && wc -l < "$CAC_CHK_OUT"' 2>/dev/null |
+    _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" "$_dk_service" sh -c 'test -f "$CAC_CHK_OUT" && wc -l < "$CAC_CHK_OUT"' 2>/dev/null |
       tr -d '\r\n'
   )"
   if [[ "$line_count" =~ ^[0-9]+$ ]] && (( line_count > printed_lines )); then
-    _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_START="$((printed_lines + 1))" -e CAC_CHK_END="$line_count" "$_dk_service" sh -lc \
+    _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_START="$((printed_lines + 1))" -e CAC_CHK_END="$line_count" "$_dk_service" sh -c \
       'sed -n "${CAC_CHK_START},${CAC_CHK_END}p" "$CAC_CHK_OUT"' 2>/dev/null || true
   fi
-  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_DIR="$work_dir" "$_dk_service" sh -lc 'rm -rf "$CAC_CHK_DIR"' >/dev/null 2>&1 || true
+  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_DIR="$work_dir" "$_dk_service" sh -c 'rm -rf "$CAC_CHK_DIR"' >/dev/null 2>&1 || true
   [[ -n "$status" ]] || { _err "cac-check did not finish"; return 1; }
   [[ "$status" == "0" ]]
 }
@@ -384,9 +384,11 @@ _dk_cmd_mount() {
         echo ""
         _warn "A Docker container is already running for this install."
         if _dk_prompt_yes_no "Recreate the running Docker container now to apply this removal?" "N"; then
+          _dk_refresh_image_ref
+          _dk_refresh_build_mode
           recreate_workspace="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
           CAC_WORKSPACE_HOST="$recreate_workspace" _dk_compose up -d --force-recreate || return 1
-          if ! _dk_wait_runtime_ready; then
+          if ! CAC_WORKSPACE_HOST="$recreate_workspace" _dk_wait_runtime_ready; then
             _dk_abort_startup
             _err "Container did not become ready after removing the mount"
             return 1
@@ -1226,10 +1228,18 @@ _dk_cmd_net_status() {
   printf "  SSH listen: %s:%s -> %s:%s\n" "$ssh_bind" "$ssh_port" "${CAC_MAIN_IP:-192.168.188.10}" "${CAC_SSH_CONTAINER_PORT:-22}"
 
   if [[ "$net_state" == "running" ]]; then
-    _dk_compose exec -T "$_dk_net_service" sh -lc 'ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1' 2>/dev/null && tun_status="active (sing-box + tun0)"
-    _dk_compose exec -T "$_dk_net_service" sh -lc 'nft list table inet cac_killswitch 2>/dev/null | grep -q "policy drop"' 2>/dev/null && ks_status="enforced (forward drop)"
-    _dk_compose exec -T "$_dk_net_service" sh -lc 'test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" && nft list table ip6 cac_block_v6 2>/dev/null | grep -q "policy drop"' 2>/dev/null && v6_status="blocked" || v6_status="partial"
-    printf "  TUN:        %s\n" "$tun_status"
+    local net_status_line=""
+    net_status_line="$(_dk_compose exec -T "$_dk_net_service" sh -c '
+      if [ -r /run/cac-net/status.json ]; then
+        python3 -c '\''import json; d=json.load(open("/run/cac-net/status.json")); b=d.get("backend","none"); t=d.get("tun_dev",""); m=d.get("effective_mode",b); r=d.get("ready",False); print(("active (%s%s)" % (m, (" + " + t) if t else "")) if r else ("not ready (%s)" % m))'\'' 2>/dev/null || true
+      elif ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; then
+        printf "%s\n" "active (sing-box + tun0)"
+      fi
+    ' 2>/dev/null | tr -d '\r' | head -n1 || true)"
+    [[ -n "$net_status_line" ]] && tun_status="$net_status_line"
+    _dk_compose exec -T "$_dk_net_service" sh -c 'nft list table inet cac_killswitch 2>/dev/null | grep -q "policy drop"' 2>/dev/null && ks_status="enforced (forward drop)"
+    _dk_compose exec -T "$_dk_net_service" sh -c 'test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" && nft list table ip6 cac_block_v6 2>/dev/null | grep -q "policy drop"' 2>/dev/null && v6_status="blocked" || v6_status="partial"
+    printf "  Backend:    %s\n" "$tun_status"
     printf "  KillSwitch: %s\n" "$ks_status"
     printf "  IPv6:       %s\n" "$v6_status"
   fi
@@ -1475,7 +1485,14 @@ EOF
   done
 
   _dk_init || return 1
-  local state="not created" recreate_workspace="" bust_ts=""
+  local state="not created" recreate_workspace="" bust_ts="" built_locally=1
+  if ! _dk_can_build_local; then
+    built_locally=0
+    _warn "Local Dockerfiles are not present in $(_docker_dir); refreshing pinned prebuilt images instead of rebuilding locally."
+    if [[ "$refresh_claude" -eq 1 || "$refresh_codex" -eq 1 || "$refresh_agy" -eq 1 ]]; then
+      _warn "--refresh-* flags only apply to local Dockerfile builds and will be ignored for prebuilt images."
+    fi
+  fi
   state="$(_dk_container_state)"
   recreate_workspace="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
   bust_ts="$(date +%s)"
@@ -1496,10 +1513,18 @@ EOF
   if [[ "$state" == "running" || "$state" == "exited" || "$state" == "created" || "$state" == "restarting" ]]; then
     _dk_load_env
     _dk_prepare_host_ports || return 1
-    _info "Recreating existing container to use the rebuilt image..."
+    if [[ "$built_locally" -eq 1 ]]; then
+      _info "Recreating existing container to use the rebuilt image..."
+    else
+      _info "Recreating existing container to use the refreshed prebuilt image..."
+    fi
     CAC_WORKSPACE_HOST="$recreate_workspace" _dk_compose up -d --force-recreate || return 1
-    if _dk_wait_runtime_ready; then
-      _ok "Container recreated with rebuilt image"
+    if CAC_WORKSPACE_HOST="$recreate_workspace" _dk_wait_runtime_ready; then
+      if [[ "$built_locally" -eq 1 ]]; then
+        _ok "Container recreated with rebuilt image"
+      else
+        _ok "Container recreated with refreshed prebuilt image"
+      fi
       _info "Next: \033[1mcac docker check\033[0m"
     else
       _err "Container did not finish initialization after rebuild"
@@ -1567,10 +1592,10 @@ _dk_cmd_check() {
   net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
   if [[ "$net_state" == "running" ]]; then
     if [[ "$singbox_enabled" == "1" ]]; then
-      if _dk_compose exec -T "$_dk_net_service" sh -lc 'ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1' 2>/dev/null; then
-        _ok "Gateway running: sing-box + tun0 isolated in ${_dk_net_service} (${net_actual_platform:-unknown})"
+      if _dk_compose exec -T "$_dk_net_service" sh -c 'if [ -x /usr/local/bin/net-entrypoint.sh ] && grep -q -- "--healthcheck" /usr/local/bin/net-entrypoint.sh 2>/dev/null; then /usr/local/bin/net-entrypoint.sh --healthcheck; else ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; fi' 2>/dev/null; then
+        _ok "Gateway running and healthy in ${_dk_net_service} (${net_actual_platform:-unknown})"
       else
-        _err "Gateway running, but sing-box or tun0 is not active"
+        _err "Gateway running, but healthcheck failed (backend/kill-switch not active)"
         rc=1
       fi
     else
@@ -1629,7 +1654,7 @@ _dk_cmd_check() {
     elif ! _dk_compose exec -T "$_dk_service" grep -q 'check_cpp_toolchain' /usr/local/bin/cac-check 2>/dev/null; then
       printf "\033[1mC++ Toolchain\033[0m\n"
       if _dk_compose exec -T "$_dk_service" /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
-        _ok "All 20 pinned C++ development tools verified (details: cac docker cpp status)"
+        _ok "All 21 pinned C++ development tools verified (details: cac docker cpp status)"
       else
         _err "C++ toolchain version check failed (run: cac docker cpp status)"
         rc=1
@@ -1671,14 +1696,21 @@ _dk_cmd_check() {
     echo ""
   fi
 
+  if [[ -n "$quick_arg" ]]; then
+    echo ""
+    _info "Exit IP Comparison skipped (--quick)"
+    echo ""
+    return "$rc"
+  fi
+
   echo ""
   printf "\033[1mExit IP Comparison\033[0m\n"
   echo ""
 
   local container_ip="" host_ip="" ip_url=""
-  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com; do
-    container_ip="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 8 curl -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ "$container_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
+    container_ip="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 8 curl -4 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$container_ip" =~ ^[0-9.]+$ ]]; then
       break
     fi
     container_ip=""
@@ -1687,11 +1719,12 @@ _dk_cmd_check() {
     _ok "Container exit: \033[1m${container_ip}\033[0m"
   else
     _err "Container cannot reach exit IP probe endpoints"
+    rc=1
   fi
 
-  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com; do
-    host_ip="$(curl --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ "$host_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
+    host_ip="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$host_ip" =~ ^[0-9.]+$ ]]; then
       break
     fi
     host_ip=""
@@ -1746,6 +1779,17 @@ _dk_cmd_port() {
 }
 
 _dk_cmd_logs() {
+  case "${1:-}" in
+    -h|--help|help)
+      printf 'Usage: cac docker logs [cac|main|net|gateway|dind]\n'
+      return 0
+      ;;
+  esac
+  if [[ "$#" -gt 1 ]]; then
+    _err "Unexpected argument for 'cac docker logs': $2"
+    _info "Usage: cac docker logs [cac|main|net|gateway|dind]"
+    return 1
+  fi
   _dk_init_readonly || return 1
   local svc="${1:-$_dk_service}"
   [[ "$svc" == "main" ]] && svc="$_dk_service"
@@ -1972,24 +2016,27 @@ _dk_cmd_destroy() {
 }
 
 _dk_cmd_update() {
-  local repo="" ref="" force=0 use_lan=0 expected_sha256="" verify_pubkey="" ca_bundle=""
+  local repo="" ref="" force=0 use_lan=0 explicit_lan=0 expected_sha256="" verify_pubkey="" ca_bundle=""
   [[ "${CAC_UPDATE_SOURCE:-}" == "lan" ]] && use_lan=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --lan|--gitea)
         use_lan=1
+        explicit_lan=1
         shift
         ;;
       --ref|--branch|--tag)
         ref="${2:-}"
         [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--sha256 <hex>] [--verify-pubkey <key>] [--ca-cert <pem>] [--force]"; return 1; }
         use_lan=1
+        explicit_lan=1
         shift 2
         ;;
       --ref=*|--branch=*|--tag=*)
         ref="${1#*=}"
         [[ -n "$ref" ]] || { _err "Usage: cac update [--lan] [--ref <branch|tag>] [--repo <url|owner/repo>] [--sha256 <hex>] [--verify-pubkey <key>] [--ca-cert <pem>] [--force]"; return 1; }
         use_lan=1
+        explicit_lan=1
         shift
         ;;
       --repo)
@@ -2069,6 +2116,11 @@ EOF
   done
   case "$repo" in
     http://*|https://*|ssh://*|git@*|/*) use_lan=1 ;;
+    */*)
+      if [[ "$explicit_lan" -eq 0 && "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+        use_lan=0
+      fi
+      ;;
   esac
   if [[ "$use_lan" -eq 1 ]]; then
     _self_cmd_update_lan "$repo" "${ref:-${CAC_LAN_REF:-main}}" "$force" "$expected_sha256" "$verify_pubkey" "$ca_bundle"
@@ -2144,7 +2196,7 @@ cmd_docker() {
     clip)     _dk_cmd_clip "$@" ;;
     check)    _dk_cmd_check "$@" ;;
     port)     _dk_cmd_port "$@" ;;
-    logs)     _dk_cmd_logs "${1:-}" ;;
+    logs)     _dk_cmd_logs "$@" ;;
     update)   _dk_cmd_update "$@" ;;
     migrate)  _dk_cmd_migrate "$@" ;;
     destroy)  _dk_cmd_destroy "$@" ;;

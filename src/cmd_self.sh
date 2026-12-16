@@ -517,6 +517,12 @@ _self_host_clip_artifact_name() {
   _cac_host_clip_artifact_name
 }
 
+_self_installed_cli_version() {
+  local utils_file="${HOME}/.cac/source/src/utils.sh" bin_file="${HOME}/.cac/bin/cac"
+  [[ -f "$utils_file" && -x "$bin_file" ]] || return 1
+  sed -n 's/^CAC_VERSION="\([^"]*\)".*/\1/p' "$utils_file" | head -n 1
+}
+
 _self_stage_release_clip_binary() {
   local release_json="$1" tmp_dir="$2" verify_pubkey="${3:-}"
   local art="" clip_info="${tmp_dir}/clip-asset-info" clip_dl="${tmp_dir}/clip-dl"
@@ -625,7 +631,9 @@ _self_download_latest_stable_release() {
     [[ -n "$sig_name" && -n "$sig_url" ]] || _die "stable release ${tag} is missing required .sig signature asset"
   fi
 
-  if [[ "$force" != "1" ]] && [[ "$(_normalize_release_version "$tag")" == "$(_normalize_release_version "$CAC_VERSION")" ]]; then
+  local installed_ver=""
+  installed_ver="$(_self_installed_cli_version 2>/dev/null || true)"
+  if [[ "$force" != "1" && -n "$installed_ver" ]] && [[ "$(_normalize_release_version "$tag")" == "$(_normalize_release_version "$installed_ver")" ]]; then
     # Even if CLI version matches, install missing host cac-clip binary if the release now provides it.
     local host_art=""
     host_art="$(_self_host_clip_artifact_name 2>/dev/null || true)"
@@ -640,7 +648,7 @@ _self_download_latest_stable_release() {
       fi
     fi
     echo "  Latest stable: $(_green "$tag")" >&2
-    echo "  Current version: $(_green "v${CAC_VERSION}")" >&2
+    echo "  Current version: $(_green "v${installed_ver}")" >&2
     echo "$(_green_bold "Already up to date") $(_dim "no installation needed")" >&2
     printf '%s\n' "__CAC_ALREADY_CURRENT__"
     return 0
@@ -892,6 +900,93 @@ _self_lan_verify_archive() {
   fi
 }
 
+_self_lan_stage_release_clip_binary() {
+  local rel_json="$1" src_root="$2" tmp_dir="$3" auth_header="${4:-}" ca_bundle="${5:-}" verify_pubkey="${6:-}"
+  local art="" clip_info="${tmp_dir}/lan-clip-asset-info" clip_dl="${tmp_dir}/lan-clip-dl"
+  local bin_url="" sha_url="" sig_url=""
+  [[ -f "$rel_json" && -d "$src_root" ]] || return 0
+  art="$(_self_host_clip_artifact_name 2>/dev/null || true)"
+  [[ -n "$art" ]] || return 0
+
+  if ! python3 - "$rel_json" "$art" > "$clip_info" <<'PY' 2>/dev/null
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+want = sys.argv[2]
+assets = data.get("assets") or []
+b = next((a for a in assets if a.get("name") == want), None)
+if not b:
+    raise SystemExit(1)
+s = next((a for a in assets if a.get("name") == want + ".sha256"), None)
+g = next((a for a in assets if a.get("name") == want + ".sig"), None)
+print(b.get("browser_download_url") or b.get("url") or "")
+print((s.get("browser_download_url") or s.get("url") or "") if s else "")
+print((g.get("browser_download_url") or g.get("url") or "") if g else "")
+PY
+  then
+    return 0
+  fi
+
+  bin_url="$(sed -n '1p' "$clip_info")"
+  sha_url="$(sed -n '2p' "$clip_info")"
+  sig_url="$(sed -n '3p' "$clip_info")"
+  [[ -n "$bin_url" ]] || return 0
+  if [[ -z "$sha_url" ]]; then
+    printf '%b\n' "$(_red "error:") LAN release is missing required ${art}.sha256 checksum asset" >&2
+    return 2
+  fi
+  if [[ -n "$verify_pubkey" && -z "$sig_url" ]]; then
+    printf '%b\n' "$(_red "error:") LAN release is missing required ${art}.sig signature asset" >&2
+    return 2
+  fi
+
+  rm -rf "$clip_dl"
+  mkdir -p "$clip_dl" || return 2
+  _secure_https_download "$sha_url" "${clip_dl}/${art}.sha256" "$auth_header" "$ca_bundle" "1" || return 2
+
+  local existing_clip="${HOME}/.cac/bin/cac-clip"
+  if [[ -x "$existing_clip" ]] && python3 - "$existing_clip" "${clip_dl}/${art}.sha256" "$art" <<'PY' 2>/dev/null
+import hashlib, sys
+bin_path, sha_path, art = sys.argv[1:4]
+expected = ""
+with open(sha_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[1].lstrip("* ") == art:
+            expected = parts[0].lower()
+            break
+if not expected:
+    raise SystemExit(1)
+h = hashlib.sha256()
+with open(bin_path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+raise SystemExit(0 if h.hexdigest().lower() == expected else 1)
+PY
+  then
+    if [[ -n "$verify_pubkey" ]]; then
+      _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$ca_bundle" "1" || return 2
+      _verify_ssh_signature "$existing_clip" "${clip_dl}/${art}.sig" "$verify_pubkey" || return 2
+    fi
+    echo "  Reusing existing $art (SHA-256 matches)" >&2
+    mkdir -p "${src_root}/dist/clip" || return 2
+    cp "$existing_clip" "${src_root}/dist/clip/${art}" || return 2
+    chmod 0755 "${src_root}/dist/clip/${art}" || return 2
+    return 0
+  fi
+
+  echo "  Downloading LAN release asset: $art" >&2
+  _secure_https_download "$bin_url" "${clip_dl}/${art}" "$auth_header" "$ca_bundle" "1" || return 2
+  _verify_sha256_file "$clip_dl" "${art}.sha256" "$art" || return 2
+  if [[ -n "$verify_pubkey" ]]; then
+    _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$ca_bundle" "1" || return 2
+    _verify_ssh_signature "${clip_dl}/${art}" "${clip_dl}/${art}.sig" "$verify_pubkey" || return 2
+  fi
+  mkdir -p "${src_root}/dist/clip" || return 2
+  cp "${clip_dl}/${art}" "${src_root}/dist/clip/${art}" || return 2
+  chmod 0755 "${src_root}/dist/clip/${art}" || return 2
+  return 0
+}
+
 _self_lan_fetch_https_archive() {
   local base_url="$1" ref="$2" unpack_dir="$3" tmp_dir="$4" expected_sha256="${5:-}" verify_pubkey="${6:-}" ca_bundle="${7:-}"
   _self_reject_plaintext_http "$base_url" || return 1
@@ -956,7 +1051,10 @@ PY
             unzip -q "$z_path" -d "$unpack_dir" || return 2
             install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
             [[ -n "$install_file" ]] || return 2
-            (cd "$(dirname "$install_file")" && pwd -P)
+            local src_root=""
+            src_root="$(cd "$(dirname "$install_file")" && pwd -P)"
+            _self_lan_stage_release_clip_binary "$rel_json" "$src_root" "$tmp_dir" "$auth_header" "$ca_bundle" "$verify_pubkey" || return 2
+            printf '%s\n' "$src_root"
             return 0
           fi
         fi
@@ -1118,10 +1216,12 @@ _self_cmd_update_lan() {
   local ca_bundle="${6:-${CAC_HTTPS_CA_BUNDLE:-}}"
   local tmp_dir="" src_dir="" rc=0
 
-  if [[ "$force" != "1" && "$ref" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-    if [[ "$(_normalize_release_version "$ref")" == "$(_normalize_release_version "$CAC_VERSION")" ]]; then
+  local installed_ver=""
+  installed_ver="$(_self_installed_cli_version 2>/dev/null || true)"
+  if [[ "$force" != "1" && -n "$installed_ver" && "$ref" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+    if [[ "$(_normalize_release_version "$ref")" == "$(_normalize_release_version "$installed_ver")" ]]; then
       echo "  Target ref: $(_green "$ref")" >&2
-      echo "  Current version: $(_green "v${CAC_VERSION}")" >&2
+      echo "  Current version: $(_green "v${installed_ver}")" >&2
       echo "$(_green_bold "Already up to date") $(_dim "use --force to reinstall")" >&2
       return 0
     fi
@@ -1135,7 +1235,7 @@ _self_cmd_update_lan() {
       first == "" { first = $1 }
       END { print (deref != "" ? deref : first) }
     ' || true)"
-    if [[ "$force" != "1" && -n "$remote_sha" && -f "$lan_rev_file" ]]; then
+    if [[ "$force" != "1" && -n "$installed_ver" && -n "$remote_sha" && -f "$lan_rev_file" ]]; then
       saved_sha="$(tr -d ' \t\r\n' < "$lan_rev_file" 2>/dev/null || true)"
       if [[ -n "$saved_sha" && "$remote_sha" == "$saved_sha" ]]; then
         echo "  Target ref: $(_green "$ref") (${remote_sha::10})" >&2
