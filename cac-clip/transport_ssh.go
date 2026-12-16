@@ -82,6 +82,7 @@ type PersistentSSHSender struct {
 
 	// Hooks used by unit tests to inject deterministic behaviors without real TTYs.
 	dialTCPHook       func(ctx context.Context, addr string) (net.Conn, error)
+	agentSignersHook  func() ([]ssh.Signer, error)
 	isInteractiveHook func() bool
 	promptSecretHook  func(ctx context.Context, prompt string) (string, error)
 	defaultHandshakeD time.Duration
@@ -257,7 +258,7 @@ func (s *PersistentSSHSender) CheckFilesWithTimeout(connectCtx context.Context, 
 	defer cancelOp()
 
 	if _, _, err := s.getOrDial(opCtx); err != nil {
-		return RemoteFilesStatus{}, err
+		return RemoteFilesStatus{}, &fatalConnectError{err: err}
 	}
 	probeCtx := opCtx
 	var cancelProbe context.CancelFunc
@@ -272,14 +273,18 @@ func (s *PersistentSSHSender) CheckFilesWithTimeout(connectCtx context.Context, 
 	return parseRemoteCheckFilesOutput(out, len(files), expectedURIListSHA256)
 }
 
-func (s *PersistentSSHSender) PushFile(ctx context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error) {
+func (s *PersistentSSHSender) PushFile(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error) {
 	cleanDir, err := validateRemoteDir(remoteDir)
 	if err != nil {
 		return FilePushResult{}, err
 	}
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = s.cfg.MaxFileBytes
+	}
 	actualSHA := sha256Hex(data)
 	safeName := sanitizeRemoteFilename(file.Name)
-	script, err := BuildRemotePushFileScript(cleanDir, actualSHA[:16], safeName, int64(len(data)), actualSHA, s.cfg.MaxFileBytes)
+	script, err := BuildRemotePushFileScript(cleanDir, actualSHA[:16], safeName, int64(len(data)), actualSHA, effMax)
 	if err != nil {
 		return FilePushResult{}, err
 	}
@@ -640,6 +645,7 @@ func isSSHAuthError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unable to authenticate") ||
+		strings.Contains(msg, "too many authentication failures") ||
 		strings.Contains(msg, "no supported methods remain") ||
 		strings.Contains(msg, "no ssh password provided") ||
 		strings.Contains(msg, "interactive ssh prompt unsupported")
@@ -776,27 +782,125 @@ func (s *PersistentSSHSender) runKeepalive(client *ssh.Client, stopCh <-chan str
 	}
 }
 
+func loadIdentityPublicKeySet(paths []string) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	addPub := func(pub ssh.PublicKey) {
+		if pub != nil {
+			allowed[string(pub.Marshal())] = struct{}{}
+		}
+	}
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if b, err := os.ReadFile(p + ".pub"); err == nil {
+			if pub, _, _, _, perr := ssh.ParseAuthorizedKey(b); perr == nil {
+				addPub(pub)
+				continue
+			}
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			if pub, _, _, _, perr := ssh.ParseAuthorizedKey(b); perr == nil {
+				addPub(pub)
+				continue
+			}
+			if signer, perr := ssh.ParsePrivateKey(b); perr == nil {
+				addPub(signer.PublicKey())
+			}
+		}
+	}
+	return allowed
+}
+
 func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh.AuthMethod, error) {
 	if !s.signersLoaded {
 		s.signers, s.encryptedKeyPaths = s.loadKeySignersLocked(ctx)
 		s.signersLoaded = true
 	}
 
-	var methods []ssh.AuthMethod
-	// Try ssh-agent before local keys so keys already unlocked in the agent never
-	// force an interactive passphrase prompt.
-	if ag, cleanup, err := dialSSHAgent(); err == nil && ag != nil {
+	var agentSignersFn func() ([]ssh.Signer, error)
+	if s.agentSignersHook != nil {
+		agentSignersFn = s.agentSignersHook
+	} else if ag, cleanup, err := dialSSHAgent(); err == nil && ag != nil {
 		if s.agentCleanup != nil {
 			s.agentCleanup()
 		}
 		s.agentCleanup = cleanup
-		methods = append(methods, ssh.PublicKeysCallback(ag.Signers))
-	}
-	if len(s.signers) > 0 {
-		methods = append(methods, ssh.PublicKeys(s.signers...))
+		agentSignersFn = ag.Signers
 	}
 
-	methods = append(methods,
+	localSigners := append([]ssh.Signer(nil), s.signers...)
+	explicitAllowedPubs := loadIdentityPublicKeySet(s.resolved.IdentityFiles)
+	hasExplicitIdentities := len(s.resolved.IdentityFiles) > 0
+	identitiesOnly := s.resolved.IdentitiesOnly
+	skipDefaultIdentities := identitiesOnly || strings.TrimSpace(s.cfg.IdentityFile) != ""
+	if skipDefaultIdentities {
+		for _, ls := range localSigners {
+			if ls != nil && ls.PublicKey() != nil {
+				explicitAllowedPubs[string(ls.PublicKey().Marshal())] = struct{}{}
+			}
+		}
+	}
+
+	hasExplicitPassword := s.cachedPassword != ""
+
+	collectOrderedSigners := func(includeGeneric bool) ([]ssh.Signer, error) {
+		var agentSigners []ssh.Signer
+		if agentSignersFn != nil {
+			if list, err := agentSignersFn(); err == nil {
+				agentSigners = list
+			}
+		}
+		seenPub := make(map[string]struct{})
+		var out []ssh.Signer
+		addUnique := func(sig ssh.Signer) {
+			if sig == nil || sig.PublicKey() == nil {
+				return
+			}
+			key := string(sig.PublicKey().Marshal())
+			if _, ok := seenPub[key]; ok {
+				return
+			}
+			seenPub[key] = struct{}{}
+			out = append(out, sig)
+		}
+
+		// 1. Agent signers matching configured IdentityFile / -i entries (avoids passphrase prompts).
+		if hasExplicitIdentities || skipDefaultIdentities {
+			for _, sig := range agentSigners {
+				if sig != nil && sig.PublicKey() != nil {
+					if _, ok := explicitAllowedPubs[string(sig.PublicKey().Marshal())]; ok {
+						addUnique(sig)
+					}
+				}
+			}
+			// 2. Local signers loaded from configured IdentityFile / -i entries before generic agent keys.
+			for _, sig := range localSigners {
+				if sig != nil && sig.PublicKey() != nil {
+					if skipDefaultIdentities {
+						addUnique(sig)
+					} else if _, ok := explicitAllowedPubs[string(sig.PublicKey().Marshal())]; ok {
+						addUnique(sig)
+					}
+				}
+			}
+		}
+
+		if includeGeneric && !identitiesOnly {
+			// 3. Remaining ssh-agent keys.
+			for _, sig := range agentSigners {
+				addUnique(sig)
+			}
+			// 4. Remaining default local keys (~/.ssh/id_*).
+			for _, sig := range localSigners {
+				addUnique(sig)
+			}
+		}
+		return out, nil
+	}
+
+	passwordMethods := []ssh.AuthMethod{
 		ssh.PasswordCallback(func() (string, error) {
 			if err := ctx.Err(); err != nil {
 				return "", err
@@ -847,18 +951,43 @@ func (s *PersistentSSHSender) buildAuthMethodsLocked(ctx context.Context) ([]ssh
 			}
 			return answers, nil
 		}),
-	)
+	}
+
+	var methods []ssh.AuthMethod
+	if hasExplicitPassword {
+		// When a password was explicitly supplied (e.g. --password-stdin / CAC_CLIP_SSH_PASSWORD),
+		// try configured explicit identities first, then password auth BEFORE generic agent keys
+		// so workstations with 6+ keys in ssh-agent never trip sshd MaxAuthTries before password auth.
+		if hasExplicitIdentities || skipDefaultIdentities {
+			methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+				return collectOrderedSigners(false)
+			}))
+		}
+		methods = append(methods, passwordMethods...)
+		if !identitiesOnly {
+			methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+				return collectOrderedSigners(true)
+			}))
+		}
+	} else {
+		methods = append(methods, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+			return collectOrderedSigners(true)
+		}))
+		methods = append(methods, passwordMethods...)
+	}
 
 	return methods, nil
 }
 
 func (s *PersistentSSHSender) loadKeySignersLocked(ctx context.Context) ([]ssh.Signer, []string) {
 	candidates := append([]string{}, s.resolved.IdentityFiles...)
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
-			p := filepath.Join(home, ".ssh", name)
-			if !slices.Contains(candidates, p) {
-				candidates = append(candidates, p)
+	if !s.resolved.IdentitiesOnly && strings.TrimSpace(s.cfg.IdentityFile) == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
+				p := filepath.Join(home, ".ssh", name)
+				if !slices.Contains(candidates, p) {
+					candidates = append(candidates, p)
+				}
 			}
 		}
 	}
@@ -964,11 +1093,44 @@ func (s *PersistentSSHSender) hostKeyCallback() (ssh.HostKeyCallback, error) {
 		if !errors.As(err, &keyErr) {
 			return err
 		}
-		if len(keyErr.Want) > 0 {
+		if _, isCert := key.(*ssh.Certificate); isCert {
+			if len(keyErr.Want) > 0 {
+				return formatChangedHostKeyError(hostname, khPath, err)
+			}
+			return fmt.Errorf("SSH host certificate for %s cannot be saved automatically in accept-new mode (add a @cert-authority entry to %s): %w", hostname, khPath, err)
+		}
+		if len(keyErr.Want) > 0 && hasNonCertAuthorityWant(khPath, keyErr.Want) {
 			return formatChangedHostKeyError(hostname, khPath, err)
 		}
 		return persistAcceptNewHostKey(khPath, hostname, remote, key)
 	}, nil
+}
+
+func isCertAuthorityLine(khLines []string, lineNum int) bool {
+	if lineNum <= 0 || lineNum > len(khLines) {
+		return false
+	}
+	line := strings.TrimSpace(khLines[lineNum-1])
+	return strings.HasPrefix(line, "@cert-authority") &&
+		(len(line) == len("@cert-authority") || line[len("@cert-authority")] == ' ' || line[len("@cert-authority")] == '\t')
+}
+
+func hasNonCertAuthorityWant(khPath string, wants []knownhosts.KnownKey) bool {
+	if len(wants) == 0 {
+		return false
+	}
+	rawKH, err := os.ReadFile(khPath)
+	if err != nil {
+		// Fail closed if known_hosts cannot be re-read.
+		return true
+	}
+	khLines := strings.Split(string(rawKH), "\n")
+	for _, want := range wants {
+		if !isCertAuthorityLine(khLines, want.Line) {
+			return true
+		}
+	}
+	return false
 }
 
 var probeDummyHostPubKey = func() ssh.PublicKey {
@@ -1022,15 +1184,7 @@ func knownHostKeyAlgorithmsForFile(khPath, host string, port int) []string {
 		if want.Key == nil {
 			continue
 		}
-		isCertAuth := false
-		if want.Line > 0 && want.Line <= len(khLines) {
-			line := strings.TrimSpace(khLines[want.Line-1])
-			if strings.HasPrefix(line, "@cert-authority") &&
-				(len(line) == len("@cert-authority") || line[len("@cert-authority")] == ' ' || line[len("@cert-authority")] == '\t') {
-				isCertAuth = true
-			}
-		}
-		if isCertAuth {
+		if isCertAuthorityLine(khLines, want.Line) {
 			// A @cert-authority CA key can sign host certificates of any subject key type.
 			for _, certAlgo := range []string{
 				ssh.CertAlgoED25519v01,
@@ -1054,6 +1208,24 @@ func knownHostKeyAlgorithmsForFile(khPath, host string, port int) []string {
 			addAlgo(ssh.KeyAlgoRSA)
 		} else {
 			addAlgo(kt)
+		}
+	}
+	if len(algos) > 0 {
+		// Append standard plain host-key algorithms as lower-priority fallbacks so wildcard
+		// @cert-authority entries never prevent connecting to plain-key hosts and rotated
+		// server key types reach HostKeyCallback for an actionable mismatch error.
+		for _, fallback := range []string{
+			ssh.KeyAlgoED25519,
+			ssh.KeyAlgoECDSA256,
+			ssh.KeyAlgoECDSA384,
+			ssh.KeyAlgoECDSA521,
+			ssh.KeyAlgoRSASHA512,
+			ssh.KeyAlgoRSASHA256,
+			ssh.KeyAlgoRSA,
+			ssh.KeyAlgoSKED25519,
+			ssh.KeyAlgoSKECDSA256,
+		} {
+			addAlgo(fallback)
 		}
 	}
 	return algos
@@ -1116,7 +1288,13 @@ func persistAcceptNewHostKey(khPath, hostname string, remote net.Addr, key ssh.P
 		if !errors.As(err, &freshKeyErr) {
 			return err
 		}
-		if len(freshKeyErr.Want) > 0 {
+		if _, isCert := key.(*ssh.Certificate); isCert {
+			if len(freshKeyErr.Want) > 0 {
+				return formatChangedHostKeyError(hostname, khPath, err)
+			}
+			return fmt.Errorf("SSH host certificate for %s cannot be saved automatically in accept-new mode (add a @cert-authority entry to %s): %w", hostname, khPath, err)
+		}
+		if len(freshKeyErr.Want) > 0 && hasNonCertAuthorityWant(khPath, freshKeyErr.Want) {
 			return formatChangedHostKeyError(hostname, khPath, err)
 		}
 	}
@@ -1362,8 +1540,12 @@ func (s *SystemSSHSender) CheckFiles(ctx context.Context, files []RemoteFileSpec
 	return checkFilesWithRunner(ctx, s.cfg.Display, files, expectedURIListSHA256, s.runScript)
 }
 
-func (s *SystemSSHSender) PushFile(ctx context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error) {
-	return pushFileWithRunner(ctx, remoteDir, s.cfg.MaxFileBytes, file, data, s.runScript)
+func (s *SystemSSHSender) PushFile(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = s.cfg.MaxFileBytes
+	}
+	return pushFileWithRunner(ctx, remoteDir, effMax, file, data, s.runScript)
 }
 
 func (s *SystemSSHSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {

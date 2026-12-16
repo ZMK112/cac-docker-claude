@@ -491,8 +491,11 @@ func (m *mockImageAndFileSender) CheckFilesWithTimeout(connectCtx context.Contex
 	return m.CheckFiles(connectCtx, files, expectedURIListSHA)
 }
 
-func (m *mockImageAndFileSender) PushFile(_ context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error) {
+func (m *mockImageAndFileSender) PushFile(_ context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error) {
 	m.pushFileCount++
+	if maxFileBytes > 0 && int64(len(data)) > maxFileBytes {
+		return FilePushResult{}, fmt.Errorf("%w (%d > %d)", ErrFileTooLarge, len(data), maxFileBytes)
+	}
 	sha := sha256Hex(data)
 	rp := remoteFilePathFor(remoteDir, sha, sanitizeRemoteFilename(file.Name))
 	m.remoteFiles[rp] = append([]byte(nil), data...)
@@ -755,5 +758,320 @@ func TestIPCPushFilesAndFlagValidation(t *testing.T) {
 	}
 	if rc := run([]string{"validate", "--max-file-bytes", "0"}); rc == 0 {
 		t.Fatalf("validate --max-file-bytes 0 expected non-zero")
+	}
+}
+
+func TestSyncFilesWithDedup_FatalConnectErrorAbortsWithoutSecondDial(t *testing.T) {
+	td := t.TempDir()
+	f := filepath.Join(td, "doc.txt")
+	if err := os.WriteFile(f, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := preparePayloadFromPaths([]string{f}, MaxImageBytes, DefaultMaxFileBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := newMockImageAndFileSender()
+	sender.checkFilesErr = &fatalConnectError{err: errors.New("ssh handshake failed")}
+	cache := newMemoryDedupCache()
+
+	_, err = syncFilesWithDedup(context.Background(), sender, DefaultRemoteFileDir, payload.Files, DefaultMaxFileBytes, false, cache)
+	if err == nil || !isFatalConnectError(err) {
+		t.Fatalf("expected fatalConnectError, got %v", err)
+	}
+	if sender.checkFilesCnt != 1 || sender.pushFileCount != 0 || sender.setClipCount != 0 {
+		t.Fatalf("expected 1 CheckFiles and 0 PushFile/SetClip on fatal connect error, got check=%d push=%d clip=%d",
+			sender.checkFilesCnt, sender.pushFileCount, sender.setClipCount)
+	}
+
+	// Verify PersistentSSHSender.CheckFilesWithTimeout wraps dial errors in fatalConnectError.
+	rawSender, err := NewSSHSender(SSHConfig{
+		Target:      "nobody@127.0.0.1:1",
+		Display:     ":99",
+		HostKeyMode: HostKeyIgnore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawSender.Close()
+	ps := rawSender.(*PersistentSSHSender)
+	ps.dialTCPHook = func(_ context.Context, _ string) (net.Conn, error) {
+		return nil, errors.New("simulated ECONNREFUSED")
+	}
+	_, err = ps.CheckFilesWithTimeout(context.Background(), time.Second, []RemoteFileSpec{{
+		RemotePath: "/tmp/cac-clip/files/test/doc.txt",
+		Size:       5,
+		SHA256:     sha256Hex([]byte("hello")),
+	}}, sha256Hex([]byte("file:///tmp/cac-clip/files/test/doc.txt\r\n")))
+	if err == nil || !isFatalConnectError(err) {
+		t.Fatalf("expected PersistentSSHSender.CheckFilesWithTimeout dial failure to be fatalConnectError, got: %v", err)
+	}
+}
+
+func TestPreparePayloadPreservesLeadingAndTrailingSpacesInFilename(t *testing.T) {
+	td := t.TempDir()
+	name := "  spaced report  "
+	p := filepath.Join(td, name)
+	if err := os.WriteFile(p, []byte("spaced-payload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := preparePayloadFromPaths([]string{p + "\r\n"}, MaxImageBytes, DefaultMaxFileBytes)
+	if err != nil {
+		t.Fatalf("preparePayloadFromPaths failed on spaced filename: %v", err)
+	}
+	if len(payload.Files) != 1 || payload.Files[0].LocalPath != p || payload.Files[0].Size != int64(len("spaced-payload")) {
+		t.Fatalf("unexpected prepared file: %+v", payload.Files)
+	}
+}
+
+func TestBuildRemotePushFileScriptRejectsSymlinkParentAndTargetCollisionAndHandlesBackslashSHA(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh remote script test skipped on windows")
+	}
+
+	// 1. Symlinked intermediate parent directory under /tmp AND /var/tmp must be rejected.
+	for _, baseParent := range []string{"/tmp", "/var/tmp"} {
+		if info, err := os.Stat(baseParent); err != nil || !info.IsDir() {
+			continue
+		}
+		td, err := os.MkdirTemp(baseParent, "cac-clip-it14-")
+		if err != nil {
+			t.Skipf("cannot create temp dir in %s: %v", baseParent, err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(td) })
+
+		realDir := filepath.Join(td, "real")
+		if err := os.MkdirAll(realDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		symDir := filepath.Join(td, "sym")
+		if err := os.Symlink(realDir, symDir); err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(symDir, "sub", "leaf")
+		data := []byte("payload-14")
+		sha := sha256Hex(data)
+		script, err := BuildRemotePushFileScript(nested, sha[:16], "f.txt", int64(len(data)), sha, DefaultMaxFileBytes)
+		if err != nil {
+			t.Fatalf("BuildRemotePushFileScript(%s): %v", baseParent, err)
+		}
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Stdin = bytes.NewReader(data)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected symlink parent under %s to be rejected, succeeded with: %s", baseParent, string(out))
+		}
+		if !strings.Contains(string(out), "symlink") {
+			t.Fatalf("expected symlink refusal error under %s, got: %s", baseParent, string(out))
+		}
+	}
+
+	// 2. Existing directory or symlink at $dst_file must be rejected before mv -f.
+	td, err := os.MkdirTemp("/tmp", "cac-clip-it14-dst-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(td) })
+	data := []byte("target-collision-bytes")
+	sha := sha256Hex(data)
+	dstPath := remoteFilePathFor(td, sha, "doc.txt")
+	if err := os.MkdirAll(dstPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	scriptDir, err := BuildRemotePushFileScript(td, sha[:16], "doc.txt", int64(len(data)), sha, DefaultMaxFileBytes)
+	if err != nil {
+		t.Fatalf("BuildRemotePushFileScript: %v", err)
+	}
+	cmd := exec.Command("sh", "-c", scriptDir)
+	cmd.Stdin = bytes.NewReader(data)
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "refusing to overwrite") {
+		t.Fatalf("expected existing directory at dst_file to fail, err=%v out=%s", err, string(out))
+	}
+
+	_ = os.RemoveAll(dstPath)
+	victim := filepath.Join(td, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, dstPath); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command("sh", "-c", scriptDir)
+	cmd2.Stdin = bytes.NewReader(data)
+	if out, err := cmd2.CombinedOutput(); err == nil || !strings.Contains(string(out), "refusing to overwrite") {
+		t.Fatalf("expected existing symlink at dst_file to fail, err=%v out=%s", err, string(out))
+	}
+
+	// 3. Item 28: sha256_file reads via stdin redirection so backslash & leading-dash filenames match Go sha256.
+	bsDir := filepath.Join(td, `sub\dir`)
+	if err := os.MkdirAll(bsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bsFile := filepath.Join(bsDir, `-weird\file.bin`)
+	if err := os.WriteFile(bsFile, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkScript, err := BuildRemoteCheckFilesScript(":99", []RemoteFileSpec{{
+		RemotePath: bsFile,
+		Size:       int64(len(data)),
+		SHA256:     sha,
+	}}, sha256Hex([]byte("dummy")))
+	if err != nil {
+		t.Fatalf("BuildRemoteCheckFilesScript: %v", err)
+	}
+	stubBin := filepath.Join(td, "bin")
+	if err := os.MkdirAll(stubBin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stubBin, "xclip"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd3 := exec.Command("sh", "-c", checkScript)
+	cmd3.Env = append(os.Environ(), "PATH="+stubBin+":"+os.Getenv("PATH"))
+	out3, err := cmd3.CombinedOutput()
+	if err != nil {
+		t.Fatalf("BuildRemoteCheckFilesScript failed on backslash path: %v\n%s", err, string(out3))
+	}
+	if !strings.Contains(string(out3), "FILE_OK 0") {
+		t.Fatalf("expected FILE_OK 0 for backslash+leading-dash path, got:\n%s", string(out3))
+	}
+}
+
+func TestBuildRemoteSetFilesClipboardScriptConstantSizeAndSafeDecode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh remote script test skipped on windows")
+	}
+
+	// 1. Script size must stay O(1) (identical size class regardless of file count, < 6 KiB)
+	//    even for 64 files with 500-byte paths containing quotes/UTF-8.
+	onePath := []string{"/tmp/cac-clip/files/00/a.txt"}
+	oneURI := buildURIList(onePath)
+	oneScript, err := BuildRemoteSetFilesClipboardScript(":99", onePath, len(oneURI), sha256Hex(oneURI))
+	if err != nil {
+		t.Fatalf("BuildRemoteSetFilesClipboardScript(1): %v", err)
+	}
+	longName := strings.Repeat("a", 460) + "'テスト%20.txt"
+	paths := make([]string, 0, 64)
+	for i := 0; i < 64; i++ {
+		paths = append(paths, fmt.Sprintf("/tmp/cac-clip/files/%02d/%s", i, longName))
+	}
+	uriBytes := buildURIList(paths)
+	script, err := BuildRemoteSetFilesClipboardScript(":99", paths, len(uriBytes), sha256Hex(uriBytes))
+	if err != nil {
+		t.Fatalf("BuildRemoteSetFilesClipboardScript: %v", err)
+	}
+	if len(script) >= 6144 || len(script)-len(oneScript) > 16 {
+		t.Fatalf("BuildRemoteSetFilesClipboardScript is not O(1): 1-file=%d bytes, 64-long-files=%d bytes", len(oneScript), len(script))
+	}
+
+	// 2. End-to-end POSIX sh test with UTF-8, spaces, percent, and apostrophe filenames + stub xclip.
+	td, err := os.MkdirTemp("/tmp", "cac-clip-it16-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(td) })
+	stubBin := filepath.Join(td, "bin")
+	if err := os.MkdirAll(stubBin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	xclipLog := filepath.Join(td, "xclip.log")
+	xclipState := filepath.Join(td, "xclip.state")
+	xclipStub := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %s
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i) shift; cp "$1" %s; exit 0 ;;
+    -o) cat %s; exit 0 ;;
+  esac
+  shift
+done
+exit 1
+`, shellSingleQuote(xclipLog), shellSingleQuote(xclipState), shellSingleQuote(xclipState))
+	if err := os.WriteFile(filepath.Join(stubBin, "xclip"), []byte(xclipStub), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	tricky := filepath.Join(td, "テスト a%b'c.txt")
+	if err := os.WriteFile(tricky, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	okURI := buildURIList([]string{tricky})
+	okScript, err := BuildRemoteSetFilesClipboardScript(":99", []string{tricky}, len(okURI), sha256Hex(okURI))
+	if err != nil {
+		t.Fatalf("BuildRemoteSetFilesClipboardScript(ok): %v", err)
+	}
+	cmdOk := exec.Command("sh", "-c", okScript)
+	cmdOk.Env = append(os.Environ(), "PATH="+stubBin+":"+os.Getenv("PATH"))
+	cmdOk.Stdin = bytes.NewReader(okURI)
+	if out, err := cmdOk.CombinedOutput(); err != nil {
+		t.Fatalf("expected valid UTF-8/quote/percent URI to succeed, err=%v out=%s", err, string(out))
+	} else if !strings.Contains(string(out), "OK_CLIP :99 ") {
+		t.Fatalf("expected OK_CLIP receipt, got: %s", string(out))
+	}
+	if _, err := os.Stat(xclipLog); err != nil {
+		t.Fatalf("expected xclip to be invoked on valid file: %v", err)
+	}
+
+	// 3. Missing file must fail BEFORE invoking xclip.
+	_ = os.Remove(xclipLog)
+	missingPath := filepath.Join(td, "does-not-exist.txt")
+	missingURI := buildURIList([]string{missingPath})
+	missScript, err := BuildRemoteSetFilesClipboardScript(":99", []string{missingPath}, len(missingURI), sha256Hex(missingURI))
+	if err != nil {
+		t.Fatalf("BuildRemoteSetFilesClipboardScript(miss): %v", err)
+	}
+	cmdMiss := exec.Command("sh", "-c", missScript)
+	cmdMiss.Env = append(os.Environ(), "PATH="+stubBin+":"+os.Getenv("PATH"))
+	cmdMiss.Stdin = bytes.NewReader(missingURI)
+	if out, err := cmdMiss.CombinedOutput(); err == nil || !strings.Contains(string(out), "target file missing on remote") {
+		t.Fatalf("expected missing staged file to fail, err=%v out=%s", err, string(out))
+	}
+	if _, err := os.Stat(xclipLog); err == nil {
+		t.Fatal("xclip must NOT be invoked when a staged file is missing")
+	}
+}
+
+func TestPushFileRespectsPerPushMaxFileBytesOverrideAboveStartupCap(t *testing.T) {
+	td := t.TempDir()
+	bigPath := filepath.Join(td, "override.bin")
+	payload := bytes.Repeat([]byte("Z"), 8192)
+	if err := os.WriteFile(bigPath, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sha := sha256Hex(payload)
+	pf := PreparedFile{
+		LocalPath: bigPath,
+		Name:      "override.bin",
+		Size:      int64(len(payload)),
+		SHA256:    sha,
+	}
+
+	// Capture the generated remote script from DockerSender/SystemSSHSender when daemon startup
+	// cfg.MaxFileBytes is tiny (1024) but per-push override is larger (16384).
+	var gotScript string
+	fakeExec := func(_ context.Context, script string, stdin []byte) (string, error) {
+		gotScript = script
+		return fmt.Sprintf("OK_FILE %d %s\n", len(stdin), sha), nil
+	}
+	res, err := pushFileWithRunner(context.Background(), "/tmp/cac-clip/files", 16384, pf, payload, fakeExec)
+	if err != nil {
+		t.Fatalf("pushFileWithRunner with 16384 override failed: %v", err)
+	}
+	if res.Bytes != int64(len(payload)) || !strings.Contains(gotScript, "16384") {
+		t.Fatalf("expected script to carry 16384 limit, got bytes=%d script=%q", res.Bytes, gotScript)
+	}
+	// Smaller startup limit (1024) fails if override is omitted (0), proving override is honored!
+	if _, err := pushFileWithRunner(context.Background(), "/tmp/cac-clip/files", 1024, pf, payload, fakeExec); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("expected ErrFileTooLarge with 1024 limit, got: %v", err)
+	}
+
+	// End-to-end syncFilesWithDedup passes effMaxFile into FileSender.PushFile.
+	sender := newMockImageAndFileSender()
+	out, err := syncFilesWithDedup(context.Background(), sender, "/tmp/cac-clip/files", []PreparedFile{pf}, 16384, true, nil)
+	if err != nil {
+		t.Fatalf("syncFilesWithDedup(16384): %v", err)
+	}
+	if out.UploadedFiles != 1 || out.UploadedBytes != int64(len(payload)) {
+		t.Fatalf("unexpected syncFilesWithDedup outcome: %+v", out)
 	}
 }

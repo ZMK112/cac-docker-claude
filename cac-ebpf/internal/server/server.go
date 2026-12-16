@@ -181,16 +181,20 @@ func New(opts Options) (*Server, error) {
 		KeepAlive: 30 * time.Second,
 		Control:   sockCtrl,
 	}
-	if opts.UpstreamDNS != "" {
+	if opts.UpstreamDNS != "" || sockCtrl != nil {
 		dnsAddr := opts.UpstreamDNS
 		dialer.Resolver = &net.Resolver{
 			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				target := address
+				if dnsAddr != "" {
+					target = dnsAddr
+				}
 				d := net.Dialer{
 					Timeout: 3 * time.Second,
 					Control: sockCtrl,
 				}
-				return d.DialContext(ctx, network, dnsAddr)
+				return d.DialContext(ctx, network, target)
 			},
 		}
 	}
@@ -423,6 +427,18 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 // ResolveUpstreamEndpoints resolves the upstream SOCKS5 host into IPv4 AddrPorts
 // for the anti-loop policy guard.
 func ResolveUpstreamEndpoints(ctx context.Context, upstream config.UpstreamSOCKS5, dnsServer string) ([]netip.AddrPort, error) {
+	return ResolveUpstreamEndpointsWithOutbound(ctx, upstream, dnsServer, 0, "")
+}
+
+// ResolveUpstreamEndpointsWithOutbound resolves the upstream SOCKS5 host into IPv4 AddrPorts
+// while applying optional outbound SO_MARK / SO_BINDTODEVICE anti-loop controls to DNS lookups.
+func ResolveUpstreamEndpointsWithOutbound(
+	ctx context.Context,
+	upstream config.UpstreamSOCKS5,
+	dnsServer string,
+	outboundMark uint32,
+	outboundIface string,
+) ([]netip.AddrPort, error) {
 	if ip, err := netip.ParseAddr(upstream.Host); err == nil {
 		return []netip.AddrPort{netip.AddrPortFrom(ip.Unmap(), uint16(upstream.Port))}, nil
 	}
@@ -430,13 +446,21 @@ func ResolveUpstreamEndpoints(ctx context.Context, upstream config.UpstreamSOCKS
 	if err != nil {
 		return nil, err
 	}
+	sockCtrl := outboundSocketControl(outboundMark, outboundIface)
 	resolver := net.DefaultResolver
-	if normDNS != "" {
+	if normDNS != "" || sockCtrl != nil {
 		resolver = &net.Resolver{
 			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				d := net.Dialer{Timeout: 3 * time.Second}
-				return d.DialContext(ctx, network, normDNS)
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				target := address
+				if normDNS != "" {
+					target = normDNS
+				}
+				d := net.Dialer{
+					Timeout: 3 * time.Second,
+					Control: sockCtrl,
+				}
+				return d.DialContext(ctx, network, target)
 			},
 		}
 	}
@@ -453,4 +477,16 @@ func ResolveUpstreamEndpoints(ctx context.Context, upstream config.UpstreamSOCKS
 		}
 	}
 	return out, nil
+}
+
+func isLoopbackDialAddress(address string) bool {
+	host := strings.TrimSpace(address)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
 }

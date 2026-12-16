@@ -63,7 +63,7 @@ type FilesClipboardResult struct {
 // remote container filesystem and updating the remote X11 text/uri-list clipboard.
 type FileSender interface {
 	CheckFiles(ctx context.Context, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error)
-	PushFile(ctx context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error)
+	PushFile(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error)
 	SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error)
 }
 

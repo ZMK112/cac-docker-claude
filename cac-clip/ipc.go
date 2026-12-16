@@ -26,6 +26,7 @@ const ipcSocketTimeout = 185 * time.Second
 type ipcPushFilesRequest struct {
 	Paths         []string `json:"paths,omitempty"`
 	RemoteDir     string   `json:"remote_dir,omitempty"`
+	MaxFileBytes  int64    `json:"max_file_bytes,omitempty"`
 	Force         bool     `json:"force,omitempty"`
 	FromClipboard bool     `json:"from_clipboard,omitempty"`
 }
@@ -120,8 +121,12 @@ func handleTriggerConnWithFiles(
 			_, _ = fmt.Fprintln(c, "ERR invalid PNG byte length")
 			return
 		}
-		if n > effMax {
-			_, _ = fmt.Fprintf(c, "ERR image size %d exceeds maximum %d bytes\n", n, effMax)
+		ipcCap := effMax
+		if !skipCompress {
+			ipcCap = int(rawInputCapBytes(effMax))
+		}
+		if n > ipcCap {
+			_, _ = fmt.Fprintf(c, "ERR image size %d exceeds maximum %d bytes\n", n, ipcCap)
 			return
 		}
 		if payloadQuota != nil {
@@ -201,6 +206,10 @@ func handleTriggerConnWithFiles(
 				_, _ = fmt.Fprintf(c, "ERR %s\n", sanitizeSocketReply(verr.Error()))
 				return
 			}
+		}
+		if req.MaxFileBytes < 0 || req.MaxFileBytes > MaxHardFileBytes {
+			_, _ = fmt.Fprintf(c, "ERR invalid max_file_bytes %d (must be 1..%d)\n", req.MaxFileBytes, MaxHardFileBytes)
+			return
 		}
 		reply := sanitizeSocketReply(onPushFiles(req))
 		_, _ = fmt.Fprintln(c, reply)
@@ -392,6 +401,10 @@ func tryTriggerViaSocket(sockPath string, force bool) (string, bool, error) {
 }
 
 func tryPushPNGViaSocket(sockPath string, pngData []byte) (string, bool, error) {
+	return tryPushPNGWithForceViaSocket(sockPath, pngData, false)
+}
+
+func tryPushPNGWithForceViaSocket(sockPath string, pngData []byte, force bool) (string, bool, error) {
 	if sockPath == "" || runtime.GOOS == "windows" {
 		return "", false, nil
 	}
@@ -399,7 +412,7 @@ func tryPushPNGViaSocket(sockPath string, pngData []byte) (string, bool, error) 
 	if err != nil {
 		return "", false, nil
 	}
-	return sendPushPNGOnConn(conn, pngData)
+	return sendPushPNGWithHeaderOnConn(conn, "push-png", pngData, force)
 }
 
 func tryPushPNGExactViaSocket(sockPath string, pngData []byte, force bool) (string, bool, error) {

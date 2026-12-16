@@ -4,7 +4,10 @@ package relay
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -71,5 +74,149 @@ func TestWaitDirectionDrainWithAcceptsEnqueuedTIOCOUTQWithoutRemoteACK(t *testin
 	)
 	if err == nil || !strings.Contains(err.Error(), "sockmap dst drain stalled") {
 		t.Fatalf("expected stall error, got: %v", err)
+	}
+}
+
+func TestRunBidirectionalHandoffCancelsPeerOnOneSidedError(t *testing.T) {
+	ctx := context.Background()
+	handoffCtx, cancelHandoff := context.WithCancel(ctx)
+	defer cancelHandoff()
+
+	peerCanceled := make(chan struct{})
+	boom := errors.New("dir1 drain failed")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runBidirectionalHandoff(
+			ctx,
+			cancelHandoff,
+			func() error { return boom },
+			func() error {
+				<-handoffCtx.Done()
+				close(peerCanceled)
+				return handoffCtx.Err()
+			},
+		)
+	}()
+
+	select {
+	case <-peerCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("peer goroutine was NOT canceled when sibling direction errored (deadlock regression)")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, boom) {
+			t.Fatalf("got error %v, want %v", err, boom)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("runBidirectionalHandoff did not return promptly after sibling cancellation")
+	}
+}
+
+func TestWaitPhaseAQuiesceWaitsMinWhenMetaEmptyOrZero(t *testing.T) {
+	quiesceMin := 12 * time.Millisecond
+	quiesceMax := 200 * time.Millisecond
+
+	// 1. Even when queued==0 and MetaMap has LastRedirectNs==0, Phase A must wait >= quiesceMin
+	//    so in-flight BPF verdicts finish updating MetaMap.
+	start := time.Now()
+	err := waitPhaseAQuiesceWith(
+		context.Background(),
+		quiesceMin,
+		quiesceMax,
+		func() (int, error) { return 0, nil },
+		func() (uint64, bool) { return 0, false },
+		func() uint64 { return uint64(time.Now().UnixNano()) },
+	)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("waitPhaseAQuiesceWith returned error: %v", err)
+	}
+	if elapsed < quiesceMin {
+		t.Fatalf("Phase A exited prematurely in %v (< %v) when MetaMap was empty", elapsed, quiesceMin)
+	}
+
+	// 2. When a redirect timestamp appears mid-quiesce, Phase A waits quiesceMin past LastRedirectNs.
+	var calls atomic.Int32
+	var baseNs uint64 = 1_000_000_000
+	var nowNs atomic.Uint64
+	nowNs.Store(baseNs)
+	err = waitPhaseAQuiesceWith(
+		context.Background(),
+		5*time.Millisecond,
+		200*time.Millisecond,
+		func() (int, error) { return 0, nil },
+		func() (uint64, bool) {
+			c := calls.Add(1)
+			if c == 1 {
+				return 0, true
+			}
+			// Advance simulated monotonic clock on each poll after recording redirect at baseNs.
+			nowNs.Add(uint64(2 * time.Millisecond))
+			return baseNs, true
+		},
+		func() uint64 { return nowNs.Load() },
+	)
+	if err != nil {
+		t.Fatalf("waitPhaseAQuiesceWith redirect update error: %v", err)
+	}
+	if got := calls.Load(); got < 4 {
+		t.Fatalf("expected >=4 polls until nowNs-lastNs >= quiesceMin, got %d", got)
+	}
+
+	// 3. Even when MetaMap already holds a stale lastNs >= quiesceMin old, Phase A must still wait
+	//    at least quiesceMin from phaseAStart so an in-flight BPF verdict has time to update MetaMap.
+	staleStart := time.Now()
+	staleNow := uint64(5_000_000_000)
+	staleLast := staleNow - uint64(50*time.Millisecond)
+	err = waitPhaseAQuiesceWith(
+		context.Background(),
+		quiesceMin,
+		quiesceMax,
+		func() (int, error) { return 0, nil },
+		func() (uint64, bool) { return staleLast, true },
+		func() uint64 { return staleNow },
+	)
+	staleElapsed := time.Since(staleStart)
+	if err != nil {
+		t.Fatalf("waitPhaseAQuiesceWith stale lastNs error: %v", err)
+	}
+	if staleElapsed < quiesceMin {
+		t.Fatalf("Phase A exited prematurely in %v (< %v) on stale lastNs > 0", staleElapsed, quiesceMin)
+	}
+}
+
+func TestSockmapOrderingInvariants(t *testing.T) {
+	data, err := os.ReadFile("sockmap_linux.go")
+	if err != nil {
+		t.Fatalf("read sockmap_linux.go: %v", err)
+	}
+	src := string(data)
+
+	// Item 6: On EPOLLRDHUP, PeerMap.Delete(&srcCookie) must precede waitDirectionDrain.
+	rdhupIdx := strings.Index(src, "if evMask&unix.EPOLLRDHUP != 0 {")
+	if rdhupIdx < 0 {
+		t.Fatal("missing EPOLLRDHUP branch in sockmap_linux.go")
+	}
+	rdhupSection := src[rdhupIdx : rdhupIdx+800]
+	delIdx := strings.Index(rdhupSection, "e.objs.PeerMap.Delete(&srcCookie)")
+	drainIdx := strings.Index(rdhupSection, "e.waitDirectionDrain(")
+	if delIdx < 0 || drainIdx < 0 || delIdx >= drainIdx {
+		t.Fatalf("PeerMap.Delete(&srcCookie) (idx=%d) must occur BEFORE waitDirectionDrain (idx=%d) on EPOLLRDHUP", delIdx, drainIdx)
+	}
+
+	// Item 19: Partial attach after insertSockHash(client, cCookie) must hand off via handoffToCopyWhileAttached, not detachPair.
+	attachIdx := strings.Index(src, "if err := e.insertSockHash(upstream, uCookie); err != nil {")
+	step6Idx := strings.Index(src, "// Step 6:")
+	if attachIdx < 0 || step6Idx <= attachIdx {
+		t.Fatalf("missing partial attach section between insertSockHash(upstream, uCookie) (%d) and Step 6 (%d)", attachIdx, step6Idx)
+	}
+	attachSection := src[attachIdx:step6Idx]
+	if strings.Contains(attachSection, "e.detachPair(") {
+		t.Fatalf("partial attach error path after insertSockHash(client) must NOT call detachPair; use handoffToCopyWhileAttached")
+	}
+	if strings.Count(attachSection, "e.handoffToCopyWhileAttached(") < 3 {
+		t.Fatalf("expected all 3 partial attach error paths (upstream sockhash + 2 peer_map updates) to call handoffToCopyWhileAttached, got:\n%s", attachSection)
 	}
 }

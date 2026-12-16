@@ -45,11 +45,11 @@ func validateRemoteFilePath(raw string) (string, error) {
 const remoteSHA256FileFn = `
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print tolower($1)}'
+    sha256sum < "$1" | awk '{print tolower($1)}'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print tolower($1)}'
+    shasum -a 256 < "$1" | awk '{print tolower($1)}'
   elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+    openssl dgst -sha256 < "$1" | awk '{print tolower($NF)}'
   else
     printf ''
   fi
@@ -464,12 +464,25 @@ func BuildRemotePushFileScript(remoteDir string, shaPrefix string, safeName stri
 	}
 	readCap := effMax + 1
 
-	// Also check intermediate parent if using default /tmp/cac-clip/files layout.
-	var parentCheck string
-	parentDir := path.Dir(cleanDir)
-	if parentDir != "/" && parentDir != "/tmp" && parentDir != "/var/tmp" && strings.HasPrefix(cleanDir, "/tmp/") {
-		parentCheck = fmt.Sprintf("ensure_safe_dir %s\n", shellSingleQuote(parentDir))
+	// Verify every intermediate parent directory under shared world-writable roots (/tmp, /var/tmp)
+	// so symlink or foreign-owner hijacks at any depth are rejected before mkdir -p / write.
+	var parentChecks strings.Builder
+	for _, rootPrefix := range []string{"/tmp/", "/var/tmp/"} {
+		if strings.HasPrefix(cleanDir, rootPrefix) {
+			rel := strings.TrimPrefix(cleanDir, rootPrefix)
+			parts := strings.Split(rel, "/")
+			cur := strings.TrimSuffix(rootPrefix, "/")
+			for i := 0; i < len(parts)-1; i++ {
+				if parts[i] == "" {
+					continue
+				}
+				cur = cur + "/" + parts[i]
+				fmt.Fprintf(&parentChecks, "ensure_safe_dir %s\n", shellSingleQuote(cur))
+			}
+			break
+		}
 	}
+	parentCheck := parentChecks.String()
 
 	return remoteSHA256FileFn + remoteEnsureSafeDirFn + fmt.Sprintf(`
 umask 077
@@ -520,6 +533,10 @@ if [ "$got_sha" != "$exp_sha" ]; then
 fi
 
 chmod 0600 "$tmp_file" 2>/dev/null || true
+if [ -L "$dst_file" ] || [ -d "$dst_file" ]; then
+  echo "remote error: refusing to overwrite symlink or directory destination: $dst_file" >&2
+  exit 1
+fi
 mv -f "$tmp_file" "$dst_file" || exit 1
 trap - EXIT INT TERM
 
@@ -549,20 +566,16 @@ func BuildRemoteSetFilesClipboardScript(displayOverride string, remotePaths []st
 		return "", fmt.Errorf("invalid expected URI-list SHA-256 digest %q", expectedURIListSHA256)
 	}
 
-	var pathChecks strings.Builder
 	for _, rp := range remotePaths {
-		cleanPath, verr := validateRemoteFilePath(rp)
-		if verr != nil {
+		if _, verr := validateRemoteFilePath(rp); verr != nil {
 			return "", verr
 		}
-		fmt.Fprintf(&pathChecks, "if [ -L %s ] || [ ! -f %s ]; then printf 'remote error: target file missing on remote: %%s\\n' %s >&2; exit 1; fi\n",
-			shellSingleQuote(cleanPath), shellSingleQuote(cleanPath), shellSingleQuote(cleanPath))
 	}
 	readCap := MaxFileListClipboardBytes + 1
 
 	return resolveRemoteDisplaySnippet(d) + `
 command -v xclip >/dev/null 2>&1 || { echo "remote error: xclip is not installed on target" >&2; exit 127; }
-` + remoteSHA256FileFn + pathChecks.String() + fmt.Sprintf(`
+` + remoteSHA256FileFn + fmt.Sprintf(`
 max_bytes=%d
 read_cap=%d
 exp_bytes=%d
@@ -573,6 +586,7 @@ tmp_dir="${XDG_RUNTIME_DIR:-/tmp}"
 umask 077
 tmp_work="$(mktemp -d "${tmp_dir%%/}/cac-clip.XXXXXX")" || exit 1
 tmp="${tmp_work}/uris.txt"
+paths_file="${tmp_work}/paths.txt"
 sel_tmp="${tmp_work}/read.txt"
 trap 'rm -rf "$tmp_work"' EXIT INT TERM
 
@@ -600,6 +614,46 @@ if [ "$got_sha" != "$exp_sha" ]; then
   echo "remote error: URI-list clipboard payload SHA-256 mismatch (got ${got_sha}, expected ${exp_sha})" >&2
   exit 1
 fi
+
+LC_ALL=C awk '
+BEGIN { hex = "0123456789abcdef"; count = 0 }
+{
+  sub(/\r$/, "")
+  if ($0 == "" || substr($0, 1, 1) == "#") next
+  if (substr($0, 1, 7) != "file://") exit 2
+  s = substr($0, 8)
+  out = ""
+  i = 1
+  n = length(s)
+  while (i <= n) {
+    c = substr(s, i, 1)
+    if (c == "%%" && i + 2 <= n) {
+      h1 = index(hex, tolower(substr(s, i + 1, 1))) - 1
+      h2 = index(hex, tolower(substr(s, i + 2, 1))) - 1
+      if (h1 >= 0 && h2 >= 0) {
+        out = out sprintf("%%c", h1 * 16 + h2)
+        i += 3
+        continue
+      }
+    }
+    out = out c
+    i++
+  }
+  print out
+  count++
+}
+END { if (count == 0) exit 3 }
+' "$tmp" > "$paths_file" || {
+  echo "remote error: invalid file URI list payload" >&2
+  exit 1
+}
+
+while IFS= read -r _rf; do
+  if [ -L "$_rf" ] || [ ! -f "$_rf" ]; then
+    printf 'remote error: target file missing on remote: %%s\n' "$_rf" >&2
+    exit 1
+  fi
+done < "$paths_file"
 
 xclip -display "$disp" -selection clipboard -t text/uri-list -i "$tmp" </dev/null >/dev/null 2>&1
 rc=$?

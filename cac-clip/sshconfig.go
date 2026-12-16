@@ -20,21 +20,23 @@ import (
 //     when explicitly specified on the CLI or in the --ssh target, delegating ~/.ssh/config (Host, Include, Match,
 //     HostName, User, Port, ProxyJump, IdentityAgent, HostKeyAlias) directly to OpenSSH.
 type ResolvedSSH struct {
-	Host          string
-	Port          int
-	User          string
-	IdentityFiles []string
-	OriginalAlias string
-	ExplicitUser  string
-	ExplicitPort  int
+	Host           string
+	Port           int
+	User           string
+	IdentityFiles  []string
+	IdentitiesOnly bool
+	OriginalAlias  string
+	ExplicitUser   string
+	ExplicitPort   int
 }
 
 type sshConfigBlock struct {
-	patterns      []string
-	hostName      string
-	user          string
-	port          int
-	identityFiles []string
+	patternGroups  [][]string
+	hostName       string
+	user           string
+	port           int
+	identityFiles  []string
+	identitiesOnly string
 }
 
 const maxSSHConfigIncludeDepth = 8
@@ -174,10 +176,30 @@ func expandHomePath(p string) string {
 
 func parseSSHConfigFile(path string) ([]sshConfigBlock, error) {
 	visited := make(map[string]bool)
-	return parseSSHConfigFileRecursive(expandHomePath(path), visited, 0, []string{"*"})
+	return parseSSHConfigFileRecursive(expandHomePath(path), visited, 0, nil)
 }
 
-func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int, inheritedPatterns []string) ([]sshConfigBlock, error) {
+func clonePatternGroups(groups [][]string) [][]string {
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([][]string, len(groups))
+	for i, g := range groups {
+		cp := make([]string, len(g))
+		copy(cp, g)
+		out[i] = cp
+	}
+	return out
+}
+
+func appendPatternGroup(base [][]string, pats []string) [][]string {
+	out := clonePatternGroups(base)
+	cp := make([]string, len(pats))
+	copy(cp, pats)
+	return append(out, cp)
+}
+
+func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int, inheritedGroups [][]string) ([]sshConfigBlock, error) {
 	if depth > maxSSHConfigIncludeDepth {
 		return nil, nil
 	}
@@ -202,10 +224,7 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 	baseDir := filepath.Dir(path)
 	var blocks []sshConfigBlock
 	var cur *sshConfigBlock
-	activePatterns := append([]string{}, inheritedPatterns...)
-	if len(activePatterns) == 0 {
-		activePatterns = []string{"*"}
-	}
+	activeGroups := clonePatternGroups(inheritedGroups)
 	skipMatch := false
 
 	scanner := bufio.NewScanner(f)
@@ -221,8 +240,10 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 		switch strings.ToLower(key) {
 		case "host":
 			skipMatch = false
-			activePatterns = splitSSHConfigWords(val)
-			blocks = append(blocks, sshConfigBlock{patterns: activePatterns})
+			// Intersect this Host block's patterns with any enclosing conditional Include
+			// Host blocks so an inner `Host *` cannot escape an outer `Host foo-*`.
+			activeGroups = appendPatternGroup(inheritedGroups, splitSSHConfigWords(val))
+			blocks = append(blocks, sshConfigBlock{patternGroups: clonePatternGroups(activeGroups)})
 			cur = &blocks[len(blocks)-1]
 		case "match":
 			skipMatch = true
@@ -242,7 +263,7 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 				}
 				sort.Strings(matches)
 				for _, incPath := range matches {
-					incBlocks, ierr := parseSSHConfigFileRecursive(incPath, visited, depth+1, activePatterns)
+					incBlocks, ierr := parseSSHConfigFileRecursive(incPath, visited, depth+1, activeGroups)
 					if ierr == nil && len(incBlocks) > 0 {
 						blocks = append(blocks, incBlocks...)
 						cur = nil
@@ -254,7 +275,11 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 				continue
 			}
 			if cur == nil {
-				blocks = append(blocks, sshConfigBlock{patterns: append([]string{}, activePatterns...)})
+				groups := clonePatternGroups(activeGroups)
+				if len(groups) == 0 {
+					groups = [][]string{{"*"}}
+				}
+				blocks = append(blocks, sshConfigBlock{patternGroups: groups})
 				cur = &blocks[len(blocks)-1]
 			}
 			switch strings.ToLower(key) {
@@ -274,6 +299,15 @@ func parseSSHConfigFileRecursive(path string, visited map[string]bool, depth int
 				}
 			case "identityfile":
 				cur.identityFiles = append(cur.identityFiles, expandHomePath(unquoteSSHConfigValue(val)))
+			case "identitiesonly":
+				if cur.identitiesOnly == "" {
+					switch strings.ToLower(unquoteSSHConfigValue(val)) {
+					case "yes", "true":
+						cur.identitiesOnly = "yes"
+					case "no", "false":
+						cur.identitiesOnly = "no"
+					}
+				}
 			}
 		}
 	}
@@ -358,13 +392,13 @@ func splitSSHConfigWords(val string) []string {
 }
 
 func matchAndMergeSSHConfig(res *ResolvedSSH, blocks []sshConfigBlock) {
-	var cfgHost, cfgUser string
+	var cfgHost, cfgUser, cfgIdentitiesOnly string
 	var cfgPort int
 	seenID := make(map[string]struct{})
 	alias := res.OriginalAlias
 
 	for _, b := range blocks {
-		if !sshPatternsMatch(alias, b.patterns) {
+		if !sshPatternGroupsMatch(alias, b.patternGroups) {
 			continue
 		}
 		if cfgHost == "" && b.hostName != "" {
@@ -375,6 +409,9 @@ func matchAndMergeSSHConfig(res *ResolvedSSH, blocks []sshConfigBlock) {
 		}
 		if cfgPort == 0 && b.port > 0 {
 			cfgPort = b.port
+		}
+		if cfgIdentitiesOnly == "" && b.identitiesOnly != "" {
+			cfgIdentitiesOnly = b.identitiesOnly
 		}
 		for _, id := range b.identityFiles {
 			if _, ok := seenID[id]; !ok {
@@ -393,6 +430,21 @@ func matchAndMergeSSHConfig(res *ResolvedSSH, blocks []sshConfigBlock) {
 	if cfgPort != 0 {
 		res.Port = cfgPort
 	}
+	if cfgIdentitiesOnly == "yes" {
+		res.IdentitiesOnly = true
+	}
+}
+
+func sshPatternGroupsMatch(host string, groups [][]string) bool {
+	if len(groups) == 0 {
+		return true
+	}
+	for _, pats := range groups {
+		if !sshPatternsMatch(host, pats) {
+			return false
+		}
+	}
+	return true
 }
 
 func sshPatternsMatch(host string, patterns []string) bool {

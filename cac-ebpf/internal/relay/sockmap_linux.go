@@ -218,17 +218,17 @@ func (e *SockmapEngine) Relay(ctx context.Context, client, upstream *net.TCPConn
 		e.detachPair(cCookie, uCookie)
 		return e.fallbackWithErr(ctx, client, upstream)
 	}
+	// Once client is inserted into sock_hash, packets may enter psock->ingress_msg via SK_PASS.
+	// Never detachPair+splice on partial attach failures; hand off while attached so
+	// tcp_bpf_recvmsg_parser drains ingress_msg + sk_receive_queue with zero byte loss.
 	if err := e.insertSockHash(upstream, uCookie); err != nil {
-		e.detachPair(cCookie, uCookie)
-		return e.fallbackWithErr(ctx, client, upstream)
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 	if err := e.objs.PeerMap.Update(&cCookie, &uCookie, ebpf.UpdateAny); err != nil {
-		e.detachPair(cCookie, uCookie)
-		return e.fallbackWithErr(ctx, client, upstream)
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 	if err := e.objs.PeerMap.Update(&uCookie, &cCookie, ebpf.UpdateAny); err != nil {
-		e.detachPair(cCookie, uCookie)
-		return e.fallbackWithErr(ctx, client, upstream)
+		return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, false, false)
 	}
 
 	// Step 6: Post-attach TOCTOU check. If bytes slipped into sk_receive_queue OR
@@ -402,11 +402,10 @@ func (e *SockmapEngine) handoffToCopyWhileAttached(
 		return nil
 	}
 
-	var cMeta, uMeta bpfSockMeta
-	_ = e.objs.MetaMap.Lookup(&cCookie, &cMeta)
-	_ = e.objs.MetaMap.Lookup(&uCookie, &uMeta)
+	handoffCtx, cancelHandoff := context.WithCancel(ctx)
+	defer cancelHandoff()
 
-	stopCancel := context.AfterFunc(ctx, func() {
+	stopCancel := context.AfterFunc(handoffCtx, func() {
 		past := time.Now().Add(-time.Second)
 		_ = client.SetDeadline(past)
 		_ = upstream.SetDeadline(past)
@@ -417,32 +416,54 @@ func (e *SockmapEngine) handoffToCopyWhileAttached(
 		_ = upstream.SetDeadline(time.Time{})
 	}()
 
-	runDir := func(src, dst *net.TCPConn, srcCookie uint64, dstBaseTarget uint64, redirectedBytes uint64) error {
-		if redirectedBytes > 0 {
-			if err := e.waitDirectionDrain(ctx, src, dst, srcCookie, dstBaseTarget); err != nil {
-				return err
-			}
+	// Always quiesce and drain any in-flight kernel redirects before switching a direction
+	// to userspace copy so an in-flight bpf_sk_redirect_hash that has not yet incremented
+	// MetaMap.RedirectedBytes cannot race and reorder bytes behind userspace Write().
+	runDir := func(src, dst *net.TCPConn, srcCookie uint64, dstBaseTarget uint64) error {
+		if err := e.waitDirectionDrain(handoffCtx, src, dst, srcCookie, dstBaseTarget); err != nil {
+			return err
 		}
 		return copyOneWayOnly(dst, src, e.collector)
 	}
 
 	if clientEOF {
-		return runDir(upstream, client, uCookie, cBaseTarget, uMeta.RedirectedBytes)
+		return runDir(upstream, client, uCookie, cBaseTarget)
 	}
 	if upstreamEOF {
-		return runDir(client, upstream, cCookie, uBaseTarget, cMeta.RedirectedBytes)
+		return runDir(client, upstream, cCookie, uBaseTarget)
 	}
 
+	return runBidirectionalHandoff(
+		ctx,
+		cancelHandoff,
+		func() error { return runDir(client, upstream, cCookie, uBaseTarget) },
+		func() error { return runDir(upstream, client, uCookie, cBaseTarget) },
+	)
+}
+
+func runBidirectionalHandoff(
+	ctx context.Context,
+	cancelHandoff context.CancelFunc,
+	dir1, dir2 func() error,
+) error {
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		errCh <- runDir(client, upstream, cCookie, uBaseTarget, cMeta.RedirectedBytes)
+		err := dir1()
+		if err != nil {
+			cancelHandoff()
+		}
+		errCh <- err
 	}()
 	go func() {
 		defer wg.Done()
-		errCh <- runDir(upstream, client, uCookie, cBaseTarget, uMeta.RedirectedBytes)
+		err := dir2()
+		if err != nil {
+			cancelHandoff()
+		}
+		errCh <- err
 	}()
 	wg.Wait()
 	close(errCh)
@@ -648,12 +669,14 @@ func (e *SockmapEngine) handleSideEvent(
 	//      before propagating FIN via dst.CloseWrite().
 	if evMask&unix.EPOLLRDHUP != 0 {
 		_ = epollDelTCP(epfd, src)
+		// Delete peer_map[srcCookie] BEFORE draining so no new skbs can be redirected
+		// after Phase A snapshots RedirectedBytes; dst->src remains intact in peer_map[dstCookie].
+		_ = e.objs.PeerMap.Delete(&srcCookie)
 		if err := e.waitDirectionDrain(ctx, src, dst, srcCookie, dstBaseTarget); err != nil {
 			e.collectAndDetach(srcCookie, dstCookie)
 			*detached = true
 			return true, err
 		}
-		_ = e.objs.PeerMap.Delete(&srcCookie)
 		if hasData, _ := tcpHasReadableData(src); hasData {
 			if err := e.drainPostFinSKPass(ctx, dst, src); err != nil {
 				e.collectAndDetach(srcCookie, dstCookie)
@@ -693,28 +716,23 @@ func (e *SockmapEngine) waitDirectionDrain(
 	srcCookie uint64,
 	dstBaseTarget uint64,
 ) error {
-	// Phase A: Let any final segments in src's sk_receive_queue pass through BPF.
-	srcDeadline := time.Now().Add(psockQuiesceMax)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		queued, _ := tcpFionread(src)
-		var meta bpfSockMeta
-		lookupErr := e.objs.MetaMap.Lookup(&srcCookie, &meta)
-		if queued == 0 {
-			if lookupErr != nil || meta.LastRedirectNs == 0 {
-				break
+	// Phase A: Let any final segments in src's sk_receive_queue and any in-flight
+	// BPF verdict invocations complete before snapshotting RedirectedBytes.
+	if err := waitPhaseAQuiesceWith(
+		ctx,
+		psockQuiesceMin,
+		psockQuiesceMax,
+		func() (int, error) { return tcpFionread(src) },
+		func() (uint64, bool) {
+			var meta bpfSockMeta
+			if err := e.objs.MetaMap.Lookup(&srcCookie, &meta); err != nil {
+				return 0, false
 			}
-			nowNs := monotonicTimeNs()
-			if nowNs >= meta.LastRedirectNs && time.Duration(nowNs-meta.LastRedirectNs) >= psockQuiesceMin {
-				break
-			}
-		}
-		if time.Now().After(srcDeadline) {
-			break
-		}
-		time.Sleep(250 * time.Microsecond)
+			return meta.LastRedirectNs, true
+		},
+		monotonicTimeNs,
+	); err != nil {
+		return err
 	}
 
 	var srcMeta bpfSockMeta
@@ -745,6 +763,37 @@ func (e *SockmapEngine) waitDirectionDrain(
 			return tcpSoErrorPeek(dst)
 		},
 	)
+}
+
+func waitPhaseAQuiesceWith(
+	ctx context.Context,
+	quiesceMin, quiesceMax time.Duration,
+	readFionread func() (int, error),
+	readLastRedirectNs func() (uint64, bool),
+	nowNsFn func() uint64,
+) error {
+	phaseAStart := time.Now()
+	srcDeadline := phaseAStart.Add(quiesceMax)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		queued, _ := readFionread()
+		lastNs, ok := readLastRedirectNs()
+		if queued == 0 && time.Since(phaseAStart) >= quiesceMin {
+			if !ok || lastNs == 0 {
+				return nil
+			}
+			nowNs := nowNsFn()
+			if nowNs >= lastNs && time.Duration(nowNs-lastNs) >= quiesceMin {
+				return nil
+			}
+		}
+		if time.Now().After(srcDeadline) {
+			return nil
+		}
+		time.Sleep(250 * time.Microsecond)
+	}
 }
 
 func waitDirectionDrainWith(

@@ -119,8 +119,12 @@ func (d *DockerSender) CheckFiles(ctx context.Context, files []RemoteFileSpec, e
 	return checkFilesWithRunner(ctx, d.cfg.Display, files, expectedURIListSHA256, d.execCommand)
 }
 
-func (d *DockerSender) PushFile(ctx context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error) {
-	return pushFileWithRunner(ctx, remoteDir, d.cfg.MaxFileBytes, file, data, d.execCommand)
+func (d *DockerSender) PushFile(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = d.cfg.MaxFileBytes
+	}
+	return pushFileWithRunner(ctx, remoteDir, effMax, file, data, d.execCommand)
 }
 
 func (d *DockerSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {

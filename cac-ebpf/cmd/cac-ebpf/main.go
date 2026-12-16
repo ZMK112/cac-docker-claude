@@ -167,7 +167,7 @@ func main() {
 	if err != nil {
 		logger.Printf("warning: failed to discover local subnet broadcasts: %v", err)
 	}
-	upstreamAddrs, err := server.ResolveUpstreamEndpoints(ctx, upstream, normDNS)
+	upstreamAddrs, err := server.ResolveUpstreamEndpointsWithOutbound(ctx, upstream, normDNS, uint32(outboundMark64), strings.TrimSpace(*outboundIface))
 	if err != nil {
 		logger.Printf("warning: failed to pre-resolve upstream host %q (%v); anti-loop IP check limited to literal IP", upstream.Host, err)
 	}

@@ -290,3 +290,97 @@ func TestResolveSSHConfig_StripsInlineCommentsPreservingQuotes(t *testing.T) {
 		t.Fatalf("expected quoted '#' preserved in IdentityFile, got %q", res.IdentityFiles)
 	}
 }
+
+func TestResolveSSHConfig_ConditionalIncludeIntersectsInnerHostWildcard(t *testing.T) {
+	dir := t.TempDir()
+	confD := filepath.Join(dir, "conf.d")
+	if err := os.MkdirAll(confD, 0700); err != nil {
+		t.Fatal(err)
+	}
+	incContent := strings.Join([]string{
+		"Host *",
+		"  User staging-user",
+		"  Port 2244",
+		"Host *-eu",
+		"  HostName 10.77.0.5",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(confD, "staging.conf"), []byte(incContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mainContent := strings.Join([]string{
+		"Host staging-*",
+		"  Include conf.d/*.conf",
+		"",
+		"Host prod-1",
+		"  HostName 10.88.0.1",
+		"",
+	}, "\n")
+	cfgPath := filepath.Join(dir, "config")
+	if err := os.WriteFile(cfgPath, []byte(mainContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-matching host `prod-1` must NOT inherit inner `Host *` from conditional Include.
+	prod, err := ResolveSSHTarget("prod-1", "", 0, "", cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveSSHTarget(prod-1): %v", err)
+	}
+	if prod.User != "cherny" || prod.Port != 22 || prod.Host != "10.88.0.1" {
+		t.Fatalf("conditional Include leaked inner Host * to prod-1: %+v", prod)
+	}
+
+	// Matching host `staging-eu` inherits both inner `Host *` and inner `Host *-eu`.
+	stgEU, err := ResolveSSHTarget("staging-eu", "", 0, "", cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveSSHTarget(staging-eu): %v", err)
+	}
+	if stgEU.User != "staging-user" || stgEU.Port != 2244 || stgEU.Host != "10.77.0.5" {
+		t.Fatalf("staging-eu did not inherit conditional Include settings: %+v", stgEU)
+	}
+
+	// `staging-us` matches outer `staging-*` + inner `Host *`, but NOT inner `Host *-eu`.
+	stgUS, err := ResolveSSHTarget("staging-us", "", 0, "", cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveSSHTarget(staging-us): %v", err)
+	}
+	if stgUS.User != "staging-user" || stgUS.Port != 2244 || stgUS.Host != "staging-us" {
+		t.Fatalf("staging-us matched unexpected Host *-eu: %+v", stgUS)
+	}
+}
+
+func TestResolveSSHTarget_IdentitiesOnly(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config")
+	content := strings.Join([]string{
+		"Host strict-key",
+		"  HostName 10.10.0.1",
+		"  IdentitiesOnly yes",
+		"  IdentityFile ~/.ssh/custom_cac",
+		"",
+		"Host override-no",
+		"  HostName 10.10.0.2",
+		"  IdentitiesOnly no",
+		"",
+		"Host *",
+		"  IdentitiesOnly yes",
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfgPath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rStrict, err := ResolveSSHTarget("strict-key", "", 0, "", cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveSSHTarget(strict-key): %v", err)
+	}
+	if !rStrict.IdentitiesOnly {
+		t.Fatalf("expected IdentitiesOnly=true for strict-key, got %+v", rStrict)
+	}
+	rNo, err := ResolveSSHTarget("override-no", "", 0, "", cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveSSHTarget(override-no): %v", err)
+	}
+	if rNo.IdentitiesOnly {
+		t.Fatalf("expected first-match-wins IdentitiesOnly=false for override-no, got %+v", rNo)
+	}
+}

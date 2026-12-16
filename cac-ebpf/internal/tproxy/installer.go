@@ -26,6 +26,14 @@ type InstallConfig struct {
 	AllowCoexist bool           // whether existing table inet sing-box is allowed
 }
 
+func isReservedFWMark(mark uint32) bool {
+	return mark == 0x1022 || mark == 0x2023 || mark == 0x2024
+}
+
+func isReservedRouteTable(table int) bool {
+	return (table >= 100 && table <= 199) || (table >= 253 && table <= 255) || table == 2022
+}
+
 // Validate normalizes defaults and rejects colliding marks, tables, or malformed subnets.
 func (c *InstallConfig) Validate() error {
 	if c.TableName == "" {
@@ -40,20 +48,28 @@ func (c *InstallConfig) Validate() error {
 	if c.FWMark == 0 {
 		c.FWMark = DefaultConflictConfig().FWMark
 	}
+	if c.RouteTable < 0 {
+		return fmt.Errorf("route table %d must be positive", c.RouteTable)
+	}
 	if c.RouteTable == 0 {
 		c.RouteTable = DefaultConflictConfig().RouteTable
 	}
 	if c.RulePriority <= 0 {
 		c.RulePriority = 90
 	}
-	if c.FWMark == 0x1022 || c.FWMark == 0x2023 || c.FWMark == 0x2024 {
+	if isReservedFWMark(c.FWMark) {
 		return fmt.Errorf("fwmark 0x%x collides with reserved gateway/sing-box mark", c.FWMark)
 	}
-	if c.RouteTable == 100 || c.RouteTable == 2022 {
-		return fmt.Errorf("route table %d collides with reserved SSH/sing-box table", c.RouteTable)
+	if isReservedRouteTable(c.RouteTable) {
+		return fmt.Errorf("route table %d collides with reserved SSH/kernel/sing-box table", c.RouteTable)
 	}
-	if c.OutboundMark != 0 && c.OutboundMark == c.FWMark {
-		return fmt.Errorf("outbound mark 0x%x must differ from TPROXY fwmark", c.OutboundMark)
+	if c.OutboundMark != 0 {
+		if c.OutboundMark == c.FWMark {
+			return fmt.Errorf("outbound mark 0x%x must differ from TPROXY fwmark", c.OutboundMark)
+		}
+		if isReservedFWMark(c.OutboundMark) {
+			return fmt.Errorf("outbound mark 0x%x collides with reserved gateway/sing-box mark", c.OutboundMark)
+		}
 	}
 	if len(c.LANSubnets) == 0 {
 		return errors.New("at least one IPv4 LAN subnet is required for TPROXY capture")
@@ -74,21 +90,41 @@ func RenderNFTablesRules(cfg InstallConfig) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
+	// Declare + flush atomically so re-loading the ruleset never duplicates chains or rules.
+	fmt.Fprintf(&b, "table inet %s\n", cfg.TableName)
+	fmt.Fprintf(&b, "flush table inet %s\n", cfg.TableName)
 	fmt.Fprintf(&b, "table inet %s {\n", cfg.TableName)
 	b.WriteString("  chain prerouting {\n")
 	// Priority mangle (-150) runs before filter (0) and dstnat (-100), keeping TPROXY cleanly layered.
 	b.WriteString("    type filter hook prerouting priority mangle; policy accept;\n")
 	b.WriteString("    iifname \"lo\" return\n")
+	// Scope strictly to IPv4 so IPv6 sockets/marks (e.g. sing-box IPv6) are never modified.
+	b.WriteString("    meta nfproto != ipv4 return\n")
 	b.WriteString("    meta mark 0x1022 return\n")
 	b.WriteString("    meta mark 0x2023 return\n")
 	b.WriteString("    meta mark 0x2024 return\n")
 	if cfg.OutboundMark != 0 {
 		fmt.Fprintf(&b, "    meta mark 0x%x return\n", cfg.OutboundMark)
 	}
-	// Existing transparent sockets bypass re-interception and carry FWMark directly into local delivery.
-	fmt.Fprintf(&b, "    meta l4proto tcp socket transparent 1 meta mark set 0x%x accept\n", cfg.FWMark)
-	// Bypass link-local/loopback/multicast/broadcast destinations at the kernel boundary as defense-in-depth.
-	b.WriteString("    ip daddr { 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return\n")
+	// Never TPROXY gateway-local services (e.g. LAN -> gateway:53 TCP DNS) or subnet broadcasts.
+	b.WriteString("    fib daddr type { local, broadcast } return\n")
+	// Bypass unspecified/loopback/link-local/multicast/reserved destinations at the kernel boundary.
+	b.WriteString("    ip daddr { 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return\n")
+	// Bypass LAN-to-LAN destinations (e.g. workstation -> DinD across isolated LAN subnets).
+	for _, subnet := range cfg.LANSubnets {
+		fmt.Fprintf(&b, "    ip daddr %s return\n", subnet.Masked().String())
+	}
+	// Existing established transparent sockets for configured LAN subnets bypass re-interception
+	// and carry FWMark directly into local delivery without matching wildcard listeners (`socket wildcard 0`)
+	// or re-marking unrelated transparent sockets (e.g. sing-box in coexistence mode).
+	for _, subnet := range cfg.LANSubnets {
+		fmt.Fprintf(
+			&b,
+			"    ip saddr %s meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set 0x%x accept\n",
+			subnet.Masked().String(),
+			cfg.FWMark,
+		)
+	}
 	for _, subnet := range cfg.LANSubnets {
 		fmt.Fprintf(
 			&b,
@@ -137,9 +173,30 @@ func NewInstaller(cfg InstallConfig) (*Installer, error) {
 // Install verifies preflight conflicts and installs policy route, ip rule, and nftables table.
 // Any intermediate failure triggers an immediate atomic rollback of only the objects created in this call.
 func (ins *Installer) Install() error {
+	if ins.routeCreated || ins.ruleCreated || ins.nftCreated {
+		return errors.New("TPROXY rules are already installed by this Installer; call Rollback before reinstalling")
+	}
 	rules, err := RenderNFTablesRules(ins.cfg)
 	if err != nil {
 		return err
+	}
+
+	// 0. Mandatory fail-closed preflight conflict check (honoring AllowCoexist).
+	nftOut, err := ins.run("", "nft", "list", "tables")
+	if err != nil {
+		return fmt.Errorf("preflight nft list tables failed: %v (%s)", err, strings.TrimSpace(string(nftOut)))
+	}
+	ipOut, err := ins.run("", "ip", "-4", "rule", "show")
+	if err != nil {
+		return fmt.Errorf("preflight ip -4 rule show failed: %v (%s)", err, strings.TrimSpace(string(ipOut)))
+	}
+	rep := InspectRules(string(nftOut), string(ipOut), ConflictCheckConfig{
+		FWMark:       ins.cfg.FWMark,
+		RouteTable:   ins.cfg.RouteTable,
+		AllowCoexist: ins.cfg.AllowCoexist,
+	})
+	if rep.HasConflicts() {
+		return fmt.Errorf("TPROXY preflight conflict: %s", strings.Join(rep.Details, "; "))
 	}
 
 	markHex := fmt.Sprintf("0x%x", ins.cfg.FWMark)

@@ -83,9 +83,12 @@ func InspectRules(nftRuleset, ipRules string, cfg ConflictCheckConfig) ConflictR
 		rep.ConflictingMark = true
 		rep.Details = append(rep.Details, fmt.Sprintf("fwmark 0x%x collides with reserved gateway/sing-box mark", cfg.FWMark))
 	}
-	if cfg.RouteTable == 100 || cfg.RouteTable == 2022 {
+	if cfg.RouteTable < 0 {
 		rep.ConflictingTbl = true
-		rep.Details = append(rep.Details, fmt.Sprintf("route table %d collides with reserved SSH(100) or sing-box(2022) table", cfg.RouteTable))
+		rep.Details = append(rep.Details, fmt.Sprintf("route table %d must be positive", cfg.RouteTable))
+	} else if isReservedRouteTable(cfg.RouteTable) {
+		rep.ConflictingTbl = true
+		rep.Details = append(rep.Details, fmt.Sprintf("route table %d collides with reserved SSH(100-199), kernel(253-255), or sing-box(2022) table", cfg.RouteTable))
 	}
 
 	for _, line := range strings.Split(ipRules, "\n") {

@@ -434,8 +434,8 @@ func preparePayloadFromPaths(paths []string, maxImageBytes int, maxFileBytes int
 		seenLocal   = make(map[string]struct{})
 	)
 	for _, rawPath := range paths {
-		p := strings.TrimSpace(rawPath)
-		if p == "" {
+		p := strings.Trim(rawPath, "\r\n")
+		if strings.TrimSpace(p) == "" {
 			continue
 		}
 		if _, dup := seenLocal[p]; dup {

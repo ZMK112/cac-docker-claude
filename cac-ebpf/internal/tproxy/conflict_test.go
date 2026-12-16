@@ -86,4 +86,16 @@ table inet cac_ssh_bypass
 	if !rep3.ConflictingMark || !rep3.ConflictingTbl || !rep3.HasConflicts() {
 		t.Fatalf("expected mark & table collision, got %+v", rep3)
 	}
+
+	// Reserved route table ranges (100..199, 253..255) and negative tables are rejected even if absent from ip rule show.
+	for _, tbl := range []int{-5, 100, 150, 199, 253, 254, 255, 2022} {
+		repTbl := InspectRules("", "0:\tfrom all lookup local\n", ConflictCheckConfig{
+			FWMark:       0x2080,
+			RouteTable:   tbl,
+			AllowCoexist: true,
+		})
+		if !repTbl.ConflictingTbl || !repTbl.HasConflicts() {
+			t.Fatalf("expected reserved/invalid route table %d to conflict, got %+v", tbl, repTbl)
+		}
+	}
 }

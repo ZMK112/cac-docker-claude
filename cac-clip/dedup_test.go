@@ -259,3 +259,43 @@ func TestSyncPNGWithDedup_CompressesRawImageExceedingWireMaxBytes(t *testing.T) 
 		t.Fatalf("expected compressed output <= %d, got %d", wireMax, out.Result.Bytes)
 	}
 }
+
+func TestSyncPNGWithDedup_FatalConnectErrorAfterCompressionAbortsWithoutSecondDial(t *testing.T) {
+	noisy := makeTestNoisyPNG(160, 160)
+	cache := newMemoryDedupCache()
+
+	// Pre-populate cache with the compressed output hash of noisy under a DIFFERENT raw hash
+	// so raw lookup misses, compression runs, and then compressed-hash lookup triggers HasPNG.
+	probeSender := &dedupMockSender{}
+	firstOut, err := syncPNGWithDedup(context.Background(), probeSender, noisy, false, 1024, MaxImageBytes, false, cache)
+	if err != nil {
+		t.Fatalf("seed push failed: %v", err)
+	}
+	// Overwrite rawHash in cache so raw lookup misses while compressedSHA still matches.
+	rec, ok := cache.Lookup(probeSender.Name(), sha256Hex(noisy), 1024)
+	if !ok {
+		t.Fatal("expected seeded dedup record")
+	}
+	cache.Record(dedupRecord{
+		Target:            probeSender.Name(),
+		RawSHA256:         "0000000000000000000000000000000000000000000000000000000000000000",
+		SentSHA256:        firstOut.Result.SHA256,
+		CompressThreshold: 1024,
+		Display:           rec.Display,
+		SentBytes:         rec.SentBytes,
+		UpdatedAtUnix:     time.Now().Unix(),
+	})
+
+	// Now HasPNG fails with fatalConnectError -> syncPNGWithDedup must abort immediately without PushPNG.
+	deadSender := &dedupMockSender{
+		name:   probeSender.Name(),
+		hasErr: &fatalConnectError{err: errors.New("connection refused")},
+	}
+	_, err = syncPNGWithDedup(context.Background(), deadSender, noisy, false, 1024, MaxImageBytes, false, cache)
+	if err == nil || !isFatalConnectError(err) {
+		t.Fatalf("expected fatalConnectError from post-compression verify, got: %v", err)
+	}
+	if deadSender.hasCount != 1 || deadSender.pushCount != 0 {
+		t.Fatalf("expected exactly 1 HasPNG and 0 PushPNG on fatalConnectError, got has=%d push=%d", deadSender.hasCount, deadSender.pushCount)
+	}
+}

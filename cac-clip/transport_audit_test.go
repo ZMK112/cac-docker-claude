@@ -8,6 +8,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"image/color"
@@ -954,5 +955,283 @@ func TestCancelledPasswordPromptDoesNotLatchPasswordTried(t *testing.T) {
 	}
 	if promptCalls.Load() != 2 {
 		t.Fatalf("expected 2 prompt calls, got %d", promptCalls.Load())
+	}
+}
+
+func TestWildcardCertAuthorityKnownHostsAllowsPlainHostAcceptNewAndFallbackAlgos(t *testing.T) {
+	dir := t.TempDir()
+	khPath := filepath.Join(dir, "known_hosts")
+
+	_, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPub, err := ssh.NewPublicKey(caPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPub, err := ssh.NewPublicKey(hostPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub, err := ssh.NewPublicKey(otherPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lineCA := "@cert-authority * " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(caPub)))
+	lineCA2222 := "@cert-authority [*]:2222 " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(caPub)))
+	if err := os.WriteFile(khPath, []byte(lineCA+"\n"+lineCA2222+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. knownHostKeyAlgorithmsForFile prioritizes cert algos AND still includes plain fallback algos
+	//    for both standard port 22 (`@cert-authority *`) and custom port (`@cert-authority [*]:2222`).
+	for _, port := range []int{22, 2222} {
+		algos := knownHostKeyAlgorithmsForFile(khPath, "10.9.8.7", port)
+		if len(algos) == 0 || !slices.Contains(algos, ssh.CertAlgoED25519v01) || !slices.Contains(algos, ssh.KeyAlgoED25519) {
+			t.Fatalf("port %d: expected both cert and plain fallback algos for @cert-authority, got %v", port, algos)
+		}
+		certIdx := slices.Index(algos, ssh.CertAlgoED25519v01)
+		plainIdx := slices.Index(algos, ssh.KeyAlgoED25519)
+		if certIdx > plainIdx {
+			t.Fatalf("port %d: expected cert algo prioritized before plain fallback, got %v", port, algos)
+		}
+	}
+
+	// 2. HostKeyAcceptNew accepts & persists a brand-new plain host key alongside `@cert-authority *`.
+	s := &PersistentSSHSender{
+		cfg: SSHConfig{
+			KnownHostsPath: khPath,
+			HostKeyMode:    HostKeyAcceptNew,
+		},
+	}
+	cb, err := s.hostKeyCallback()
+	if err != nil {
+		t.Fatalf("hostKeyCallback: %v", err)
+	}
+	remote := &net.TCPAddr{IP: net.ParseIP("10.9.8.7"), Port: 22}
+	if err := cb("10.9.8.7:22", remote, hostPub); err != nil {
+		t.Fatalf("expected HostKeyAcceptNew to accept plain host key with @cert-authority * present, got: %v", err)
+	}
+
+	// 3. Subsequent mismatch against the now-persisted plain key MUST fail with REMOTE HOST IDENTIFICATION HAS CHANGED.
+	cb2, err := s.hostKeyCallback()
+	if err != nil {
+		t.Fatalf("hostKeyCallback(2): %v", err)
+	}
+	if err := cb2("10.9.8.7:22", remote, otherPub); err == nil || !strings.Contains(err.Error(), "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+		t.Fatalf("expected REMOTE HOST IDENTIFICATION HAS CHANGED for mismatched plain key, got: %v", err)
+	}
+}
+
+func TestHostKeyAcceptNew_RejectsUntrustedCertificateWithoutCorruptingKnownHosts(t *testing.T) {
+	isolateSSHTestEnv(t)
+	tmp := t.TempDir()
+	khPath := filepath.Join(tmp, "known_hosts")
+
+	_, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caSigner, err := ssh.NewSignerFromKey(caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPub, err := ssh.NewPublicKey(hostPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &ssh.Certificate{
+		Key:             hostPub,
+		CertType:        ssh.HostCert,
+		KeyId:           "host-1",
+		ValidPrincipals: []string{"10.9.8.9"},
+		ValidAfter:      uint64(time.Now().Add(-time.Hour).Unix()),
+		ValidBefore:     uint64(time.Now().Add(time.Hour).Unix()),
+	}
+	if err := cert.SignCert(rand.Reader, caSigner); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &PersistentSSHSender{
+		cfg: SSHConfig{
+			KnownHostsPath: khPath,
+			HostKeyMode:    HostKeyAcceptNew,
+		},
+	}
+	cb, err := s.hostKeyCallback()
+	if err != nil {
+		t.Fatalf("hostKeyCallback: %v", err)
+	}
+	remote := &net.TCPAddr{IP: net.ParseIP("10.9.8.9"), Port: 22}
+	err = cb("10.9.8.9:22", remote, cert)
+	if err == nil || (!strings.Contains(err.Error(), "@cert-authority") && !strings.Contains(err.Error(), "no authorities for hostname")) {
+		t.Fatalf("expected host certificate rejection, got: %v", err)
+	}
+	// Also verify persistAcceptNewHostKey itself refuses to persist *ssh.Certificate directly.
+	if perr := persistAcceptNewHostKey(khPath, "10.9.8.9:22", remote, cert); perr == nil {
+		t.Fatalf("expected persistAcceptNewHostKey to reject *ssh.Certificate")
+	}
+	raw, err := os.ReadFile(khPath)
+	if err != nil {
+		t.Fatalf("read known_hosts: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != "" {
+		t.Fatalf("known_hosts was corrupted by untrusted certificate in accept-new mode: %q", string(raw))
+	}
+}
+
+func TestSSHIdentitiesOnlyAndExplicitAuthBeatManyAgentKeys(t *testing.T) {
+	isolateSSHTestEnv(t)
+	tmp := t.TempDir()
+
+	// Generate host key, target client key, and 8 unrelated dummy agent keys (> OpenSSH MaxAuthTries=6).
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, targetPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetSigner, err := ssh.NewSignerFromKey(targetPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(targetPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetKeyPath := filepath.Join(tmp, "cac_target_key")
+	if err := os.WriteFile(targetKeyPath, pem.EncodeToMemory(pemBlock), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var dummyAgentSigners []ssh.Signer
+	for i := 0; i < 8; i++ {
+		_, priv, gerr := ed25519.GenerateKey(rand.Reader)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		sig, serr := ssh.NewSignerFromKey(priv)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		dummyAgentSigners = append(dummyAgentSigners, sig)
+	}
+
+	runHandshake := func(t *testing.T, cfg SSHConfig, acceptKey bool, acceptPass string) int {
+		t.Helper()
+		var keyAttempts atomic.Int32
+		srvCfg := &ssh.ServerConfig{
+			MaxAuthTries: 6,
+			PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+				keyAttempts.Add(1)
+				if acceptKey && bytes.Equal(key.Marshal(), targetSigner.PublicKey().Marshal()) {
+					return &ssh.Permissions{}, nil
+				}
+				return nil, errors.New("key rejected")
+			},
+			PasswordCallback: func(conn ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+				if acceptPass != "" && string(pass) == acceptPass {
+					return &ssh.Permissions{}, nil
+				}
+				return nil, errors.New("password rejected")
+			},
+		}
+		srvCfg.AddHostKey(hostSigner)
+
+		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatalf("net.Listen: %v", lerr)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				sConn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					sc, chans, reqs, serr := ssh.NewServerConn(c, srvCfg)
+					if serr != nil {
+						return
+					}
+					defer sc.Close()
+					go ssh.DiscardRequests(reqs)
+					for nc := range chans {
+						_ = nc.Reject(ssh.Prohibited, "test")
+					}
+				}(sConn)
+			}
+		}()
+
+		senderAny, err := NewSSHSender(cfg)
+		if err != nil {
+			t.Fatalf("NewSSHSender: %v", err)
+		}
+		ps := senderAny.(*PersistentSSHSender)
+		ps.agentSignersHook = func() ([]ssh.Signer, error) { return dummyAgentSigners, nil }
+		ps.dialTCPHook = func(ctx context.Context, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+		}
+		defer ps.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ps.dialMu.Lock()
+		client, err := ps.dialOnce(ctx, ssh.InsecureIgnoreHostKey())
+		ps.dialMu.Unlock()
+		if err != nil {
+			t.Fatalf("dialOnce failed (keyAttempts=%d): %v", keyAttempts.Load(), err)
+		}
+		_ = client.Close()
+		return int(keyAttempts.Load())
+	}
+
+	// 1. IdentitiesOnly yes + IdentityFile ignores all 8 unrelated agent keys (1 attempt).
+	cfgPath := filepath.Join(tmp, "ssh_config")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("Host box\n  HostName 127.0.0.1\n  Port 2222\n  IdentitiesOnly yes\n  IdentityFile %s\n", targetKeyPath)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if n := runHandshake(t, SSHConfig{Target: "box", SSHConfigPath: cfgPath, HostKeyMode: HostKeyIgnore}, true, ""); n != 1 {
+		t.Fatalf("IdentitiesOnly+IdentityFile: expected 1 key attempt, got %d", n)
+	}
+
+	// 2. Explicit -i identity file is tried BEFORE 8 dummy agent keys (1 attempt).
+	emptyCfg := filepath.Join(tmp, "empty_config")
+	if err := os.WriteFile(emptyCfg, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if n := runHandshake(t, SSHConfig{Target: "cherny@127.0.0.1:2222", SSHConfigPath: emptyCfg, IdentityFile: targetKeyPath, HostKeyMode: HostKeyIgnore}, true, ""); n != 1 {
+		t.Fatalf("explicit -i: expected 1 key attempt before agent keys, got %d", n)
+	}
+
+	// 3. Explicit password auth succeeds before 8 dummy agent keys (0 key attempts).
+	if n := runHandshake(t, SSHConfig{Target: "cherny@127.0.0.1:2222", SSHConfigPath: emptyCfg, Password: "pw-ok", HostKeyMode: HostKeyIgnore}, false, "pw-ok"); n != 0 {
+		t.Fatalf("explicit password: expected 0 agent key attempts before password auth, got %d", n)
+	}
+
+	// 4. isSSHAuthError recognizes "too many authentication failures".
+	if !isSSHAuthError(errors.New("ssh: disconnect, reason 2: Too many authentication failures")) {
+		t.Fatalf("expected isSSHAuthError to match Too many authentication failures")
 	}
 }

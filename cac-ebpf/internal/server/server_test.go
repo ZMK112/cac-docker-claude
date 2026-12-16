@@ -418,3 +418,71 @@ func TestNormalizeDNSServer(t *testing.T) {
 		}
 	}
 }
+
+func TestServerConfiguresOutboundResolverWithoutCustomUpstreamDNS(t *testing.T) {
+	col := metrics.NewCollector("copy", "copy", "", 4)
+	eng := relay.NewCopyEngine(col)
+	defer eng.Close()
+
+	srv, err := New(Options{
+		InterceptMode: tproxy.InterceptDirect,
+		Upstream:      config.UpstreamSOCKS5{Host: "127.0.0.1", Port: 1080},
+		MaxSessions:   4,
+		Guard:         policy.NewGuard(policy.GuardConfig{AllowLoopbackForTest: true}),
+		Engine:        eng,
+		Collector:     col,
+		OutboundMark:  0x2081,
+		// Deliberately leave UpstreamDNS empty: system DNS lookups must still inherit SO_MARK/SO_BINDTODEVICE.
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if srv.dialer.Resolver == nil || !srv.dialer.Resolver.PreferGo || srv.dialer.Resolver.Dial == nil {
+		t.Fatalf("expected custom PreferGo resolver when OutboundMark is set even with empty UpstreamDNS")
+	}
+
+	// Verify ResolveUpstreamEndpointsWithOutbound resolves literal and loopback hostnames and rejects bad DNS addresses.
+	eps, err := ResolveUpstreamEndpointsWithOutbound(context.Background(), config.UpstreamSOCKS5{Host: "127.0.0.1", Port: 1080}, "", 0, "")
+	if err != nil || len(eps) != 1 || eps[0].String() != "127.0.0.1:1080" {
+		t.Fatalf("ResolveUpstreamEndpointsWithOutbound literal failed: eps=%v err=%v", eps, err)
+	}
+	if _, err := ResolveUpstreamEndpointsWithOutbound(context.Background(), config.UpstreamSOCKS5{Host: "example.com", Port: 1080}, "bad-dns-no-port", 0x2081, ""); err == nil {
+		t.Fatal("expected error for malformed UpstreamDNS")
+	}
+}
+
+func TestOutboundSocketControlSkipsBindToDeviceOnLoopback(t *testing.T) {
+	for _, loopAddr := range []string{"127.0.0.11:53", "127.0.0.53:53", "127.0.0.1:1080", "[::1]:53", "127.0.0.1"} {
+		if !isLoopbackDialAddress(loopAddr) {
+			t.Fatalf("expected %q to be detected as loopback", loopAddr)
+		}
+	}
+	for _, extAddr := range []string{"1.1.1.1:53", "192.168.188.2:53", "[2606:4700:4700::1111]:53", "example.com:53"} {
+		if isLoopbackDialAddress(extAddr) {
+			t.Fatalf("expected %q NOT to be detected as loopback", extAddr)
+		}
+	}
+
+	// Dialing a loopback listener with an invalid OutboundInterface must still succeed because
+	// SO_BINDTODEVICE is skipped for loopback targets (preventing ENETUNREACH on 127.0.0.11:53).
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, aerr := ln.Accept(); aerr == nil {
+			_ = c.Close()
+		}
+	}()
+
+	d := net.Dialer{
+		Timeout: 2 * time.Second,
+		Control: outboundSocketControl(0, "nonexistent-cac-nic99"),
+	}
+	conn, err := d.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("expected loopback dial to skip SO_BINDTODEVICE on nonexistent NIC, got: %v", err)
+	}
+	_ = conn.Close()
+}

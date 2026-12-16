@@ -502,6 +502,9 @@ func syncPNGWithDedup(
 					if ctx.Err() != nil {
 						return syncOutcome{}, ctx.Err()
 					}
+					if isFatalConnectError(perr) {
+						return syncOutcome{}, perr
+					}
 				}
 			}
 		}
@@ -617,6 +620,8 @@ func syncFilesWithDedup(
 				status = st
 			} else if ctx.Err() != nil {
 				return fileSyncOutcome{}, ctx.Err()
+			} else if isFatalConnectError(perr) {
+				return fileSyncOutcome{}, perr
 			}
 		}
 	}
@@ -680,7 +685,7 @@ func syncFilesWithDedup(
 			changedPath = true
 		}
 
-		res, perr := fileSender.PushFile(ctx, cleanDir, f, data)
+		res, perr := fileSender.PushFile(ctx, cleanDir, effMaxFile, f, data)
 		if perr != nil {
 			return fileSyncOutcome{}, perr
 		}

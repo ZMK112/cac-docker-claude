@@ -104,12 +104,20 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 		t.Fatalf("expected push force to set triggerForce=true, got used=%v reply=%q force=%v err=%v", used, reply, triggerForce, err)
 	}
 
-	oversize := bytes.Repeat([]byte("x"), 5000)
+	oversizeExact := bytes.Repeat([]byte("x"), 5000)
 	_, used, err = runExchange(func(c net.Conn) (string, bool, error) {
-		return sendPushPNGOnConn(c, oversize)
+		return sendPushPNGExactOnConn(c, oversizeExact)
 	})
 	if !used || err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
-		t.Fatalf("expected oversize error, used=%v err=%v", used, err)
+		t.Fatalf("expected oversize exact error, used=%v err=%v", used, err)
+	}
+
+	oversizeRaw := bytes.Repeat([]byte("x"), int(rawInputCapBytes(4096))+1)
+	_, used, err = runExchange(func(c net.Conn) (string, bool, error) {
+		return sendPushPNGOnConn(c, oversizeRaw)
+	})
+	if !used || err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("expected oversize raw error, used=%v err=%v", used, err)
 	}
 
 	// Also verify AF_UNIX listener creation/permissions/cleanup and live dial when host environment permits AF_UNIX connect.
@@ -498,5 +506,147 @@ func TestTriggerSocketConcurrentStartsAllowExactlyOneWinner(t *testing.T) {
 	}
 	if resp, err := dialPingSocket(sockPath); err != nil || resp != "OK pong" {
 		t.Fatalf("winning instance ping failed: resp=%q err=%v", resp, err)
+	}
+}
+
+func TestTriggerSocketPushPNGUsesDaemonThresholdAndMaxFileBytesOverride(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket test skipped on windows")
+	}
+	dir, err := os.MkdirTemp("/tmp", "ccipc13")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "clip.sock")
+
+	var (
+		mu             sync.Mutex
+		lastSkipComp   bool
+		lastForce      bool
+		lastPNGBytes   int
+		lastFilesReq   ipcPushFilesRequest
+		filesCallCount int
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, err := startTriggerSocketWithFiles(
+		ctx,
+		sockPath,
+		MaxImageBytes,
+		func(force bool) string { return fmt.Sprintf("OK trigger force=%v", force) },
+		func(data []byte, skipCompress, force bool) string {
+			mu.Lock()
+			defer mu.Unlock()
+			lastPNGBytes = len(data)
+			lastSkipComp = skipCompress
+			lastForce = force
+			return fmt.Sprintf("OK png skipCompress=%v force=%v bytes=%d", skipCompress, force, len(data))
+		},
+		func(req ipcPushFilesRequest) string {
+			mu.Lock()
+			defer mu.Unlock()
+			filesCallCount++
+			lastFilesReq = req
+			return fmt.Sprintf("OK files maxFileBytes=%d count=%d", req.MaxFileBytes, len(req.Paths))
+		},
+	)
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("unix socket listen not permitted: %v", err)
+		}
+		t.Fatalf("startTriggerSocketWithFiles: %v", err)
+	}
+	defer stop()
+
+	pngBytes := makeTestPNG(4, 4, color.RGBA{R: 12, G: 34, B: 56, A: 255})
+
+	// 1. tryPushPNGWithForceViaSocket sends `push-png` (skipCompress=false) so daemon applies its configured threshold.
+	reply, used, err := tryPushPNGWithForceViaSocket(sockPath, pngBytes, true)
+	if err != nil || !used || !strings.Contains(reply, "skipCompress=false force=true") {
+		t.Fatalf("tryPushPNGWithForceViaSocket: used=%v reply=%q err=%v", used, reply, err)
+	}
+	mu.Lock()
+	if lastSkipComp || !lastForce || lastPNGBytes != len(pngBytes) {
+		mu.Unlock()
+		t.Fatalf("unexpected daemon png handler args: skip=%v force=%v bytes=%d", lastSkipComp, lastForce, lastPNGBytes)
+	}
+	mu.Unlock()
+
+	// 2. tryPushFilesViaSocket forwards MaxFileBytes override cleanly.
+	reply, used, err = tryPushFilesViaSocket(sockPath, ipcPushFilesRequest{
+		Paths:        []string{"/tmp/a.txt"},
+		MaxFileBytes: 12 * 1024 * 1024,
+	})
+	if err != nil || !used || !strings.Contains(reply, "maxFileBytes=12582912") {
+		t.Fatalf("tryPushFilesViaSocket valid MaxFileBytes: used=%v reply=%q err=%v", used, reply, err)
+	}
+	mu.Lock()
+	if lastFilesReq.MaxFileBytes != 12*1024*1024 || filesCallCount != 1 {
+		mu.Unlock()
+		t.Fatalf("unexpected daemon files req: %+v count=%d", lastFilesReq, filesCallCount)
+	}
+	mu.Unlock()
+
+	// 3. Invalid negative or oversize MaxFileBytes is rejected by IPC handler before invoking callback.
+	for _, badLimit := range []int64{-1, MaxHardFileBytes + 1} {
+		reply, used, err = tryPushFilesViaSocket(sockPath, ipcPushFilesRequest{
+			Paths:        []string{"/tmp/a.txt"},
+			MaxFileBytes: badLimit,
+		})
+		if err == nil || !used || !strings.HasPrefix(reply, "ERR invalid max_file_bytes") {
+			t.Fatalf("expected ERR invalid max_file_bytes for %d, got used=%v reply=%q err=%v", badLimit, used, reply, err)
+		}
+	}
+	mu.Lock()
+	if filesCallCount != 1 {
+		mu.Unlock()
+		t.Fatalf("invalid MaxFileBytes must not invoke onPushFiles callback (got count=%d)", filesCallCount)
+	}
+	mu.Unlock()
+}
+
+func TestIPCPushPNGAllowsRawAboveEffMaxWhileExactRejects(t *testing.T) {
+	// Daemon maxBytes is 4096 -> effMax=4096, rawInputCapBytes(4096)=4096*4+65536=81920.
+	// A raw 6000-byte payload sent via `push-png` must be accepted for daemon-side compression,
+	// whereas `push-png-exact` must reject > effMax (4096).
+	const maxBytes = 4096
+	rawPayload := bytes.Repeat([]byte{0x42}, 6000)
+
+	var gotLen int
+	var gotSkip bool
+	c1, s1 := newBufferedConnPair(16384)
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		handleTriggerConn(s1, maxBytes, func(bool) string { return "OK" }, func(b []byte, skipCompress bool, _ bool) string {
+			gotLen = len(b)
+			gotSkip = skipCompress
+			return "OK compressed"
+		})
+	}()
+	reply, used, err := sendPushPNGWithHeaderOnConn(c1, "push-png", rawPayload, false)
+	_ = c1.Close()
+	<-done1
+	if err != nil || !used || reply != "OK compressed" || gotLen != len(rawPayload) || gotSkip {
+		t.Fatalf("push-png above effMax failed: used=%v reply=%q err=%v gotLen=%d gotSkip=%v", used, reply, err, gotLen, gotSkip)
+	}
+
+	c2, s2 := newBufferedConnPair(16384)
+	done2 := make(chan struct{})
+	exactCalled := false
+	go func() {
+		defer close(done2)
+		handleTriggerConn(s2, maxBytes, func(bool) string { return "OK" }, func(b []byte, _ bool, _ bool) string {
+			exactCalled = true
+			return "OK"
+		})
+	}()
+	reply2, used2, err2 := sendPushPNGWithHeaderOnConn(c2, "push-png-exact", rawPayload, false)
+	_ = c2.Close()
+	<-done2
+	if err2 == nil || !used2 || !strings.Contains(reply2, "exceeds maximum 4096") || exactCalled {
+		t.Fatalf("push-png-exact above effMax must reject at 4096: used=%v reply=%q err=%v called=%v", used2, reply2, err2, exactCalled)
 	}
 }

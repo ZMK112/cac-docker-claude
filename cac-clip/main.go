@@ -153,12 +153,25 @@ func run(args []string) int {
 
 			switch payload.Kind {
 			case ClipboardKindImage:
-				compressed, _, cerr := CompressPNGIfNeeded(payload.PNGData, opts.compressThreshold, opts.maxBytes)
-				if cerr != nil {
-					fmt.Fprintf(os.Stderr, "error: %v\n", cerr)
-					return 1
+				var (
+					reply   string
+					used    bool
+					sockErr error
+				)
+				if opts.compressThresholdExplicit {
+					compressed, _, cerr := CompressPNGIfNeeded(payload.PNGData, opts.compressThreshold, opts.maxBytes)
+					if cerr != nil {
+						fmt.Fprintf(os.Stderr, "error: %v\n", cerr)
+						return 1
+					}
+					reply, used, sockErr = tryPushPNGExactViaSocket(opts.socketPath, compressed, opts.force)
+					if !used {
+						payload.PNGData = compressed
+						preloadedIsCompressed = true
+					}
+				} else {
+					reply, used, sockErr = tryPushPNGWithForceViaSocket(opts.socketPath, payload.PNGData, opts.force)
 				}
-				reply, used, sockErr := tryPushPNGExactViaSocket(opts.socketPath, compressed, opts.force)
 				if used {
 					if sockErr != nil {
 						fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
@@ -171,9 +184,7 @@ func run(args []string) int {
 					fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
 					return 1
 				}
-				payload.PNGData = compressed
 				preloaded = &payload
-				preloadedIsCompressed = true
 			case ClipboardKindFiles:
 				absPaths := make([]string, 0, len(payload.Files))
 				for _, f := range payload.Files {
@@ -189,6 +200,9 @@ func run(args []string) int {
 				}
 				if opts.remoteDirExplicit {
 					ipcReq.RemoteDir = opts.remoteDir
+				}
+				if opts.maxFileBytesExplicit {
+					ipcReq.MaxFileBytes = opts.maxFileBytes
 				}
 				reply, used, sockErr := tryPushFilesViaSocket(opts.socketPath, ipcReq)
 				if used {
@@ -216,12 +230,18 @@ func run(args []string) int {
 				used    bool
 				sockErr error
 			)
-			if opts.remoteDirExplicit {
-				reply, used, sockErr = tryPushFilesViaSocket(opts.socketPath, ipcPushFilesRequest{
+			if opts.remoteDirExplicit || opts.maxFileBytesExplicit {
+				ipcReq := ipcPushFilesRequest{
 					FromClipboard: true,
-					RemoteDir:     opts.remoteDir,
 					Force:         opts.force,
-				})
+				}
+				if opts.remoteDirExplicit {
+					ipcReq.RemoteDir = opts.remoteDir
+				}
+				if opts.maxFileBytesExplicit {
+					ipcReq.MaxFileBytes = opts.maxFileBytes
+				}
+				reply, used, sockErr = tryPushFilesViaSocket(opts.socketPath, ipcReq)
 			} else {
 				reply, used, sockErr = tryTriggerViaSocket(opts.socketPath, opts.force)
 			}
@@ -759,7 +779,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, pushOpts, pngData, true, force, dedup, time.Now())
 	}
 
-	handlePayloadNow := func(payload ClipboardPayload, err error, remoteDirOverride string, force bool, start time.Time) string {
+	handlePayloadNow := func(payload ClipboardPayload, err error, remoteDirOverride string, maxFileBytesOverride int64, force bool, start time.Time) string {
 		if len(payload.SkippedDirs) > 0 {
 			logLine("warning: %s", formatSkippedDirsHint(payload.SkippedDirs))
 		}
@@ -779,30 +799,42 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			logLine("read clipboard error: %v", err)
 			return fmt.Sprintf("ERR %v", err)
 		}
+		effOpts := opts
+		if maxFileBytesOverride > 0 {
+			effOpts.maxFileBytes = maxFileBytesOverride
+		}
 		switch payload.Kind {
 		case ClipboardKindImage:
-			return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, opts, payload.PNGData, false, force, dedup, start)
+			return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, effOpts, payload.PNGData, false, force, dedup, start)
 		case ClipboardKindFiles:
-			return daemonPushFilesWithDedup(daemonCtx, sender, opts, remoteDirOverride, payload.Files, payload.SkippedDirs, force, dedup, start)
+			return daemonPushFilesWithDedup(daemonCtx, sender, effOpts, remoteDirOverride, payload.Files, payload.SkippedDirs, force, dedup, start)
 		default:
 			logLine("skipped: clipboard has no image or files")
 			return "SKIP no-image"
 		}
 	}
 
-	syncClipboardNow := func(remoteDirOverride string, force bool) string {
+	syncClipboardNow := func(remoteDirOverride string, maxFileBytesOverride int64, force bool) string {
 		start := time.Now()
-		payload, err := ReadClipboardPayload(preCompressImageCap(opts), opts.maxFileBytes)
-		return handlePayloadNow(payload, err, remoteDirOverride, force, start)
+		effMaxFile := opts.maxFileBytes
+		if maxFileBytesOverride > 0 {
+			effMaxFile = maxFileBytesOverride
+		}
+		payload, err := ReadClipboardPayload(preCompressImageCap(opts), effMaxFile)
+		return handlePayloadNow(payload, err, remoteDirOverride, effMaxFile, force, start)
 	}
 
 	pushFilesNow := func(req ipcPushFilesRequest) string {
+		effMaxFile := opts.maxFileBytes
+		if req.MaxFileBytes > 0 {
+			effMaxFile = req.MaxFileBytes
+		}
 		if req.FromClipboard {
-			return syncClipboardNow(req.RemoteDir, req.Force)
+			return syncClipboardNow(req.RemoteDir, effMaxFile, req.Force)
 		}
 		start := time.Now()
-		payload, err := preparePayloadFromPaths(req.Paths, preCompressImageCap(opts), opts.maxFileBytes)
-		return handlePayloadNow(payload, err, req.RemoteDir, req.Force, start)
+		payload, err := preparePayloadFromPaths(req.Paths, preCompressImageCap(opts), effMaxFile)
+		return handlePayloadNow(payload, err, req.RemoteDir, effMaxFile, req.Force, start)
 	}
 
 	go func() {
@@ -819,7 +851,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 				case req.fileReq != nil:
 					res = pushFilesNow(*req.fileReq)
 				default:
-					res = syncClipboardNow("", req.force)
+					res = syncClipboardNow("", 0, req.force)
 				}
 				if req.replyCh != nil {
 					req.replyCh <- res

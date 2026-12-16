@@ -51,15 +51,20 @@ const maxSecretsBytes = 4 * 1024 * 1024
 
 // ParseProxyURIFromReader extracts PROXY_URI from KEY=VALUE lines or a single raw URI line.
 func ParseProxyURIFromReader(r io.Reader) (string, error) {
-	limited := io.LimitReader(r, maxSecretsBytes)
+	limited := io.LimitReader(r, maxSecretsBytes+1)
 	br := bufio.NewReaderSize(limited, 64*1024)
 	var (
 		fallbackRaw   string
 		foundProxyKey bool
 		lastProxyVal  string
+		totalRead     int64
 	)
 	for {
 		rawLine, err := br.ReadString('\n')
+		totalRead += int64(len(rawLine))
+		if totalRead > maxSecretsBytes {
+			return "", fmt.Errorf("secrets source exceeds maximum allowed size (%d bytes)", maxSecretsBytes)
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", fmt.Errorf("read secrets source: %w", err)
 		}
