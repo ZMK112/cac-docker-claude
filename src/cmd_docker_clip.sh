@@ -1,4 +1,4 @@
-# ── cac clip — local Docker & remote SSH image clipboard sync ──────────
+# ── cac clip — local Docker & remote SSH image & file clipboard sync ──────────
 # shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before sourcing
 
 _dk_clip_base_dir() {
@@ -156,6 +156,78 @@ _dk_clip_default_compress_threshold() {
   printf '1MB\n'
 }
 
+_dk_clip_default_remote_dir() {
+  printf '/tmp/cac-clip/files\n'
+}
+
+_dk_clip_default_max_file_bytes() {
+  printf '50MB\n'
+}
+
+_dk_clip_validate_remote_dir() {
+  local raw="${1:-}"
+  python3 - "$raw" <<'PY'
+import posixpath, sys
+
+s = sys.argv[1].strip()
+if not s or len(s) > 512 or not s.startswith("/"):
+    raise SystemExit(1)
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+    raise SystemExit(1)
+if any(seg == ".." for seg in s.split("/")):
+    raise SystemExit(1)
+clean = posixpath.normpath(s)
+if clean == "/" or not clean.startswith("/"):
+    raise SystemExit(1)
+raise SystemExit(0)
+PY
+}
+
+_dk_clip_validate_max_file_bytes() {
+  local raw="${1:-}"
+  python3 - "$raw" <<'PY'
+import math, sys
+
+MAX_HARD_FILE_BYTES = 128 * 1024 * 1024
+s = sys.argv[1].strip()
+if not s:
+    raise SystemExit(1)
+lower = s.lower()
+if lower in ("0", "off", "none", "false", "disabled"):
+    raise SystemExit(1)
+
+num_end = 0
+while num_end < len(lower) and (lower[num_end].isdigit() or lower[num_end] == "."):
+    num_end += 1
+if num_end == 0:
+    raise SystemExit(1)
+num_str = lower[:num_end]
+unit = lower[num_end:].strip()
+mults = {
+    "": 1.0,
+    "b": 1.0,
+    "k": 1024.0,
+    "kb": 1024.0,
+    "kib": 1024.0,
+    "m": 1024.0 * 1024.0,
+    "mb": 1024.0 * 1024.0,
+    "mib": 1024.0 * 1024.0,
+}
+if unit not in mults:
+    raise SystemExit(1)
+try:
+    val = float(num_str)
+except ValueError:
+    raise SystemExit(1)
+if math.isnan(val) or math.isinf(val) or val <= 0:
+    raise SystemExit(1)
+bytes_val = int(math.floor(val * mults[unit] + 0.5))
+if bytes_val <= 0 or bytes_val > MAX_HARD_FILE_BYTES:
+    raise SystemExit(1)
+raise SystemExit(0)
+PY
+}
+
 # Matches Go ParseByteSize in cac-clip/compress.go (including 128 MiB MaxHardRawInputBytes cap
 # and trimming only leading/trailing whitespace, never internal spaces such as "1 2MB").
 _dk_clip_validate_compress_threshold() {
@@ -292,6 +364,37 @@ _dk_clip_running_compress_threshold() {
     fi
   fi
   _dk_clip_effective_compress_threshold
+}
+
+_dk_clip_effective_remote_dir() {
+  local rd=""
+  rd="$(_dk_clip_caller_env CAC_CLIP_REMOTE_DIR)"
+  [[ -n "$rd" ]] || rd="$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)"
+  [[ -n "$rd" ]] || rd="$(_dk_clip_read_docker_env_optional CAC_CLIP_REMOTE_DIR)"
+  [[ -n "$rd" ]] && { printf '%s\n' "$rd"; return 0; }
+  _dk_clip_default_remote_dir
+}
+
+_dk_clip_running_remote_dir() {
+  local tf="" line3=""
+  tf="$(_dk_clip_target_file)"
+  if [[ -s "$tf" ]]; then
+    line3="$(sed -n '3p' "$tf" 2>/dev/null | tr -d '\r\n')"
+    if [[ -n "$line3" ]]; then
+      printf '%s\n' "$line3"
+      return 0
+    fi
+  fi
+  _dk_clip_effective_remote_dir
+}
+
+_dk_clip_effective_max_file_bytes() {
+  local mfb=""
+  mfb="$(_dk_clip_caller_env CAC_CLIP_MAX_FILE_BYTES)"
+  [[ -n "$mfb" ]] || mfb="$(_dk_clip_conf_get CAC_CLIP_MAX_FILE_BYTES)"
+  [[ -n "$mfb" ]] || mfb="$(_dk_clip_read_docker_env_optional CAC_CLIP_MAX_FILE_BYTES)"
+  [[ -n "$mfb" ]] && { printf '%s\n' "$mfb"; return 0; }
+  _dk_clip_default_max_file_bytes
 }
 
 _dk_clip_autostart_mode() {
@@ -628,10 +731,12 @@ _dk_clip_reset_parsed_opts() {
   _clip_opt_no_hotkey=""
   _clip_opt_allow_paste=""
   _clip_opt_compress_threshold=""
+  _clip_opt_remote_dir=""
+  _clip_opt_max_file_bytes=""
   _clip_opt_no_save=0
   _clip_opt_no_check=0
   _clip_opt_quiet=0
-  _clip_opt_file=""
+  _clip_opt_files=()
   _clip_opt_stdin=0
   _clip_opt_quiet_no_image=0
   _clip_opt_force=0
@@ -827,6 +932,30 @@ _dk_clip_parse_opts() {
         _dk_clip_validate_compress_threshold "$_clip_opt_compress_threshold" || { _err "Invalid --compress-threshold '$_clip_opt_compress_threshold' (use e.g. 1MB, 512KB, or 0 to disable)"; return 1; }
         shift
         ;;
+      --remote-dir)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--remote-dir requires an absolute Unix path (e.g. /tmp/cac-clip/files)"; return 1; }
+        _dk_clip_validate_remote_dir "$1" || { _err "Invalid --remote-dir '$1' (must be an absolute Unix path without '..' and not '/')"; return 1; }
+        _clip_opt_remote_dir="$1"
+        shift
+        ;;
+      --remote-dir=*)
+        _clip_opt_remote_dir="${1#--remote-dir=}"
+        _dk_clip_validate_remote_dir "$_clip_opt_remote_dir" || { _err "Invalid --remote-dir '$_clip_opt_remote_dir' (must be an absolute Unix path without '..' and not '/')"; return 1; }
+        shift
+        ;;
+      --max-file-bytes)
+        shift
+        [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--max-file-bytes requires a size (e.g. 50MB, 10MB, up to 128MiB)"; return 1; }
+        _dk_clip_validate_max_file_bytes "$1" || { _err "Invalid --max-file-bytes '$1' (use e.g. 50MB, 10MB, up to 128MiB)"; return 1; }
+        _clip_opt_max_file_bytes="$1"
+        shift
+        ;;
+      --max-file-bytes=*)
+        _clip_opt_max_file_bytes="${1#--max-file-bytes=}"
+        _dk_clip_validate_max_file_bytes "$_clip_opt_max_file_bytes" || { _err "Invalid --max-file-bytes '$_clip_opt_max_file_bytes' (use e.g. 50MB, 10MB, up to 128MiB)"; return 1; }
+        shift
+        ;;
       --no-save)
         _clip_opt_no_save=1
         shift
@@ -849,8 +978,8 @@ _dk_clip_parse_opts() {
           return 1
         fi
         shift
-        [[ -n "${1:-}" ]] || { _err "--file requires an image file path"; return 1; }
-        _clip_opt_file="$1"
+        [[ -n "${1:-}" ]] || { _err "--file requires a file path"; return 1; }
+        _clip_opt_files+=("$1")
         shift
         ;;
       --file=*)
@@ -858,8 +987,9 @@ _dk_clip_parse_opts() {
           _err "Unknown option for cac clip ${subcmd}: $1"
           return 1
         fi
-        _clip_opt_file="${1#--file=}"
-        [[ -n "$_clip_opt_file" ]] || { _err "--file requires an image file path"; return 1; }
+        local _fval="${1#--file=}"
+        [[ -n "$_fval" ]] || { _err "--file requires a file path"; return 1; }
+        _clip_opt_files+=("$_fval")
         shift
         ;;
       --stdin)
@@ -905,6 +1035,10 @@ _dk_clip_parse_opts() {
 
   if [[ "$_clip_opt_mode" == "docker" && -n "$_clip_opt_ssh" ]]; then
     _err "Specify either --ssh or --local/--docker, not both"
+    return 1
+  fi
+  if [[ ${#_clip_opt_files[@]} -gt 0 && "$_clip_opt_stdin" -eq 1 ]]; then
+    _err "Specify either --file or --stdin, not both"
     return 1
   fi
   return 0
@@ -994,6 +1128,7 @@ _dk_clip_resolve_effective_config() {
       _clip_eff_host_key_mode="${_clip_opt_host_key_mode:-${CAC_CLIP_HOST_KEY_MODE:-}}"
       _clip_eff_ssh_cmd="${_clip_opt_ssh_cmd:-${CAC_CLIP_SSH_CMD:-0}}"
       _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-}}"
+      _clip_eff_remote_dir="${_clip_opt_remote_dir:-${CAC_CLIP_REMOTE_DIR:-$(_dk_clip_default_remote_dir)}}"
     else
       _clip_eff_user="${_clip_opt_user:-${CAC_CLIP_SSH_USER:-$(_dk_clip_conf_get CAC_CLIP_SSH_USER)}}"
       _clip_eff_port="${_clip_opt_port:-${CAC_CLIP_SSH_PORT:-$(_dk_clip_conf_get CAC_CLIP_SSH_PORT)}}"
@@ -1003,6 +1138,7 @@ _dk_clip_resolve_effective_config() {
       _clip_eff_host_key_mode="${_clip_opt_host_key_mode:-${CAC_CLIP_HOST_KEY_MODE:-$(_dk_clip_conf_get CAC_CLIP_HOST_KEY_MODE)}}"
       _clip_eff_ssh_cmd="${_clip_opt_ssh_cmd:-${CAC_CLIP_SSH_CMD:-$(_dk_clip_conf_get CAC_CLIP_SSH_CMD)}}"
       _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-$(_dk_clip_conf_get CAC_CLIP_DISPLAY)}}"
+      _clip_eff_remote_dir="${_clip_opt_remote_dir:-$(_dk_clip_effective_remote_dir)}"
     fi
     _clip_eff_ssh_cmd="${_clip_eff_ssh_cmd:-0}"
     _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${CAC_CLIP_NO_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)}}"
@@ -1012,6 +1148,7 @@ _dk_clip_resolve_effective_config() {
     _clip_eff_allow_paste="${_clip_opt_allow_paste:-${CAC_CLIP_ALLOW_PASTE_OVERRIDE:-$(_dk_clip_conf_get CAC_CLIP_ALLOW_PASTE_OVERRIDE)}}"
     _clip_eff_allow_paste="${_clip_eff_allow_paste:-0}"
     _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
+    _clip_eff_max_file_bytes="${_clip_opt_max_file_bytes:-$(_dk_clip_effective_max_file_bytes)}"
     _clip_eff_container=""
     _clip_eff_docker_user=""
     _clip_eff_target_key="ssh:${_clip_eff_ssh}|u=${_clip_eff_user}|p=${_clip_eff_port}|i=${_clip_eff_identity}|c=${_clip_eff_ssh_config}|k=${_clip_eff_known_hosts}|m=${_clip_eff_host_key_mode}|cmd=${_clip_eff_ssh_cmd}|d=${_clip_eff_display}"
@@ -1056,6 +1193,8 @@ _dk_clip_resolve_effective_config() {
     env_allow_paste="$(_dk_clip_read_docker_env_optional CAC_CLIP_ALLOW_PASTE_OVERRIDE)"
     _clip_eff_allow_paste="${_clip_opt_allow_paste:-${caller_allow_paste:-${saved_allow_paste:-${env_allow_paste:-0}}}}"
     _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
+    _clip_eff_remote_dir="${_clip_opt_remote_dir:-$(_dk_clip_effective_remote_dir)}"
+    _clip_eff_max_file_bytes="${_clip_opt_max_file_bytes:-$(_dk_clip_effective_max_file_bytes)}"
     _clip_eff_target_key="docker:${_clip_eff_container}|u=${_clip_eff_docker_user}|d=${_clip_eff_display}"
     return 0
   fi
@@ -1140,6 +1279,16 @@ _dk_clip_persist_ssh_config() {
   if [[ -n "$_clip_opt_compress_threshold" ]]; then
     _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || return 1
   fi
+  if [[ -n "$_clip_opt_remote_dir" ]]; then
+    _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir" || return 1
+  elif [[ "$_clip_eff_remote_dir" != "$(_dk_clip_default_remote_dir)" ]]; then
+    _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_eff_remote_dir" || return 1
+  else
+    _dk_clip_conf_delete CAC_CLIP_REMOTE_DIR || return 1
+  fi
+  if [[ -n "$_clip_opt_max_file_bytes" ]]; then
+    _dk_clip_conf_set CAC_CLIP_MAX_FILE_BYTES "$_clip_opt_max_file_bytes" || return 1
+  fi
   return 0
 }
 
@@ -1162,6 +1311,14 @@ _dk_clip_start() {
   _cac_host_arch >/dev/null || return 1
   _dk_clip_resolve_effective_config "$quiet" 1 || return 1
   _dk_clip_validate_effective_compress_threshold "" "$_clip_eff_compress_threshold" "$quiet" || return 1
+  if ! _dk_clip_validate_remote_dir "$_clip_eff_remote_dir"; then
+    [[ "$quiet" != "1" ]] && _err "Invalid remote directory '${_clip_eff_remote_dir}' (must be an absolute Unix path without '..' and not '/')"
+    return 1
+  fi
+  if ! _dk_clip_validate_max_file_bytes "$_clip_eff_max_file_bytes"; then
+    [[ "$quiet" != "1" ]] && _err "Invalid max file bytes '${_clip_eff_max_file_bytes}' (use e.g. 50MB, 10MB, up to 128MiB)"
+    return 1
+  fi
   _dk_clip_ensure_binary "$quiet" || return 1
 
   bin_path="$(_dk_clip_bin_path)"
@@ -1234,7 +1391,7 @@ _dk_clip_start() {
     fi
     rm -f "$probe_err_file"
 
-    if [[ "$_clip_eff_should_save_ssh" -eq 1 || ( "$_clip_opt_no_save" -eq 0 && ( -n "$_clip_opt_hotkey" || -n "$_clip_opt_no_hotkey" || -n "$_clip_opt_compress_threshold" ) ) ]]; then
+    if [[ "$_clip_eff_should_save_ssh" -eq 1 || ( "$_clip_opt_no_save" -eq 0 && ( -n "$_clip_opt_hotkey" || -n "$_clip_opt_no_hotkey" || -n "$_clip_opt_compress_threshold" || -n "$_clip_opt_remote_dir" || -n "$_clip_opt_max_file_bytes" ) ) ]]; then
       _dk_clip_persist_ssh_config || {
         ssh_pw=""
         unset ssh_pw
@@ -1257,9 +1414,15 @@ _dk_clip_start() {
     if [[ -n "$_clip_opt_compress_threshold" ]]; then
       _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || return 1
     fi
+    if [[ -n "$_clip_opt_remote_dir" ]]; then
+      _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir" || return 1
+    fi
+    if [[ -n "$_clip_opt_max_file_bytes" ]]; then
+      _dk_clip_conf_set CAC_CLIP_MAX_FILE_BYTES "$_clip_opt_max_file_bytes" || return 1
+    fi
   fi
 
-  local -a daemon_args=("${_clip_target_args[@]}" --socket "$sock_file" --compress-threshold "$_clip_eff_compress_threshold")
+  local -a daemon_args=("${_clip_target_args[@]}" --socket "$sock_file" --compress-threshold "$_clip_eff_compress_threshold" --remote-dir "$_clip_eff_remote_dir" --max-file-bytes "$_clip_eff_max_file_bytes")
   local hk_label="$_clip_eff_hotkey"
   if [[ "$_clip_eff_no_hotkey" == "1" ]]; then
     daemon_args+=(--no-hotkey)
@@ -1303,12 +1466,12 @@ _dk_clip_start() {
       hk_label="disabled"
     fi
     printf '%s\n' "$hk_label" > "$hk_file"
-    printf '%s\n%s\n' "$_clip_eff_target_key" "$_clip_eff_compress_threshold" > "$target_file"
+    printf '%s\n%s\n%s\n' "$_clip_eff_target_key" "$_clip_eff_compress_threshold" "$_clip_eff_remote_dir" > "$target_file"
     if [[ "$quiet" != "1" ]]; then
       if [[ "$hk_label" == "disabled" ]]; then
         _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, command mode: \033[1mcac clip push\033[0m)"
       else
-        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, hotkey: \033[1m${hk_label}\033[0m, image-only)"
+        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, hotkey: \033[1m${hk_label}\033[0m, image+file)"
       fi
     fi
     return 0
@@ -1355,14 +1518,14 @@ _dk_clip_autostart_if_supported() {
 
   hotkey="$(_dk_clip_effective_hotkey)"
   if pid="$(_dk_clip_read_pid 2>/dev/null)"; then
-    _ok "Clipboard sync: running (pid ${pid}, hotkey: $(_dk_clip_running_hotkey), image-only)"
+    _ok "Clipboard sync: running (pid ${pid}, hotkey: $(_dk_clip_running_hotkey), image+file)"
     return 0
   fi
 
   log_file="$(_dk_clip_log_file)"
   if _dk_clip_start --local --no-save --quiet; then
     pid="$(_dk_clip_read_pid 2>/dev/null || true)"
-    _ok "Clipboard sync: running (pid ${pid:-?}, hotkey: $(_dk_clip_running_hotkey), image-only)"
+    _ok "Clipboard sync: running (pid ${pid:-?}, hotkey: $(_dk_clip_running_hotkey), image+file)"
   else
     _warn "Host clipboard hotkey sync skipped/unavailable (see ${log_file} or run: cac clip status)"
   fi
@@ -1424,7 +1587,9 @@ _dk_clip_cmd_disconnect() {
     CAC_CLIP_KNOWN_HOSTS \
     CAC_CLIP_HOST_KEY_MODE \
     CAC_CLIP_SSH_CMD \
-    CAC_CLIP_DISPLAY || return 1
+    CAC_CLIP_DISPLAY \
+    CAC_CLIP_REMOTE_DIR \
+    CAC_CLIP_MAX_FILE_BYTES || return 1
   _ok "Cleared remote SSH clipboard target (defaulted back to local Docker mode when available)"
 }
 
@@ -1447,13 +1612,14 @@ _dk_clip_cmd_status() {
   _cac_host_os >/dev/null || return 1
   _cac_host_arch >/dev/null || return 1
 
-  local bin_path pid="" mode hotkey compress_th="" compress_lower="" sock_file log_file conf_file desktop_status
+  local bin_path pid="" mode hotkey compress_th="" compress_lower="" remote_dir="" sock_file log_file conf_file desktop_status
   local saved_mode="" saved_ssh="" active_target="" mode_summary=""
   bin_path="$(_dk_clip_bin_path)"
   conf_file="$(_dk_clip_conf_file)"
   mode="$(_dk_clip_autostart_mode)"
   hotkey="$(_dk_clip_effective_hotkey)"
   compress_th="$(_dk_clip_effective_compress_threshold)"
+  remote_dir="$(_dk_clip_effective_remote_dir)"
   sock_file="$(_dk_clip_sock_file)"
   log_file="$(_dk_clip_log_file)"
   saved_mode="$(_dk_clip_conf_get CAC_CLIP_MODE)"
@@ -1462,6 +1628,7 @@ _dk_clip_cmd_status() {
   if pid="$(_dk_clip_read_pid 2>/dev/null)"; then
     hotkey="$(_dk_clip_running_hotkey)"
     compress_th="$(_dk_clip_running_compress_threshold)"
+    remote_dir="$(_dk_clip_running_remote_dir)"
     active_target="$(_dk_clip_running_target_display)"
   fi
 
@@ -1492,7 +1659,8 @@ _dk_clip_cmd_status() {
   printf "  Mode:       %s\n" "$mode_summary"
   [[ -f "$conf_file" ]] && printf "  Config:     %s\n" "$conf_file"
   [[ "$saved_mode" != "ssh" && "$_clip_local_docker_has_env" -eq 1 ]] && printf "  Autostart:  %s (host GUI: %s)\n" "$mode" "$desktop_status"
-  printf "  Hotkey:     %s (image-only -> remote Xvfb)\n" "$hotkey"
+  printf "  Hotkey:     %s (image+file -> remote Xvfb)\n" "$hotkey"
+  printf "  Remote dir: %s (synced files)\n" "$remote_dir"
   compress_lower="$(printf '%s' "$compress_th" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
   case "$compress_lower" in
     0|off|none|false|disabled)
@@ -1530,6 +1698,14 @@ _dk_clip_cmd_push() {
   _cac_host_arch >/dev/null || return 1
   _dk_clip_resolve_effective_config 0 1 || return 1
   _dk_clip_validate_effective_compress_threshold "" "$_clip_eff_compress_threshold" 0 || return 1
+  if ! _dk_clip_validate_remote_dir "$_clip_eff_remote_dir"; then
+    _err "Invalid remote directory '${_clip_eff_remote_dir}' (must be an absolute Unix path without '..' and not '/')"
+    return 1
+  fi
+  if ! _dk_clip_validate_max_file_bytes "$_clip_eff_max_file_bytes"; then
+    _err "Invalid max file bytes '${_clip_eff_max_file_bytes}' (use e.g. 50MB, 10MB, up to 128MiB)"
+    return 1
+  fi
   _dk_clip_ensure_binary 0 || return 1
 
   local bin_path sock_file active_target="" rc=0
@@ -1538,7 +1714,10 @@ _dk_clip_cmd_push() {
   sock_file="$(_dk_clip_sock_file)"
 
   local -a push_extra=() socket_extra=()
-  [[ -n "$_clip_opt_file" ]] && push_extra+=(--file "$_clip_opt_file")
+  local _fitem=""
+  for _fitem in ${_clip_opt_files[@]+"${_clip_opt_files[@]}"}; do
+    push_extra+=(--file "$_fitem")
+  done
   [[ "$_clip_opt_stdin" -eq 1 ]] && push_extra+=(--stdin)
   [[ "$_clip_opt_quiet_no_image" -eq 1 ]] && push_extra+=(--quiet-no-image)
   [[ "$_clip_opt_force" -eq 1 ]] && push_extra+=(--force)
@@ -1546,10 +1725,14 @@ _dk_clip_cmd_push() {
   if [[ "$_clip_opt_password_stdin" -eq 0 && -S "$sock_file" ]] && _dk_clip_read_pid >/dev/null 2>&1; then
     active_target="$(_dk_clip_running_target)"
     if [[ -n "$active_target" && "$active_target" == "$_clip_eff_target_key" ]]; then
-      local running_ct=""
+      local running_ct="" running_rd=""
       running_ct="$(_dk_clip_running_compress_threshold)"
+      running_rd="$(_dk_clip_running_remote_dir)"
       if [[ -n "$_clip_opt_compress_threshold" || "$_clip_eff_compress_threshold" != "$running_ct" ]]; then
         socket_extra+=(--compress-threshold "$_clip_eff_compress_threshold")
+      fi
+      if [[ -n "$_clip_opt_remote_dir" || "$_clip_eff_remote_dir" != "$running_rd" ]]; then
+        socket_extra+=(--remote-dir "$_clip_eff_remote_dir")
       fi
       if "$bin_path" push --socket "$sock_file" ${push_extra[@]+"${push_extra[@]}"} ${socket_extra[@]+"${socket_extra[@]}"}; then
         if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
@@ -1565,7 +1748,7 @@ _dk_clip_cmd_push() {
 
   _dk_clip_build_target_args
   [[ "$_clip_opt_password_stdin" -eq 1 ]] && _clip_target_args+=(--password-stdin)
-  if "$bin_path" push "${_clip_target_args[@]}" --compress-threshold "$_clip_eff_compress_threshold" ${push_extra[@]+"${push_extra[@]}"}; then
+  if "$bin_path" push "${_clip_target_args[@]}" --compress-threshold "$_clip_eff_compress_threshold" --remote-dir "$_clip_eff_remote_dir" --max-file-bytes "$_clip_eff_max_file_bytes" ${push_extra[@]+"${push_extra[@]}"}; then
     if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
       _dk_clip_persist_ssh_config || true
     fi
@@ -1669,7 +1852,7 @@ Subcommands:
   start [--ssh <target>]         Start background hotkey sync (prompts once for SSH password if needed)
   stop                           Stop background clipboard sync daemon
   restart [options]              Restart background clipboard sync daemon
-  push [--ssh <t>] [--file <p>]  Push current clipboard image (or image file) once (--force skips dedup)
+  push [--ssh <t>] [--file <p>...] Push current clipboard image/files (or local file(s)) once (--force skips dedup)
   build [--all]                  Build cac-clip from local Go source (or all platforms with --all)
   logs                           Show ~/.cac/clip.log
 
@@ -1684,6 +1867,8 @@ Common SSH & Hotkey Options:
   --ssh-cmd                      Use native system 'ssh -T' (key/agent/ControlMaster)
   --hotkey <combo>               Custom hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Linux)
   --no-hotkey                    Run persistent background SSH session without grabbing a global hotkey
+  --remote-dir <path>            Remote Unix directory for synced files (default: /tmp/cac-clip/files)
+  --max-file-bytes <size>        Max per-file upload size (default: 50MB; up to 128MiB)
   --compress-threshold <size>    Auto-compress PNGs larger than threshold (default: 1MB; 0 to disable)
   --local                        Target local Docker container instead of saved remote SSH target
   --no-save                      Do not persist --ssh options to ~/.cac/clip.env

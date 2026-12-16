@@ -330,12 +330,35 @@ EOF
   test "$got_sha" = "$sha3"
   test "$(docker exec "$main_container" pgrep -u cherny -x xclip | wc -l | tr -d ' ')" = "1"
 
-  # 5. Non-image payloads are skipped without overwriting the remote image clipboard
+  # 5. Non-image stdin payloads are skipped without overwriting the remote image clipboard;
+  #    regular files sync content-addressed to /tmp/cac-clip/files/ + remote X11 text/uri-list with SHA-256 dedup.
   rc=0
-  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt" >/dev/null 2>&1 || rc=$?
+  "$clip_bin" push --docker "$main_container" --docker-user cherny --stdin < "$key_dir/not-image.txt" >/dev/null 2>&1 || rc=$?
   test "$rc" -eq 3
   got_sha="$(container_clip_sha256)"
   test "$got_sha" = "$sha3"
+
+  local txt_sha txt2_sha file_out file_dedup_out multi_out dir_rc=0
+  printf 'second synced file payload\n' > "$key_dir/second.txt"
+  mkdir -p "$key_dir/skip-me-dir"
+  txt_sha="$(file_sha256 "$key_dir/not-image.txt")"
+  txt2_sha="$(file_sha256 "$key_dir/second.txt")"
+
+  "$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/skip-me-dir" >/dev/null 2>&1 || dir_rc=$?
+  test "$dir_rc" -eq 3
+
+  file_out="$("$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt")"
+  grep -q '^OK .*type=files count=1' <<<"$file_out"
+  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xclip -selection clipboard -t TARGETS -o' | grep -Fxq 'text/uri-list'
+  docker exec -u cherny "$main_container" sh -lc 'DISPLAY=:99 xclip -selection clipboard -t text/uri-list -o' | tr -d '\r' | grep -Fxq "file:///tmp/cac-clip/files/${txt_sha:0:16}/not-image.txt"
+  test "$(docker exec -u cherny "$main_container" sha256sum "/tmp/cac-clip/files/${txt_sha:0:16}/not-image.txt" | awk '{print $1}')" = "$txt_sha"
+
+  file_dedup_out="$("$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt")"
+  grep -q '^OK .*type=files count=1 .*cached=true' <<<"$file_dedup_out"
+
+  multi_out="$("$clip_bin" push --docker "$main_container" --docker-user cherny --file "$key_dir/not-image.txt" --file "$key_dir/second.txt")"
+  grep -q '^OK .*type=files count=2 .*uploaded=1 reused=1' <<<"$multi_out"
+  test "$(docker exec -u cherny "$main_container" sha256sum "/tmp/cac-clip/files/${txt2_sha:0:16}/second.txt" | awk '{print $1}')" = "$txt2_sha"
 
   # 6. Persistent single-connection multi-push + disconnect recovery across live sshd child drop (S2)
   if [[ "$test_reconnect" == "1" ]]; then

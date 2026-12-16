@@ -21,6 +21,7 @@ type DockerConfig struct {
 	DockerBin      string
 	CleanDockerEnv bool
 	MaxBytes       int
+	MaxFileBytes   int64
 }
 
 // DockerSender runs xclip inside a local Docker container using `docker exec -i`.
@@ -112,6 +113,18 @@ func (d *DockerSender) HasPNG(ctx context.Context, expectedSHA256 string) (strin
 
 func (d *DockerSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
 	return pushPNGWithRunner(ctx, d.cfg.Display, d.cfg.MaxBytes, pngData, d.execCommand)
+}
+
+func (d *DockerSender) CheckFiles(ctx context.Context, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
+	return checkFilesWithRunner(ctx, d.cfg.Display, files, expectedURIListSHA256, d.execCommand)
+}
+
+func (d *DockerSender) PushFile(ctx context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error) {
+	return pushFileWithRunner(ctx, remoteDir, d.cfg.MaxFileBytes, file, data, d.execCommand)
+}
+
+func (d *DockerSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {
+	return setFilesClipboardWithRunner(ctx, d.cfg.Display, remotePaths, uriList, d.execCommand)
 }
 
 func (d *DockerSender) Close() error {

@@ -107,6 +107,76 @@ static int cac_read_pasteboard_png(
         return 1;
     }
 }
+
+static int cac_read_pasteboard_files(
+    size_t maxListBytes,
+    size_t maxEntries,
+    void **outBuf,
+    size_t *outLen
+) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) {
+            return 0;
+        }
+        // Only treat pasteboard as copied files when public.file-url is explicitly advertised,
+        // preventing plain-text strings starting with "file://" from being read as file uploads.
+        if (![pb availableTypeFromArray:@[NSPasteboardTypeFileURL]]) {
+            return 0;
+        }
+        NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey: @YES };
+        NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
+        if (!urls || [urls count] == 0) {
+            return 0;
+        }
+        NSMutableData *buf = [NSMutableData data];
+        size_t count = 0;
+        for (id obj in urls) {
+            if (![obj isKindOfClass:[NSURL class]]) {
+                continue;
+            }
+            NSURL *url = (NSURL *)obj;
+            if (![url isFileURL]) {
+                continue;
+            }
+            NSURL *fpURL = [url filePathURL];
+            if (fpURL && [fpURL isFileURL]) {
+                url = fpURL;
+            }
+            NSString *path = [url path];
+            if (!path || [path length] == 0) {
+                continue;
+            }
+            const char *utf8 = [path UTF8String];
+            if (!utf8 || utf8[0] == '\0') {
+                continue;
+            }
+            size_t plen = strlen(utf8);
+            size_t curLen = (size_t)[buf length];
+            if (plen >= maxListBytes || curLen > maxListBytes - plen - 1 ||
+                (uint64_t)curLen + (uint64_t)plen + 1 > (uint64_t)INT_MAX) {
+                return -2;
+            }
+            [buf appendBytes:utf8 length:plen + 1];
+            count++;
+            if (count > maxEntries) {
+                return -3;
+            }
+        }
+        NSUInteger total = [buf length];
+        if (total == 0) {
+            return 0;
+        }
+        void *raw = malloc((size_t)total);
+        if (!raw) {
+            return -1;
+        }
+        memcpy(raw, [buf bytes], (size_t)total);
+        *outBuf = raw;
+        *outLen = (size_t)total;
+        return 1;
+    }
+}
 */
 import "C"
 import (
@@ -115,6 +185,61 @@ import (
 	"math"
 	"unsafe"
 )
+
+func readDarwinClipboardFilePaths() ([]string, error) {
+	var ptr unsafe.Pointer
+	var length C.size_t
+	const maxPasteboardEntries = MaxFilesPerSync * 4
+	rc := C.cac_read_pasteboard_files(
+		C.size_t(MaxFileListClipboardBytes),
+		C.size_t(maxPasteboardEntries),
+		&ptr,
+		&length,
+	)
+	if ptr != nil {
+		defer C.free(ptr)
+	}
+	switch rc {
+	case 0:
+		return nil, nil
+	case -2:
+		return nil, fmt.Errorf("%w (file path list exceeds %d bytes)", ErrFileTooLarge, MaxFileListClipboardBytes)
+	case -3:
+		return nil, fmt.Errorf("%w (> %d entries)", ErrTooManyFiles, maxPasteboardEntries)
+	}
+	if rc < 0 {
+		return nil, errors.New("failed to allocate memory reading macOS pasteboard file URLs")
+	}
+	uLen := uint64(length)
+	if uLen == 0 {
+		return nil, nil
+	}
+	if uLen > uint64(MaxFileListClipboardBytes) || uLen > math.MaxInt32 {
+		return nil, fmt.Errorf("%w (file path list %d bytes)", ErrFileTooLarge, uLen)
+	}
+	raw := C.GoBytes(ptr, C.int(uLen))
+	return parseNullSeparatedPaths(raw), nil
+}
+
+func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	// Check file URLs before TIFF/PNG because macOS Finder also places a file-type
+	// TIFF icon on the pasteboard when copying regular files.
+	paths, err := readDarwinClipboardFilePaths()
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	if len(paths) > 0 {
+		return preparePayloadFromPaths(paths, maxImageBytes, maxFileBytes)
+	}
+	pngBytes, err := ReadClipboardImagePNG(maxImageBytes)
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	return ClipboardPayload{
+		Kind:    ClipboardKindImage,
+		PNGData: pngBytes,
+	}, nil
+}
 
 func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 	effMax := effectiveMaxPNGBytes(maxBytes)

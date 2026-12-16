@@ -1,0 +1,536 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+const (
+	// DefaultRemoteFileDir is the default directory on the remote target where
+	// synced clipboard files are stored content-addressed by SHA-256 prefix.
+	DefaultRemoteFileDir = "/tmp/cac-clip/files"
+	// DefaultMaxFileBytes is the default per-file upload limit (50 MiB).
+	DefaultMaxFileBytes = 50 * 1024 * 1024
+	// DefaultMaxFileBytesSpec is the human-readable default for --max-file-bytes.
+	DefaultMaxFileBytesSpec = "50MB"
+	// MaxHardFileBytes is the non-disableable per-file ceiling (128 MiB).
+	MaxHardFileBytes = MaxHardRawInputBytes
+	// MaxTotalFileSyncBytes caps total bytes across a multi-file clipboard batch (256 MiB).
+	MaxTotalFileSyncBytes = 256 * 1024 * 1024
+	// MaxFilesPerSync caps the number of files synced in a single clipboard operation.
+	MaxFilesPerSync = 64
+	// MaxFileListClipboardBytes caps raw OS clipboard file-list metadata (URI list / CF_HDROP / pasteboard URLs).
+	MaxFileListClipboardBytes = 1024 * 1024
+	// MaxRemoteFilenameBytes caps sanitized remote basenames safely below Linux NAME_MAX (255).
+	MaxRemoteFilenameBytes = 200
+)
+
+var (
+	ErrFileTooLarge    = errors.New("file exceeds maximum allowed size")
+	ErrTooManyFiles    = errors.New("too many files selected for clipboard sync")
+	ErrOnlyDirectories = errors.New("clipboard contains only directories (directories are not supported)")
+)
+
+// ClipboardKind identifies the resolved kind of local clipboard content.
+type ClipboardKind int
+
+const (
+	ClipboardKindNone ClipboardKind = iota
+	ClipboardKindImage
+	ClipboardKindFiles
+)
+
+// PreparedFile describes a verified local regular file ready for dedup check or upload.
+type PreparedFile struct {
+	LocalPath string
+	Name      string
+	Size      int64
+	SHA256    string
+}
+
+// ClipboardPayload holds either a normalized PNG image or one or more prepared regular files.
+type ClipboardPayload struct {
+	Kind        ClipboardKind
+	PNGData     []byte
+	Files       []PreparedFile
+	SkippedDirs []string
+}
+
+func isSkippableClipboardError(err error) bool {
+	return errors.Is(err, ErrNoImage) || errors.Is(err, ErrOnlyDirectories)
+}
+
+func effectiveMaxFileBytes(maxFileBytes int64) int64 {
+	if maxFileBytes <= 0 || maxFileBytes > MaxHardFileBytes {
+		return DefaultMaxFileBytes
+	}
+	return maxFileBytes
+}
+
+func parseMaxFileBytesSpec(spec string) (int64, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return DefaultMaxFileBytes, nil
+	}
+	n, err := ParseByteSize(s)
+	if err != nil {
+		return 0, err
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("max-file-bytes must be > 0 (got %q)", spec)
+	}
+	return int64(n), nil
+}
+
+// validateRemoteDir validates a remote Unix directory path for synced files.
+func validateRemoteDir(raw string) (string, error) {
+	d := strings.TrimSpace(raw)
+	if d == "" {
+		return DefaultRemoteFileDir, nil
+	}
+	if len(d) > 512 {
+		return "", fmt.Errorf("remote directory path too long (%d bytes)", len(d))
+	}
+	if !strings.HasPrefix(d, "/") {
+		return "", fmt.Errorf("remote directory must be an absolute Unix path starting with '/': %q", raw)
+	}
+	for i := 0; i < len(d); i++ {
+		if d[i] < 0x20 || d[i] == 0x7f {
+			return "", fmt.Errorf("remote directory contains invalid control character: %q", raw)
+		}
+	}
+	for _, seg := range strings.Split(d, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("remote directory must not contain '..': %q", raw)
+		}
+	}
+	clean := path.Clean(d)
+	if clean == "/" || !strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("refusing root or invalid remote directory %q", raw)
+	}
+	return clean, nil
+}
+
+// sanitizeRemoteFilename turns any OS file path into a safe single Linux filename component.
+func sanitizeRemoteFilename(localPath string) string {
+	base := localPath
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+
+	var b strings.Builder
+	b.Grow(len(base))
+	for _, r := range base {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			b.WriteByte('_')
+		case r == '/' || r == '\\':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	name := strings.TrimSpace(b.String())
+	if name == "" || name == "." || name == ".." {
+		return "file"
+	}
+	if len(name) <= MaxRemoteFilenameBytes {
+		return name
+	}
+
+	// Preserve extension (up to 32 bytes) when truncating overlong names on a UTF-8 rune boundary.
+	ext := path.Ext(name)
+	if len(ext) > 32 || len(ext) >= len(name) {
+		ext = ""
+	}
+	stem := name[:len(name)-len(ext)]
+	maxStemBytes := MaxRemoteFilenameBytes - len(ext)
+	if maxStemBytes < 1 {
+		maxStemBytes = MaxRemoteFilenameBytes
+		ext = ""
+	}
+	cut := 0
+	for i := range stem {
+		if i > maxStemBytes {
+			break
+		}
+		cut = i
+	}
+	if cut == 0 {
+		// Find the longest valid UTF-8 prefix <= maxStemBytes.
+		n := maxStemBytes
+		for n > 0 && !utf8.ValidString(stem[:n]) {
+			n--
+		}
+		cut = n
+	} else {
+		// Check whether the rune starting at cut also fits.
+		_, sz := utf8.DecodeRuneInString(stem[cut:])
+		if cut+sz <= maxStemBytes {
+			cut += sz
+		}
+	}
+	truncated := strings.TrimSpace(stem[:cut]) + ext
+	if truncated == "" || truncated == "." || truncated == ".." {
+		return "file"
+	}
+	return truncated
+}
+
+func remoteFilePathFor(remoteDir, sha256HexStr, safeName string) string {
+	prefix := strings.ToLower(strings.TrimSpace(sha256HexStr))
+	if len(prefix) > 16 {
+		prefix = prefix[:16]
+	}
+	return path.Join(remoteDir, prefix, safeName)
+}
+
+// encodeFileURI formats an absolute Unix path as an RFC 8089 file:/// URI.
+func encodeFileURI(absUnixPath string) string {
+	u := &url.URL{Path: absUnixPath}
+	escaped := u.EscapedPath()
+	if !strings.HasPrefix(escaped, "/") {
+		escaped = "/" + escaped
+	}
+	return "file://" + escaped
+}
+
+// buildURIList formats ordered remote Unix file paths as an RFC 2483 text/uri-list payload.
+func buildURIList(remotePaths []string) []byte {
+	var buf bytes.Buffer
+	for _, p := range remotePaths {
+		buf.WriteString(encodeFileURI(p))
+		buf.WriteString("\r\n")
+	}
+	return buf.Bytes()
+}
+
+func hasSupportedImageExt(localPath string) bool {
+	ext := strings.ToLower(filepath.Ext(localPath))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeFileURI(rawURI string) (string, bool) {
+	s := strings.TrimSpace(rawURI)
+	if s == "" || strings.HasPrefix(s, "#") {
+		return "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+		return "", false
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", false
+	}
+	p, err := url.PathUnescape(u.EscapedPath())
+	if err != nil || p == "" || strings.ContainsRune(p, 0) {
+		return "", false
+	}
+	// On Windows, file:///C:/foo has a leading slash before drive letter.
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = filepath.FromSlash(p[1:])
+	}
+	return p, true
+}
+
+func parseURIListFilePaths(raw []byte) []string {
+	var (
+		out  []string
+		seen = make(map[string]struct{})
+	)
+	for _, lineBytes := range bytes.Split(raw, []byte{'\n'}) {
+		line := strings.TrimRight(string(lineBytes), "\r")
+		if p, ok := decodeFileURI(line); ok {
+			if _, dup := seen[p]; !dup {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func parseGnomeCopiedFiles(raw []byte) []string {
+	lines := bytes.Split(raw, []byte{'\n'})
+	if len(lines) < 2 {
+		return nil
+	}
+	action := strings.ToLower(strings.TrimSpace(strings.TrimRight(string(lines[0]), "\r")))
+	if action != "copy" && action != "cut" {
+		return nil
+	}
+	return parseURIListFilePaths(bytes.Join(lines[1:], []byte{'\n'}))
+}
+
+func parseNullSeparatedPaths(raw []byte) []string {
+	var (
+		out  []string
+		seen = make(map[string]struct{})
+	)
+	for _, part := range bytes.Split(raw, []byte{0}) {
+		p := string(part)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// parseWindowsHDrop decodes a Win32 CF_HDROP DROPFILES payload into local file paths.
+func parseWindowsHDrop(raw []byte) ([]string, error) {
+	const dropFilesHeaderSize = 20
+	if len(raw) < dropFilesHeaderSize {
+		return nil, errors.New("truncated CF_HDROP header")
+	}
+	pFiles := binary.LittleEndian.Uint32(raw[0:4])
+	fWide := binary.LittleEndian.Uint32(raw[16:20])
+	if pFiles < dropFilesHeaderSize || uint64(pFiles) > uint64(len(raw)) {
+		return nil, fmt.Errorf("invalid CF_HDROP pFiles offset %d (len %d)", pFiles, len(raw))
+	}
+	data := raw[pFiles:]
+	var (
+		out  []string
+		seen = make(map[string]struct{})
+	)
+	addPath := func(p string) {
+		if p == "" || strings.ContainsRune(p, 0) {
+			return
+		}
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+
+	if fWide != 0 {
+		var cur []uint16
+		for off := 0; off+2 <= len(data); off += 2 {
+			u := binary.LittleEndian.Uint16(data[off : off+2])
+			if u == 0 {
+				if len(cur) == 0 {
+					break
+				}
+				addPath(string(utf16.Decode(cur)))
+				cur = cur[:0]
+				continue
+			}
+			cur = append(cur, u)
+		}
+		if len(cur) > 0 {
+			addPath(string(utf16.Decode(cur)))
+		}
+		return out, nil
+	}
+
+	start := 0
+	for i := 0; i < len(data); i++ {
+		if data[i] == 0 {
+			if i == start {
+				break
+			}
+			addPath(string(data[start:i]))
+			start = i + 1
+		}
+	}
+	if start < len(data) && data[start] != 0 {
+		addPath(string(data[start:]))
+	}
+	return out, nil
+}
+
+// hashRegularFileBounded streams a regular file with a small fixed buffer to
+// compute its exact size and SHA-256 without loading large files into RAM.
+func hashRegularFileBounded(localPath string, maxFileBytes int64) (int64, string, error) {
+	limit := effectiveMaxFileBytes(maxFileBytes)
+	f, err := os.Open(localPath)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, "", fmt.Errorf("unsupported non-regular file %q", localPath)
+	}
+	if info.Size() > limit {
+		return 0, "", fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), info.Size(), limit)
+	}
+
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, limit+1))
+	if err != nil {
+		return 0, "", err
+	}
+	if n > limit {
+		return 0, "", fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), limit)
+	}
+	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// readRegularFileBounded reads a regular file into memory up to maxFileBytes
+// and returns its bytes together with its freshly computed SHA-256.
+func readRegularFileBounded(localPath string, maxFileBytes int64) ([]byte, string, error) {
+	limit := effectiveMaxFileBytes(maxFileBytes)
+	f, err := os.Open(localPath)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("unsupported non-regular file %q", localPath)
+	}
+	if info.Size() > limit {
+		return nil, "", fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), info.Size(), limit)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > limit {
+		return nil, "", fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), limit)
+	}
+	return data, sha256Hex(data), nil
+}
+
+// preparePayloadFromPaths classifies local file paths according to the unified policy:
+//   - Directories are skipped and reported in SkippedDirs.
+//   - If exactly one regular image file remains, it is normalized to PNG (image mode).
+//   - Non-image files or multiple files are prepared for file upload & remote text/uri-list sync.
+func preparePayloadFromPaths(paths []string, maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	var (
+		regPaths    []string
+		skippedDirs []string
+		seenLocal   = make(map[string]struct{})
+	)
+	for _, rawPath := range paths {
+		p := strings.TrimSpace(rawPath)
+		if p == "" {
+			continue
+		}
+		if _, dup := seenLocal[p]; dup {
+			continue
+		}
+		seenLocal[p] = struct{}{}
+
+		info, err := os.Stat(p)
+		if err != nil {
+			return ClipboardPayload{}, fmt.Errorf("cannot read copied file %q: %w", p, err)
+		}
+		if info.IsDir() {
+			skippedDirs = append(skippedDirs, filepath.Base(p))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			return ClipboardPayload{}, fmt.Errorf("unsupported non-regular file %q", p)
+		}
+		regPaths = append(regPaths, p)
+	}
+
+	if len(regPaths) == 0 {
+		if len(skippedDirs) > 0 {
+			return ClipboardPayload{SkippedDirs: skippedDirs}, ErrOnlyDirectories
+		}
+		return ClipboardPayload{}, ErrNoImage
+	}
+
+	// Single image file -> normalize to PNG so agents can paste it directly as image/png.
+	if len(regPaths) == 1 && hasSupportedImageExt(regPaths[0]) {
+		raw, rerr := readFileBounded(regPaths[0], rawInputCapBytes(maxImageBytes))
+		if rerr != nil {
+			return ClipboardPayload{}, rerr
+		}
+		pngBytes, perr := NormalizeToPNGWithLimit(raw, maxImageBytes)
+		if perr == nil {
+			return ClipboardPayload{
+				Kind:        ClipboardKindImage,
+				PNGData:     pngBytes,
+				SkippedDirs: skippedDirs,
+			}, nil
+		}
+		if !errors.Is(perr, ErrNoImage) {
+			return ClipboardPayload{}, perr
+		}
+		// File had an image extension but did not decode as an image: fall back to file upload.
+	}
+
+	if len(regPaths) > MaxFilesPerSync {
+		return ClipboardPayload{}, fmt.Errorf("%w (%d > %d)", ErrTooManyFiles, len(regPaths), MaxFilesPerSync)
+	}
+
+	effMaxFile := effectiveMaxFileBytes(maxFileBytes)
+	var (
+		prepared    []PreparedFile
+		totalBytes  int64
+		seenContent = make(map[string]struct{})
+	)
+	for _, p := range regPaths {
+		sz, sha, err := hashRegularFileBounded(p, effMaxFile)
+		if err != nil {
+			return ClipboardPayload{}, err
+		}
+		safeName := sanitizeRemoteFilename(p)
+		key := sha[:16] + "/" + safeName
+		if _, dup := seenContent[key]; dup {
+			continue
+		}
+		seenContent[key] = struct{}{}
+
+		totalBytes += sz
+		if totalBytes > MaxTotalFileSyncBytes {
+			return ClipboardPayload{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+		}
+		prepared = append(prepared, PreparedFile{
+			LocalPath: p,
+			Name:      safeName,
+			Size:      sz,
+			SHA256:    sha,
+		})
+	}
+
+	return ClipboardPayload{
+		Kind:        ClipboardKindFiles,
+		Files:       prepared,
+		SkippedDirs: skippedDirs,
+	}, nil
+}
+
+func formatSkippedDirsHint(skippedDirs []string) string {
+	if len(skippedDirs) == 0 {
+		return ""
+	}
+	if len(skippedDirs) <= 3 {
+		return fmt.Sprintf("skipped %d dir(s): %s", len(skippedDirs), strings.Join(skippedDirs, ", "))
+	}
+	return fmt.Sprintf("skipped %d dirs: %s, ...", len(skippedDirs), strings.Join(skippedDirs[:3], ", "))
+}

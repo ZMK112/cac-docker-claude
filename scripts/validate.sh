@@ -128,7 +128,7 @@ pass "dockerfile-desktop"
 ./cac docker help | grep -q "dind       Manage optional isolated Docker-in-Docker sidecar"
 ./cac docker help | grep -q "cpp        Manage optional C++ development toolchain workstation image"
 ./cac docker help | grep -q "direct     Manage domain keywords that use direct DNS and direct route"
-./cac docker help | grep -q "clip       Manage host/remote image clipboard sync"
+./cac docker help | grep -q "clip       Manage host/remote image & file clipboard sync"
 ./cac docker help | grep -q "update     Update from GitHub Release or internal Gitea (--lan) with rollback"
 ./cac docker help | grep -q "migrate    Migrate legacy/older config, layout, secrets, and containers"
 ./cac update --help >/dev/null

@@ -148,7 +148,7 @@ cac migrate --lan      # Update CLI from internal Gitea first, then run full mig
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, `[YTP]` YouTube Premium region availability, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、`[YTP]` YouTube Premium 地区可用性、单路径 `claude` 与 SSH。 |
 | `cac docker status` | Show platform, images, gateway/main state, clipboard sync, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、剪贴板同步、挂载、SSH 与端口。 |
-| `cac clip` / `cac docker clip` | Manage host or remote-SSH image clipboard sync without requiring local Docker (`connect`/`start`/`stop`/`push`/`check`/`status`/`build`). | 管理宿主机或远程 SSH 客户端图片剪贴板同步（无需本机安装 Docker，支持 `connect`/`start`/`stop`/`push`/`check`/`status`/`build`）。 |
+| `cac clip` / `cac docker clip` | Manage host or remote-SSH image & file clipboard sync without requiring local Docker (`connect`/`start`/`stop`/`push`/`check`/`status`/`build`). | 管理宿主机或远程 SSH 客户端图片与文件剪贴板同步（无需本机安装 Docker，支持 `connect`/`start`/`stop`/`push`/`check`/`status`/`build`）。 |
 | `cac docker logs [main\|net\|dind]` | Follow workstation (default), gateway (`net`), or DinD (`dind`) logs. | 跟随主容器、网关容器（`net`）或 DinD（`dind`）日志。 |
 | `cac docker mount` | Manage extra host-directory mounts (`add` / `ls` / `rm`). | 管理额外挂载目录。 |
 | `cac docker direct` | Manage domain keywords using direct DNS and direct route (`add` / `ls` / `rm`). | 管理直连 DNS 与直连路由的域名关键词。 |
@@ -214,26 +214,26 @@ Restrict SSH to the local machine by setting `CAC_HOST_SSH_BIND=127.0.0.1` in `~
 
 The workstation container runs an internal virtual X11 desktop (`Xvfb` on `DISPLAY=:99`, `1920x1080x24`, `-nolisten tcp`) with `Openbox`, a persistent user `D-Bus` session (`XDG_RUNTIME_DIR=/run/user/<uid>`), `xclip`/`xsel`/`xdotool`, Japanese/CJK & Emoji fonts (`fonts-noto-cjk`, `fonts-noto-color-emoji`), and preinstalled **Playwright + Chromium** (`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`, `NODE_PATH=/usr/local/lib/node_modules`, `shm_size: 2g`) so headed or headless browsers work immediately without being shadowed by `/home` mounts. No VNC/noVNC port is exposed. Set `CAC_ENABLE_DESKTOP=0` in `~/.cac/docker/.env` if you want to disable the virtual desktop.
 
-### Image Clipboard Sync (`cac-clip`)
+### Image & File Clipboard Sync (`cac-clip`)
 
-Because terminal SSH paste transfers text only (while agents inside the container read screenshots/images from the container's X11 clipboard via `Ctrl+V`), the standalone [`cac-clip/`](cac-clip/README.md) subproject provides zero-polling, hotkey-triggered **image-only** clipboard sync (`0%` idle CPU, zero extra exposed ports, zero background daemons added inside the container):
+Because terminal SSH paste transfers text only (while agents and desktop apps inside the container read screenshots/images and copied files from the container's X11 clipboard), the standalone [`cac-clip/`](cac-clip/README.md) subproject provides zero-polling, hotkey-triggered **image & file** clipboard sync (`0%` idle CPU, zero extra exposed ports, zero background daemons added inside the container):
 
 - **Host machine (automatic)**: On desktop macOS/Linux hosts, `cac docker start` automatically launches `~/.cac/bin/cac-clip` (default hotkey: **`Ctrl+Option+V`** on macOS, **`Ctrl+Alt+V`** on Linux) using `docker exec`, and `cac docker stop` stops it automatically. Customize via `CAC_CLIP_HOTKEY` or disable via `CAC_CLIP_AUTOSTART=0`. Manage manually with `cac clip <status|start|stop|push|build|logs>`.
-- **Remote macOS / Linux clients (`cac` CLI — no local Docker required)**: Install `cac` with the standard one-line installer (skipping `cac docker ...`), then manage remote image clipboard sync purely via `cac clip` (`cac` automatically manages/verifies `~/.cac/bin/cac-clip` and remembers the SSH target in `~/.cac/clip.env`):
+- **Remote macOS / Linux clients (`cac` CLI — no local Docker required)**: Install `cac` with the standard one-line installer (skipping `cac docker ...`), then manage remote clipboard sync purely via `cac clip` (`cac` automatically manages/verifies `~/.cac/bin/cac-clip` and remembers the SSH target in `~/.cac/clip.env`):
   ```bash
   # Remember remote SSH target & start background hotkey sync (prompts once for SSH password if needed)
   cac clip start --ssh cherny@HOST_IP:2222
 
   # Later commands need no --ssh flag:
-  cac clip push      # push current clipboard image once via command
-  cac clip status    # inspect daemon, target, and hotkey
+  cac clip push      # push current clipboard image or file(s) once via command
+  cac clip status    # inspect daemon, target, remote dir, and hotkey
   cac clip stop      # stop background hotkey sync
   ```
 - **Remote Windows clients (standalone single-file `.exe`)**: Download `cac-clip-windows-amd64.exe` (or `arm64`) from Releases and run:
   ```powershell
   .\cac-clip-windows-amd64.exe --ssh cherny@HOST_IP:2222
   ```
-  Copy/screenshot an image locally, press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows/Linux; customizable via `--hotkey`, or run `cac clip push`), then press **`Ctrl+V`** in your SSH agent session (`claude`, `codex`, `agy`) to paste. Images larger than **`1MB`** are automatically compressed on the client as valid `image/png` before transfer (configurable via `--compress-threshold <size>` or `CAC_CLIP_COMPRESS_THRESHOLD`, e.g. `512KB`, `2MB`, or `0` to disable). Non-image clipboards (text/files) are ignored cleanly.
+  Copy/screenshot an image or copy file(s) locally, press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows/Linux; customizable via `--hotkey`, or run `cac clip push`), then paste inside the container. Single image files sync as `image/png` (auto-compressed above **`1MB`**, configurable via `--compress-threshold` / `CAC_CLIP_COMPRESS_THRESHOLD`); non-image or multiple regular files upload content-addressed to `/tmp/cac-clip/files/` (`--remote-dir` / `CAC_CLIP_REMOTE_DIR`, skipping directories) and set remote X11 `text/uri-list` without modifying the local clipboard. Already-synced images and files are deduplicated via SHA-256 verification and never re-uploaded unless `--force` is passed; plain-text clipboards are ignored cleanly.
 
 ## zsh and tmux
 
@@ -243,7 +243,7 @@ Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 
 
 - [Documentation Index](docs/README.md)
 - [Isolated DinD Sidecar Design](docs/design/DIND_ISOLATION.md)
-- [`cac-clip` Image Clipboard Sync](cac-clip/README.md)
+- [`cac-clip` Image & File Clipboard Sync](cac-clip/README.md)
 - Audit Reports: [v0.2.22 Code Audit](docs/audits/CODE_REVIEW_v0.2.22.md) · [DinD Design Audit](docs/audits/DIND_DESIGN_REVIEW.md) · [v0.2.5 Security Audit](docs/audits/SECURITY_REVIEW.md) · [v0.2.3 Code Audit](docs/audits/CODEX_REVIEW.md)
 
 ## Release

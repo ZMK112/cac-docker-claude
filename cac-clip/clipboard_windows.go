@@ -11,7 +11,10 @@ import (
 	"unsafe"
 )
 
-const cfDIB = 8
+const (
+	cfDIB   = 8
+	cfHDrop = 15
+)
 
 var (
 	user32                       = syscall.NewLazyDLL("user32.dll")
@@ -78,6 +81,77 @@ func readClipboardFormatBytes(format uint32, maxRead int) ([]byte, error) {
 	out := make([]byte, int(uint64(size)))
 	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&out[0])), ptr, size)
 	return out, nil
+}
+
+func readWindowsClipboardRaw(maxBytes int) (hdropRaw []byte, pngBytes []byte, err error) {
+	if err := openClipboardWithRetry(); err != nil {
+		return nil, nil, err
+	}
+	defer procCloseClipboard.Call()
+
+	hdrop, herr := readClipboardFormatBytes(cfHDrop, MaxFileListClipboardBytes)
+	if herr == nil && len(hdrop) > 0 {
+		return hdrop, nil, nil
+	}
+	if errors.Is(herr, ErrImageTooLarge) {
+		return nil, nil, fmt.Errorf("%w (CF_HDROP list)", ErrFileTooLarge)
+	}
+
+	effMax := effectiveMaxPNGBytes(maxBytes)
+	rawLimit := int(rawInputCapBytes(effMax))
+
+	for _, fmtName := range []string{"PNG", "image/png"} {
+		fmtID := registerClipboardFormat(fmtName)
+		if fmtID == 0 {
+			continue
+		}
+		raw, rerr := readClipboardFormatBytes(fmtID, rawLimit)
+		if rerr == nil {
+			norm, nerr := NormalizeToPNGWithLimit(raw, effMax)
+			return nil, norm, nerr
+		}
+		if errors.Is(rerr, ErrImageTooLarge) {
+			return nil, nil, rerr
+		}
+	}
+
+	dib, derr := readClipboardFormatBytes(cfDIB, rawLimit)
+	if derr != nil {
+		if errors.Is(derr, ErrImageTooLarge) {
+			return nil, nil, derr
+		}
+		return nil, nil, ErrNoImage
+	}
+	decoded, derr := DecodeDIBToPNGWithLimit(dib, effMax)
+	if derr != nil {
+		return nil, nil, derr
+	}
+	norm, nerr := NormalizeToPNGWithLimit(decoded, effMax)
+	return nil, norm, nerr
+}
+
+func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	hdrop, pngBytes, err := readWindowsClipboardRaw(maxImageBytes)
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	if len(hdrop) > 0 {
+		paths, perr := parseWindowsHDrop(hdrop)
+		if perr != nil {
+			return ClipboardPayload{}, perr
+		}
+		if len(paths) > 0 {
+			return preparePayloadFromPaths(paths, maxImageBytes, maxFileBytes)
+		}
+		return ClipboardPayload{}, ErrNoImage
+	}
+	if len(pngBytes) > 0 {
+		return ClipboardPayload{
+			Kind:    ClipboardKindImage,
+			PNGData: pngBytes,
+		}, nil
+	}
+	return ClipboardPayload{}, ErrNoImage
 }
 
 func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {

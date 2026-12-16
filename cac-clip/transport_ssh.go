@@ -48,6 +48,7 @@ type SSHConfig struct {
 	UseSystemSSH        bool
 	SystemSSHBinary     string
 	MaxBytes            int
+	MaxFileBytes        int64
 }
 
 type sshExecStage int
@@ -235,6 +236,86 @@ func (s *PersistentSSHSender) PushPNG(ctx context.Context, pngData []byte) (Push
 	return parseRemoteOKLine(out, len(pngData), expectedSHA)
 }
 
+func (s *PersistentSSHSender) CheckFiles(ctx context.Context, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
+	script, err := BuildRemoteCheckFilesScript(s.cfg.Display, files, expectedURIListSHA256)
+	if err != nil {
+		return RemoteFilesStatus{}, err
+	}
+	out, _, err := s.runRemoteScript(ctx, script, nil, true)
+	if err != nil {
+		return RemoteFilesStatus{}, err
+	}
+	return parseRemoteCheckFilesOutput(out, len(files), expectedURIListSHA256)
+}
+
+func (s *PersistentSSHSender) CheckFilesWithTimeout(connectCtx context.Context, probeTimeout time.Duration, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
+	script, err := BuildRemoteCheckFilesScript(s.cfg.Display, files, expectedURIListSHA256)
+	if err != nil {
+		return RemoteFilesStatus{}, err
+	}
+	opCtx, cancelOp := s.effectiveContext(connectCtx)
+	defer cancelOp()
+
+	if _, _, err := s.getOrDial(opCtx); err != nil {
+		return RemoteFilesStatus{}, err
+	}
+	probeCtx := opCtx
+	var cancelProbe context.CancelFunc
+	if probeTimeout > 0 {
+		probeCtx, cancelProbe = context.WithTimeout(opCtx, probeTimeout)
+		defer cancelProbe()
+	}
+	out, _, err := s.runRemoteScript(probeCtx, script, nil, true)
+	if err != nil {
+		return RemoteFilesStatus{}, err
+	}
+	return parseRemoteCheckFilesOutput(out, len(files), expectedURIListSHA256)
+}
+
+func (s *PersistentSSHSender) PushFile(ctx context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error) {
+	cleanDir, err := validateRemoteDir(remoteDir)
+	if err != nil {
+		return FilePushResult{}, err
+	}
+	actualSHA := sha256Hex(data)
+	safeName := sanitizeRemoteFilename(file.Name)
+	script, err := BuildRemotePushFileScript(cleanDir, actualSHA[:16], safeName, int64(len(data)), actualSHA, s.cfg.MaxFileBytes)
+	if err != nil {
+		return FilePushResult{}, err
+	}
+	stdinPayload := data
+	if stdinPayload == nil {
+		stdinPayload = []byte{}
+	}
+	execTimeout := fileTransferTimeout(int64(len(data)))
+	out, stage, err := s.runRemoteScriptWithTimeout(ctx, script, stdinPayload, false, execTimeout)
+	if err != nil {
+		var exitErr *ssh.ExitError
+		if stage == sshStageRemoteRunning && !errors.As(err, &exitErr) {
+			return FilePushResult{}, fmt.Errorf("remote file upload status unknown (connection interrupted before OK_FILE receipt): %w", err)
+		}
+		return FilePushResult{}, err
+	}
+	return parseRemoteOKFileLine(out, remoteFilePathFor(cleanDir, actualSHA, safeName), int64(len(data)), actualSHA)
+}
+
+func (s *PersistentSSHSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {
+	uriSHA := sha256Hex(uriList)
+	script, err := BuildRemoteSetFilesClipboardScript(s.cfg.Display, remotePaths, len(uriList), uriSHA)
+	if err != nil {
+		return FilesClipboardResult{}, err
+	}
+	out, stage, err := s.runRemoteScript(ctx, script, uriList, false)
+	if err != nil {
+		var exitErr *ssh.ExitError
+		if stage == sshStageRemoteRunning && !errors.As(err, &exitErr) {
+			return FilesClipboardResult{}, fmt.Errorf("remote clipboard commit status unknown (connection interrupted before OK_CLIP receipt): %w", err)
+		}
+		return FilesClipboardResult{}, err
+	}
+	return parseRemoteOKClipLine(out, len(uriList), uriSHA)
+}
+
 func (s *PersistentSSHSender) Close() error {
 	if s.closeCancel != nil {
 		s.closeCancel()
@@ -272,6 +353,10 @@ func (s *PersistentSSHSender) evictClient(client *ssh.Client) {
 }
 
 func (s *PersistentSSHSender) runRemoteScript(ctx context.Context, script string, stdinData []byte, allowIdempotentRetry bool) (string, sshExecStage, error) {
+	return s.runRemoteScriptWithTimeout(ctx, script, stdinData, allowIdempotentRetry, 0)
+}
+
+func (s *PersistentSSHSender) runRemoteScriptWithTimeout(ctx context.Context, script string, stdinData []byte, allowIdempotentRetry bool, customExecTimeout time.Duration) (string, sshExecStage, error) {
 	opCtx, cancel := s.effectiveContext(ctx)
 	defer cancel()
 
@@ -293,7 +378,10 @@ func (s *PersistentSSHSender) runRemoteScript(ctx context.Context, script string
 			return "", sshStageChannelOpen, err
 		}
 
-		execTimeout := s.defaultExecD
+		execTimeout := customExecTimeout
+		if execTimeout <= 0 {
+			execTimeout = s.defaultExecD
+		}
 		if execTimeout <= 0 {
 			execTimeout = 25 * time.Second
 		}
@@ -1239,6 +1327,18 @@ func (s *SystemSSHSender) HasPNG(ctx context.Context, expectedSHA256 string) (st
 
 func (s *SystemSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
 	return pushPNGWithRunner(ctx, s.cfg.Display, s.cfg.MaxBytes, pngData, s.runScript)
+}
+
+func (s *SystemSSHSender) CheckFiles(ctx context.Context, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
+	return checkFilesWithRunner(ctx, s.cfg.Display, files, expectedURIListSHA256, s.runScript)
+}
+
+func (s *SystemSSHSender) PushFile(ctx context.Context, remoteDir string, file PreparedFile, data []byte) (FilePushResult, error) {
+	return pushFileWithRunner(ctx, remoteDir, s.cfg.MaxFileBytes, file, data, s.runScript)
+}
+
+func (s *SystemSSHSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {
+	return setFilesClipboardWithRunner(ctx, s.cfg.Display, remotePaths, uriList, s.runScript)
 }
 
 func (s *SystemSSHSender) Close() error {

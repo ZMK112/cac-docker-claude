@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -22,35 +23,52 @@ func init() {
 	runtime.LockOSThread()
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 type cliOptions struct {
-	sshTarget           string
-	sshUser             string
-	sshPort             int
-	sshIdentity         string
-	sshConfig           string
-	knownHosts          string
-	hostKeyMode         string
-	hostKeyModeExplicit bool
-	insecureHostKey     bool
-	passwordStdin       bool
-	useSystemSSH        bool
-	dockerContainer     string
-	dockerUser          string
-	cleanDockerEnv      bool
-	display             string
-	hotkey              string
-	noHotkey            bool
-	allowPasteHotkey    bool
+	sshTarget                 string
+	sshUser                   string
+	sshPort                   int
+	sshIdentity               string
+	sshConfig                 string
+	knownHosts                string
+	hostKeyMode               string
+	hostKeyModeExplicit       bool
+	insecureHostKey           bool
+	passwordStdin             bool
+	useSystemSSH              bool
+	dockerContainer           string
+	dockerUser                string
+	cleanDockerEnv            bool
+	display                   string
+	hotkey                    string
+	noHotkey                  bool
+	allowPasteHotkey          bool
 	maxBytes                  int
+	maxFileBytesSpec          string
+	maxFileBytes              int64
+	maxFileBytesExplicit      bool
+	remoteDir                 string
+	remoteDirExplicit         bool
 	compressThresholdSpec     string
 	compressThreshold         int
 	compressThresholdExplicit bool
 	socketPath                string
-	filePath            string
-	useStdin            bool
-	shortVersion        bool
-	allowNoImage        bool
-	force               bool
+	filePath                  string
+	filePaths                 []string
+	useStdin                  bool
+	shortVersion              bool
+	allowNoImage              bool
+	force                     bool
 }
 
 func main() {
@@ -108,46 +126,112 @@ func run(args []string) int {
 	}
 
 	if subcmd == "validate" {
-		if opts.compressThresholdExplicit {
+		switch {
+		case opts.compressThresholdExplicit:
 			fmt.Println(opts.compressThreshold)
+		case opts.remoteDirExplicit:
+			fmt.Println(opts.remoteDir)
+		case opts.maxFileBytesExplicit:
+			fmt.Println(opts.maxFileBytes)
 		}
 		return 0
 	}
 
 	var (
-		preloadedPNG          []byte
+		preloaded             *ClipboardPayload
 		preloadedIsCompressed bool
 	)
 	if subcmd == "push" && opts.socketPath != "" {
-		if opts.filePath != "" || opts.useStdin || opts.compressThresholdExplicit {
-			pngData, readErr := readImageForPush(opts)
-			if readErr != nil {
-				return reportPushReadError(readErr, opts.allowNoImage)
+		if len(opts.filePaths) > 0 || opts.useStdin || opts.compressThresholdExplicit {
+			payload, readErr := readPayloadForPush(opts)
+			if len(payload.SkippedDirs) > 0 && readErr == nil {
+				fmt.Fprintf(os.Stderr, "warning: %s\n", formatSkippedDirsHint(payload.SkippedDirs))
 			}
-			reply, used, sockErr := tryPushPNGExactViaSocket(opts.socketPath, pngData, opts.force)
-			if used {
-				if sockErr != nil {
-					fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
+			if readErr != nil {
+				return reportPushReadError(readErr, payload.SkippedDirs, opts.allowNoImage)
+			}
+
+			switch payload.Kind {
+			case ClipboardKindImage:
+				compressed, _, cerr := CompressPNGIfNeeded(payload.PNGData, opts.compressThreshold, opts.maxBytes)
+				if cerr != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", cerr)
 					return 1
 				}
-				fmt.Println(reply)
-				return 0
+				reply, used, sockErr := tryPushPNGExactViaSocket(opts.socketPath, compressed, opts.force)
+				if used {
+					if sockErr != nil {
+						fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
+						return 1
+					}
+					fmt.Println(reply)
+					return 0
+				}
+				if opts.sshTarget == "" && opts.dockerContainer == "" {
+					fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
+					return 1
+				}
+				payload.PNGData = compressed
+				preloaded = &payload
+				preloadedIsCompressed = true
+			case ClipboardKindFiles:
+				absPaths := make([]string, 0, len(payload.Files))
+				for _, f := range payload.Files {
+					abs, aerr := filepath.Abs(f.LocalPath)
+					if aerr != nil {
+						abs = f.LocalPath
+					}
+					absPaths = append(absPaths, abs)
+				}
+				ipcReq := ipcPushFilesRequest{
+					Paths: absPaths,
+					Force: opts.force,
+				}
+				if opts.remoteDirExplicit {
+					ipcReq.RemoteDir = opts.remoteDir
+				}
+				reply, used, sockErr := tryPushFilesViaSocket(opts.socketPath, ipcReq)
+				if used {
+					if sockErr != nil {
+						fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
+						return 1
+					}
+					if strings.HasPrefix(reply, "SKIP ") {
+						return reportSocketSkipReply(reply, opts.allowNoImage)
+					}
+					fmt.Println(reply)
+					return 0
+				}
+				if opts.sshTarget == "" && opts.dockerContainer == "" {
+					fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
+					return 1
+				}
+				preloaded = &payload
+			default:
+				return reportPushReadError(ErrNoImage, payload.SkippedDirs, opts.allowNoImage)
 			}
-			if opts.sshTarget == "" && opts.dockerContainer == "" {
-				fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
-				return 1
-			}
-			preloadedPNG = pngData
-			preloadedIsCompressed = true
 		} else {
-			reply, used, sockErr := tryTriggerViaSocket(opts.socketPath, opts.force)
+			var (
+				reply   string
+				used    bool
+				sockErr error
+			)
+			if opts.remoteDirExplicit {
+				reply, used, sockErr = tryPushFilesViaSocket(opts.socketPath, ipcPushFilesRequest{
+					FromClipboard: true,
+					RemoteDir:     opts.remoteDir,
+					Force:         opts.force,
+				})
+			} else {
+				reply, used, sockErr = tryTriggerViaSocket(opts.socketPath, opts.force)
+			}
 			if used {
 				if sockErr != nil {
 					fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
 					return 1
 				}
 				if strings.HasPrefix(reply, "SKIP ") {
-					return reportPushReadError(ErrNoImage, opts.allowNoImage)
+					return reportSocketSkipReply(reply, opts.allowNoImage)
 				}
 				fmt.Println(reply)
 				return 0
@@ -173,7 +257,7 @@ func run(args []string) int {
 	case "check":
 		return runCheck(ctx, sender, opts)
 	case "push":
-		return runPushOnce(ctx, sender, opts, preloadedPNG, preloadedIsCompressed)
+		return runPushOnce(ctx, sender, opts, preloaded, preloadedIsCompressed)
 	case "daemon":
 		return runDaemon(ctx, sender, opts)
 	default:
@@ -194,6 +278,14 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	defaultThreshold := strings.TrimSpace(os.Getenv("CAC_CLIP_COMPRESS_THRESHOLD"))
 	if defaultThreshold == "" {
 		defaultThreshold = DefaultCompressThresholdSpec
+	}
+	defaultRemoteDir := strings.TrimSpace(os.Getenv("CAC_CLIP_REMOTE_DIR"))
+	if defaultRemoteDir == "" {
+		defaultRemoteDir = DefaultRemoteFileDir
+	}
+	defaultMaxFileSpec := strings.TrimSpace(os.Getenv("CAC_CLIP_MAX_FILE_BYTES"))
+	if defaultMaxFileSpec == "" {
+		defaultMaxFileSpec = DefaultMaxFileBytesSpec
 	}
 
 	fs.StringVar(&opts.sshTarget, "ssh", os.Getenv("CAC_CLIP_SSH"), "SSH target ([user@]host[:port] or ~/.ssh/config alias)")
@@ -219,15 +311,18 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	fs.BoolVar(&opts.noHotkey, "no-hotkey", false, "Disable global hotkey grab and run in Unix socket trigger mode only")
 	fs.BoolVar(&opts.allowPasteHotkey, "allow-paste-override", false, "Allow hotkeys like ctrl+v / cmd+v / ctrl+shift+v")
 	fs.IntVar(&opts.maxBytes, "max-bytes", MaxImageBytes, "Maximum PNG payload size in bytes")
+	fs.StringVar(&opts.maxFileBytesSpec, "max-file-bytes", defaultMaxFileSpec, "Maximum per-file size for file clipboard sync (e.g. 50MB, 10MB, up to 128MiB)")
+	fs.StringVar(&opts.remoteDir, "remote-dir", defaultRemoteDir, "Remote directory for synced clipboard files (default: /tmp/cac-clip/files)")
 	fs.StringVar(&opts.compressThresholdSpec, "compress-threshold", defaultThreshold, "Auto-compress PNG images above size threshold (e.g. 1MB, 512KB, or 0 to disable)")
 	fs.StringVar(&opts.socketPath, "socket", "", "Optional Unix domain socket path for local triggers (macOS/Linux)")
 
+	var fileFlags stringSliceFlag
 	if subcmd == "push" {
-		fs.StringVar(&opts.filePath, "file", "", "Read image from file instead of local clipboard")
+		fs.Var(&fileFlags, "file", "Push a local file instead of reading local clipboard (repeatable for multiple files)")
 		fs.BoolVar(&opts.useStdin, "stdin", false, "Read image bytes from stdin instead of local clipboard")
-		fs.BoolVar(&opts.allowNoImage, "quiet-no-image", false, "Exit 0 when local clipboard does not contain an image")
-		fs.BoolVar(&opts.force, "force", false, "Force upload even if remote clipboard already holds the same image")
-		fs.BoolVar(&opts.force, "f", false, "Force upload even if remote clipboard already holds the same image (shorthand)")
+		fs.BoolVar(&opts.allowNoImage, "quiet-no-image", false, "Exit 0 when local clipboard has no image or files (or only directories)")
+		fs.BoolVar(&opts.force, "force", false, "Force upload even if remote target already holds the same image or files")
+		fs.BoolVar(&opts.force, "f", false, "Force upload even if remote target already holds the same image or files (shorthand)")
 	}
 	if subcmd == "version" {
 		fs.BoolVar(&opts.shortVersion, "short", false, "Print version string only")
@@ -237,18 +332,44 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 		return opts, err
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "host-key-mode" || f.Name == "insecure-ignore-host-key" {
+		switch f.Name {
+		case "host-key-mode", "insecure-ignore-host-key":
 			opts.hostKeyModeExplicit = true
-		}
-		if f.Name == "compress-threshold" {
+		case "compress-threshold":
 			opts.compressThresholdExplicit = true
+		case "remote-dir":
+			opts.remoteDirExplicit = true
+		case "max-file-bytes":
+			opts.maxFileBytesExplicit = true
 		}
 	})
+
+	opts.filePaths = []string(fileFlags)
+	if len(opts.filePaths) == 1 {
+		opts.filePath = opts.filePaths[0]
+	}
+	if len(opts.filePaths) > 0 && opts.useStdin {
+		return opts, errors.New("specify either --file or --stdin, not both")
+	}
+
 	ct, err := ParseByteSize(opts.compressThresholdSpec)
 	if err != nil {
 		return opts, fmt.Errorf("invalid --compress-threshold: %w", err)
 	}
 	opts.compressThreshold = ct
+
+	cleanRemoteDir, err := validateRemoteDir(opts.remoteDir)
+	if err != nil {
+		return opts, fmt.Errorf("invalid --remote-dir: %w", err)
+	}
+	opts.remoteDir = cleanRemoteDir
+
+	mfb, err := parseMaxFileBytesSpec(opts.maxFileBytesSpec)
+	if err != nil {
+		return opts, fmt.Errorf("invalid --max-file-bytes: %w", err)
+	}
+	opts.maxFileBytes = mfb
+
 	if opts.insecureHostKey {
 		opts.hostKeyMode = string(HostKeyIgnore)
 		opts.hostKeyModeExplicit = true
@@ -271,6 +392,7 @@ func buildSender(opts cliOptions) (Sender, error) {
 			Display:        opts.display,
 			CleanDockerEnv: opts.cleanDockerEnv,
 			MaxBytes:       opts.maxBytes,
+			MaxFileBytes:   opts.maxFileBytes,
 		})
 	}
 	if opts.sshTarget != "" {
@@ -287,6 +409,7 @@ func buildSender(opts cliOptions) (Sender, error) {
 			PasswordStdin:       opts.passwordStdin,
 			UseSystemSSH:        opts.useSystemSSH,
 			MaxBytes:            opts.maxBytes,
+			MaxFileBytes:        opts.maxFileBytes,
 		})
 	}
 	return nil, errors.New("target required: pass --ssh <[user@]host[:port]> or --docker <container>")
@@ -295,7 +418,7 @@ func buildSender(opts cliOptions) (Sender, error) {
 func interactiveConnectContext(parent context.Context, opts cliOptions, fallbackTimeout time.Duration) (context.Context, context.CancelFunc) {
 	// When using the built-in Go SSH client on an interactive terminal without a pre-supplied
 	// password, avoid cutting off interactive password typing with a short total timeout.
-	// PersistentSSHSender enforces per-attempt handshake (15s) and exec (25s) deadlines internally.
+	// PersistentSSHSender enforces per-attempt handshake (15s) and exec deadlines internally.
 	if opts.sshTarget != "" && !opts.useSystemSSH && !opts.passwordStdin &&
 		os.Getenv("CAC_CLIP_SSH_PASSWORD") == "" && isTerminalInteractive() {
 		return context.WithCancel(parent)
@@ -315,7 +438,19 @@ func runCheck(ctx context.Context, sender Sender, opts cliOptions) int {
 	return 0
 }
 
-func reportPushReadError(err error, allowNoImage bool) int {
+func reportPushReadError(err error, skippedDirs []string, allowNoImage bool) int {
+	if errors.Is(err, ErrOnlyDirectories) {
+		hint := formatSkippedDirsHint(skippedDirs)
+		if hint != "" {
+			fmt.Fprintf(os.Stderr, "skipped: %v (%s)\n", err, hint)
+		} else {
+			fmt.Fprintf(os.Stderr, "skipped: %v\n", err)
+		}
+		if allowNoImage {
+			return 0
+		}
+		return 3
+	}
 	if errors.Is(err, ErrNoImage) {
 		fmt.Fprintf(os.Stderr, "skipped: %v\n", err)
 		if allowNoImage {
@@ -327,34 +462,111 @@ func reportPushReadError(err error, allowNoImage bool) int {
 	return 1
 }
 
-func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloadedPNG []byte, preloadedIsCompressed bool) int {
-	pngData := preloadedPNG
-	compressThreshold := opts.compressThreshold
-	if preloadedIsCompressed {
-		compressThreshold = 0
+func reportSocketSkipReply(reply string, allowNoImage bool) int {
+	detail := strings.TrimSpace(strings.TrimPrefix(reply, "SKIP "))
+	if detail == "" {
+		detail = "clipboard does not contain an image or files"
 	}
-	if len(pngData) == 0 {
+	fmt.Fprintf(os.Stderr, "skipped: %s\n", detail)
+	if allowNoImage {
+		return 0
+	}
+	return 3
+}
+
+func formatFileSyncOKLine(target string, outcome fileSyncOutcome, skippedDirs []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "OK target=%s display=%s type=files count=%d bytes=%d",
+		target, outcome.Display, len(outcome.RemotePaths), outcome.TotalBytes)
+	switch {
+	case outcome.Deduplicated:
+		b.WriteString(" cached=true")
+	case outcome.ReusedFiles > 0:
+		fmt.Fprintf(&b, " uploaded=%d reused=%d", outcome.UploadedFiles, outcome.ReusedFiles)
+	}
+	if len(skippedDirs) > 0 {
+		fmt.Fprintf(&b, " skipped_dirs=%d", len(skippedDirs))
+	}
+	return b.String()
+}
+
+func runPushOnce(ctx context.Context, sender Sender, opts cliOptions, preloaded *ClipboardPayload, preloadedIsCompressed bool) int {
+	var payload ClipboardPayload
+	compressThreshold := opts.compressThreshold
+	if preloaded != nil {
+		payload = *preloaded
+		if preloadedIsCompressed {
+			compressThreshold = 0
+		}
+	} else {
 		var err error
-		pngData, err = readRawPNGForPush(opts)
+		payload, err = readPayloadForPush(opts)
+		if len(payload.SkippedDirs) > 0 && err == nil {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", formatSkippedDirsHint(payload.SkippedDirs))
+		}
 		if err != nil {
-			return reportPushReadError(err, opts.allowNoImage)
+			return reportPushReadError(err, payload.SkippedDirs, opts.allowNoImage)
 		}
 	}
 
 	cache := loadDefaultDedupCache()
-	pushCtx, cancel := interactiveConnectContext(ctx, opts, 30*time.Second)
-	defer cancel()
-	outcome, err := syncPNGWithDedup(pushCtx, sender, pngData, false, compressThreshold, opts.maxBytes, opts.force, cache)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "push failed: %v\n", err)
-		return 1
+
+	switch payload.Kind {
+	case ClipboardKindImage:
+		pushCtx, cancel := interactiveConnectContext(ctx, opts, 30*time.Second)
+		defer cancel()
+		outcome, err := syncPNGWithDedup(pushCtx, sender, payload.PNGData, false, compressThreshold, opts.maxBytes, opts.force, cache)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "push failed: %v\n", err)
+			return 1
+		}
+		if outcome.Deduplicated {
+			fmt.Printf("OK target=%s display=%s bytes=%d cached=true\n", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
+		} else {
+			fmt.Printf("OK target=%s display=%s bytes=%d\n", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
+		}
+		return 0
+
+	case ClipboardKindFiles:
+		var totalBytes int64
+		for _, f := range payload.Files {
+			totalBytes += f.Size
+		}
+		pushCtx, cancel := interactiveConnectContext(ctx, opts, fileTransferTimeout(totalBytes))
+		defer cancel()
+		outcome, err := syncFilesWithDedup(pushCtx, sender, opts.remoteDir, payload.Files, opts.maxFileBytes, opts.force, cache)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "push failed: %v\n", err)
+			return 1
+		}
+		fmt.Println(formatFileSyncOKLine(sender.Name(), outcome, payload.SkippedDirs))
+		return 0
+
+	default:
+		return reportPushReadError(ErrNoImage, payload.SkippedDirs, opts.allowNoImage)
 	}
-	if outcome.Deduplicated {
-		fmt.Printf("OK target=%s display=%s bytes=%d cached=true\n", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
-	} else {
-		fmt.Printf("OK target=%s display=%s bytes=%d\n", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
+}
+
+func readPayloadForPush(opts cliOptions) (ClipboardPayload, error) {
+	rawLimit := rawInputCapBytes(opts.maxBytes)
+	switch {
+	case opts.useStdin:
+		raw, rerr := readAllBounded(os.Stdin, rawLimit)
+		if rerr != nil {
+			return ClipboardPayload{}, rerr
+		}
+		pngBytes, err := NormalizeToPNGWithLimit(raw, opts.maxBytes)
+		if err != nil {
+			return ClipboardPayload{}, err
+		}
+		return ClipboardPayload{Kind: ClipboardKindImage, PNGData: pngBytes}, nil
+	case len(opts.filePaths) > 0:
+		return preparePayloadFromPaths(opts.filePaths, opts.maxBytes, opts.maxFileBytes)
+	case opts.filePath != "":
+		return preparePayloadFromPaths([]string{opts.filePath}, opts.maxBytes, opts.maxFileBytes)
+	default:
+		return ReadClipboardPayload(opts.maxBytes, opts.maxFileBytes)
 	}
-	return 0
 }
 
 func readRawPNGForPush(opts cliOptions) ([]byte, error) {
@@ -362,6 +574,12 @@ func readRawPNGForPush(opts cliOptions) ([]byte, error) {
 	switch {
 	case opts.filePath != "":
 		raw, rerr := readFileBounded(opts.filePath, rawLimit)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return NormalizeToPNGWithLimit(raw, opts.maxBytes)
+	case len(opts.filePaths) == 1:
+		raw, rerr := readFileBounded(opts.filePaths[0], rawLimit)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -392,6 +610,7 @@ func readImageForPush(opts cliOptions) ([]byte, error) {
 type triggerRequest struct {
 	pngData      []byte
 	skipCompress bool
+	fileReq      *ipcPushFilesRequest
 	force        bool
 	replyCh      chan string
 }
@@ -434,6 +653,51 @@ func daemonCompressAndPushPNGWithDedup(
 	}
 	logLine("synced PNG (%s -> %s in %s)", formatBytes(outcome.Result.Bytes), outcome.Result.Display, dur)
 	return fmt.Sprintf("OK target=%s display=%s bytes=%d", sender.Name(), outcome.Result.Display, outcome.Result.Bytes)
+}
+
+func daemonPushFilesWithDedup(
+	daemonCtx context.Context,
+	sender Sender,
+	opts cliOptions,
+	remoteDirOverride string,
+	files []PreparedFile,
+	skippedDirs []string,
+	force bool,
+	cache *dedupCache,
+	start time.Time,
+) string {
+	remoteDir := opts.remoteDir
+	if strings.TrimSpace(remoteDirOverride) != "" {
+		remoteDir = remoteDirOverride
+	}
+	var totalBytes int64
+	for _, f := range files {
+		totalBytes += f.Size
+	}
+	pushCtx, cancelPush := context.WithTimeout(daemonCtx, fileTransferTimeout(totalBytes))
+	defer cancelPush()
+
+	outcome, err := syncFilesWithDedup(pushCtx, sender, remoteDir, files, opts.maxFileBytes, force, cache)
+	if err != nil {
+		logLine("file push failed: %v", err)
+		return fmt.Sprintf("ERR %v", err)
+	}
+	dur := time.Since(start).Round(time.Millisecond)
+	switch {
+	case outcome.Deduplicated:
+		logLine("unchanged %d file(s) (%s already in %s, skipped in %s)",
+			len(outcome.RemotePaths), formatBytes64(outcome.TotalBytes), outcome.Display, dur)
+	case outcome.UploadedFiles == 0 && outcome.ReusedFiles > 0:
+		logLine("reused %d file(s) (%s -> %s in %s, 0 uploaded)",
+			len(outcome.RemotePaths), formatBytes64(outcome.TotalBytes), outcome.Display, dur)
+	case outcome.ReusedFiles > 0:
+		logLine("synced %d file(s) (%d uploaded %s, %d reused -> %s in %s)",
+			len(outcome.RemotePaths), outcome.UploadedFiles, formatBytes64(outcome.UploadedBytes), outcome.ReusedFiles, outcome.Display, dur)
+	default:
+		logLine("synced %d file(s) (%s -> %s in %s)",
+			len(outcome.RemotePaths), formatBytes64(outcome.TotalBytes), outcome.Display, dur)
+	}
+	return formatFileSyncOKLine(sender.Name(), outcome, skippedDirs)
 }
 
 func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
@@ -483,19 +747,50 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, pushOpts, pngData, true, force, dedup, time.Now())
 	}
 
-	syncClipboardNow := func(force bool) string {
-		start := time.Now()
-		pngData, err := ReadClipboardImagePNG(opts.maxBytes)
+	handlePayloadNow := func(payload ClipboardPayload, err error, remoteDirOverride string, force bool, start time.Time) string {
+		if len(payload.SkippedDirs) > 0 {
+			logLine("warning: %s", formatSkippedDirsHint(payload.SkippedDirs))
+		}
 		if err != nil {
+			if errors.Is(err, ErrOnlyDirectories) {
+				hint := formatSkippedDirsHint(payload.SkippedDirs)
+				logLine("skipped: %v", err)
+				if hint != "" {
+					return fmt.Sprintf("SKIP dirs-only (%s)", hint)
+				}
+				return "SKIP dirs-only"
+			}
 			if errors.Is(err, ErrNoImage) {
-				msg := "skipped: clipboard has no image"
-				logLine("%s", msg)
+				logLine("skipped: clipboard has no image or files")
 				return "SKIP no-image"
 			}
 			logLine("read clipboard error: %v", err)
 			return fmt.Sprintf("ERR %v", err)
 		}
-		return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, opts, pngData, false, force, dedup, start)
+		switch payload.Kind {
+		case ClipboardKindImage:
+			return daemonCompressAndPushPNGWithDedup(daemonCtx, sender, opts, payload.PNGData, false, force, dedup, start)
+		case ClipboardKindFiles:
+			return daemonPushFilesWithDedup(daemonCtx, sender, opts, remoteDirOverride, payload.Files, payload.SkippedDirs, force, dedup, start)
+		default:
+			logLine("skipped: clipboard has no image or files")
+			return "SKIP no-image"
+		}
+	}
+
+	syncClipboardNow := func(remoteDirOverride string, force bool) string {
+		start := time.Now()
+		payload, err := ReadClipboardPayload(opts.maxBytes, opts.maxFileBytes)
+		return handlePayloadNow(payload, err, remoteDirOverride, force, start)
+	}
+
+	pushFilesNow := func(req ipcPushFilesRequest) string {
+		if req.FromClipboard {
+			return syncClipboardNow(req.RemoteDir, req.Force)
+		}
+		start := time.Now()
+		payload, err := preparePayloadFromPaths(req.Paths, opts.maxBytes, opts.maxFileBytes)
+		return handlePayloadNow(payload, err, req.RemoteDir, req.Force, start)
 	}
 
 	go func() {
@@ -506,10 +801,13 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 				return
 			case req := <-triggerCh:
 				var res string
-				if len(req.pngData) > 0 {
+				switch {
+				case len(req.pngData) > 0:
 					res = pushDataNow(req.pngData, req.skipCompress, req.force)
-				} else {
-					res = syncClipboardNow(req.force)
+				case req.fileReq != nil:
+					res = pushFilesNow(*req.fileReq)
+				default:
+					res = syncClipboardNow("", req.force)
 				}
 				if req.replyCh != nil {
 					req.replyCh <- res
@@ -534,10 +832,11 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		}
 	}
 
-	enqueueSocketReq := func(pngData []byte, skipCompress bool, force bool) string {
+	enqueueSocketReq := func(req triggerRequest) string {
 		replyCh := make(chan string, 1)
+		req.replyCh = replyCh
 		select {
-		case triggerCh <- triggerRequest{pngData: pngData, skipCompress: skipCompress, force: force, replyCh: replyCh}:
+		case triggerCh <- req:
 		default:
 			return "ERR sync already in progress"
 		}
@@ -550,14 +849,18 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 	}
 
 	onSocketTrigger := func(force bool) string {
-		return enqueueSocketReq(nil, false, force)
+		return enqueueSocketReq(triggerRequest{force: force})
 	}
 	onSocketPushPNG := func(pngData []byte, skipCompress bool, force bool) string {
-		return enqueueSocketReq(pngData, skipCompress, force)
+		return enqueueSocketReq(triggerRequest{pngData: pngData, skipCompress: skipCompress, force: force})
+	}
+	onSocketPushFiles := func(fileReq ipcPushFilesRequest) string {
+		cp := fileReq
+		return enqueueSocketReq(triggerRequest{fileReq: &cp, force: fileReq.Force})
 	}
 
 	initSocketAndLog := func(modeDesc string) {
-		stop, serr := startTriggerSocket(daemonCtx, opts.socketPath, opts.maxBytes, onSocketTrigger, onSocketPushPNG)
+		stop, serr := startTriggerSocketWithFiles(daemonCtx, opts.socketPath, opts.maxBytes, onSocketTrigger, onSocketPushPNG, onSocketPushFiles)
 		if serr != nil {
 			readyMu.Lock()
 			sockErr = serr
@@ -581,15 +884,15 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 
 	var hkErr error
 	if opts.noHotkey {
-		initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (socket-only mode)", sender.Name(), disp))
+		initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (socket-only mode, remote_dir=%s)", sender.Name(), disp, opts.remoteDir))
 		<-daemonCtx.Done()
 	} else {
 		hkErr = ListenHotkey(daemonCtx, spec, func() {
-			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=%s (image-only mode)", sender.Name(), disp, spec.FormatForOS(runtime.GOOS)))
+			initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=%s (image+file mode, remote_dir=%s)", sender.Name(), disp, spec.FormatForOS(runtime.GOOS), opts.remoteDir))
 		}, onHotkey)
 		if errors.Is(hkErr, errWaylandNoX11) {
 			if opts.socketPath != "" {
-				initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (Wayland socket mode)", sender.Name(), disp))
+				initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (Wayland socket mode, remote_dir=%s)", sender.Name(), disp, opts.remoteDir))
 				logLine("Wayland session detected without X11 DISPLAY: bind your desktop shortcut to `cac clip push` (socket %s)", opts.socketPath)
 				<-daemonCtx.Done()
 				hkErr = nil
@@ -602,7 +905,7 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			}
 		} else if errors.Is(hkErr, errHeadlessNoX11) {
 			if opts.socketPath != "" {
-				initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (headless socket mode)", sender.Name(), disp))
+				initSocketAndLog(fmt.Sprintf("connected target=%s display=%s hotkey=disabled (headless socket mode, remote_dir=%s)", sender.Name(), disp, opts.remoteDir))
 				logLine("No local X11 DISPLAY detected: global hotkey disabled; trigger sync via `cac clip push`")
 				<-daemonCtx.Done()
 				hkErr = nil
@@ -639,6 +942,10 @@ func logLine(format string, args ...any) {
 }
 
 func formatBytes(n int) string {
+	return formatBytes64(int64(n))
+}
+
+func formatBytes64(n int64) string {
 	switch {
 	case n >= 1024*1024:
 		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
@@ -650,23 +957,24 @@ func formatBytes(n int) string {
 }
 
 func printUsage() {
-	fmt.Printf(`cac-clip %s — Hotkey-triggered image clipboard sync to Linux X11/Xvfb over SSH or Docker
+	fmt.Printf(`cac-clip %s — Hotkey-triggered image & file clipboard sync to Linux X11/Xvfb over SSH or Docker
 
 Usage:
   cac-clip [daemon] --ssh <[user@]host[:port]> [options]
   cac-clip [daemon] --docker <container> [options]
-  cac-clip push     (--ssh <target> | --docker <container> | --socket <path>) [--file <img.png>]
+  cac-clip push     (--ssh <target> | --docker <container> | --socket <path>) [--file <path> ...]
   cac-clip check    (--ssh <target> | --docker <container>)
-  cac-clip validate --compress-threshold <size>
+  cac-clip validate [--compress-threshold <size>] [--remote-dir <path>] [--max-file-bytes <size>]
   cac-clip version  [--short]
 
 Examples:
   # Remote client (Windows / Linux / macOS) connecting over SSH:
   cac-clip --ssh cherny@192.168.31.100:2222
-  cac-clip --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v
+  cac-clip --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v --remote-dir /tmp/cac-clip/files
 
-  # Push a clipboard image once (useful for Linux Wayland custom shortcuts):
+  # Push current clipboard image or file(s) once (useful for Linux Wayland custom shortcuts):
   cac-clip push --ssh cherny@192.168.31.100:2222
+  cac-clip push --ssh cherny@192.168.31.100:2222 --file report.pdf --file data.csv
 
   # Local host Docker workstation container:
   cac-clip --docker boris-main --docker-user cherny
@@ -686,9 +994,11 @@ Options:
   --hotkey <combo>           Global hotkey (default: ctrl+opt+v on macOS, ctrl+alt+v on Win/Linux, or 'none')
   --no-hotkey                Disable global hotkey grab and run in Unix socket trigger mode only
   --display <display>        Remote X11 display override (default: auto-detect :99)
+  --remote-dir <path>        Remote Unix directory for synced files (default: /tmp/cac-clip/files)
+  --max-file-bytes <size>    Max per-file upload size (default: 50MB; up to 128MiB)
   --socket <path>            Local Unix socket path for triggering running daemon (macOS/Linux)
   --compress-threshold <s>   Auto-compress PNGs above threshold (default: 1MB; 0 to disable)
   --max-bytes <n>            Max PNG size in bytes (default: 26214400)
-  --force, -f                (push) Force re-upload even if remote clipboard already has the same image
+  --force, -f                (push) Force re-upload even if remote target already holds the same image or files
 `, Version)
 }

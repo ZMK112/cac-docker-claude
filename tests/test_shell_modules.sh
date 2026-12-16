@@ -4123,6 +4123,122 @@ MOCK
   [[ "$hn_rc" -ne 0 && "$hn_out" == *"actual=<empty>"* ]]
 )
 
+# 52. cac clip file-sync options (--remote-dir, --max-file-bytes, repeatable --file) & validation.
+(
+  c52_home="$(mktemp -d /tmp/cac-c52.XXXXXX)"
+  trap 'rm -rf "$c52_home"' EXIT
+  mkdir -p "$c52_home/.cac/bin"
+  export HOME="$c52_home" CAC_DIR="$c52_home/.cac" CAC_ROOT="$repo_root"
+
+  _dk_clip_validate_remote_dir "/tmp/cac-clip/files"
+  _dk_clip_validate_remote_dir "/var/tmp/custom-dir"
+  ! _dk_clip_validate_remote_dir "/"
+  ! _dk_clip_validate_remote_dir "relative/dir"
+  ! _dk_clip_validate_remote_dir "/tmp/../etc"
+
+  _dk_clip_validate_max_file_bytes "50MB"
+  _dk_clip_validate_max_file_bytes "128MiB"
+  ! _dk_clip_validate_max_file_bytes "0"
+  ! _dk_clip_validate_max_file_bytes "off"
+  ! _dk_clip_validate_max_file_bytes "129MB"
+
+  call_log="$c52_home/calls.log"
+  : > "$call_log"
+  cat > "$c52_home/.cac/bin/cac-clip" <<STUB52
+#!/usr/bin/env bash
+set -euo pipefail
+sub="daemon"
+if [[ \$# -gt 0 && "\$1" != -* ]]; then
+  sub="\$1"
+  shift
+fi
+if [[ "\$sub" == "version" ]]; then
+  printf '%s\n' "${CAC_VERSION}"
+  exit 0
+fi
+if [[ "\$sub" == "validate" ]]; then
+  exit 0
+fi
+printf 'SUB=%s ARGS=%s\n' "\$sub" "\$*" >> "${call_log}"
+if [[ "\$sub" == "check" ]]; then
+  echo "READY target=ssh display=:99"
+  exit 0
+fi
+if [[ "\$sub" == "push" ]]; then
+  echo "OK target=ssh display=:99 type=files count=2 bytes=30"
+  exit 0
+fi
+sock=""
+args=("\$@")
+i=0
+while [[ \$i -lt \${#args[@]} ]]; do
+  if [[ "\${args[\$i]}" == "--socket" ]]; then
+    i=\$((i + 1))
+    sock="\${args[\$i]:-}"
+  fi
+  i=\$((i + 1))
+done
+child=""
+cleanup_d() {
+  [[ -n "\$child" ]] && kill -TERM "\$child" 2>/dev/null || true
+  wait "\$child" 2>/dev/null || true
+  rm -f "\$sock"
+  exit 0
+}
+trap cleanup_d TERM INT
+python3 - "\$sock" <<'PY' &
+import os, signal, socket, sys, time
+sock_path = sys.argv[1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv.bind(sock_path)
+srv.listen(2)
+print("[00:00:00] connected target=ssh:cherny@10.20.0.1:2222 display=:99 hotkey=disabled (socket-only mode, remote_dir=/tmp/custom-files)", flush=True)
+def stop(_s, _f):
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while True:
+    time.sleep(1)
+PY
+child=\$!
+wait "\$child"
+STUB52
+  chmod 0755 "$c52_home/.cac/bin/cac-clip"
+
+  _dk_clip_start --ssh cherny@10.20.0.1:2222 --no-hotkey --remote-dir /tmp/custom-files --max-file-bytes 20MB >/dev/null
+  [[ "$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)" == "/tmp/custom-files" ]]
+  [[ "$(_dk_clip_conf_get CAC_CLIP_MAX_FILE_BYTES)" == "20MB" ]]
+  grep -q -- '--remote-dir /tmp/custom-files --max-file-bytes 20MB' "$call_log"
+
+  st52="$(_dk_clip_cmd_status)"
+  grep -q 'Remote dir: /tmp/custom-files' <<<"$st52"
+  grep -q 'image+file -> remote Xvfb' <<<"$st52"
+
+  # Multi-file push + custom --remote-dir override over active daemon socket.
+  : > "$call_log"
+  _dk_clip_cmd_push --file /tmp/a.pdf --file /tmp/b.csv --remote-dir /tmp/override-files >/dev/null
+  grep -q -- '--socket ' "$call_log"
+  grep -q -- '--file /tmp/a.pdf --file /tmp/b.csv' "$call_log"
+  grep -q -- '--remote-dir /tmp/override-files' "$call_log"
+
+  # Reject combining --file and --stdin.
+  ! _dk_clip_parse_opts push --file /tmp/a.pdf --stdin 2>/dev/null
+
+  # Disconnect stops daemon and clears persisted remote dir & max-file-bytes.
+  _dk_clip_cmd_disconnect >/dev/null
+  [[ -z "$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)" ]]
+  [[ -z "$(_dk_clip_conf_get CAC_CLIP_MAX_FILE_BYTES)" ]]
+)
+
+
 
 
 

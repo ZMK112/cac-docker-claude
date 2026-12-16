@@ -2,7 +2,7 @@
 
 cmd_help() {
     echo
-    echo "  $(_bold "cac-docker-claude") $(_dim "$CAC_VERSION") — Docker Claude Code runtime & SSH image clipboard client"
+    echo "  $(_bold "cac-docker-claude") $(_dim "$CAC_VERSION") — Docker Claude Code runtime & SSH clipboard client"
     echo
 
     echo "  $(_bold "Docker Host")"
@@ -18,7 +18,7 @@ cmd_help() {
 
     echo "  $(_bold "Clipboard Sync") $(_dim "(Local Docker host or Remote macOS/Linux SSH client — no Docker required)")"
     echo "    $(_green "cac clip start --ssh <u@host:port>")  Remember remote SSH target & start hotkey sync"
-    echo "    $(_green "cac clip push [--ssh <u@host:port>]") Push current clipboard image once via CLI"
+    echo "    $(_green "cac clip push [--ssh <u@host:port>]") Push current clipboard image/files once via CLI"
     echo "    $(_green "cac clip connect <u@host:port>")      Verify and save remote SSH target"
     echo "    $(_green "cac clip [status|stop|check|help]")   Inspect or control clipboard sync"
     echo

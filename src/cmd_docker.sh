@@ -1849,7 +1849,7 @@ _dk_cmd_status() {
   clip_mode="$(_dk_clip_autostart_mode)"
   clip_hotkey="$(_dk_clip_effective_hotkey)"
   if clip_pid="$(_dk_clip_read_pid 2>/dev/null)"; then
-    printf "  Clipboard:  \033[32mrunning\033[0m (pid %s, hotkey: %s, image-only)\n" "$clip_pid" "$(_dk_clip_running_hotkey)"
+    printf "  Clipboard:  \033[32mrunning\033[0m (pid %s, hotkey: %s, image+file)\n" "$clip_pid" "$(_dk_clip_running_hotkey)"
   elif [[ "$clip_mode" == "0" || "$clip_mode" == "false" || "$clip_mode" == "off" || "$clip_mode" == "disabled" ]]; then
     printf "  Clipboard:  disabled (hotkey: %s)\n" "$clip_hotkey"
   elif ! _dk_clip_host_has_desktop; then
@@ -2164,7 +2164,7 @@ Usage: cac docker <subcommand>
   enter      Shell into the container
   root       Run an admin shell or command as root inside the container (from host)
   ssh-password Print the configured SSH password from host .env
-  clip       Manage host/remote image clipboard sync (hotkey -> container)
+  clip       Manage host/remote image & file clipboard sync (hotkey -> container)
   mount      Manage extra host-directory mounts
   direct     Manage domain keywords that use direct DNS and direct route
   check      Diagnostics (network + identity)

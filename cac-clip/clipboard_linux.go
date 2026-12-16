@@ -24,6 +24,58 @@ var preferredImageMIMEs = []string{
 	"image/tiff",
 }
 
+var preferredFileMIMEs = []string{
+	"x-special/gnome-copied-files",
+	"text/uri-list",
+}
+
+func pickAvailableFileMIMEs(avail []string) []string {
+	set := make(map[string]struct{}, len(avail))
+	for _, t := range avail {
+		set[strings.TrimSpace(t)] = struct{}{}
+	}
+	var out []string
+	for _, want := range preferredFileMIMEs {
+		if _, ok := set[want]; ok {
+			out = append(out, want)
+		}
+	}
+	return out
+}
+
+func parseLinuxClipboardFilePaths(mime string, raw []byte) []string {
+	if mime == "x-special/gnome-copied-files" {
+		return parseGnomeCopiedFiles(raw)
+	}
+	return parseURIListFilePaths(raw)
+}
+
+func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		if _, err := exec.LookPath("wl-paste"); err == nil {
+			payload, err := readWaylandClipboardPayload(maxImageBytes, maxFileBytes)
+			if err == nil || !errors.Is(err, ErrNoImage) {
+				return payload, err
+			}
+			// If Wayland clipboard had neither files nor image and X11 DISPLAY is not set, return ErrNoImage.
+			if os.Getenv("DISPLAY") == "" {
+				return ClipboardPayload{}, ErrNoImage
+			}
+		} else if os.Getenv("DISPLAY") == "" {
+			return ClipboardPayload{}, errors.New("Wayland session requires wl-paste (wl-clipboard) to read clipboard images or files")
+		}
+	}
+
+	if os.Getenv("DISPLAY") == "" {
+		return ClipboardPayload{}, errors.New("no graphical clipboard display found (DISPLAY / WAYLAND_DISPLAY unset)")
+	}
+
+	if _, err := exec.LookPath("xclip"); err == nil {
+		return readXclipClipboardPayload(maxImageBytes, maxFileBytes)
+	}
+	return readX11ClipboardPayloadPureGo(maxImageBytes, maxFileBytes)
+}
+
 func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if _, err := exec.LookPath("wl-paste"); err == nil {
@@ -67,6 +119,84 @@ func runBoundedClipboardCmd(parentCtx context.Context, timeout time.Duration, li
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+func readWaylandClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	out, err := runBoundedClipboardCmd(context.Background(), 2*time.Second, MaxRemoteOutputBytes, "wl-paste", "--list-types")
+	if err != nil {
+		return ClipboardPayload{}, ErrNoImage
+	}
+	avail := strings.Fields(string(out))
+	for _, fmime := range pickAvailableFileMIMEs(avail) {
+		raw, rerr := runBoundedClipboardCmd(context.Background(), 3*time.Second, MaxFileListClipboardBytes, "wl-paste", "--no-newline", "--type", fmime)
+		if rerr != nil {
+			if errors.Is(rerr, ErrImageTooLarge) {
+				return ClipboardPayload{}, fmt.Errorf("%w (%s)", ErrFileTooLarge, fmime)
+			}
+			continue
+		}
+		if paths := parseLinuxClipboardFilePaths(fmime, raw); len(paths) > 0 {
+			return preparePayloadFromPaths(paths, maxImageBytes, maxFileBytes)
+		}
+	}
+	mime := pickPreferredMIME(avail)
+	if mime == "" {
+		return ClipboardPayload{}, ErrNoImage
+	}
+	raw, err := runBoundedClipboardCmd(context.Background(), 5*time.Second, rawInputCapBytes(maxImageBytes), "wl-paste", "--no-newline", "--type", mime)
+	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return ClipboardPayload{}, err
+		}
+		return ClipboardPayload{}, ErrNoImage
+	}
+	if len(raw) == 0 {
+		return ClipboardPayload{}, ErrNoImage
+	}
+	pngBytes, err := NormalizeToPNGWithLimit(raw, maxImageBytes)
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	return ClipboardPayload{Kind: ClipboardKindImage, PNGData: pngBytes}, nil
+}
+
+func readXclipClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	out, err := runBoundedClipboardCmd(context.Background(), 2*time.Second, MaxRemoteOutputBytes, "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o")
+	if err != nil {
+		return ClipboardPayload{}, ErrNoImage
+	}
+	avail := strings.Fields(string(out))
+	for _, fmime := range pickAvailableFileMIMEs(avail) {
+		raw, rerr := runBoundedClipboardCmd(context.Background(), 3*time.Second, MaxFileListClipboardBytes, "xclip", "-selection", "clipboard", "-t", fmime, "-o")
+		if rerr != nil {
+			if errors.Is(rerr, ErrImageTooLarge) {
+				return ClipboardPayload{}, fmt.Errorf("%w (%s)", ErrFileTooLarge, fmime)
+			}
+			continue
+		}
+		if paths := parseLinuxClipboardFilePaths(fmime, raw); len(paths) > 0 {
+			return preparePayloadFromPaths(paths, maxImageBytes, maxFileBytes)
+		}
+	}
+	mime := pickPreferredMIME(avail)
+	if mime == "" {
+		return ClipboardPayload{}, ErrNoImage
+	}
+	raw, err := runBoundedClipboardCmd(context.Background(), 5*time.Second, rawInputCapBytes(maxImageBytes), "xclip", "-selection", "clipboard", "-t", mime, "-o")
+	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return ClipboardPayload{}, err
+		}
+		return ClipboardPayload{}, ErrNoImage
+	}
+	if len(raw) == 0 {
+		return ClipboardPayload{}, ErrNoImage
+	}
+	pngBytes, err := NormalizeToPNGWithLimit(raw, maxImageBytes)
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	return ClipboardPayload{Kind: ClipboardKindImage, PNGData: pngBytes}, nil
 }
 
 func readWaylandClipboardImagePNG(maxBytes int) ([]byte, error) {
@@ -132,10 +262,10 @@ func pickPreferredMIME(avail []string) string {
 	return ""
 }
 
-func readX11ClipboardImagePNGPureGo(maxBytes int) ([]byte, error) {
+func readX11ClipboardRawPureGo(maxImageBytes int, includeFiles bool) (filePaths []string, pngBytes []byte, err error) {
 	conn, err := xgb.NewConn()
 	if err != nil {
-		return nil, fmt.Errorf("connect X11 display: %w", err)
+		return nil, nil, fmt.Errorf("connect X11 display: %w", err)
 	}
 	defer conn.Close()
 
@@ -144,32 +274,32 @@ func readX11ClipboardImagePNGPureGo(maxBytes int) ([]byte, error) {
 
 	win, err := xproto.NewWindowId(conn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := xproto.CreateWindowChecked(
 		conn, 0, win, root, 0, 0, 1, 1, 0,
 		xproto.WindowClassInputOnly, 0 /* CopyFromParent */, 0, nil,
 	).Check(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer xproto.DestroyWindow(conn, win)
 
 	atomClipboard, err := internAtom(conn, "CLIPBOARD")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	atomTargets, err := internAtom(conn, "TARGETS")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	atomProp, err := internAtom(conn, "CAC_CLIP_DATA")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	targetsRaw, _, err := requestX11Selection(conn, win, atomClipboard, atomTargets, atomProp, MaxRemoteOutputBytes)
 	if err != nil || len(targetsRaw) < 4 {
-		return nil, ErrNoImage
+		return nil, nil, ErrNoImage
 	}
 
 	var availNames []string
@@ -184,25 +314,61 @@ func readX11ClipboardImagePNGPureGo(maxBytes int) ([]byte, error) {
 		}
 	}
 
+	if includeFiles {
+		for _, fmime := range pickAvailableFileMIMEs(availNames) {
+			atomFileMime, aerr := internAtom(conn, fmime)
+			if aerr != nil {
+				continue
+			}
+			raw, _, rerr := requestX11Selection(conn, win, atomClipboard, atomFileMime, atomProp, MaxFileListClipboardBytes)
+			if rerr != nil {
+				if errors.Is(rerr, ErrImageTooLarge) {
+					return nil, nil, fmt.Errorf("%w (%s)", ErrFileTooLarge, fmime)
+				}
+				continue
+			}
+			if paths := parseLinuxClipboardFilePaths(fmime, raw); len(paths) > 0 {
+				return paths, nil, nil
+			}
+		}
+	}
+
 	mime := pickPreferredMIME(availNames)
 	if mime == "" {
-		return nil, ErrNoImage
+		return nil, nil, ErrNoImage
 	}
 	atomMime, err := internAtom(conn, mime)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	raw, _, err := requestX11Selection(conn, win, atomClipboard, atomMime, atomProp, rawInputCapBytes(maxBytes))
+	raw, _, err := requestX11Selection(conn, win, atomClipboard, atomMime, atomProp, rawInputCapBytes(maxImageBytes))
 	if err != nil {
 		if errors.Is(err, ErrImageTooLarge) {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, ErrNoImage
+		return nil, nil, ErrNoImage
 	}
 	if len(raw) == 0 {
-		return nil, ErrNoImage
+		return nil, nil, ErrNoImage
 	}
-	return NormalizeToPNGWithLimit(raw, maxBytes)
+	norm, err := NormalizeToPNGWithLimit(raw, maxImageBytes)
+	return nil, norm, err
+}
+
+func readX11ClipboardPayloadPureGo(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	paths, pngBytes, err := readX11ClipboardRawPureGo(maxImageBytes, true)
+	if err != nil {
+		return ClipboardPayload{}, err
+	}
+	if len(paths) > 0 {
+		return preparePayloadFromPaths(paths, maxImageBytes, maxFileBytes)
+	}
+	return ClipboardPayload{Kind: ClipboardKindImage, PNGData: pngBytes}, nil
+}
+
+func readX11ClipboardImagePNGPureGo(maxBytes int) ([]byte, error) {
+	_, pngBytes, err := readX11ClipboardRawPureGo(maxBytes, false)
+	return pngBytes, err
 }
 
 func internAtom(conn *xgb.Conn, name string) (xproto.Atom, error) {

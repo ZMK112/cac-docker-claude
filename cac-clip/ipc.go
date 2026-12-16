@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +18,17 @@ import (
 	"time"
 )
 
-const ipcSocketTimeout = 35 * time.Second
+const ipcSocketTimeout = 185 * time.Second
+
+// ipcPushFilesRequest is sent over the local 0600 same-UID Unix socket to ask the
+// running daemon to sync local file path(s) (or local clipboard with a remote-dir override)
+// over its persistent SSH/Docker transport.
+type ipcPushFilesRequest struct {
+	Paths         []string `json:"paths,omitempty"`
+	RemoteDir     string   `json:"remote_dir,omitempty"`
+	Force         bool     `json:"force,omitempty"`
+	FromClipboard bool     `json:"from_clipboard,omitempty"`
+}
 
 func sanitizeSocketReply(s string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
@@ -35,7 +46,7 @@ func handleTriggerConn(
 	onTrigger func(bool) string,
 	onPushPNG func([]byte, bool, bool) string,
 ) {
-	handleTriggerConnWithQuota(c, maxBytes, nil, onTrigger, onPushPNG)
+	handleTriggerConnWithFiles(c, maxBytes, nil, onTrigger, onPushPNG, nil)
 }
 
 func handleTriggerConnWithQuota(
@@ -44,6 +55,17 @@ func handleTriggerConnWithQuota(
 	payloadQuota chan struct{},
 	onTrigger func(bool) string,
 	onPushPNG func([]byte, bool, bool) string,
+) {
+	handleTriggerConnWithFiles(c, maxBytes, payloadQuota, onTrigger, onPushPNG, nil)
+}
+
+func handleTriggerConnWithFiles(
+	c net.Conn,
+	maxBytes int,
+	payloadQuota chan struct{},
+	onTrigger func(bool) string,
+	onPushPNG func([]byte, bool, bool) string,
+	onPushFiles func(ipcPushFilesRequest) string,
 ) {
 	defer c.Close()
 	if err := verifyUnixPeerUID(c); err != nil {
@@ -124,6 +146,64 @@ func handleTriggerConnWithQuota(
 		}
 		reply := sanitizeSocketReply(onPushPNG(payloadBuf.Bytes(), skipCompress, force))
 		_, _ = fmt.Fprintln(c, reply)
+	case strings.HasPrefix(cmd, "push-files "):
+		if onPushFiles == nil {
+			_, _ = fmt.Fprintln(c, "ERR file socket push unsupported")
+			return
+		}
+		fields := strings.Fields(cmd)
+		if len(fields) != 2 {
+			_, _ = fmt.Fprintln(c, "ERR invalid push-files command")
+			return
+		}
+		n, err := strconv.Atoi(fields[1])
+		if err != nil || n <= 0 {
+			_, _ = fmt.Fprintln(c, "ERR invalid push-files byte length")
+			return
+		}
+		if n > MaxFileListClipboardBytes {
+			_, _ = fmt.Fprintf(c, "ERR push-files payload size %d exceeds maximum %d bytes\n", n, MaxFileListClipboardBytes)
+			return
+		}
+		if payloadQuota != nil {
+			select {
+			case payloadQuota <- struct{}{}:
+				defer func() { <-payloadQuota }()
+			default:
+				_, _ = fmt.Fprintln(c, "ERR sync already in progress")
+				return
+			}
+		}
+		var payloadBuf bytes.Buffer
+		if _, err := io.Copy(&payloadBuf, io.LimitReader(r, int64(n))); err != nil {
+			_, _ = fmt.Fprintf(c, "ERR failed reading push-files payload: %s\n", sanitizeSocketReply(err.Error()))
+			return
+		}
+		if payloadBuf.Len() != n {
+			_, _ = fmt.Fprintf(c, "ERR truncated push-files payload: got %d of %d bytes\n", payloadBuf.Len(), n)
+			return
+		}
+		var req ipcPushFilesRequest
+		if err := json.Unmarshal(payloadBuf.Bytes(), &req); err != nil {
+			_, _ = fmt.Fprintf(c, "ERR invalid push-files JSON: %s\n", sanitizeSocketReply(err.Error()))
+			return
+		}
+		if !req.FromClipboard && len(req.Paths) == 0 {
+			_, _ = fmt.Fprintln(c, "ERR push-files requires at least one path")
+			return
+		}
+		if len(req.Paths) > MaxFilesPerSync*4 {
+			_, _ = fmt.Fprintf(c, "ERR too many file paths (%d)\n", len(req.Paths))
+			return
+		}
+		if req.RemoteDir != "" {
+			if _, verr := validateRemoteDir(req.RemoteDir); verr != nil {
+				_, _ = fmt.Fprintf(c, "ERR %s\n", sanitizeSocketReply(verr.Error()))
+				return
+			}
+		}
+		reply := sanitizeSocketReply(onPushFiles(req))
+		_, _ = fmt.Fprintln(c, reply)
 	default:
 		_, _ = fmt.Fprintln(c, "ERR unknown command")
 	}
@@ -135,6 +215,17 @@ func startTriggerSocket(
 	maxBytes int,
 	onTrigger func(bool) string,
 	onPushPNG func([]byte, bool, bool) string,
+) (func(), error) {
+	return startTriggerSocketWithFiles(ctx, sockPath, maxBytes, onTrigger, onPushPNG, nil)
+}
+
+func startTriggerSocketWithFiles(
+	ctx context.Context,
+	sockPath string,
+	maxBytes int,
+	onTrigger func(bool) string,
+	onPushPNG func([]byte, bool, bool) string,
+	onPushFiles func(ipcPushFilesRequest) string,
 ) (func(), error) {
 	if sockPath == "" || runtime.GOOS == "windows" {
 		return func() {}, nil
@@ -208,7 +299,7 @@ func startTriggerSocket(
 			case connSem <- struct{}{}:
 				go func(c net.Conn) {
 					defer func() { <-connSem }()
-					handleTriggerConnWithQuota(c, effMax, payloadQuota, onTrigger, onPushPNG)
+					handleTriggerConnWithFiles(c, effMax, payloadQuota, onTrigger, onPushPNG, onPushFiles)
 				}(conn)
 			default:
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -320,6 +411,37 @@ func tryPushPNGExactViaSocket(sockPath string, pngData []byte, force bool) (stri
 		return "", false, nil
 	}
 	return sendPushPNGExactWithForceOnConn(conn, pngData, force)
+}
+
+func sendPushFilesOnConn(conn net.Conn, req ipcPushFilesRequest) (string, bool, error) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(ipcSocketTimeout))
+	body, err := json.Marshal(req)
+	if err != nil {
+		return "", true, err
+	}
+	hdr := fmt.Sprintf("push-files %d\n", len(body))
+	if _, err := io.WriteString(conn, hdr); err != nil {
+		return "", true, err
+	}
+	if _, err := conn.Write(body); err != nil {
+		if reply, used, rerr := readSocketReply(conn); rerr != nil && strings.HasPrefix(reply, "ERR ") {
+			return reply, used, rerr
+		}
+		return "", true, err
+	}
+	return readSocketReply(conn)
+}
+
+func tryPushFilesViaSocket(sockPath string, req ipcPushFilesRequest) (string, bool, error) {
+	if sockPath == "" || runtime.GOOS == "windows" {
+		return "", false, nil
+	}
+	conn, err := net.DialTimeout("unix", sockPath, 800*time.Millisecond)
+	if err != nil {
+		return "", false, nil
+	}
+	return sendPushFilesOnConn(conn, req)
 }
 
 func readSocketReply(conn net.Conn) (string, bool, error) {

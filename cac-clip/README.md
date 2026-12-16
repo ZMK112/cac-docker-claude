@@ -1,13 +1,15 @@
 # `cac-clip`
 
-Standalone, hotkey-triggered **image-only** clipboard synchronization over SSH or `docker exec` for remote Linux X11 / `Xvfb` environments (such as `cac-docker-claude`).
+Standalone, hotkey-triggered **image & file** clipboard synchronization over SSH or `docker exec` for remote Linux X11 / `Xvfb` environments (such as `cac-docker-claude`).
 
 ## Why?
 
 When using terminal AI agents (`claude`, `codex`, `agy`) over SSH, terminal paste works for text but cannot transfer copied screenshots/images—agents read `image/png` from the container/server's X11 clipboard (`DISPLAY=:99`).
 
 `cac-clip`:
-- **Image-only & adaptive compression**: Normalizes screenshots / copied images (macOS PNG/TIFF, Windows `PNG`/`CF_DIB`, Linux X11/Wayland) to `image/png`, and automatically compresses PNGs exceeding **`1MB`** (`--compress-threshold 1MB` / `CAC_CLIP_COMPRESS_THRESHOLD`, set `0` to disable) before transfer. Non-image clipboards (text/files) are ignored cleanly.
+- **Images & adaptive compression**: Normalizes screenshots, copied images (macOS PNG/TIFF, Windows `PNG`/`CF_DIB`, Linux X11/Wayland), and single copied image files to `image/png`, and automatically compresses PNGs exceeding **`1MB`** (`--compress-threshold 1MB` / `CAC_CLIP_COMPRESS_THRESHOLD`, set `0` to disable) before transfer.
+- **File clipboard sync**: Copies local regular files (macOS Finder `public.file-url`, Windows Explorer `CF_HDROP`, Linux `text/uri-list` / `x-special/gnome-copied-files`, or `--file <path> ...`) content-addressed to `--remote-dir` (default `/tmp/cac-clip/files/<sha256[:16]>/<name>`, up to `--max-file-bytes 50MB` per file) and sets the remote X11 `CLIPBOARD` to RFC 2483 `text/uri-list` without modifying the local clipboard. Directories are skipped with a warning; plain-text clipboards are ignored cleanly.
+- **Image & file deduplication**: Verifies remote SHA-256 and X11 selection state before transferring data so already-synced images and files are never re-uploaded (including partial reuse across multi-file batches and interleaved image/file switches). Pass `--force` / `-f` on `push` to bypass deduplication.
 - **Zero polling, zero idle CPU**: Uses OS-native global hotkey events (`Ctrl+Option+V` on macOS, `Ctrl+Alt+V` on Windows/Linux; customizable).
 - **No remote daemon needed**: Enforces payload size, PNG dimension/trailer/SHA-256 integrity, and X11 `XAUTHORITY` on the remote target, writes directly via standard `xclip`, and verifies X11 selection readback before returning a unique `OK <display> <bytes> <sha256>` receipt—zero background daemon processes added to the container/server, zero extra exposed ports.
 - **Hardened SSH transport**: Enforces fail-closed TOFU `known_hosts` persistence (`--known-hosts`, `--host-key-mode accept-new|strict`), bounded handshake and channel deadlines with clean cancellation, and `--ssh-cmd` native OpenSSH mode (`ssh -T -- <alias>`) preserving `Include`, `Match`, `ProxyJump`, `IdentityAgent`, and `HostKeyAlias`.
@@ -44,14 +46,15 @@ cac-clip-windows-amd64.exe --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+sh
 # Check connectivity and remote xclip/X11 display
 cac-clip-windows-amd64.exe check --ssh cherny@192.168.31.100:2222
 
-# One-shot image push
+# One-shot image or file push
 cac-clip-windows-amd64.exe push --ssh cherny@192.168.31.100:2222
+cac-clip-windows-amd64.exe push --ssh cherny@192.168.31.100:2222 --file report.pdf --file data.csv
 ```
 
 Workflow:
-1. Screenshot or copy an image locally.
+1. Screenshot/copy an image or copy file(s) locally (single image files sync as `image/png`; non-image or multiple files upload to `/tmp/cac-clip/files/` and populate remote X11 `text/uri-list`).
 2. Press **`Ctrl+Option+V`** (macOS) or **`Ctrl+Alt+V`** (Windows / Linux).
-3. Press **`Ctrl+V`** in your SSH terminal agent (`claude` / `codex` / `agy`) to paste the image.
+3. Paste (`Ctrl+V`) in your remote agent (`claude` / `codex` / `agy`) or container X11 application.
 
 ### Local Docker Host Mode
 
