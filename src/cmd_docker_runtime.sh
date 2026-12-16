@@ -309,26 +309,35 @@ _dk_resolve_effective_images_readonly() {
 
 _dk_refresh_image_ref() {
   local raw_image raw_net_image raw_dind_image raw_dind_rootless_image raw_cpp_image target_ref=""
+  local ephemeral_override=0
   local -a migrate_ops=()
   _dk_pending_main_image=""
   _dk_pending_net_image=""
 
+  # Never persist migrated image refs into .env when the caller supplied an ephemeral
+  # CAC_IMAGE_REGISTRY or CAC_DOCKER_IMAGE_TAG override via process environment.
+  if _dk_image_registry_is_ephemeral_override || [[ "${_CAC_CALLER_SET_IMAGE_TAG:-0}" == "1" ]]; then
+    ephemeral_override=1
+  fi
+
   raw_image="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
   _dk_image="$(_dk_resolve_image_ref)"
-  if [[ -z "${CAC_DOCKER_IMAGE:-}" && -n "$raw_image" && "$raw_image" != "$_dk_image" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
+  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_DOCKER_IMAGE:-}" && -n "$raw_image" && "$raw_image" != "$_dk_image" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
     _warn "Migrating old default Docker image ref '$raw_image' to '$(_dk_default_image_ref)'"
     migrate_ops+=(set CAC_DOCKER_IMAGE "$_dk_image")
   fi
   raw_net_image="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
   if [[ -z "${CAC_NET_IMAGE:-}" && -n "$raw_net_image" ]] && _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
     _dk_net_image="$(_dk_default_net_image_ref)"
-    _warn "Migrating old default gateway image ref '$raw_net_image' to '$_dk_net_image'"
-    migrate_ops+=(set CAC_NET_IMAGE "$_dk_net_image")
+    if [[ "$ephemeral_override" -eq 0 ]]; then
+      _warn "Migrating old default gateway image ref '$raw_net_image' to '$_dk_net_image'"
+      migrate_ops+=(set CAC_NET_IMAGE "$_dk_net_image")
+    fi
   else
     _dk_net_image="${raw_net_image:-$(_dk_default_net_image_ref)}"
   fi
   raw_dind_image="${CAC_DIND_IMAGE:-$(_dk_read_env CAC_DIND_IMAGE)}"
-  if [[ -z "${CAC_DIND_IMAGE:-}" && -n "$raw_dind_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged"; then
+  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_DIND_IMAGE:-}" && -n "$raw_dind_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged"; then
     if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
       target_ref="$(_dk_default_dind_image_ref privileged)"
     else
@@ -338,7 +347,7 @@ _dk_refresh_image_ref() {
     migrate_ops+=(set CAC_DIND_IMAGE "$target_ref")
   fi
   raw_dind_rootless_image="${CAC_DIND_ROOTLESS_IMAGE:-$(_dk_read_env CAC_DIND_ROOTLESS_IMAGE)}"
-  if [[ -z "${CAC_DIND_ROOTLESS_IMAGE:-}" && -n "$raw_dind_rootless_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless"; then
+  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_DIND_ROOTLESS_IMAGE:-}" && -n "$raw_dind_rootless_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless"; then
     if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
       target_ref="$(_dk_default_dind_image_ref rootless)"
     else
@@ -348,7 +357,7 @@ _dk_refresh_image_ref() {
     migrate_ops+=(set CAC_DIND_ROOTLESS_IMAGE "$target_ref")
   fi
   raw_cpp_image="${CAC_CPP_IMAGE:-$(_dk_read_env CAC_CPP_IMAGE)}"
-  if [[ -z "${CAC_CPP_IMAGE:-}" && -n "$raw_cpp_image" ]] && _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image"; then
+  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_CPP_IMAGE:-}" && -n "$raw_cpp_image" ]] && _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image"; then
     if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
       target_ref="$(_dk_default_cpp_image_ref)"
     else
@@ -763,18 +772,32 @@ _dk_export_image_seeds_to_cache() {
   if _dk_host_docker cp "${cid}:/usr/local/share/cac-claude-seed/." "${tmp_dir}/claude" >/dev/null 2>&1; then
     ver="$(tr -d ' \t\r\n' < "${tmp_dir}/claude/version" 2>/dev/null || true)"
     if [[ -n "$ver" && -f "${tmp_dir}/claude/versions/${ver}" ]]; then
-      rm -f "${cache_dir}/claude/versions/"* 2>/dev/null || true
-      mv -f "${tmp_dir}/claude/versions/${ver}" "${cache_dir}/claude/versions/${ver}" 2>/dev/null || true
-      chmod 0755 "${cache_dir}/claude/versions/${ver}" 2>/dev/null || true
-      printf '%s\n' "$ver" > "${cache_dir}/claude/version"
+      local stage_claude="${cache_dir}/claude/versions/.${ver}.tmp.$$" old_claude=""
+      if cp -f "${tmp_dir}/claude/versions/${ver}" "$stage_claude" 2>/dev/null \
+        && chmod 0755 "$stage_claude" 2>/dev/null \
+        && mv -f "$stage_claude" "${cache_dir}/claude/versions/${ver}" 2>/dev/null; then
+        for old_claude in "${cache_dir}/claude/versions/"*; do
+          [[ -f "$old_claude" && "$old_claude" != "${cache_dir}/claude/versions/${ver}" ]] && rm -f "$old_claude" 2>/dev/null || true
+        done
+        printf '%s\n' "$ver" > "${cache_dir}/claude/version.tmp.$$" 2>/dev/null \
+          && mv -f "${cache_dir}/claude/version.tmp.$$" "${cache_dir}/claude/version" 2>/dev/null || true
+      else
+        rm -f "$stage_claude" 2>/dev/null || true
+      fi
     fi
   fi
   if _dk_host_docker cp "${cid}:/usr/local/share/cac-agy-seed/." "${tmp_dir}/agy" >/dev/null 2>&1; then
     if [[ -f "${tmp_dir}/agy/agy" ]]; then
-      mv -f "${tmp_dir}/agy/agy" "${cache_dir}/agy/agy" 2>/dev/null || true
-      chmod 0755 "${cache_dir}/agy/agy" 2>/dev/null || true
-      ver="$(tr -d ' \t\r\n' < "${tmp_dir}/agy/version" 2>/dev/null || echo cached)"
-      printf '%s\n' "${ver:-cached}" > "${cache_dir}/agy/version"
+      local stage_agy="${cache_dir}/agy/.agy.tmp.$$"
+      if cp -f "${tmp_dir}/agy/agy" "$stage_agy" 2>/dev/null \
+        && chmod 0755 "$stage_agy" 2>/dev/null \
+        && mv -f "$stage_agy" "${cache_dir}/agy/agy" 2>/dev/null; then
+        ver="$(tr -d ' \t\r\n' < "${tmp_dir}/agy/version" 2>/dev/null || echo cached)"
+        printf '%s\n' "${ver:-cached}" > "${cache_dir}/agy/version.tmp.$$" 2>/dev/null \
+          && mv -f "${cache_dir}/agy/version.tmp.$$" "${cache_dir}/agy/version" 2>/dev/null || true
+      else
+        rm -f "$stage_agy" 2>/dev/null || true
+      fi
     fi
   fi
   _dk_host_docker rm -f "$cid" >/dev/null 2>&1 || true
@@ -1164,7 +1187,7 @@ _dk_probe_proxy_uri() {
 }
 
 _dk_normalize_proxy_uri() {
-  local raw="$1" scheme="" rest="" auth="" target=""
+  local raw="$1" scheme="" rest="" authority="" suffix="" auth="" target=""
   raw="$(_dk_canonicalize_proxy_uri "$raw" 2>/dev/null || printf '%s\n' "$raw")"
   [[ -n "$raw" ]] || return 0
 
@@ -1176,15 +1199,17 @@ _dk_normalize_proxy_uri() {
     *://*)
       scheme="${raw%%://*}"
       rest="${raw#*://}"
-      if [[ "$rest" == *"@"* ]]; then
-        auth="${rest%@*}@"
-        target="${rest##*@}"
+      authority="${rest%%[/?#]*}"
+      suffix="${rest#"$authority"}"
+      if [[ "$authority" == *"@"* ]]; then
+        auth="${authority%@*}@"
+        target="${authority##*@}"
       else
-        target="$rest"
+        target="$authority"
       fi
       case "$target" in
         127.0.0.1:*|localhost:*)
-          printf '%s://%shost.docker.internal:%s\n' "$scheme" "$auth" "${target#*:}"
+          printf '%s://%shost.docker.internal:%s%s\n' "$scheme" "$auth" "${target#*:}" "$suffix"
           return 0
           ;;
       esac
@@ -1211,7 +1236,6 @@ _dk_probe_docker_daemon_bbr() {
   if [[ -n "${_dk_docker_kernel_bbr_cached+x}" ]]; then
     return "$_dk_docker_kernel_bbr_cached"
   fi
-  _dk_docker_kernel_bbr_cached=1
   command -v docker >/dev/null 2>&1 || return 1
   local net_name="" avail="" probe_img=""
   net_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || true)}"
@@ -1226,8 +1250,12 @@ _dk_probe_docker_daemon_bbr() {
       fi
     done
   fi
+  # Never cache an inconclusive probe (e.g. before net/base images exist during initial local build).
+  [[ -n "$avail" ]] || return 1
   if grep -qw bbr <<<"$avail"; then
     _dk_docker_kernel_bbr_cached=0
+  else
+    _dk_docker_kernel_bbr_cached=1
   fi
   return "$_dk_docker_kernel_bbr_cached"
 }

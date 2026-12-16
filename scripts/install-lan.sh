@@ -424,7 +424,13 @@ host_clip_artifact_name() {
     *)      return 1 ;;
   esac
   case "$(uname -m 2>/dev/null || true)" in
-    x86_64|amd64)  arch="amd64" ;;
+    x86_64|amd64)
+      if [[ "$os" == "darwin" ]] && [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" == "1" ]]; then
+        arch="arm64"
+      else
+        arch="amd64"
+      fi
+      ;;
     arm64|aarch64) arch="arm64" ;;
     *)             return 1 ;;
   esac

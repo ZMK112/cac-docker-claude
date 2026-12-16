@@ -1744,7 +1744,7 @@ JSON
     _dk_host_docker() {
       if [[ "$1" == "inspect" && "$2" == "boris-main" ]]; then
         cat <<'JSON'
-[{"Image":"sha256:maincur","State":{"Status":"running"},"HostConfig":{"Devices":[],"SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"],"CapAdd":["NET_ADMIN","SYS_ADMIN","SYS_PTRACE"]},"Config":{"Env":["DOCKER_HOST=unix:///run/cac-dind/docker.sock"]},"Mounts":[{"Destination":"/workspace","Source":"/tmp/ws1"},{"Destination":"/root/.cac-auth.secret","Source":"/s/cac.env"},{"Destination":"/run/cac-dind","Source":"v"}],"NetworkSettings":{"Networks":{"docker_cac_lan":{}}}}]
+[{"Image":"sha256:maincur","State":{"Status":"running"},"HostConfig":{"Devices":[],"SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"],"CapAdd":["NET_ADMIN","SYS_ADMIN","SYS_PTRACE"]},"Config":{"Env":["DOCKER_HOST=unix:///run/cac-dind/docker.sock"]},"Mounts":[{"Destination":"/workspace","Source":"/tmp/ws1"},{"Destination":"/var/lib/cac-root/data","Source":"/s/root"},{"Destination":"/run/cac-secrets/cac.env","Source":"/s/cac.env"},{"Destination":"/run/cac-dind","Source":"v"}],"NetworkSettings":{"Networks":{"docker_cac_lan":{}}}}]
 JSON
       elif [[ "$1" == "inspect" && "$2" == "boris-net" ]]; then
         cat <<'JSON'
@@ -1767,6 +1767,34 @@ JSON
     ins_clean="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 rootless main:v2 net:v2 dind:v2 linux/arm64)"
     grep -q '^EXISTS=1$' <<<"$ins_clean"
     ! grep -q '^REASON=' <<<"$ins_clean"
+
+    # Legacy /root or /root/.cac-auth.secret mount on boris-main must trigger recreate (Item 1).
+    _dk_host_docker() {
+      if [[ "$1" == "inspect" && "$2" == "boris-main" ]]; then
+        cat <<'JSON'
+[{"Image":"sha256:maincur","State":{"Status":"running"},"HostConfig":{"Devices":[],"SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"],"CapAdd":["NET_ADMIN","SYS_ADMIN","SYS_PTRACE"]},"Config":{"Env":["DOCKER_HOST=unix:///run/cac-dind/docker.sock"]},"Mounts":[{"Destination":"/workspace","Source":"/tmp/ws1"},{"Destination":"/root","Source":"/s/root"},{"Destination":"/root/.cac-auth.secret","Source":"/s/cac.env"},{"Destination":"/run/cac-dind","Source":"v"}],"NetworkSettings":{"Networks":{"docker_cac_lan":{}}}}]
+JSON
+      elif [[ "$1" == "inspect" && "$2" == "boris-net" ]]; then
+        cat <<'JSON'
+[{"Image":"sha256:netcur","State":{"Status":"running"},"Config":{"Env":["CAC_ENABLE_DIND=1"]},"Mounts":[{"Destination":"/run/cac-secrets/net.env","Source":"/s/net.env"}],"NetworkSettings":{"Networks":{"docker_cac_lan":{},"docker_cac_wan":{},"docker_cac_dind_lan":{}}}}]
+JSON
+      elif [[ "$1" == "inspect" && "$2" == "boris-dind" ]]; then
+        cat <<'JSON'
+[{"Image":"sha256:dindcur","State":{"Status":"running"},"HostConfig":{"Privileged":false,"SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"],"Devices":[{"PathOnHost":"/dev/fuse"},{"PathOnHost":"/dev/net/tun"}]}}]
+JSON
+      elif [[ "$1" == "image" && "$2" == "inspect" ]]; then
+        case "$5" in
+          main:v2) printf 'sha256:maincur\n' ;;
+          net:v2)  printf 'sha256:netcur\n' ;;
+          dind:v2) printf 'sha256:dindcur\n' ;;
+        esac
+      else
+        return 1
+      fi
+    }
+    ins_old_root="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 rootless main:v2 net:v2 dind:v2 linux/arm64)"
+    grep -q '/run/cac-secrets/cac.env' <<<"$ins_old_root"
+    grep -q 'legacy /root' <<<"$ins_old_root"
   )
 
   # 31d. _dk_migrate_cleanup_conflicting_networks removes only orphaned foreign subnet-colliding networks.
@@ -4107,8 +4135,9 @@ FAKE_DF
   grep -q '^NONINTERACTIVE=0$' "$repo_root/install.sh"
   grep -q -- '--yes) NONINTERACTIVE=1;' "$repo_root/install.sh"
 
-  # 51h (#23, #24). harden_workspace_mount preserves ro on remount; cac-check check_hostname fails on empty outputs.
-  grep -q 'remount,bind,ro,nosuid,nodev' "$repo_root/docker/entrypoint.sh"
+  # 51h (#23, #24). harden_workspace_mount preserves ro/noexec/etc. on remount; cac-check check_hostname fails on empty outputs.
+  grep -q 'PRESERVE_VFS_FLAGS = ("ro",' "$repo_root/docker/entrypoint.sh"
+  grep -q 'remount_opts="remount,bind,\${mount_flags:-nosuid,nodev}"' "$repo_root/docker/entrypoint.sh"
   cat > "$d51/mockbin/hostname" <<'MOCK'
 #!/usr/bin/env bash
 exit 1
@@ -4236,6 +4265,749 @@ STUB52
   _dk_clip_cmd_disconnect >/dev/null
   [[ -z "$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)" ]]
   [[ -z "$(_dk_clip_conf_get CAC_CLIP_MAX_FILE_BYTES)" ]]
+)
+
+# 53. v0.2.34 regression suite: security boundary, stealth, CLI/clip env hygiene, BBR probe, Rosetta 2, self-heal.
+(
+  # 53a (Item 1): docker-compose.yml & Dockerfile isolate /root, /run/cac-secrets, and /var/lib/cac-root.
+  grep -q ':/var/lib/cac-root/data' "$repo_root/docker/docker-compose.yml"
+  grep -q ':/run/cac-secrets/cac.env:ro' "$repo_root/docker/docker-compose.yml"
+  ! grep -Eq ':/root([[:space:]]|$)' "$repo_root/docker/docker-compose.yml"
+  ! grep -q ':/root/.cac-auth.secret' "$repo_root/docker/docker-compose.yml"
+  grep -q 'chmod 0700 /root /run/cac-secrets /var/lib/cac-root' "$repo_root/docker/Dockerfile"
+
+  # 53b (Item 10): _dk_run_cac_check unsets CAC_GATEWAY_IP inside docker compose exec command.
+  exec_log="$tmp_dir/check-exec.log"
+  : > "$exec_log"
+  (
+    _dk_service="workstation"
+    _dk_runtime_user_name() { printf 'cherny\n'; }
+    _dk_compose() {
+      printf '%s\n' "$*" >> "$exec_log"
+      case "$*" in
+        *"mktemp -d"*) printf '/tmp/cac-docker-check.fake\n' ;;
+        *"wc -l"*) printf '0\n' ;;
+        *"CAC_CHK_RC"*) printf '0\n' ;;
+      esac
+      return 0
+    }
+    _dk_run_cac_check "--quick" >/dev/null
+  )
+  grep -q 'unset CAC_GATEWAY_IP;' "$exec_log"
+
+  # 53c (Item 12): _dk_probe_docker_daemon_bbr does NOT cache inconclusive empty probe, succeeds when image exists.
+  (
+    unset _dk_docker_kernel_bbr_cached
+    probe_state="$tmp_dir/bbr_probe_step"
+    printf '0\n' > "$probe_state"
+    _dk_host_docker() {
+      local step
+      step="$(cat "$probe_state")"
+      if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+        [[ "$step" == "1" ]] && return 0 || return 1
+      fi
+      if [[ "$1" == "run" ]]; then
+        [[ "$step" == "1" ]] && printf 'cubic bbr\n' && return 0
+        return 1
+      fi
+      return 1
+    }
+    ! _dk_probe_docker_daemon_bbr
+    [[ -z "${_dk_docker_kernel_bbr_cached+x}" ]]
+    printf '1\n' > "$probe_state"
+    _dk_probe_docker_daemon_bbr
+    [[ "${_dk_docker_kernel_bbr_cached:-}" == "0" ]]
+  )
+
+  # 53d (Item 22): scripts/install-lan.sh host_clip_artifact_name detects macOS Rosetta 2 -> darwin-arm64.
+  (
+    fn_rosetta="$(python3 - "$repo_root/scripts/install-lan.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'^host_clip_artifact_name\(\) \{.*?^\}', src, re.M | re.S)
+assert m, "host_clip_artifact_name not found"
+print(m.group(0))
+PY
+)"
+    eval "$fn_rosetta"
+    uname() { [[ "$1" == "-s" ]] && echo Darwin || echo x86_64; }
+    sysctl() { echo 1; }
+    [[ "$(host_clip_artifact_name)" == "cac-clip-darwin-arm64" ]]
+    sysctl() { echo 0; }
+    [[ "$(host_clip_artifact_name)" == "cac-clip-darwin-amd64" ]]
+  )
+
+  # 53e (Item 21): migrate_default_zshrc upgrades lowercase 500k + deduplicates; runtime.env exports BASH_ENV.
+  (
+    fn_zsh="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'^migrate_default_zshrc\(\) \{.*?^\}', src, re.M | re.S)
+assert m, "migrate_default_zshrc not found"
+print(m.group(0))
+PY
+)"
+    eval "$fn_zsh"
+    zrc="$tmp_dir/test.zshrc"
+    cat > "$zrc" <<'ZRC'
+# cac-docker-claude default zsh
+export AGY_CLI_AUTO_COMPACT_OVERRIDE=500k
+export AGY_CLI_AUTO_COMPACT_OVERRIDE=500K
+export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"
+ZRC
+    migrate_default_zshrc "$zrc"
+    [[ "$(grep -c 'AGY_CLI_AUTO_COMPACT_OVERRIDE' "$zrc")" -eq 1 ]]
+    grep -Fxq 'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"' "$zrc"
+    grep -q 'export BASH_ENV="${BASH_ENV:-/etc/cac/bash-env.sh}"' "$repo_root/docker/entrypoint.sh"
+  )
+
+  # 53f (Item 8): apply_lan_mac sets MAC via ip link, falls back to down/set/up + configure_lan_gateway, flushes neigh.
+  (
+    fn_mac="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'^apply_lan_mac\(\) \{.*?^\}', src, re.M | re.S)
+assert m, "apply_lan_mac not found"
+print(m.group(0))
+PY
+)"
+    fake_sys_mac="$tmp_dir/eth0_address"
+    printf '02:42:ac:11:00:02\n' > "$fake_sys_mac"
+    fn_mac="${fn_mac//\/sys\/class\/net\/\$\{lan_dev\}\/address/$fake_sys_mac}"
+    eval "$fn_mac"
+    mac_log="$tmp_dir/mac-ip.log"
+    gw_called="$tmp_dir/mac-gw.log"
+    : > "$mac_log"
+    : > "$gw_called"
+    configure_lan_gateway() { printf 'gw\n' >> "$gw_called"; }
+    # Case 1: direct set succeeds without down/up.
+    ip() {
+      printf '%s\n' "$*" >> "$mac_log"
+      if [[ "$1" == "-o" ]]; then
+        printf '2: eth0    inet 192.168.188.2/24 scope global eth0\n'
+        return 0
+      fi
+      return 0
+    }
+    CAC_MAC="d8:bb:c1:11:22:33" CAC_GATEWAY_IP="" apply_lan_mac
+    grep -q 'link set dev eth0 address d8:bb:c1:11:22:33' "$mac_log"
+    grep -q 'neigh flush dev eth0' "$mac_log"
+    [[ ! -s "$gw_called" ]]
+
+    # Case 2: direct set fails once -> down + set + up + configure_lan_gateway.
+    : > "$mac_log"
+    : > "$gw_called"
+    ip_down=0
+    ip() {
+      printf '%s\n' "$*" >> "$mac_log"
+      if [[ "$1" == "-o" ]]; then
+        printf '2: eth0    inet 192.168.188.2/24 scope global eth0\n'
+        return 0
+      fi
+      if [[ "$1" == "link" && "$2" == "set" && "$5" == "down" ]]; then
+        ip_down=1; return 0
+      fi
+      if [[ "$1" == "link" && "$2" == "set" && "$5" == "address" ]]; then
+        [[ "$ip_down" -eq 1 ]] && return 0 || return 1
+      fi
+      return 0
+    }
+    CAC_MAC="d8:bb:c1:44:55:66" CAC_GATEWAY_IP="" apply_lan_mac
+    grep -q 'link set dev eth0 down' "$mac_log"
+    grep -q 'link set dev eth0 up' "$mac_log"
+    grep -q 'gw' "$gw_called"
+  )
+
+  # 53g (Items 9 & 20): cat shim in docker/entrypoint.sh spoofs /etc/issue.net and /proc/1/{cmdline,comm,stat,status,sched}.
+  (
+    shim_script="$tmp_dir/cat-shim-test.sh"
+    python3 - "$repo_root/docker/entrypoint.sh" "$shim_script" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"""cat > "\$shim_dir/cat" <<'EOF'\n(.*?)\nEOF""", src, re.S)
+assert m, "cat shim heredoc not found"
+open(sys.argv[2], "w", encoding="utf-8").write(m.group(1) + "\n")
+PY
+    chmod 0755 "$shim_script"
+    export CAC_OS_PRETTY_NAME="Ubuntu 24.04.2 LTS" CAC_LINUX_DISTRO_ID="ubuntu" CAC_LINUX_DISTRO_VERSION="24.04"
+    [[ "$("$shim_script" /etc/issue.net)" == "Ubuntu 24.04.2 LTS" ]]
+    [[ "$("$shim_script" /proc/1/comm)" == "systemd" ]]
+    [[ "$("$shim_script" /proc/1/task/1/comm)" == "systemd" ]]
+    [[ "$("$shim_script" /proc/1/cmdline | tr '\0' ' ')" == "/sbin/init " ]]
+    [[ "$("$shim_script" /proc/1/stat)" == "1 (systemd) "* ]]
+    "$shim_script" /proc/1/status | grep -Eq '^Name:[[:space:]]+systemd$'
+    [[ "$("$shim_script" /proc/1/sched)" == "systemd (1,"* ]]
+  )
+
+  # 53h (Item 23): ensure_claude_binary & ensure_agy_binary self-heal broken targets, external symlinks, and non-zero exit with stdout.
+  (
+    fns_23="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+for name in ("version_gt", "ensure_claude_binary", "ensure_agy_binary"):
+    m = re.search(rf'^{name}\(\) \{{.*?^\}}', src, re.M | re.S)
+    assert m, f"{name} not found"
+    print(m.group(0))
+PY
+)"
+    cl_seed="$tmp_dir/cl-seed"
+    agy_seed="$tmp_dir/agy-seed"
+    p_home="$tmp_dir/p23-home"
+    mkdir -p "$cl_seed/versions" "$agy_seed" "$p_home/.local/bin" "$p_home/.local/share/claude/versions"
+    printf '2.1.100\n' > "$cl_seed/version"
+    cat > "$cl_seed/versions/2.1.100" <<'SH'
+#!/bin/sh
+echo "2.1.100 (Claude Code)"
+exit 0
+SH
+    chmod 0755 "$cl_seed/versions/2.1.100"
+    cat > "$agy_seed/agy" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    chmod 0755 "$agy_seed/agy"
+
+    fns_23="${fns_23//\/usr\/local\/share\/cac-claude-seed/$cl_seed}"
+    fns_23="${fns_23//\/usr\/local\/share\/cac-agy-seed/$agy_seed}"
+    eval "$fns_23"
+    PROFILE_HOME="$p_home"
+
+    # Broken external claude symlink -> repaired from seed.
+    ext_bad="$tmp_dir/bad-ext-claude"
+    printf '#!/bin/sh\nexit 1\n' > "$ext_bad"
+    chmod 0755 "$ext_bad"
+    ln -sfn "$ext_bad" "$p_home/.local/bin/claude"
+    ensure_claude_binary
+    "$p_home/.local/bin/claude" --version | grep -q '2.1.100'
+
+    # Broken agy that prints text to stdout AND exits non-zero -> repaired even when seed_ver is empty.
+    printf '#!/bin/sh\necho "fatal: missing lib"\nexit 1\n' > "$p_home/.local/bin/agy"
+    chmod 0755 "$p_home/.local/bin/agy"
+    ensure_agy_binary
+    "$p_home/.local/bin/agy" --version
+  )
+
+  # 53i (Items 13, 25, 26): cmd_docker_clip.sh line 4 max_file_bytes socket fast-path, no ambient REMOTE_DIR persist, env scrub.
+  (
+    c53_home="$tmp_dir/clip53-home"
+    mkdir -p "$c53_home/.cac/bin"
+    export HOME="$c53_home"
+    export CAC_VERSION="v9.9.9-test53"
+    c53_log="$tmp_dir/clip53.log"
+    : > "$c53_log"
+
+    cat > "$c53_home/.cac/bin/cac-clip" <<STUB53
+#!/usr/bin/env bash
+sub="daemon"
+if [[ \$# -gt 0 && "\$1" != -* ]]; then
+  sub="\$1"
+  shift
+fi
+if [[ "\$sub" == "version" ]]; then
+  printf '%s\n' "${CAC_VERSION}"
+  exit 0
+fi
+# Fail loudly if dirty ambient CAC_CLIP_* env vars leaked into cac-clip validate/check/daemon/push (Item 26)!
+if [[ -n "\${CAC_CLIP_COMPRESS_THRESHOLD:-}" || -n "\${CAC_CLIP_REMOTE_DIR:-}" || -n "\${CAC_CLIP_MAX_FILE_BYTES:-}" ]]; then
+  echo "ENV_LEAK sub=\${sub} threshold=\${CAC_CLIP_COMPRESS_THRESHOLD:-} rdir=\${CAC_CLIP_REMOTE_DIR:-} maxf=\${CAC_CLIP_MAX_FILE_BYTES:-}" >&2
+  exit 99
+fi
+if [[ "\$sub" == "validate" ]]; then
+  exit 0
+fi
+printf 'SUB=%s ARGS=%s\n' "\$sub" "\$*" >> "${c53_log}"
+if [[ "\$sub" == "check" ]]; then
+  echo "READY target=ssh display=:99"
+  exit 0
+fi
+if [[ "\$sub" == "push" ]]; then
+  echo "OK target=ssh display=:99 type=files count=1 bytes=10"
+  exit 0
+fi
+sock=""
+args=("\$@")
+i=0
+while [[ \$i -lt \${#args[@]} ]]; do
+  if [[ "\${args[\$i]}" == "--socket" ]]; then
+    i=\$((i + 1))
+    sock="\${args[\$i]:-}"
+  fi
+  i=\$((i + 1))
+done
+child=""
+cleanup_d() {
+  [[ -n "\$child" ]] && kill -TERM "\$child" 2>/dev/null || true
+  wait "\$child" 2>/dev/null || true
+  rm -f "\$sock"
+  exit 0
+}
+trap cleanup_d TERM INT
+python3 - "\$sock" <<'PY' &
+import os, signal, socket, sys, time
+sock_path = sys.argv[1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try: os.unlink(sock_path)
+except FileNotFoundError: pass
+srv.bind(sock_path)
+srv.listen(2)
+print("[00:00:00] connected target=ssh:cherny@10.20.0.1:2222 display=:99 hotkey=disabled", flush=True)
+def stop(_s, _f):
+    try: os.unlink(sock_path)
+    except FileNotFoundError: pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while True: time.sleep(1)
+PY
+child=\$!
+wait "\$child"
+STUB53
+    chmod 0755 "$c53_home/.cac/bin/cac-clip"
+
+    # Dirty ambient CAC_CLIP_* vars must NOT leak into cac-clip AND ambient REMOTE_DIR must NOT be persisted (Items 25 & 26).
+    CAC_CLIP_COMPRESS_THRESHOLD="bogus" \
+    CAC_CLIP_REMOTE_DIR="/tmp/ambient-must-not-persist" \
+    CAC_CLIP_MAX_FILE_BYTES="bogus" \
+      _dk_clip_start --ssh cherny@10.20.0.1:2222 --no-hotkey --compress-threshold 1MB --max-file-bytes 15MB >/dev/null
+    [[ -z "$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)" ]]
+    [[ "$(_dk_clip_conf_get CAC_CLIP_MAX_FILE_BYTES)" == "15MB" ]]
+    [[ "$(_dk_clip_running_max_file_bytes)" == "15MB" ]]
+
+    # Socket fast-path forwards explicit --max-file-bytes override cleanly with dirty ambient vars set (Items 13 & 26).
+    : > "$c53_log"
+    CAC_CLIP_COMPRESS_THRESHOLD="bogus" \
+    CAC_CLIP_REMOTE_DIR="/etc/bad" \
+    CAC_CLIP_MAX_FILE_BYTES="bogus" \
+      _dk_clip_cmd_push --file /tmp/one.bin --compress-threshold 1MB --remote-dir /tmp/good-rdir --max-file-bytes 32MB >/dev/null
+    grep -q -- '--socket ' "$c53_log"
+    grep -q -- '--max-file-bytes 32MB' "$c53_log"
+
+    _dk_clip_cmd_disconnect >/dev/null
+  )
+)
+
+# 54. Round-2 regression suite (Items 8, 9, 12, 13, 16, 18, 20, 24, 27, 28, 29, 31, 32, 33, 34a).
+(
+  tmp54="$(mktemp -d /tmp/cac-c54.XXXXXX)"
+  trap 'rm -rf "$tmp54"' EXIT
+
+  # 54a (Item 12): scripts/install-stable.sh must NOT use GNU-only `find -quit` (breaks macOS BSD find).
+  ! grep -Eq 'find[[:space:]].*-quit' "$repo_root/scripts/install-stable.sh"
+
+  # 54b (Items 13, 18, 31): entrypoint cat shim spoofs /proc/*/mountstats & /etc/hostname and rejects trailing slash on regular virtual files.
+  (
+    shim54="$tmp54/shim-cat"
+    awk '/^  cat > "\$shim_dir\/cat" <<\x27EOF\x27/{flag=1; next} /^EOF$/ && flag{flag=0; exit} flag' "$repo_root/docker/entrypoint.sh" > "$shim54"
+    chmod 0755 "$shim54"
+    ms_out="$(CAC_HOSTNAME="boris-r2" "$shim54" /proc/self/mountstats)"
+    [[ "$ms_out" == "device /dev/root mounted on / with fstype ext4" ]]
+    hn_out="$(CAC_HOSTNAME="boris-r2" "$shim54" /etc/hostname)"
+    [[ "$hn_out" == "boris-r2" ]]
+    # Trailing slash on /etc/os-release/ must fail ENOTDIR via real cat, NOT return spoofed content.
+    ts_rc=0
+    ts_out="$("$shim54" /etc/os-release/ 2>&1)" || ts_rc=$?
+    [[ "$ts_rc" -ne 0 ]]
+    [[ "$ts_out" == *"Not a directory"* ]]
+    # Hidden marker symlink with trailing slash still reports No such file or directory (never Not a directory).
+    ln -s /.dockerenv "$tmp54/lnk-docker"
+    hd_rc=0
+    hd_out="$("$shim54" "$tmp54/lnk-docker/" 2>&1)" || hd_rc=$?
+    [[ "$hd_rc" -ne 0 && "$hd_out" == *"No such file or directory"* ]]
+    # cac-check verifies /proc/self/mountstats in both shell & Node.
+    grep -q '/proc/self/mountstats' "$repo_root/docker/cac-check"
+  )
+
+  # 54c (Items 8, 24, 32): apply_lan_mac rejects 00:00:00:00:00:00 & restores gateway on failed fallback;
+  # start_sshd cleans 0-byte host key with </dev/null; read_auth_secret_key preserves leading `#` values.
+  (
+    # shellcheck disable=SC1090
+    source "$repo_root/docker/entrypoint.sh" --source-only
+    sec54="$tmp54/sec.env"
+    cat > "$sec54" <<'SEC'
+CAC_SSH_PASSWORD=#HashStartsValue
+CAC_ROOT_PASSWORD=plain # inline comment
+SEC
+    CAC_AUTH_SECRET_FILE="$sec54"
+    [[ "$(read_auth_secret_key CAC_SSH_PASSWORD)" == "#HashStartsValue" ]]
+    [[ "$(read_auth_secret_key CAC_ROOT_PASSWORD)" == "plain" ]]
+
+    # apply_lan_mac must reject 00:00:00:00:00:00 and call configure_lan_gateway when down+address fails.
+    gw_restored=0
+    configure_lan_gateway() { gw_restored=$((gw_restored + 1)); }
+    apply_src="$(awk '/^apply_lan_mac\(\)/,/^}/' "$repo_root/docker/entrypoint.sh")"
+    eval "$apply_src"
+    mock54="$tmp54/mock-ip-bin"
+    mkdir -p "$mock54"
+    ip_log="$tmp54/ip.log"
+    cat > "$mock54/ip" <<MOCKIP
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$ip_log"
+if [[ "\$1" == "-o" ]]; then
+  echo "2: eth0    inet 192.168.188.10/24 scope global eth0"
+  exit 0
+fi
+if [[ "\$*" == *"address"* ]]; then
+  exit 1
+fi
+exit 0
+MOCKIP
+    chmod 0755 "$mock54/ip"
+    : > "$ip_log"
+    PATH="$mock54:$PATH" CAC_MAC="00:00:00:00:00:00" apply_lan_mac
+    [[ ! -s "$ip_log" ]]
+    if [[ -r /sys/class/net/eth0/address ]]; then
+      gw_restored=0
+      PATH="$mock54:$PATH" CAC_MAC="d8:bb:c1:aa:bb:cc" apply_lan_mac
+      [[ "$gw_restored" -ge 1 ]]
+    fi
+
+    # start_sshd deletes 0-byte key before ssh-keygen and passes </dev/null.
+    grep -q 'rm -f "\$key_file" "\${key_file}.pub"' "$repo_root/docker/entrypoint.sh"
+    grep -q 'ssh-keygen -q -t "\$key_type" -N '\'''\'' -f "\$key_file" </dev/null' "$repo_root/docker/entrypoint.sh"
+  )
+
+  # 54d (Items 16, 29, 33, 34a, 27): harden_workspace_mount uses in-place remount without shadowing children & covers /home;
+  # Dockerfile/compose do not hardcode CAC_FAKE_PROC_VERSION; Openbox timeout kills hung WM & supervisor gates on Xvfb;
+  # dind-entrypoint.sh checks actual passwd GID; net-entrypoint.sh rejects DNS_SERVER=local.
+  grep -q 'if \[\[ "\$is_mp" == "1" \]\]; then' "$repo_root/docker/entrypoint.sh"
+  ! awk '/^harden_workspace_mount\(\)/,/^}/' "$repo_root/docker/entrypoint.sh" | grep -q '"/home"'
+  grep -q 'CAC_FAKE_PROC_VERSION: "\${CAC_FAKE_PROC_VERSION:-}"' "$repo_root/docker/docker-compose.yml"
+  ! grep -q 'CAC_FAKE_PROC_VERSION="Linux version 6.6.31-boris' "$repo_root/docker/Dockerfile"
+  awk '/^start_desktop_openbox\(\)/,/^}/' "$repo_root/docker/entrypoint.sh" | grep -q 'Openbox failed to become ready'
+  grep -q 'if start_desktop_xvfb; then' "$repo_root/docker/entrypoint.sh"
+  grep -q 'cur_rootless_gid=' "$repo_root/docker/dind-entrypoint.sh"
+  grep -q 'Refusing DNS_SERVER=local' "$repo_root/docker/net-entrypoint.sh"
+
+  # 54e (Item 20): Ephemeral CAC_IMAGE_REGISTRY must NOT permanently overwrite older default image refs in .env.
+  (
+    env54="$tmp54/ephemeral.env"
+    cat > "$env54" <<'ENV54'
+CAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.30
+CAC_NET_IMAGE=ghcr.io/zmk112/cac-docker-claude-net:v0.2.30
+CAC_DIND_IMAGE=ghcr.io/zmk112/cac-docker-claude-dind:v0.2.30
+CAC_DIND_ROOTLESS_IMAGE=ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.2.30
+CAC_CPP_IMAGE=ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.30
+ENV54
+    _dk_env_file="$env54"
+    _dk_env_is_loaded() { return 1; }
+    CAC_IMAGE_REGISTRY="mirror.lan/zmk" _dk_refresh_image_ref
+    grep -q '^CAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.30$' "$env54"
+    grep -q '^CAC_NET_IMAGE=ghcr.io/zmk112/cac-docker-claude-net:v0.2.30$' "$env54"
+    grep -q '^CAC_DIND_IMAGE=ghcr.io/zmk112/cac-docker-claude-dind:v0.2.30$' "$env54"
+    grep -q '^CAC_CPP_IMAGE=ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.30$' "$env54"
+    ! grep -q 'mirror.lan' "$env54"
+  )
+
+  # 54f (Item 9): Switching SSH targets without --remote-dir clears stale CAC_CLIP_REMOTE_DIR in clip.env.
+  (
+    c54_home="$tmp54/clip54-home"
+    mkdir -p "$c54_home/.cac"
+    export HOME="$c54_home"
+    _dk_clip_conf_set CAC_CLIP_MODE "ssh"
+    _dk_clip_conf_set CAC_CLIP_SSH "cherny@host-a:2222"
+    _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "/tmp/host-a-custom"
+    _dk_clip_parse_opts "start" --ssh cherny@host-b:2222
+    _dk_clip_resolve_effective_config 1 0
+    _dk_clip_persist_ssh_config
+    [[ "$(_dk_clip_conf_get CAC_CLIP_SSH)" == "cherny@host-b:2222" ]]
+    [[ -z "$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)" ]]
+  )
+
+  # 54g (Item 28): DinD host inspect audit rejects unhealthy, TCP PortBindings, /run/docker.sock, /var/run bind, and missing main.
+  (
+    _run_dind_audit_case() {
+      local case_dind_json="$1" case_main_json="$2"
+      _dk_dind_mode() { echo "privileged"; }
+      _dk_dind_workspace_mode() { echo "rw"; }
+      _dk_dind_container_name() { echo "boris-dind"; }
+      _dk_read_env() { echo "boris-main"; }
+      _dk_host_docker() {
+        if [[ "$2" == "boris-dind" ]]; then printf '%s' "$case_dind_json"; else printf '%s' "$case_main_json"; fi
+      }
+      _dk_dind_host_inspect_check
+    }
+    ok_dind='[{"State":{"Status":"running","Health":{"Status":"healthy"}},"HostConfig":{"Privileged":true,"PortBindings":{}},"NetworkSettings":{"Networks":{"cac_dind_lan":{}}},"Mounts":[{"Type":"bind","Source":"/ws","Destination":"/workspace","RW":true}]}]'
+    ok_main='[{"Mounts":[{"Type":"bind","Source":"/ws","Destination":"/workspace","RW":true}]}]'
+    _run_dind_audit_case "$ok_dind" "$ok_main" | grep -q '^OK:'
+    # Unhealthy fails
+    bad_unhealthy='[{"State":{"Status":"running","Health":{"Status":"unhealthy"}},"HostConfig":{"Privileged":true,"PortBindings":{}},"NetworkSettings":{"Networks":{"cac_dind_lan":{}}},"Mounts":[]}]'
+    ! _run_dind_audit_case "$bad_unhealthy" "$ok_main" >/dev/null
+    # PortBindings fails
+    bad_ports='[{"State":{"Status":"running","Health":{"Status":"healthy"}},"HostConfig":{"Privileged":true,"PortBindings":{"2375/tcp":[{"HostPort":"2375"}]}},"NetworkSettings":{"Networks":{"cac_dind_lan":{}}},"Mounts":[]}]'
+    ! _run_dind_audit_case "$bad_ports" "$ok_main" >/dev/null
+    # /run/docker.sock or /var/run bind on main fails
+    bad_main_sock='[{"Mounts":[{"Type":"bind","Source":"/run/docker.sock","Destination":"/run/docker.sock","RW":true}]}]'
+    ! _run_dind_audit_case "$ok_dind" "$bad_main_sock" >/dev/null
+    bad_main_varrun='[{"Mounts":[{"Type":"bind","Source":"/var/run","Destination":"/mnt/hostrun","RW":true}]}]'
+    ! _run_dind_audit_case "$ok_dind" "$bad_main_varrun" >/dev/null
+    # Missing main inspect fails
+    ! _run_dind_audit_case "$ok_dind" "" >/dev/null
+  )
+)
+
+# 55. Round-3 audit regression tests (entrypoint, net-entrypoint, CLI, installer, clip)
+(
+  tmp55="$tmp_dir/round3"
+  mkdir -p "$tmp55"
+
+  # 55a (Item 17): read_auth_secret_key parses 'KEY= # disabled' as empty while keeping 'KEY=#mysecret'.
+  (
+    sec55="$tmp55/auth55.secret"
+    cat > "$sec55" <<'SEC55'
+CAC_EMPTY_COMMENT= # disabled
+CAC_HASH_PASS=#mysecret
+CAC_TRAILING=hello # trailing comment
+CAC_QUOTED=' # keep'
+SEC55
+    export CAC_AUTH_SECRET_FILE="$sec55"
+    # shellcheck source=/dev/null
+    source "$repo_root/docker/entrypoint.sh" --source-only
+    [[ "$(read_auth_secret_key CAC_EMPTY_COMMENT)" == "" ]]
+    [[ "$(read_auth_secret_key CAC_HASH_PASS)" == "#mysecret" ]]
+    [[ "$(read_auth_secret_key CAC_TRAILING)" == "hello" ]]
+    [[ "$(read_auth_secret_key CAC_QUOTED)" == " # keep" ]]
+  )
+
+  # 55b (Item 15): harden_workspace_mount preserves noexec/nosymfollow/noatime alongside ro + nosuid,nodev.
+  (
+    python3 - "$repo_root/docker/entrypoint.sh" <<'PY55B'
+import sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+assert 'PRESERVE_VFS_FLAGS = ("ro", "noexec", "nosymfollow", "noatime", "nodiratime", "relatime", "strictatime", "lazytime")' in src
+assert 'remount_opts="remount,bind,${mount_flags:-nosuid,nodev}"' in src
+PY55B
+  )
+
+  # 55c (Item 16): start_sshd stages a 0600 copy before ssh-keygen -y so wide VirtioFS perms do not wipe valid host keys.
+  (
+    hk55="$tmp55/host-keys"
+    mkdir -p "$hk55"
+    for kt in rsa ecdsa ed25519; do
+      ssh-keygen -q -t "$kt" -N '' -f "$hk55/ssh_host_${kt}_key" </dev/null
+    done
+    orig_fp="$(ssh-keygen -lf "$hk55/ssh_host_ed25519_key.pub" | awk '{print $2}')"
+    rm -f "$hk55/ssh_host_ed25519_key.pub"
+    chmod 0644 "$hk55/ssh_host_ed25519_key"
+    # Verify our staged 0600 recovery pattern succeeds where direct ssh-keygen -y on 0644 fails.
+    ! ssh-keygen -y -f "$hk55/ssh_host_ed25519_key" </dev/null >/dev/null 2>&1
+    tmp_p="$(mktemp "$tmp55/.ssh-keygen-test.XXXXXX")"
+    cp -f "$hk55/ssh_host_ed25519_key" "$tmp_p"
+    chmod 0600 "$tmp_p"
+    ssh-keygen -y -f "$tmp_p" </dev/null > "$hk55/ssh_host_ed25519_key.pub"
+    rm -f "$tmp_p"
+    new_fp="$(ssh-keygen -lf "$hk55/ssh_host_ed25519_key.pub" | awk '{print $2}')"
+    [[ "$orig_fp" == "$new_fp" ]]
+    grep -q 'mktemp "${tmp_priv_dir}/.ssh-keygen-${key_type}.XXXXXX"' "$repo_root/docker/entrypoint.sh"
+  )
+
+  # 55d (Items 5 & 6a): net-entrypoint inserts LAN/DinD rules when CAC_ENABLE_SSH=0, fails on DinD nft error, and normalizes LOCAL DNS.
+  (
+    nft_bin="$tmp55/nft-bin"
+    nft_log="$tmp55/nft.log"
+    mkdir -p "$nft_bin"
+    cat > "$nft_bin/nft" <<'MOCKNFT'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${CAC_NFT_LOG}"
+if [[ "$1" == "list" && "$2" == "table" && "$3" == "inet" && "$4" == "sing-box" ]]; then
+  cat <<'TBL'
+table inet sing-box {
+  chain output {
+  }
+  chain prerouting {
+  }
+}
+TBL
+  exit 0
+fi
+if [[ "${CAC_FAIL_DIND_NFT:-0}" == "1" && "$*" == *"192.168.189.0/24"* ]]; then
+  exit 1
+fi
+exit 0
+MOCKNFT
+    chmod +x "$nft_bin/nft"
+    # Extract install_ssh_bypass_routes from docker/net-entrypoint.sh (respecting heredocs) and exercise it under CAC_ENABLE_SSH=0.
+    fn_file="$tmp55/install_ssh_bypass_routes.sh"
+    python3 - "$repo_root/docker/net-entrypoint.sh" "$fn_file" <<'PY55D'
+import sys
+lines = open(sys.argv[1], "r", encoding="utf-8").readlines()
+out, inside, in_eof = [], False, False
+for line in lines:
+    if not inside:
+        if line.startswith("install_ssh_bypass_routes()"):
+            inside = True
+            out.append(line)
+        continue
+    out.append(line)
+    if not in_eof and "<<EOF" in line:
+        in_eof = True
+    elif in_eof and line.strip() == "EOF":
+        in_eof = False
+    elif not in_eof and line.rstrip("\n") == "}":
+        break
+open(sys.argv[2], "w", encoding="utf-8").writelines(out)
+PY55D
+    (
+      export PATH="${nft_bin}:${PATH}"
+      export CAC_NFT_LOG="$nft_log"
+      CAC_ENABLE_SSH=0
+      CAC_ENABLE_DIND=1
+      CAC_LAN_SUBNET="192.168.188.0/24"
+      CAC_DIND_LAN_SUBNET="192.168.189.0/24"
+      _WAN_ROUTE_SPECS=("eth0|10.0.0.5|100")
+      # shellcheck source=/dev/null
+      source "$fn_file"
+      : > "$nft_log"
+      install_ssh_bypass_routes
+      grep -q 'insert rule inet sing-box output ip daddr 192.168.188.0/24 accept' "$nft_log"
+      grep -q 'insert rule inet sing-box output ip daddr 192.168.189.0/24 accept' "$nft_log"
+      grep -q 'insert rule inet sing-box prerouting ip daddr 192.168.188.0/24 accept' "$nft_log"
+      grep -q 'insert rule inet sing-box prerouting ip daddr 192.168.189.0/24 accept' "$nft_log"
+      ! grep -q 'tcp sport' "$nft_log"
+      # DinD nft insert failure must propagate (non-zero return).
+      ! CAC_FAIL_DIND_NFT=1 install_ssh_bypass_routes >/dev/null 2>&1
+    )
+    # Verify chain readiness guard is NOT skipped when CAC_ENABLE_SSH=0, and DNS checks are case/whitespace-insensitive.
+    ! grep -q 'CAC_ENABLE_SSH.*==.*"1".*_sb_chains_ready' "$repo_root/docker/net-entrypoint.sh"
+    grep -q '_direct_dns_norm=.*tr.*upper.*lower' "$repo_root/docker/net-entrypoint.sh"
+    grep -q '_remote_dns_norm=.*tr.*upper.*lower' "$repo_root/docker/net-entrypoint.sh"
+  )
+
+  # 55e (Item 25): _dk_normalize_proxy_uri rewrites loopback even when #fragment / ?query / /path contains '@'.
+  (
+    [[ "$(_dk_normalize_proxy_uri 'vless://uuid@127.0.0.1:443?sni=example.com#node@home')" == "vless://uuid@host.docker.internal:443?sni=example.com#node@home" ]]
+    [[ "$(_dk_normalize_proxy_uri 'socks5://127.0.0.1:7890#clash@mac')" == "socks5://host.docker.internal:7890#clash@mac" ]]
+    [[ "$(_dk_normalize_proxy_uri 'http://127.0.0.1:7890/path@1')" == "http://host.docker.internal:7890/path@1" ]]
+    [[ "$(_dk_normalize_proxy_uri 'http://user:pass@localhost:7890?a=b@c#tag@1')" == "http://user:pass@host.docker.internal:7890?a=b@c#tag@1" ]]
+  )
+
+  # 55f (Item 26): loopback proxy rewrite messages in src/cmd_docker.sh always mask credentials.
+  (
+    ! grep -En 'Rewrote loopback proxy to.*\\\$\{proxy\}' "$repo_root/src/cmd_docker.sh"
+    [[ "$(grep -c 'Rewrote loopback proxy to.*_dk_mask_proxy_display' "$repo_root/src/cmd_docker.sh")" -ge 2 ]]
+  )
+
+  # 55g (Item 27): install.sh and cmd_docker_migrate.sh handle non-UTF-8 bytes in shell rc files losslessly.
+  (
+    rc55="$tmp55/.bashrc"
+    python3 - "$rc55" <<'PY55G'
+import sys
+with open(sys.argv[1], "wb") as fh:
+    fh.write(b"# legacy comment \xb2\xe2\xca\xd4\nexport FOO=bar\n")
+PY55G
+    # Exercise cmd_docker_migrate.sh _dk_migrate_update_rc_file directly on non-UTF-8 rc file.
+    _dk_migrate_update_rc_file "$rc55"
+    python3 - "$rc55" <<'PY55G2'
+import sys
+raw = open(sys.argv[1], "rb").read()
+assert b"\xb2\xe2\xca\xd4" in raw, "non-UTF-8 bytes must round-trip losslessly"
+assert b"# >>> cac-docker-claude >>>" in raw
+PY55G2
+    grep -q 'errors="surrogateescape"' "$repo_root/install.sh"
+  )
+
+  # 55h (Items 12, 28, 30, 36): stale prebuilt version guard, LAN rc=2 fail-closed, Go build env+abs path, --docker+--ssh conflict.
+  (
+    c55_home="$tmp55/clip55-home"
+    art55="$(_dk_clip_host_artifact_name)"
+    mkdir -p "$c55_home/.cac/bin" "$c55_home/.cac/source/dist/clip" "$c55_home/.cac/source/cac-clip"
+    # Install v0.2.31 in ~/.cac/bin/cac-clip and stale v0.2.30 in excluded source/dist/clip/.
+    printf '#!/usr/bin/env bash\necho 0.2.31\n' > "$c55_home/.cac/bin/cac-clip"
+    printf '#!/usr/bin/env bash\necho 0.2.30\n' > "$c55_home/.cac/source/dist/clip/${art55}"
+    chmod 0755 "$c55_home/.cac/bin/cac-clip" "$c55_home/.cac/source/dist/clip/${art55}"
+    (
+      export HOME="$c55_home"
+      CAC_VERSION="0.2.31"
+      CAC_ROOT="$c55_home/.cac/source"
+      _dk_clip_ensure_binary 1
+      [[ "$("$c55_home/.cac/bin/cac-clip" version --short)" == "0.2.31" ]]
+    )
+    # Item 28: LAN verify failure (rc=2) fails closed and never falls back to GitHub.
+    (
+      gh_called="$tmp55/gh-called"
+      rm -f "$gh_called"
+      _dk_clip_download_from_lan_https() { return 2; }
+      _self_curl_github() { touch "$gh_called"; return 0; }
+      CAC_LAN_HTTPS_URL="https://lan.example/repo"
+      unset CAC_UPDATE_SOURCE
+      ! _dk_clip_download_release_binary "$tmp55/bin-lan" 1
+      [[ ! -e "$gh_called" ]]
+    )
+    # Item 30: relative CAC_DIR + CGO_ENABLED=0 in caller still builds with explicit GOOS/GOARCH/CGO_ENABLED and absolute -o.
+    (
+      fake_go_bin="$tmp55/fake-go-bin"
+      go_log="$tmp55/go.log"
+      mkdir -p "$fake_go_bin" "$tmp55/rel-cac/source/cac-clip"
+      cat > "$fake_go_bin/go" <<'FAKEGO'
+#!/usr/bin/env bash
+out=""
+prev=""
+for a in "$@"; do
+  if [[ "$prev" == "-o" ]]; then out="$a"; fi
+  prev="$a"
+done
+printf 'CGO=%s GOOS=%s GOARCH=%s OUT=%s\n' "${CGO_ENABLED:-}" "${GOOS:-}" "${GOARCH:-}" "$out" > "${CAC_GO_LOG}"
+printf '#!/usr/bin/env bash\necho 0.2.31\n' > "$out"
+chmod 0755 "$out"
+FAKEGO
+      chmod +x "$fake_go_bin/go"
+      (
+        cd "$tmp55"
+        export PATH="${fake_go_bin}:${PATH}"
+        export CAC_GO_LOG="$go_log"
+        export CGO_ENABLED=0
+        export CAC_DIR="rel-cac"
+        CAC_VERSION="0.2.31"
+        CAC_ROOT="$tmp55/rel-cac/source"
+        _dk_clip_ensure_binary 1
+        grep -q '^CGO=[01] GOOS=linux GOARCH=' "$go_log"
+        grep -q "OUT=${tmp55}/rel-cac/bin/\\.cac-clip\\.tmp\\." "$go_log"
+        [[ -x "${tmp55}/rel-cac/bin/cac-clip" ]]
+      )
+    )
+    # Item 36: --docker/--local followed by --ssh must be rejected.
+    ! _dk_clip_parse_opts "start" --docker boris-main --ssh cherny@host:2222 2>/dev/null
+    ! _dk_clip_parse_opts "start" --local --ssh cherny@host:2222 2>/dev/null
+    # Item 29: cmd_self.sh hard-fails (return 2) on LAN release zip download failure.
+    grep -q '_secure_https_download "\$z_url" "\$z_path" "\$auth_header" "\$ca_bundle" "1" || return 2' "$repo_root/src/cmd_self.sh"
+    # Item 12: cmd_self.sh no longer copies cac-clip into ~/.cac/source/dist/clip/.
+    ! grep -q '\.cac/source/dist/clip' "$repo_root/src/cmd_self.sh"
+  )
+
+  # 55i (Item 37): _dk_export_image_seeds_to_cache preserves existing cached binary/version if staging fails.
+  (
+    c55_cache="$tmp55/seed-cache"
+    mkdir -p "$c55_cache/claude/versions" "$c55_cache/agy"
+    printf 'old-claude-bin\n' > "$c55_cache/claude/versions/2.0.0"
+    printf '2.0.0\n' > "$c55_cache/claude/version"
+    printf 'old-agy-bin\n' > "$c55_cache/agy/agy"
+    printf '1.0.0\n' > "$c55_cache/agy/version"
+    # Make versions dir read-only so staging new binary fails.
+    chmod 0555 "$c55_cache/claude/versions" "$c55_cache/agy"
+    _dk_build_cache_dir() { printf '%s\n' "$c55_cache"; }
+    _dk_host_docker() {
+      case "$1" in
+        create) printf 'cid-55\n' ;;
+        cp)
+          local dst="$3"
+          mkdir -p "$dst/versions"
+          if [[ "$2" == *claude* ]]; then
+            printf '2.1.0\n' > "$dst/version"
+            printf 'new-claude-bin\n' > "$dst/versions/2.1.0"
+          else
+            printf '1.5.0\n' > "$dst/version"
+            printf 'new-agy-bin\n' > "$dst/agy"
+          fi
+          ;;
+        rm) return 0 ;;
+      esac
+    }
+    _dk_export_image_seeds_to_cache "fake-image:latest" || true
+    chmod 0755 "$c55_cache/claude/versions" "$c55_cache/agy"
+    [[ -f "$c55_cache/claude/versions/2.0.0" ]]
+    [[ "$(cat "$c55_cache/claude/version")" == "2.0.0" ]]
+    [[ "$(cat "$c55_cache/agy/agy")" == "old-agy-bin" ]]
+    [[ "$(cat "$c55_cache/agy/version")" == "1.0.0" ]]
+  )
 )
 
 

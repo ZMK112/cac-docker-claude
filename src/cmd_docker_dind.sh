@@ -266,10 +266,17 @@ state = (dind.get("State") or {}).get("Status") or "unknown"
 health = ((dind.get("State") or {}).get("Health") or {}).get("Status") or ""
 if state != "running":
     errors.append(f"dind state is '{state}' (expected running)")
+if health == "unhealthy":
+    errors.append("dind container health status is 'unhealthy'")
 
-priv = bool((dind.get("HostConfig") or {}).get("Privileged"))
+host_cfg = dind.get("HostConfig") or {}
+priv = bool(host_cfg.get("Privileged"))
 if expected_mode == "rootless" and priv:
     errors.append("dind mode is rootless, but container is running privileged=true")
+
+port_bindings = host_cfg.get("PortBindings") or {}
+if port_bindings:
+    errors.append(f"dind exposes unexpected host port bindings: {sorted(port_bindings.keys())}")
 
 nets = sorted((dind.get("NetworkSettings") or {}).get("Networks", {}).keys())
 if not nets or not all("cac_dind_lan" in n for n in nets):
@@ -290,12 +297,17 @@ for m in dind.get("Mounts") or []:
             if actual_mode != expected_ws_mode:
                 errors.append(f"dind /workspace mount is {actual_mode} (expected {expected_ws_mode})")
 
-if main is not None:
+if main is None:
+    errors.append("main container inspect returned empty result")
+else:
     for m in main.get("Mounts") or []:
         dst = m.get("Destination") or ""
         src = m.get("Source") or ""
-        if dst == "/var/run/docker.sock" or src.endswith("/docker.sock"):
+        mtype = m.get("Type") or ""
+        if dst in {"/var/run/docker.sock", "/run/docker.sock"} or src.endswith("/docker.sock"):
             errors.append(f"host docker.sock mounted into workstation: {src} -> {dst}")
+        elif mtype == "bind" and src.rstrip("/") in {"/var/run", "/run"}:
+            errors.append(f"host runtime socket dir mounted into workstation: {src} -> {dst}")
 
 if errors:
     for err in errors:

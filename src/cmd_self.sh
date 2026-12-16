@@ -640,10 +640,11 @@ _self_download_latest_stable_release() {
     if [[ -n "$host_art" && ! -x "${HOME}/.cac/bin/cac-clip" ]]; then
       _self_stage_release_clip_binary "$release_json" "$tmp_dir" "$verify_pubkey"
       if [[ -x "${tmp_dir}/staged-clip/${host_art}" ]]; then
-        mkdir -p "${HOME}/.cac/bin" "${HOME}/.cac/source/dist/clip"
-        cp "${tmp_dir}/staged-clip/${host_art}" "${HOME}/.cac/source/dist/clip/${host_art}"
-        cp "${tmp_dir}/staged-clip/${host_art}" "${HOME}/.cac/bin/cac-clip"
-        chmod 0755 "${HOME}/.cac/bin/cac-clip" "${HOME}/.cac/source/dist/clip/${host_art}"
+        mkdir -p "${HOME}/.cac/bin"
+        local tmp_clip_bin="${HOME}/.cac/bin/.cac-clip.tmp.$$"
+        cp "${tmp_dir}/staged-clip/${host_art}" "$tmp_clip_bin"
+        chmod 0755 "$tmp_clip_bin"
+        mv -f "$tmp_clip_bin" "${HOME}/.cac/bin/cac-clip"
         echo "  Installed missing host binary: $(_green "$host_art")" >&2
       fi
     fi
@@ -1032,7 +1033,7 @@ PY
           if [[ -n "$z_name" && -n "$z_url" ]]; then
             command -v unzip >/dev/null 2>&1 || { printf '%b\n' "$(_red "error:") unzip is required" >&2; return 1; }
             z_path="$tmp_dir/$z_name"
-            _secure_https_download "$z_url" "$z_path" "$auth_header" "$ca_bundle" "1" || return 1
+            _secure_https_download "$z_url" "$z_path" "$auth_header" "$ca_bundle" "1" || return 2
             if [[ -z "$s_name" || -z "$s_url" ]] && [[ -z "$expected_sha256" ]]; then
               printf '%b\n' "$(_red "error:") release ${ref} is missing required .sha256 checksum asset" >&2
               return 2

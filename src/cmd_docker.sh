@@ -13,7 +13,7 @@ _dk_run_cac_check() {
   rc="${work_dir}/rc"
 
   _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_RC="$rc" -e CAC_CHK_ARGS="$quick_flag" "$_dk_service" sh -c \
-    '(/usr/local/bin/cac-check $CAC_CHK_ARGS >"$CAC_CHK_OUT" 2>&1; printf "%s" $? >"$CAC_CHK_RC") &' >/dev/null
+    '(unset CAC_GATEWAY_IP; /usr/local/bin/cac-check $CAC_CHK_ARGS >"$CAC_CHK_OUT" 2>&1; printf "%s" $? >"$CAC_CHK_RC") &' >/dev/null
 
   for _ in $(seq 1 90); do
     line_count="$(
@@ -579,7 +579,7 @@ _dk_cmd_setup() {
     if [[ "$proxy_kind" == "uri" ]]; then
       case "$proxy" in
         host.docker.internal:*|*://*host.docker.internal:*)
-          _info "Rewrote loopback proxy to \033[1m${proxy}\033[0m for container access"
+          _info "Rewrote loopback proxy to \033[1m$(_dk_mask_proxy_display "$proxy")\033[0m for container access"
           if [[ "$host_os" == "linux" ]]; then
             _warn "On Linux, ensure the host proxy listens on 0.0.0.0 (or docker0) so host.docker.internal can reach it."
           fi
@@ -1177,7 +1177,7 @@ _dk_net_set_proxy() {
     fi
     case "$proxy" in
       host.docker.internal:*|*://*host.docker.internal:*)
-        _info "Rewrote loopback proxy to \033[1m${proxy}\033[0m for gateway access"
+        _info "Rewrote loopback proxy to \033[1m$(_dk_mask_proxy_display "$proxy")\033[0m for gateway access"
         if [[ "$host_os" == "linux" ]]; then
           _warn "On Linux, ensure the host proxy listens on 0.0.0.0 (or docker0) so host.docker.internal can reach it."
         fi

@@ -192,6 +192,9 @@ ssh_probe() {
       test -z "${CAC_SSH_PASSWORD:-}${CAC_ROOT_PASSWORD:-}${CAC_ROOT_PASSWORD_HASH:-}"
       ! cat /proc/1/environ >/dev/null 2>&1
       ! test -r /root/.cac-auth.secret
+      ! test -r /run/cac-secrets/cac.env
+      ! test -r /root
+      ! test -w /root/.bashrc
       test "$(awk '\''/^CapEff:/{print $2}'\'' /proc/self/status)" = "0000000000000000"
       python3 -c "
 bnd = int([l.split()[1] for l in open(\"/proc/self/status\") if l.startswith(\"CapBnd:\")][0], 16)
@@ -671,7 +674,7 @@ docker run -d \
   --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
   --network "$lan_net" \
   --ip "$main_ip" \
-  -v "$key_dir/secrets/cac.env:/root/.cac-auth.secret:ro" \
+  -v "$key_dir/secrets/cac.env:/run/cac-secrets/cac.env:ro" \
   -e CAC_GATEWAY_IP="$gw_ip" \
   -e CAC_AUTO_GEO=0 \
   "$main_image" >/dev/null
@@ -681,6 +684,7 @@ first_instance="$(wait_ready)"
 ! docker inspect "$main_container" --format '{{json .Config.Env}}' | grep -qE 'CAC_SSH_PASSWORD|CAC_ROOT_PASSWORD|integration-secret|integration-root-secret'
 ! docker inspect "$net_container" --format '{{json .Config.Env}}' | grep -qE 'PROXY_URI|CAC_SINGBOX_CONFIG_B64'
 ! docker exec -u cherny "$main_container" /usr/bin/env | grep -qE 'CAC_SSH_PASSWORD|CAC_ROOT_PASSWORD|integration-secret|integration-root-secret'
+! docker exec -u cherny "$main_container" cat /run/cac-secrets/cac.env >/dev/null 2>&1
 ! docker exec -u cherny "$main_container" cat /root/.cac-auth.secret >/dev/null 2>&1
 [[ "$(docker inspect "$net_container" --format '{{.HostConfig.Privileged}}')" == "false" ]]
 
@@ -865,7 +869,7 @@ docker run -d \
   --sysctl net.ipv6.conf.lo.disable_ipv6=1 \
   --network "$lan_net" \
   --ip "192.168.199.11" \
-  -v "$key_dir/secrets/cac.env:/root/.cac-auth.secret:ro" \
+  -v "$key_dir/secrets/cac.env:/run/cac-secrets/cac.env:ro" \
   -v "${key_dir}/ws:/workspace:rw" \
   -v "${dind_sock_vol}:/run/cac-dind" \
   -e CAC_GATEWAY_IP="$gw_ip" \

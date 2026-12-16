@@ -350,6 +350,9 @@ install_source_tree() {
     fi
   fi
   safe_rm_path "$plan_dir" || true
+  # Remove any stale prebuilt cac-clip artifacts left behind in excluded dist/ dirs so
+  # _dk_clip_ensure_binary never silently downgrades ~/.cac/bin/cac-clip after an upgrade.
+  rm -f "${SOURCE_DIR}/dist/clip/cac-clip-"* "${SOURCE_DIR}/cac-clip/dist/cac-clip-"* 2>/dev/null || true
   chmod +x "${SOURCE_DIR}/cac"
 }
 
@@ -561,7 +564,7 @@ block = (
     "# <<< cac-docker-claude <<<\n"
 )
 
-with open(target_path, "r", encoding="utf-8") as fh:
+with open(target_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
     lines = fh.readlines()
 
 out = []
@@ -592,7 +595,7 @@ mode = stat.S_IMODE(os.stat(target_path).st_mode)
 parent = os.path.dirname(os.path.abspath(target_path))
 fd, tmp_path = tempfile.mkstemp(prefix=".cac-rc.", dir=parent)
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
         fh.writelines(out)
     os.chmod(tmp_path, mode)
     os.replace(tmp_path, target_path)

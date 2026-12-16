@@ -394,7 +394,7 @@ install_release_zip() {
   unzip -q "$zip_path" -d "$unpack_dir" &
   wait_with_progress "Unpacking source release" "$!"
 
-  install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print -quit 2>/dev/null || true)"
+  install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}')"
   [[ -n "$install_file" ]] || die "could not find install.sh in source release"
   install_dir="$(cd "$(dirname "$install_file")" && pwd -P)"
 

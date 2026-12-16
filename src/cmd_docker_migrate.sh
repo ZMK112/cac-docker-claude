@@ -129,7 +129,7 @@ block = (
     "# <<< cac-docker-claude <<<\n"
 )
 
-with open(target_path, "r", encoding="utf-8") as fh:
+with open(target_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
     lines = fh.readlines()
 
 out = []
@@ -160,7 +160,7 @@ mode = stat.S_IMODE(os.stat(target_path).st_mode)
 parent = os.path.dirname(os.path.abspath(target_path))
 fd, tmp_path = tempfile.mkstemp(prefix=".cac-rc.", dir=parent)
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
         fh.writelines(out)
     os.chmod(tmp_path, mode)
     os.replace(tmp_path, target_path)
@@ -535,8 +535,13 @@ else:
     if "SYS_PTRACE" not in cap_add and "CAP_SYS_PTRACE" not in cap_add:
         reasons.append("workstation missing SYS_PTRACE capability (needed for bwrap sandbox)")
 
-    if "/root/.cac-auth.secret" not in mount_dsts:
-        reasons.append("workstation missing .secrets/cac.env mount (pre-secret-split container)")
+    if "/run/cac-secrets/cac.env" not in mount_dsts:
+        if "/root/.cac-auth.secret" in mount_dsts:
+            reasons.append("workstation uses legacy /root/.cac-auth.secret mount (upgrade to isolated /run/cac-secrets/cac.env)")
+        else:
+            reasons.append("workstation missing .secrets/cac.env mount (pre-secret-split container)")
+    if "/root" in mount_dsts:
+        reasons.append("workstation bind-mounts host directory directly onto /root (upgrade to isolated /var/lib/cac-root/data)")
 
     nets = sorted(((main.get("NetworkSettings") or {}).get("Networks") or {}).keys())
     if not nets or not all(n.endswith("cac_lan") for n in nets):

@@ -286,7 +286,7 @@ _dk_clip_validate_effective_compress_threshold() {
     return 1
   fi
   if [[ -n "$bin_path" && -x "$bin_path" ]]; then
-    err_out="$("$bin_path" validate --compress-threshold "$spec" 2>&1 >/dev/null)" || rc=$?
+    err_out="$(env -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_COMPRESS_THRESHOLD "$bin_path" validate --compress-threshold "$spec" 2>&1 >/dev/null)" || rc=$?
     if [[ "$rc" -ne 0 ]]; then
       case "$err_out" in
         *"unknown subcommand"*)
@@ -395,6 +395,19 @@ _dk_clip_effective_max_file_bytes() {
   [[ -n "$mfb" ]] || mfb="$(_dk_clip_read_docker_env_optional CAC_CLIP_MAX_FILE_BYTES)"
   [[ -n "$mfb" ]] && { printf '%s\n' "$mfb"; return 0; }
   _dk_clip_default_max_file_bytes
+}
+
+_dk_clip_running_max_file_bytes() {
+  local tf="" line4=""
+  tf="$(_dk_clip_target_file)"
+  if [[ -s "$tf" ]]; then
+    line4="$(sed -n '4p' "$tf" 2>/dev/null | tr -d '\r\n')"
+    if [[ -n "$line4" ]]; then
+      printf '%s\n' "$line4"
+      return 0
+    fi
+  fi
+  _dk_clip_effective_max_file_bytes
 }
 
 _dk_clip_autostart_mode() {
@@ -560,11 +573,17 @@ PY
     has_sig=1
   fi
 
+  local verify_rc=0
   if _dk_clip_verify_and_install_downloaded "$dl_dir" "$art" "$bin_path" "$has_sig" "$verify_pubkey"; then
     rm -rf "$dl_dir"
     return 0
+  else
+    verify_rc=$?
   fi
   rm -rf "$dl_dir"
+  if [[ "$verify_rc" -eq 2 ]]; then
+    return 2
+  fi
   return 1
 }
 
@@ -575,11 +594,14 @@ _dk_clip_download_release_binary() {
   [[ -n "$art" ]] || return 1
 
   if [[ "${CAC_UPDATE_SOURCE:-}" == "lan" || -n "${CAC_LAN_HTTPS_URL:-}" ]]; then
+    local lan_rc=0
     if _dk_clip_download_from_lan_https "$bin_path" "$art" "$verify_pubkey"; then
       return 0
+    else
+      lan_rc=$?
     fi
-    # Never silently fall back to public GitHub when LAN-only update source is explicitly configured.
-    if [[ "${CAC_UPDATE_SOURCE:-}" == "lan" ]]; then
+    # Fail closed on LAN checksum/signature/binary verification failure (rc=2) or explicit LAN-only mode.
+    if [[ "$lan_rc" -eq 2 || "${CAC_UPDATE_SOURCE:-}" == "lan" ]]; then
       return 1
     fi
   fi
@@ -636,18 +658,24 @@ _dk_clip_download_release_binary() {
 }
 
 _dk_clip_ensure_binary() {
-  local quiet="${1:-0}" bin_path="" prebuilt="" cur_ver="" clip_src="" tmp_bin=""
+  local quiet="${1:-0}" bin_path="" prebuilt="" prebuilt_ver="" cur_ver="" clip_src="" tmp_bin=""
+  local abs_bin_dir="" raw_os="" raw_arch="" build_os="" build_arch="" build_cgo=""
   bin_path="$(_dk_clip_bin_path)"
   mkdir -p "$(dirname "$bin_path")"
 
   if prebuilt="$(_dk_clip_prebuilt_path 2>/dev/null)"; then
-    if [[ ! -x "$bin_path" ]] || ! cmp -s "$prebuilt" "$bin_path"; then
-      if ! _dk_clip_install_binary_atomic "$prebuilt" "$bin_path"; then
-        [[ "$quiet" != "1" ]] && _err "Prebuilt cac-clip binary failed validation: ${prebuilt}"
-        return 1
+    prebuilt_ver="$("$prebuilt" version --short 2>/dev/null || true)"
+    # Only install a prebuilt artifact if it validates and matches CAC_VERSION (prevents stale
+    # binaries left in excluded dist/ directories from downgrading ~/.cac/bin/cac-clip).
+    if [[ -n "$prebuilt_ver" && ( -z "${CAC_VERSION:-}" || "$prebuilt_ver" == "${CAC_VERSION:-}" ) ]]; then
+      if [[ ! -x "$bin_path" ]] || ! cmp -s "$prebuilt" "$bin_path"; then
+        if ! _dk_clip_install_binary_atomic "$prebuilt" "$bin_path"; then
+          [[ "$quiet" != "1" ]] && _err "Prebuilt cac-clip binary failed validation: ${prebuilt}"
+          return 1
+        fi
       fi
+      return 0
     fi
-    return 0
   fi
 
   if [[ -x "$bin_path" ]]; then
@@ -659,10 +687,34 @@ _dk_clip_ensure_binary() {
 
   if clip_src="$(_dk_clip_source_dir 2>/dev/null)" && command -v go >/dev/null 2>&1; then
     [[ "$quiet" != "1" ]] && _info "Building clipboard helper (\033[1mcac-clip\033[0m)..."
-    tmp_bin="${bin_path}.tmp.$$"
+    abs_bin_dir="$(cd "$(dirname "$bin_path")" && pwd -P)"
+    tmp_bin="${abs_bin_dir}/.$(basename "$bin_path").tmp.$$"
+    raw_os="$(uname -s)"
+    raw_arch="$(uname -m)"
+    case "$raw_os" in
+      Darwin) build_os="darwin"; build_cgo="1" ;;
+      Linux)  build_os="linux";  build_cgo="0" ;;
+      *)      build_os="";       build_cgo="${CGO_ENABLED:-0}" ;;
+    esac
+    case "$raw_arch" in
+      x86_64|amd64)
+        if [[ "$build_os" == "darwin" && "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" == "1" ]]; then
+          build_arch="arm64"
+        else
+          build_arch="amd64"
+        fi
+        ;;
+      arm64|aarch64) build_arch="arm64" ;;
+      *) build_arch="" ;;
+    esac
     if (
       cd "$clip_src"
-      go build -trimpath -ldflags "-s -w -X main.Version=${CAC_VERSION:-dev}" -o "$tmp_bin" .
+      if [[ -n "$build_os" && -n "$build_arch" ]]; then
+        CGO_ENABLED="$build_cgo" GOOS="$build_os" GOARCH="$build_arch" \
+          go build -trimpath -ldflags "-s -w -X main.Version=${CAC_VERSION:-dev}" -o "$tmp_bin" .
+      else
+        go build -trimpath -ldflags "-s -w -X main.Version=${CAC_VERSION:-dev}" -o "$tmp_bin" .
+      fi
     ) >/dev/null 2>&1; then
       chmod 0755 "$tmp_bin"
       if "$tmp_bin" version --short >/dev/null 2>&1; then
@@ -715,6 +767,7 @@ _dk_clip_stop() {
 # Reset per-invocation parsed option variables.
 _dk_clip_reset_parsed_opts() {
   _clip_opt_mode=""
+  _clip_opt_has_docker=0
   _clip_opt_ssh=""
   _clip_opt_user=""
   _clip_opt_port=""
@@ -769,12 +822,14 @@ _dk_clip_parse_opts() {
         ;;
       --local)
         _clip_opt_mode="docker"
+        _clip_opt_has_docker=1
         shift
         ;;
       --docker)
         shift
         [[ -n "${1:-}" && "${1:-}" != -* ]] || { _err "--docker requires a container name"; return 1; }
         _clip_opt_mode="docker"
+        _clip_opt_has_docker=1
         _clip_opt_docker="$1"
         shift
         ;;
@@ -782,6 +837,7 @@ _dk_clip_parse_opts() {
         _clip_opt_docker="${1#--docker=}"
         [[ -n "$_clip_opt_docker" && "$_clip_opt_docker" != -* ]] || { _err "--docker requires a container name"; return 1; }
         _clip_opt_mode="docker"
+        _clip_opt_has_docker=1
         shift
         ;;
       --docker-user)
@@ -1033,7 +1089,7 @@ _dk_clip_parse_opts() {
     esac
   done
 
-  if [[ "$_clip_opt_mode" == "docker" && -n "$_clip_opt_ssh" ]]; then
+  if [[ "$_clip_opt_has_docker" -eq 1 && -n "$_clip_opt_ssh" ]]; then
     _err "Specify either --ssh or --local/--docker, not both"
     return 1
   fi
@@ -1093,6 +1149,7 @@ _dk_clip_resolve_effective_config() {
 
   _clip_eff_mode=""
   _clip_eff_should_save_ssh=0
+  _clip_eff_switching_ssh_target=0
 
   if [[ "$_clip_opt_mode" == "docker" ]]; then
     _clip_eff_mode="docker"
@@ -1117,6 +1174,7 @@ _dk_clip_resolve_effective_config() {
     fi
     if [[ -n "$_clip_opt_ssh" && -n "$saved_ssh" && "$_clip_opt_ssh" != "$saved_ssh" ]]; then
       switching_ssh_target=1
+      _clip_eff_switching_ssh_target=1
     fi
 
     if [[ "$switching_ssh_target" -eq 1 ]]; then
@@ -1280,11 +1338,17 @@ _dk_clip_persist_ssh_config() {
     _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || return 1
   fi
   if [[ -n "$_clip_opt_remote_dir" ]]; then
-    _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir" || return 1
-  elif [[ "$_clip_eff_remote_dir" != "$(_dk_clip_default_remote_dir)" ]]; then
-    _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_eff_remote_dir" || return 1
-  else
-    _dk_clip_conf_delete CAC_CLIP_REMOTE_DIR || return 1
+    if [[ "$_clip_opt_remote_dir" != "$(_dk_clip_default_remote_dir)" ]]; then
+      _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir" || return 1
+    else
+      _dk_clip_conf_delete CAC_CLIP_REMOTE_DIR || return 1
+    fi
+  elif [[ "${_clip_eff_switching_ssh_target:-0}" == "1" ]]; then
+    if [[ -n "${CAC_CLIP_REMOTE_DIR:-}" && "$CAC_CLIP_REMOTE_DIR" != "$(_dk_clip_default_remote_dir)" ]]; then
+      _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$CAC_CLIP_REMOTE_DIR" || return 1
+    else
+      _dk_clip_conf_delete CAC_CLIP_REMOTE_DIR || return 1
+    fi
   fi
   if [[ -n "$_clip_opt_max_file_bytes" ]]; then
     _dk_clip_conf_set CAC_CLIP_MAX_FILE_BYTES "$_clip_opt_max_file_bytes" || return 1
@@ -1343,11 +1407,11 @@ _dk_clip_start() {
 
     probe_err_file="$(mktemp "${TMPDIR:-/tmp}/cac-clip-probe.XXXXXX")" || return 1
     if [[ "$has_pw" -eq 1 ]]; then
-      if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
+      if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
         check_ok=1
       fi
     else
-      if env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" check "${_clip_target_args[@]}" </dev/null >/dev/null 2>"$probe_err_file"; then
+      if env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${_clip_target_args[@]}" </dev/null >/dev/null 2>"$probe_err_file"; then
         check_ok=1
       else
         probe_err="$(cat "$probe_err_file" 2>/dev/null || true)"
@@ -1370,7 +1434,7 @@ _dk_clip_start() {
               return 1
             fi
             has_pw=1
-            if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
+            if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
               check_ok=1
             fi
           fi
@@ -1461,12 +1525,12 @@ _dk_clip_start() {
   chmod 600 "$log_file" 2>/dev/null || true
 
   if [[ "$has_pw" -eq 1 ]]; then
-    printf '%s\n' "$ssh_pw" | nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" daemon "${daemon_args[@]}" --password-stdin >>"$log_file" 2>&1 &
+    printf '%s\n' "$ssh_pw" | nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" daemon "${daemon_args[@]}" --password-stdin >>"$log_file" 2>&1 &
     pid=$!
     ssh_pw=""
     unset ssh_pw
   else
-    nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" daemon "${daemon_args[@]}" >>"$log_file" 2>&1 </dev/null &
+    nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" daemon "${daemon_args[@]}" >>"$log_file" 2>&1 </dev/null &
     pid=$!
   fi
 
@@ -1489,7 +1553,7 @@ _dk_clip_start() {
       hk_label="disabled"
     fi
     printf '%s\n' "$hk_label" > "$hk_file"
-    printf '%s\n%s\n%s\n' "$_clip_eff_target_key" "$_clip_eff_compress_threshold" "$_clip_eff_remote_dir" > "$target_file"
+    printf '%s\n%s\n%s\n%s\n' "$_clip_eff_target_key" "$_clip_eff_compress_threshold" "$_clip_eff_remote_dir" "$_clip_eff_max_file_bytes" > "$target_file"
     if [[ "$quiet" != "1" ]]; then
       if [[ "$hk_label" == "disabled" ]]; then
         _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, command mode: \033[1mcac clip push\033[0m)"
@@ -1589,7 +1653,7 @@ _dk_clip_cmd_connect() {
     local -a check_args=("${_clip_target_args[@]}")
     [[ "$_clip_opt_password_stdin" -eq 1 ]] && check_args+=(--password-stdin)
     _info "Checking remote SSH clipboard target (\033[1m${_clip_eff_ssh}\033[0m)..."
-    env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" check "${check_args[@]}" || return 1
+    env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${check_args[@]}" || return 1
   fi
 
   _dk_clip_persist_ssh_config || return 1
@@ -1636,7 +1700,7 @@ _dk_clip_cmd_check() {
   _dk_clip_build_target_args
   local -a check_args=("${_clip_target_args[@]}")
   [[ "$_clip_opt_password_stdin" -eq 1 ]] && check_args+=(--password-stdin)
-  env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" check "${check_args[@]}"
+  env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${check_args[@]}"
 }
 
 _dk_clip_cmd_status() {
@@ -1756,16 +1820,20 @@ _dk_clip_cmd_push() {
   if [[ "$_clip_opt_password_stdin" -eq 0 && -S "$sock_file" ]] && _dk_clip_read_pid >/dev/null 2>&1; then
     active_target="$(_dk_clip_running_target)"
     if [[ -n "$active_target" && "$active_target" == "$_clip_eff_target_key" ]]; then
-      local running_ct="" running_rd=""
+      local running_ct="" running_rd="" running_mfb=""
       running_ct="$(_dk_clip_running_compress_threshold)"
       running_rd="$(_dk_clip_running_remote_dir)"
+      running_mfb="$(_dk_clip_running_max_file_bytes)"
       if [[ -n "$_clip_opt_compress_threshold" || "$_clip_eff_compress_threshold" != "$running_ct" ]]; then
         socket_extra+=(--compress-threshold "$_clip_eff_compress_threshold")
       fi
       if [[ -n "$_clip_opt_remote_dir" || "$_clip_eff_remote_dir" != "$running_rd" ]]; then
         socket_extra+=(--remote-dir "$_clip_eff_remote_dir")
       fi
-      if env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" push --socket "$sock_file" ${push_extra[@]+"${push_extra[@]}"} ${socket_extra[@]+"${socket_extra[@]}"}; then
+      if [[ -n "$_clip_opt_max_file_bytes" || "$_clip_eff_max_file_bytes" != "$running_mfb" ]]; then
+        socket_extra+=(--max-file-bytes "$_clip_eff_max_file_bytes")
+      fi
+      if env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" push --socket "$sock_file" ${push_extra[@]+"${push_extra[@]}"} ${socket_extra[@]+"${socket_extra[@]}"}; then
         if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
           _dk_clip_persist_ssh_config || true
         fi
@@ -1779,7 +1847,7 @@ _dk_clip_cmd_push() {
 
   _dk_clip_build_target_args
   [[ "$_clip_opt_password_stdin" -eq 1 ]] && _clip_target_args+=(--password-stdin)
-  if env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER "$bin_path" push "${_clip_target_args[@]}" --compress-threshold "$_clip_eff_compress_threshold" --remote-dir "$_clip_eff_remote_dir" --max-file-bytes "$_clip_eff_max_file_bytes" ${push_extra[@]+"${push_extra[@]}"}; then
+  if env -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" push "${_clip_target_args[@]}" --compress-threshold "$_clip_eff_compress_threshold" --remote-dir "$_clip_eff_remote_dir" --max-file-bytes "$_clip_eff_max_file_bytes" ${push_extra[@]+"${push_extra[@]}"}; then
     if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
       _dk_clip_persist_ssh_config || true
     fi
