@@ -14,7 +14,16 @@ from .protocols import ProxyConfig
 
 LINK_LOCAL_V4_NET = ipaddress.ip_network("169.254.0.0/16")
 LINK_LOCAL_V6_NET = ipaddress.ip_network("fe80::/10")
+V4_MAPPED_LINK_LOCAL_V6_NET = ipaddress.ip_network("::ffff:169.254.0.0/112")
+V4_MAPPED_ALIBABA_IMDS_V6_NET = ipaddress.ip_network("::ffff:100.100.100.200/128")
 ALIBABA_IMDS_CIDR = "100.100.100.200/32"
+IMDS_REJECT_CIDRS: tuple[str, ...] = (
+    "169.254.0.0/16",
+    "fe80::/10",
+    ALIBABA_IMDS_CIDR,
+    "::ffff:169.254.0.0/112",
+    "::ffff:100.100.100.200/128",
+)
 
 DEFAULT_ALLOW_PRIVATE_CIDRS: tuple[str, ...] = (
     "10.0.0.0/8",
@@ -82,21 +91,45 @@ def is_ip_address(value: str) -> bool:
 
 
 def dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
-    if server == "local":
+    raw_server = (server or "").strip()
+    if not raw_server:
+        raise ValueError(f"DNS server for {tag!r} cannot be empty")
+    if raw_server.lower() == "local":
+        if detour:
+            raise ValueError(
+                f"DNS server 'local' cannot be used for {tag!r} with detour={detour!r} "
+                "(would bypass proxy or self-loop on /etc/resolv.conf)"
+            )
         return {"type": "local", "tag": tag}
 
-    parsed = urlparse(server if "://" in server else f"udp://{server}")
+    if "://" in raw_server:
+        raw_url = raw_server
+    elif is_ip_address(raw_server):
+        raw_url = f"udp://[{raw_server}]" if ":" in raw_server else f"udp://{raw_server}"
+    else:
+        raw_url = f"udp://{raw_server}"
+
+    parsed = urlparse(raw_url)
     server_type = parsed.scheme.lower()
     if server_type not in {"udp", "tcp", "tls", "quic", "https", "h3"}:
         raise ValueError(f"Unsupported DNS server scheme: {server_type}")
 
     default_ports = {"udp": 53, "tcp": 53, "tls": 853, "quic": 853, "https": 443, "h3": 443}
-    host = parsed.hostname or ""
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError(f"DNS server missing host: {raw_server!r}")
+    try:
+        port = parsed.port if parsed.port is not None else default_ports[server_type]
+    except ValueError as exc:
+        raise ValueError(f"Invalid DNS server port in {raw_server!r}: {exc}") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"DNS server port out of range (1-65535): {port}")
+
     item: dict[str, Any] = {
         "type": server_type,
         "tag": tag,
         "server": host,
-        "server_port": parsed.port or default_ports[server_type],
+        "server_port": port,
     }
     if server_type in {"https", "h3"}:
         item["path"] = parsed.path or "/dns-query"
@@ -172,12 +205,16 @@ def dns_inbound(listen_ip: str, port: int = 53, *, tag: str = "dns-in") -> dict[
 
 
 def is_forbidden_direct_cidr(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
-    """Return True if *net* overlaps link-local metadata space or matches all traffic (/0)."""
+    """Return True if *net* overlaps link-local/IMDS metadata space or matches all traffic (/0)."""
     if net.prefixlen == 0:
         return True
     if isinstance(net, ipaddress.IPv4Network):
         return net.overlaps(LINK_LOCAL_V4_NET)
-    return net.overlaps(LINK_LOCAL_V6_NET)
+    return (
+        net.overlaps(LINK_LOCAL_V6_NET)
+        or net.overlaps(V4_MAPPED_LINK_LOCAL_V6_NET)
+        or net.overlaps(V4_MAPPED_ALIBABA_IMDS_V6_NET)
+    )
 
 
 def _normalize_cidrs(cidrs: list[str] | None, *, strict_forbidden: bool = True) -> list[str]:
@@ -227,9 +264,9 @@ def _route_section(
         dind_cidr = str(ipaddress.ip_network(f"{dind_ip.strip()}/32", strict=False))
         if dind_cidr not in allowed_cidrs:
             allowed_cidrs.append(dind_cidr)
-    # Block cloud metadata inside 100.64.0.0/10 (Alibaba Cloud IMDS 100.100.100.200/32)
-    # before private CIDR allowlisting.
-    rules.append({"ip_cidr": [ALIBABA_IMDS_CIDR], "action": "reject"})
+    # Block cloud metadata / link-local ranges (AWS/GCP/Azure 169.254.0.0/16, fe80::/10,
+    # Alibaba Cloud IMDS 100.100.100.200/32, and IPv4-mapped IPv6 forms) before any allow rule.
+    rules.append({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
     if allowed_cidrs:
         rules.append({"ip_cidr": allowed_cidrs, "outbound": "direct"})
     # Reject unapproved private/link-local (e.g. 169.254.0.0/16 metadata) targets by default.
@@ -284,10 +321,15 @@ def apply_tls(out: dict[str, Any], p: ProxyConfig) -> None:
     out["tls"] = tls
 
 
+SUPPORTED_TRANSPORTS: frozenset[str] = frozenset({"http", "ws", "quic", "grpc", "httpupgrade"})
+
+
 def apply_transport(out: dict[str, Any], p: ProxyConfig) -> None:
-    transport = p.extra.get("transport", "tcp")
-    if not transport or transport == "tcp":
+    transport = str(p.extra.get("transport", "tcp") or "tcp").strip().lower()
+    if not transport or transport in {"tcp", "raw", "none"}:
         return
+    if transport not in SUPPORTED_TRANSPORTS:
+        raise ValueError(f"Unsupported sing-box transport: {transport}")
     outbound_transport: dict[str, Any] = {"type": transport}
     host = p.extra.get("host", "")
     hosts = p.extra.get("hosts")
@@ -570,9 +612,19 @@ def patch_gateway_config(
 
     # Align direct-dns server with pre-TUN DNS / CAC_DIRECT_DNS_SERVER (avoiding `local` self-loop).
     clean_direct_dns = (direct_dns_server or "").strip()
-    if clean_direct_dns and clean_direct_dns != "local":
-        dns_cfg = cfg.get("dns")
-        if isinstance(dns_cfg, dict) and isinstance(dns_cfg.get("servers"), list):
+    dns_cfg = cfg.get("dns")
+    if isinstance(dns_cfg, dict) and isinstance(dns_cfg.get("servers"), list):
+        for srv in dns_cfg["servers"]:
+            if (
+                isinstance(srv, dict)
+                and srv.get("tag") != "direct-dns"
+                and str(srv.get("type") or "").strip().lower() == "local"
+            ):
+                raise ValueError(
+                    f"Refusing non-direct-dns server {srv.get('tag')!r} with type=local "
+                    "(would bypass proxy or self-loop)"
+                )
+        if clean_direct_dns and clean_direct_dns.lower() != "local":
             new_srv = dns_server("direct-dns", clean_direct_dns, None)
             replaced_dns = False
             for idx, srv in enumerate(dns_cfg["servers"]):
@@ -666,11 +718,25 @@ def patch_gateway_config(
         outbounds.append({"type": "direct", "tag": direct_tag})
     direct_tags.update({"direct", "internal-direct", direct_tag})
 
+    def _is_unconditional_private_reject(rule: Any) -> bool:
+        return (
+            isinstance(rule, dict)
+            and rule.get("ip_is_private") is True
+            and rule.get("action") == "reject"
+            and set(rule.keys()) <= {"ip_is_private", "action", "method"}
+        )
+
     if allow_lan_cidrs_raw == UNSET_ALLOW_LAN_SENTINEL:
         allow_lan_cidrs_raw = None
     explicit_override = allow_lan_cidrs_raw is not None
+    # Preserve baked-in private-CIDR policy on configs that already declare an unconditional
+    # `ip_is_private: reject` rule (e.g. Mihomo configs built with --no-default-lan or
+    # --no-default-internal), rather than fail-open re-enabling all RFC1918 + CGNAT CIDRs.
+    had_explicit_private_reject = any(_is_unconditional_private_reject(r) for r in rules)
     if explicit_override:
         raw_parts = [p.strip() for p in (allow_lan_cidrs_raw or "").split(",") if p.strip()]
+    elif had_explicit_private_reject:
+        raw_parts = []
     else:
         raw_parts = list(DEFAULT_ALLOW_PRIVATE_CIDRS)
 
@@ -697,13 +763,20 @@ def patch_gateway_config(
         is_direct_rule = outbound in direct_tags
 
         # Never allow unscoped localhost direct route rules to bypass proxy for arbitrary public IPs.
-        if is_direct_rule and "domain" in r and not r.get("ip_is_private"):
-            doms = r["domain"] if isinstance(r["domain"], list) else [r["domain"]]
-            kept_doms = [d for d in doms if not _is_localhost_domain(str(d))]
-            if not kept_doms:
-                continue
+        if is_direct_rule and not r.get("ip_is_private") and ("domain" in r or "domain_suffix" in r):
             r = dict(r)
-            r["domain"] = kept_doms
+            dropped_all_dom = False
+            for dom_key in ("domain", "domain_suffix"):
+                if dom_key in r:
+                    doms = r[dom_key] if isinstance(r[dom_key], list) else [r[dom_key]]
+                    kept_doms = [d for d in doms if not _is_localhost_domain(str(d))]
+                    if kept_doms:
+                        r[dom_key] = kept_doms
+                    else:
+                        r.pop(dom_key, None)
+                        dropped_all_dom = True
+            if dropped_all_dom and not any(k in r for k in ("domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr")):
+                continue
 
         if is_direct_rule and "ip_cidr" in r:
             # When CAC_ALLOW_LAN_CIDRS is explicitly set, replace all baked-in direct ip_cidr rules.
@@ -729,14 +802,14 @@ def patch_gateway_config(
             r["ip_cidr"] = kept
             existing_direct_cidrs.update(kept)
 
-        if r.get("ip_is_private") is True and is_direct_rule and "domain" not in r:
+        if r.get("ip_is_private") is True and is_direct_rule and "domain" not in r and "domain_suffix" not in r:
             continue
 
         filtered_rules.append(r)
 
-    # Ensure ip_is_private: reject exists AND precedes any domain_keyword direct rule.
+    # Ensure unconditional ip_is_private: reject exists AND precedes any domain_keyword direct rule.
     reject_idx = next(
-        (i for i, r in enumerate(filtered_rules) if r.get("ip_is_private") is True and r.get("action") == "reject"),
+        (i for i, r in enumerate(filtered_rules) if _is_unconditional_private_reject(r)),
         None,
     )
     first_kw_idx = next(
@@ -755,18 +828,21 @@ def patch_gateway_config(
     if missing_allow:
         filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
 
-    # Ensure Alibaba Cloud IMDS (100.100.100.200/32) is rejected before any private CIDR allow rule.
-    imds_rule = {"ip_cidr": [ALIBABA_IMDS_CIDR], "action": "reject"}
-    filtered_rules = [r for r in filtered_rules if r != imds_rule]
-    first_direct_cidr_idx = next(
-        (i for i, r in enumerate(filtered_rules) if r.get("outbound") in direct_tags and "ip_cidr" in r),
+    # Ensure cloud IMDS & link-local ranges (169.254.0.0/16, fe80::/10, 100.100.100.200/32,
+    # and IPv4-mapped IPv6 forms) are rejected BEFORE the earliest direct rule (ip_cidr,
+    # internal-domain, domain_suffix, or domain_keyword) or unconditional private-IP reject.
+    imds_rule = {"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"}
+    legacy_imds_rule = {"ip_cidr": [ALIBABA_IMDS_CIDR], "action": "reject"}
+    filtered_rules = [r for r in filtered_rules if r != imds_rule and r != legacy_imds_rule]
+    first_direct_idx = next(
+        (i for i, r in enumerate(filtered_rules) if r.get("outbound") in direct_tags),
         None,
     )
-    if first_direct_cidr_idx is not None:
-        filtered_rules.insert(first_direct_cidr_idx, imds_rule)
+    if first_direct_idx is not None:
+        filtered_rules.insert(first_direct_idx, imds_rule)
     else:
         rej = next(
-            (i for i, r in enumerate(filtered_rules) if r.get("ip_is_private") is True and r.get("action") == "reject"),
+            (i for i, r in enumerate(filtered_rules) if _is_unconditional_private_reject(r)),
             len(filtered_rules),
         )
         filtered_rules.insert(rej, imds_rule)

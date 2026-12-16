@@ -25,6 +25,7 @@ if __package__ in (None, ""):
     )
     from lib.singbox import (  # type: ignore[no-redef]
         DEFAULT_ALLOW_PRIVATE_CIDRS,
+        IMDS_REJECT_CIDRS,
         build_outbound,
         dns_inbound,
         dns_section,
@@ -35,6 +36,7 @@ else:
     from .protocols import ProxyConfig, normalize_hop_interval, normalize_hy2_ports, parse_mbps_value
     from .singbox import (
         DEFAULT_ALLOW_PRIVATE_CIDRS,
+        IMDS_REJECT_CIDRS,
         build_outbound,
         dns_inbound,
         dns_section,
@@ -111,10 +113,12 @@ def strip_inline_comment(raw: str) -> str:
         if in_quote:
             if ch == "\\" and in_quote == '"':
                 escaped = True
+            elif ch == "'" and in_quote == "'" and idx + 1 < len(raw) and raw[idx + 1] == "'":
+                escaped = True
             elif ch == in_quote:
                 in_quote = None
             continue
-        if ch in {"'", '"'}:
+        if ch in {"'", '"'} and (idx == 0 or raw[idx - 1] in {" ", "\t", ":", ",", "[", "{", "-"}):
             in_quote = ch
         elif ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
             return raw[:idx].rstrip()
@@ -127,7 +131,7 @@ def split_flow_items(raw: str) -> list[str]:
     in_quote: str | None = None
     depth = 0
     escaped = False
-    for ch in raw:
+    for idx, ch in enumerate(raw):
         if escaped:
             buf.append(ch)
             escaped = False
@@ -136,10 +140,13 @@ def split_flow_items(raw: str) -> list[str]:
             buf.append(ch)
             if ch == "\\" and in_quote == '"':
                 escaped = True
+            elif ch == "'" and in_quote == "'" and idx + 1 < len(raw) and raw[idx + 1] == "'":
+                escaped = True
             elif ch == in_quote:
                 in_quote = None
             continue
-        if ch in {"'", '"'}:
+        prev = raw[idx - 1] if idx > 0 else ""
+        if ch in {"'", '"'} and (idx == 0 or prev in {" ", "\t", ":", ",", "[", "{"}):
             in_quote = ch
             buf.append(ch)
         elif ch in {"[", "{"}:
@@ -159,6 +166,43 @@ def split_flow_items(raw: str) -> list[str]:
     return items
 
 
+def _split_mapping_kv(raw: str) -> tuple[str, str] | None:
+    """Split a YAML `key: value` pair on the first unquoted colon, unquoting quoted keys."""
+    in_quote: str | None = None
+    escaped = False
+    key_quoted_closed = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote:
+            if ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == "'" and in_quote == "'" and idx + 1 < len(raw) and raw[idx + 1] == "'":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+                key_quoted_closed = True
+            continue
+        if key_quoted_closed:
+            if ch.isspace():
+                continue
+            if ch == ":":
+                raw_key = raw[:idx].strip()
+                raw_val = raw[idx + 1:].strip()
+                key = str(parse_scalar(raw_key)).strip()
+                return key, raw_val
+            key_quoted_closed = False
+        if ch in {"'", '"'} and idx == 0:
+            in_quote = ch
+        elif ch == ":" and (idx + 1 == len(raw) or raw[idx + 1].isspace()):
+            raw_key = raw[:idx].strip()
+            raw_val = raw[idx + 1:].strip()
+            key = str(parse_scalar(raw_key)).strip()
+            return key, raw_val
+    return None
+
+
 def parse_scalar(raw: str) -> Any:
     value = strip_inline_comment(raw).strip()
     if not value:
@@ -171,7 +215,10 @@ def parse_scalar(raw: str) -> Any:
         result: dict[str, Any] = {}
         if inner:
             for pair in split_flow_items(inner):
-                if ":" in pair:
+                kv = _split_mapping_kv(pair)
+                if kv is not None:
+                    result[kv[0]] = parse_scalar(kv[1])
+                elif ":" in pair:
                     k, v = pair.split(":", 1)
                     result[str(parse_scalar(k)).strip()] = parse_scalar(v)
         return result
@@ -257,10 +304,12 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
                     continue
                 current = {}
                 data[section].append(current)
-                if not after_dash or ":" not in after_dash:
+                if not after_dash:
                     continue
-                key, value = after_dash.split(":", 1)
-                key, value = key.strip(), value.strip()
+                kv = _split_mapping_kv(after_dash)
+                if kv is None:
+                    continue
+                key, value = kv
                 if not value:
                     nested_stack = [(indent + 2, current, key)]
                 else:
@@ -286,10 +335,10 @@ def load_mihomo_subset(path: Path) -> dict[str, Any]:
             while nested_stack and indent <= nested_stack[-1][0]:
                 nested_stack.pop()
 
-            if ":" not in stripped:
+            kv = _split_mapping_kv(stripped)
+            if kv is None:
                 continue
-            key, value = stripped.split(":", 1)
-            key, value = key.strip(), value.strip()
+            key, value = kv
 
             target_dict = current
             if nested_stack:
@@ -332,8 +381,8 @@ def by_name(items: list[dict[str, Any]], section: str) -> dict[str, dict[str, An
 
 
 def _transport_extra(proxy: dict[str, Any]) -> dict[str, Any]:
-    network = str(proxy.get("network", "tcp") or "tcp").lower()
-    if not network or network == "tcp":
+    network = str(proxy.get("network", "tcp") or "tcp").strip().lower()
+    if not network or network in {"tcp", "raw", "none"}:
         return {}
     extra: dict[str, Any] = {"transport": "http" if network == "h2" else network}
     if network == "h2" and isinstance(proxy.get("h2-opts"), dict):
@@ -373,7 +422,15 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     typ = _opt_str(proxy.get("type")).lower()
     tag = _opt_str(proxy.get("name")).strip()
     server = _opt_str(proxy.get("server")).strip()
-    port = int(proxy.get("port", 0) or 0)
+    if server.startswith("[") and server.endswith("]"):
+        server = server[1:-1].strip()
+    raw_port = proxy.get("port")
+    if isinstance(raw_port, bool):
+        raise SystemExit(f"proxy {tag or '<unnamed>'} has invalid port: {raw_port!r}")
+    try:
+        port = int(raw_port) if raw_port is not None and str(raw_port).strip() != "" else 0
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"proxy {tag or '<unnamed>'} has invalid port: {raw_port!r}") from exc
     detour = _opt_str(proxy.get("dialer-proxy")).strip() or None
     raw_ports = _opt_str(proxy.get("ports") if proxy.get("ports") is not None else proxy.get("mport")).strip()
     server_ports: list[str] = []
@@ -382,7 +439,7 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
 
     if not tag:
         raise SystemExit("proxy without name")
-    if not server or port <= 0:
+    if not server or not (1 <= port <= 65535):
         raise SystemExit(f"proxy {tag} has invalid server/port")
 
     extra = _transport_extra(proxy)
@@ -452,6 +509,44 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     if not mapped:
         raise SystemExit(f"unsupported proxy type for {tag}: {typ}")
 
+    if mapped == "shadowsocks":
+        raw_plugin = _opt_str(proxy.get("plugin")).strip()
+        if raw_plugin:
+            plugin_lower = raw_plugin.lower()
+            plugin_map = {
+                "obfs": "obfs-local",
+                "obfs-local": "obfs-local",
+                "v2ray-plugin": "v2ray-plugin",
+            }
+            mapped_plugin = plugin_map.get(plugin_lower)
+            if not mapped_plugin:
+                raise SystemExit(f"unsupported shadowsocks plugin for {tag}: {raw_plugin}")
+            extra["plugin"] = mapped_plugin
+            raw_plugin_opts = proxy.get("plugin-opts") if proxy.get("plugin-opts") is not None else proxy.get("plugin_opts")
+            if isinstance(raw_plugin_opts, dict):
+                opt_parts: list[str] = []
+                for ok, ov in raw_plugin_opts.items():
+                    if ov is None or ov is False:
+                        continue
+                    ks = str(ok).strip()
+                    if not ks:
+                        continue
+                    if mapped_plugin == "obfs-local":
+                        if ks == "mode":
+                            ks = "obfs"
+                        elif ks == "host":
+                            ks = "obfs-host"
+                    if ov is True:
+                        opt_parts.append(ks)
+                    elif not isinstance(ov, (dict, list)):
+                        val_s = str(ov).strip()
+                        if val_s:
+                            opt_parts.append(f"{ks}={val_s}")
+                if opt_parts:
+                    extra["plugin_opts"] = ";".join(opt_parts)
+            elif isinstance(raw_plugin_opts, str) and raw_plugin_opts.strip():
+                extra["plugin_opts"] = raw_plugin_opts.strip()
+
     tls_enabled = (
         typ in {"trojan", "https", "hysteria2", "hy2"}
         or _parse_bool(proxy.get("tls"), default=False)
@@ -519,7 +614,7 @@ def collect_reachable(
 
     ordered = [tag]
     if tag in groups:
-        for member in groups[tag].get("proxies", []):
+        for member in groups[tag].get("proxies") or []:
             member_tag = str(member)
             if member_tag in {"DIRECT", "REJECT"}:
                 continue
@@ -541,7 +636,7 @@ def describe_chain(
 ) -> dict[str, Any]:
     selected = policy
     if policy in groups:
-        members = [str(x) for x in groups[policy].get("proxies", []) if str(x) not in {"DIRECT", "REJECT"}]
+        members = [str(x) for x in (groups[policy].get("proxies") or []) if str(x) not in {"DIRECT", "REJECT"}]
         if members:
             selected = members[0]
 
@@ -630,7 +725,7 @@ def build_config(
     outbounds.append({"type": "direct", "tag": "internal-direct"})
 
     internal_rules: list[dict[str, Any]] = [
-        {"ip_cidr": ["100.100.100.200/32"], "action": "reject"},
+        {"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"},
     ]
     if internal_cidrs:
         internal_rules.append({"ip_cidr": internal_cidrs, "outbound": "internal-direct"})

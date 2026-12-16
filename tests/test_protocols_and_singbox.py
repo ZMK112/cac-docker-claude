@@ -373,7 +373,13 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             tun_mtu=9000,
         )
         rules = cfg["route"]["rules"]
-        imds_idx = rules.index({"ip_cidr": ["100.100.100.200/32"], "action": "reject"})
+        imds_idx = next(
+            i for i, r in enumerate(rules)
+            if r.get("action") == "reject"
+            and isinstance(r.get("ip_cidr"), list)
+            and "100.100.100.200/32" in r["ip_cidr"]
+            and "169.254.0.0/16" in r["ip_cidr"]
+        )
         allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "direct"})
         self.assertLess(imds_idx, allow_idx)
 
@@ -454,6 +460,185 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             with mock.patch("builtins.open", mock.mock_open(read_data=fake_hosts)):
                 self.assertFalse(cfg_mod._is_in_etc_hosts("proxy.example.com"))
                 self.assertTrue(cfg_mod._is_in_etc_hosts("host.docker.internal"))
+
+    def test_round2_compact_ipv6_vmess_dns_and_no_default_lan_preserve(self) -> None:
+        import base64
+        import json
+        import tempfile
+        from docker.lib.singbox import UNSET_ALLOW_LAN_SENTINEL, dns_server, patch_gateway_config
+
+        # Item 25: compact IPv6 parsing and bare IPv6 rejection + vmess bracketed IPv6 & list alpn
+        c6 = parse("[2001:db8::1]:1080")
+        self.assertEqual((c6.server, c6.port, c6.username, c6.password), ("2001:db8::1", 1080, "", ""))
+        c6_auth = parse("[2001:db8::1]:1080:alice:pa:ss")
+        self.assertEqual((c6_auth.server, c6_auth.port, c6_auth.username, c6_auth.password), ("2001:db8::1", 1080, "alice", "pa:ss"))
+        with self.assertRaises(ValueError):
+            parse("2001:1080::1")
+
+        vm_ipv6 = "vmess://" + base64.b64encode(json.dumps({
+            "add": "[2001:db8::2]",
+            "port": 443,
+            "id": "11111111-1111-1111-1111-111111111111",
+            "alpn": ["h2", "http/1.1"],
+            "tls": "tls",
+        }).encode()).decode()
+        pv = parse(vm_ipv6)
+        self.assertEqual(pv.server, "2001:db8::2")
+        self.assertEqual(pv.extra["alpn"], ["h2", "http/1.1"])
+        vm_bad_port = "vmess://" + base64.b64encode(json.dumps({
+            "add": "198.51.100.1", "port": 70000, "id": "11111111-1111-1111-1111-111111111111"
+        }).encode()).decode()
+        with self.assertRaises(ValueError):
+            parse(vm_bad_port)
+
+        # Item 27: dns_server bare IPv6, empty host, and remote-dns 'local' rejection
+        v6_dns = dns_server("remote-dns", "2606:4700:4700::1111", "proxy")
+        self.assertEqual((v6_dns["type"], v6_dns["server"], v6_dns["server_port"], v6_dns["detour"]), ("udp", "2606:4700:4700::1111", 53, "proxy"))
+        with self.assertRaises(ValueError):
+            dns_server("remote-dns", "https:///dns-query", "proxy")
+        with self.assertRaises(ValueError):
+            dns_server("remote-dns", "local", "proxy")
+        self.assertEqual(dns_server("direct-dns", "local", None), {"type": "local", "tag": "direct-dns"})
+
+        # Item 14: patch_gateway_config must NOT fail-open re-insert RFC1918/CGNAT on --no-default-lan configs
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = f"{td}/mihomo-no-lan.json"
+            no_lan_cfg = {
+                "dns": {"servers": [{"tag": "direct-dns", "type": "udp", "server": "127.0.0.11"}]},
+                "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                "outbounds": [{"type": "direct", "tag": "internal-direct"}, {"type": "socks", "tag": "PROXY", "server": "198.51.100.9", "server_port": 1080}],
+                "route": {
+                    "rules": [
+                        {"action": "sniff"},
+                        {"ip_cidr": ["127.0.0.0/8"], "outbound": "internal-direct"},
+                        {"ip_is_private": True, "action": "reject"},
+                    ],
+                    "final": "PROXY",
+                },
+            }
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump(no_lan_cfg, fh)
+            patch_gateway_config(
+                cfg_path,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                allow_lan_cidrs_raw=UNSET_ALLOW_LAN_SENTINEL,
+            )
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                patched = json.load(fh)
+            direct_cidrs = [
+                c
+                for r in patched["route"]["rules"]
+                if r.get("outbound") in {"direct", "internal-direct"} and "ip_cidr" in r
+                for c in (r["ip_cidr"] if isinstance(r["ip_cidr"], list) else [r["ip_cidr"]])
+            ]
+            self.assertNotIn("10.0.0.0/8", direct_cidrs)
+            self.assertNotIn("192.168.0.0/16", direct_cidrs)
+            self.assertNotIn("100.64.0.0/10", direct_cidrs)
+
+    def test_round3_local_dns_imds_xray_raw_vmess_tls_scoped_reject_and_v4mapped(self) -> None:
+        import base64
+        import ipaddress
+        import json
+        import tempfile
+        from docker.lib.singbox import (
+            IMDS_REJECT_CIDRS,
+            UNSET_ALLOW_LAN_SENTINEL,
+            build_outbound,
+            is_forbidden_direct_cidr,
+            patch_gateway_config,
+        )
+
+        # Item 8: Xray type=raw / type=none omit transport; unsupported transport raises ValueError
+        for raw_uri in (
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=reality&sni=www.microsoft.com&pbk=TEST&type=raw",
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&sni=example.com&type=none",
+            "trojan://secret@1.2.3.4:443?sni=example.com&type=raw",
+        ):
+            ob = build_outbound(parse(raw_uri))
+            self.assertNotIn("transport", ob, raw_uri)
+        with self.assertRaises(ValueError):
+            build_outbound(parse("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&type=xhttp"))
+
+        # Item 9: vmess JSON boolean "tls": true and string "true"/"1" enable TLS
+        for raw_tls in (True, "true", "1", "tls"):
+            vm_uri = "vmess://" + base64.b64encode(json.dumps({
+                "add": "1.2.3.4", "port": 443, "id": "11111111-1111-1111-1111-111111111111", "net": "raw", "tls": raw_tls
+            }).encode()).decode()
+            parsed_vm = parse(vm_uri)
+            self.assertTrue(parsed_vm.tls, f"tls={raw_tls!r}")
+            self.assertNotIn("transport", build_outbound(parsed_vm))
+
+        # Item 22: IPv4-mapped IPv6 metadata ranges are forbidden
+        for cidr in ("::ffff:169.254.169.254/128", "::ffff:169.254.0.0/112", "::ffff:100.100.100.200/128"):
+            self.assertTrue(is_forbidden_direct_cidr(ipaddress.ip_network(cidr, strict=False)), cidr)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Item 6b: direct_dns_server="LOCAL" does not overwrite direct-dns with type="local",
+            # and pre-existing non-direct-dns type="local" raises ValueError.
+            p_dns = f"{td}/dns.json"
+            with open(p_dns, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "dns": {"servers": [{"tag": "direct-dns", "type": "udp", "server": "127.0.0.11"}, {"tag": "remote", "type": "https", "server": "1.1.1.1"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                    "outbounds": [{"type": "direct", "tag": "direct"}],
+                    "route": {"rules": [{"ip_is_private": True, "action": "reject"}]},
+                }, fh)
+            patch_gateway_config(p_dns, gateway_ip="192.168.188.2", lan_subnet="192.168.188.0/24", direct_dns_server=" LOCAL ")
+            with open(p_dns, "r", encoding="utf-8") as fh:
+                patched_dns = json.load(fh)
+            direct_srv = next(s for s in patched_dns["dns"]["servers"] if s.get("tag") == "direct-dns")
+            self.assertEqual(direct_srv["type"], "udp")
+
+            p_bad_dns = f"{td}/bad_dns.json"
+            with open(p_bad_dns, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "dns": {"servers": [{"tag": "remote", "type": "local"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                    "outbounds": [{"type": "direct", "tag": "direct"}],
+                    "route": {"rules": []},
+                }, fh)
+            with self.assertRaises(ValueError):
+                patch_gateway_config(p_bad_dns, gateway_ip="192.168.188.2", lan_subnet="192.168.188.0/24")
+
+            # Item 19: scoped ip_is_private reject (with port) does NOT count as unconditional catch-all reject
+            p_scoped = f"{td}/scoped.json"
+            with open(p_scoped, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "dns": {"servers": [{"tag": "remote", "type": "https", "server": "1.1.1.1"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                    "outbounds": [{"type": "direct", "tag": "direct"}],
+                    "route": {"rules": [{"ip_is_private": True, "port": 25, "action": "reject"}]},
+                }, fh)
+            patch_gateway_config(p_scoped, gateway_ip="192.168.188.2", lan_subnet="192.168.188.0/24", allow_lan_cidrs_raw=UNSET_ALLOW_LAN_SENTINEL)
+            with open(p_scoped, "r", encoding="utf-8") as fh:
+                patched_scoped = json.load(fh)
+            self.assertIn({"ip_is_private": True, "action": "reject"}, patched_scoped["route"]["rules"])
+
+            # Items 7 & 23: IMDS reject precedes internal-domain direct rules even when allow_lan_cidrs_raw="",
+            # and domain_suffix: ["localhost"] is stripped on unscoped direct rules.
+            p_imds = f"{td}/imds.json"
+            with open(p_imds, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "dns": {"servers": [{"tag": "remote", "type": "https", "server": "1.1.1.1"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                    "outbounds": [{"type": "direct", "tag": "internal-direct"}],
+                    "route": {
+                        "rules": [
+                            {"domain_suffix": ["localhost", "sub.localhost"], "outbound": "internal-direct"},
+                            {"domain": ["corp.local"], "ip_is_private": True, "outbound": "internal-direct"},
+                            {"ip_is_private": True, "action": "reject"},
+                        ]
+                    },
+                }, fh)
+            patch_gateway_config(p_imds, gateway_ip="192.168.188.2", lan_subnet="192.168.188.0/24", allow_lan_cidrs_raw="")
+            with open(p_imds, "r", encoding="utf-8") as fh:
+                patched_imds = json.load(fh)
+            rules = patched_imds["route"]["rules"]
+            self.assertFalse(any("domain_suffix" in r for r in rules))
+            imds_idx = rules.index({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
+            dom_idx = rules.index({"domain": ["corp.local"], "ip_is_private": True, "outbound": "internal-direct"})
+            self.assertLess(imds_idx, dom_idx)
 
 
 if __name__ == "__main__":

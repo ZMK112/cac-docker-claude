@@ -194,6 +194,25 @@ class SyncTreeTests(unittest.TestCase):
                     if p.exists():
                         p.chmod(0o755)
 
+    def test_safe_rmtree_raises_permission_error_not_recursion_error_when_chmod_fails(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stale = root / "stale"
+            nested = stale / "locked"
+            (nested / "leaf").mkdir(parents=True)
+            (nested / "leaf/f.txt").write_text("z\n", encoding="utf-8")
+            nested.chmod(0o000)
+            try:
+                # Simulate an un-chmoddable directory (e.g. owned by another UID):
+                # _safe_rmtree must raise PermissionError cleanly, NEVER RecursionError.
+                with mock.patch("sync_tree.os.chmod", side_effect=PermissionError("operation not permitted")):
+                    with self.assertRaises(PermissionError):
+                        sync_tree._safe_rmtree(str(stale))
+            finally:
+                nested.chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

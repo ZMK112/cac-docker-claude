@@ -62,32 +62,37 @@ def is_reserved_target(dst: str) -> bool:
     return False
 
 
+def _norm_host_cmp(path_str: str) -> str:
+    return path_str.lower() if sys.platform == "darwin" else path_str
+
+
 def _validate_host(raw_src: str, *, home_env: str, allow_unsafe: bool) -> str:
     target = os.path.realpath(raw_src)
     if allow_unsafe:
         return target
+    target_cmp = _norm_host_cmp(target)
     effective_home = home_env or os.environ.get("HOME", "")
     home = os.path.realpath(effective_home) if effective_home else ""
     blocked_hosts: dict[str, str] = {}
     for base, desc in BLOCKED_SYSTEM_DIRS:
-        blocked_hosts[base] = desc
-        blocked_hosts[os.path.realpath(base)] = desc
+        blocked_hosts[_norm_host_cmp(base)] = desc
+        blocked_hosts[_norm_host_cmp(os.path.realpath(base))] = desc
     if home:
-        blocked_hosts[home] = f"host home directory ({home})"
+        blocked_hosts[_norm_host_cmp(home)] = f"host home directory ({home})"
         for sub in SENSITIVE_HOME_SUBS:
             sub_abs = os.path.realpath(os.path.join(home, sub))
-            blocked_hosts[sub_abs] = f"host sensitive directory (~/{sub})"
+            blocked_hosts[_norm_host_cmp(sub_abs)] = f"host sensitive directory (~/{sub})"
 
-    if target in blocked_hosts:
-        raise ValueError(f"Refusing to mount {blocked_hosts[target]} as persisted extra mount: {raw_src}")
+    if target_cmp in blocked_hosts:
+        raise ValueError(f"Refusing to mount {blocked_hosts[target_cmp]} as persisted extra mount: {raw_src}")
     for sys_dir in ("/root", "/etc", "/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker"):
         for prefix in {sys_dir, os.path.realpath(sys_dir)}:
-            if target.startswith(prefix.rstrip("/") + "/"):
+            if target_cmp.startswith(_norm_host_cmp(prefix).rstrip("/") + "/"):
                 raise ValueError(f"Refusing to mount path under {sys_dir} as persisted extra mount: {raw_src}")
     if home:
         for sub in SENSITIVE_HOME_SUBS:
             sub_abs = os.path.realpath(os.path.join(home, sub))
-            if target.startswith(sub_abs.rstrip("/") + "/"):
+            if target_cmp.startswith(_norm_host_cmp(sub_abs).rstrip("/") + "/"):
                 raise ValueError(
                     f"Refusing to mount path inside sensitive directory (~/{sub}): {raw_src}"
                 )

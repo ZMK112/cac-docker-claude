@@ -323,9 +323,20 @@ patch_gateway_singbox_config '{cfg_path}'
             kw_idx = rules.index({"domain_keyword": ["timeresearch"], "outbound": "internal-direct"})
             self.assertLess(allow_idx, reject_idx)
             self.assertLess(reject_idx, kw_idx)
-            # Metadata CIDRs and unscoped localhost route bypass must be stripped.
-            self.assertFalse(any("169.254.0.0/16" in (r.get("ip_cidr") or []) for r in rules))
-            self.assertFalse(any("169.254.169.254/32" in (r.get("ip_cidr") or []) for r in rules))
+            # Metadata CIDRs and unscoped localhost route bypass must be stripped from direct allow rules
+            # (and 169.254.0.0/16 must only appear in an explicit reject rule before allow rules).
+            self.assertFalse(any(
+                r.get("outbound") in {"direct", "internal-direct"} and "169.254.0.0/16" in (r.get("ip_cidr") or [])
+                for r in rules
+            ))
+            self.assertFalse(any(
+                r.get("outbound") in {"direct", "internal-direct"} and "169.254.169.254/32" in (r.get("ip_cidr") or [])
+                for r in rules
+            ))
+            self.assertTrue(any(
+                r.get("action") == "reject" and "169.254.0.0/16" in (r.get("ip_cidr") or [])
+                for r in rules[:allow_idx]
+            ))
             self.assertFalse(any("localhost" in (r.get("domain") or []) for r in rules))
             # Running patch a second time must not duplicate allow rules.
             subprocess.run(["bash", "-c", script], env=env, check=True)
@@ -337,7 +348,10 @@ patch_gateway_singbox_config '{cfg_path}'
             subprocess.run(["bash", "-c", script], env=env_sentinel, check=True)
             patched_sentinel = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertTrue(any("127.0.0.0/8" in (r.get("ip_cidr") or []) for r in patched_sentinel["route"]["rules"]))
-            self.assertFalse(any("169.254.0.0/16" in (r.get("ip_cidr") or []) for r in patched_sentinel["route"]["rules"]))
+            self.assertFalse(any(
+                r.get("outbound") in {"direct", "internal-direct"} and "169.254.0.0/16" in (r.get("ip_cidr") or [])
+                for r in patched_sentinel["route"]["rules"]
+            ))
             self.assertIn(
                 {"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "internal-direct"},
                 patched_sentinel["route"]["rules"],
@@ -450,7 +464,13 @@ patch_gateway_singbox_config '{cfg_path}'
             direct_dns = next(s for s in patched["dns"]["servers"] if s.get("tag") == "direct-dns")
             self.assertEqual(direct_dns["server"], "9.9.9.9")
             rules = patched["route"]["rules"]
-            imds_idx = rules.index({"ip_cidr": ["100.100.100.200/32"], "action": "reject"})
+            imds_idx = next(
+                i for i, r in enumerate(rules)
+                if r.get("action") == "reject"
+                and isinstance(r.get("ip_cidr"), list)
+                and "100.100.100.200/32" in r["ip_cidr"]
+                and "169.254.0.0/16" in r["ip_cidr"]
+            )
             allow_idx = rules.index({"ip_cidr": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"], "outbound": "direct"})
             self.assertLess(imds_idx, allow_idx)
 
@@ -573,6 +593,120 @@ patch_gateway_singbox_config '{cfg_path}'
             self.assertEqual(r2["tls"]["reality"]["short_id"], "00")
             self.assertEqual(s5["username"], "no")
             self.assertEqual(s5["password"], "1234_5678")
+
+    def test_round2_fallback_apostrophes_quoted_keys_null_proxies_and_port_bounds(self) -> None:
+        from docker.lib.mihomo import (
+            collect_reachable,
+            describe_chain,
+            load_mihomo_subset,
+            proxy_to_outbound,
+            split_flow_items,
+            strip_inline_comment,
+        )
+
+        # Item 26a: mid-word apostrophes do not enter quote mode
+        self.assertEqual(strip_inline_comment("name: Boris's Relay # inline comment"), "name: Boris's Relay")
+        self.assertEqual(strip_inline_comment("name: 'It''s #1' # comment"), "name: 'It''s #1'")
+        self.assertEqual(split_flow_items("Boris's Relay, \"US #1\", 'JP''s Node'"), ["Boris's Relay", '"US #1"', "'JP''s Node'"])
+
+        # Item 26b: quoted block-mapping keys in fallback parser
+        with tempfile.TemporaryDirectory() as td:
+            yaml_path = Path(td) / "quoted.yaml"
+            yaml_path.write_text(
+                """proxies:
+  - 'name': Boris's Relay # comment
+    "type": socks5
+    'server': "[2001:db8::9]"
+    "port": 1080
+proxy-groups:
+  - "name": PROXY
+    'type': select
+    proxies: [Boris's Relay]
+""",
+                encoding="utf-8",
+            )
+            doc = load_mihomo_subset(yaml_path)
+            self.assertEqual(doc["proxies"][0]["name"], "Boris's Relay")
+            self.assertEqual(doc["proxies"][0]["server"], "[2001:db8::9]")
+            self.assertEqual(doc["proxy-groups"][0]["proxies"], ["Boris's Relay"])
+
+        # Item 26c: proxies: null in proxy-groups does not crash collect_reachable/describe_chain
+        groups = {"EMPTY": {"name": "EMPTY", "type": "select", "proxies": None}}
+        self.assertEqual(collect_reachable("EMPTY", {}, groups), ["EMPTY"])
+        self.assertEqual(describe_chain("EMPTY", {}, groups)["selected_outbound"], "EMPTY")
+
+        # Item 26d: bracketed IPv6 server stripping & port range validation (1..65535)
+        out = proxy_to_outbound({"name": "v6", "type": "socks5", "server": "[2001:db8::9]", "port": 1080})
+        self.assertEqual(out["server"], "2001:db8::9")
+        for bad_port in (0, -1, 65536, "notaport"):
+            with self.assertRaises(SystemExit):
+                proxy_to_outbound({"name": "bad", "type": "socks5", "server": "198.51.100.1", "port": bad_port})
+
+    def test_round3_json_flow_bool_port_ss_plugin_raw_network_and_imds(self) -> None:
+        from docker.lib.mihomo import (
+            build_config,
+            parse_scalar,
+            proxy_to_outbound,
+            validate_internal_cidrs,
+        )
+        from docker.lib.singbox import IMDS_REJECT_CIDRS
+
+        # Item 1: JSON-style flow mappings without space after colon following quoted key
+        parsed_json = parse_scalar('{"name":"HK: 01","type":"ss","server":"1.2.3.4","port":443,"cipher":"aes-128-gcm","password":"pw"}')
+        self.assertEqual(parsed_json["name"], "HK: 01")
+        self.assertEqual(parsed_json["type"], "ss")
+        self.assertEqual(parsed_json["port"], 443)
+        self.assertEqual(parse_scalar('{"a:b":"c"}'), {"a:b": "c"})
+        ob_json = proxy_to_outbound(parsed_json)
+        self.assertEqual(ob_json["tag"], "HK: 01")
+
+        # Item 32: boolean port: true must be rejected instead of coerced to 1
+        with self.assertRaises(SystemExit):
+            proxy_to_outbound({"name": "boolport", "type": "ss", "server": "1.2.3.4", "port": True, "cipher": "aes-128-gcm", "password": "pw"})
+
+        # Item 8: network: raw / none omits transport
+        ob_raw = proxy_to_outbound({
+            "name": "vless-raw", "type": "vless", "server": "1.2.3.4", "port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111", "tls": True, "network": "raw",
+        })
+        self.assertNotIn("transport", ob_raw)
+
+        # Item 24: Shadowsocks plugin & plugin-opts preserved; unknown plugin rejected
+        ob_ss = proxy_to_outbound({
+            "name": "ss-obfs", "type": "ss", "server": "1.2.3.4", "port": 443,
+            "cipher": "aes-128-gcm", "password": "pw",
+            "plugin": "obfs", "plugin-opts": {"mode": "tls", "host": "example.com"},
+        })
+        self.assertEqual(ob_ss["plugin"], "obfs-local")
+        self.assertEqual(ob_ss["plugin_opts"], "obfs=tls;obfs-host=example.com")
+        ob_v2 = proxy_to_outbound({
+            "name": "ss-v2", "type": "ss", "server": "1.2.3.4", "port": 443,
+            "cipher": "aes-128-gcm", "password": "pw",
+            "plugin": "v2ray-plugin", "plugin-opts": {"mode": "websocket", "tls": True, "host": "cdn.example.com", "path": "/ws"},
+        })
+        self.assertEqual(ob_v2["plugin"], "v2ray-plugin")
+        self.assertEqual(ob_v2["plugin_opts"], "mode=websocket;tls;host=cdn.example.com;path=/ws")
+        with self.assertRaises(SystemExit):
+            proxy_to_outbound({
+                "name": "ss-bad", "type": "ss", "server": "1.2.3.4", "port": 443,
+                "cipher": "aes-128-gcm", "password": "pw", "plugin": "shadow-tls",
+            })
+
+        # Item 7: unified IMDS reject precedes internal-domain direct rule
+        mcfg, _ = build_config(
+            {"proxies": [{"name": "p1", "type": "ss", "server": "1.2.3.4", "port": 443, "cipher": "aes-128-gcm", "password": "pw"}]},
+            policy="p1", dns_server="https://1.1.1.1/dns-query", tun_address="172.19.0.1/30", tun_mtu=1400,
+            internal_cidrs=["10.0.0.0/8"], internal_domains=["corp.local"],
+            direct_domain_keywords=[], direct_dns_server="1.1.1.1",
+        )
+        rules = mcfg["route"]["rules"]
+        imds_idx = rules.index({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
+        dom_idx = rules.index({"domain": ["corp.local"], "ip_is_private": True, "outbound": "internal-direct"})
+        self.assertLess(imds_idx, dom_idx)
+
+        # Item 22: IPv4-mapped IPv6 metadata CIDR rejected by validate_internal_cidrs
+        with self.assertRaises(SystemExit):
+            validate_internal_cidrs(["::ffff:169.254.169.254/128"])
 
 
 if __name__ == "__main__":

@@ -101,14 +101,21 @@ def _resolve_existing_prefix(path: str) -> str:
         cur = parent
 
 
+def _norm_cmp(p: str) -> str:
+    return p.lower() if sys.platform == "darwin" else p
+
+
 def _rel_if_within(path: str, root: str) -> str | None:
     """Return POSIX relative path if path is strictly within or equal to root, else None."""
     p = os.path.normpath(path)
     r = os.path.normpath(root)
-    if p == r:
+    p_cmp = _norm_cmp(p)
+    r_cmp = _norm_cmp(r)
+    if p_cmp == r_cmp:
         return ""
     prefix = r.rstrip(os.sep) + os.sep
-    if p.startswith(prefix):
+    prefix_cmp = _norm_cmp(prefix)
+    if p_cmp.startswith(prefix_cmp):
         rel = p[len(prefix) :].replace(os.sep, "/")
         return rel.strip("/")
     return None
@@ -124,6 +131,8 @@ def _collect_managed_paths(incoming_src: str | None) -> set[str]:
         if rel_dir == ".":
             rel_dir = ""
             dirs[:] = [d for d in dirs if d not in IGNORED_SOURCE_TOP_DIRS]
+        elif rel_dir == "docker":
+            dirs[:] = [d for d in dirs if d not in {"__pycache__", "data", ".secrets"}]
         else:
             dirs[:] = [d for d in dirs if d != "__pycache__"]
         for d in dirs:
@@ -139,10 +148,6 @@ def _collect_managed_paths(incoming_src: str | None) -> set[str]:
                 continue
             managed.add(r)
     return managed
-
-
-def _norm_cmp(p: str) -> str:
-    return p.lower() if sys.platform == "darwin" else p
 
 
 def _check_source_conflict(rel: str, managed_paths: set[str], raw_cac_data: str) -> None:
@@ -172,28 +177,40 @@ def _check_docker_item_conflict(rel_in_docker: str, managed_paths: set[str], raw
     _check_source_conflict(f"docker/{rel_in_docker}", managed_paths, raw_cac_data)
 
 
+_VOLATILE_DIR_NAMES = {".cache", "Cache", "Code Cache", "GPUCache", "tmp", ".tmp"}
+_VOLATILE_FILE_SUFFIXES = (".tmp", ".lock", ".wal", ".shm", ".pid", ".log", "-journal")
+
+
 def _sample_dir_files(dir_path: str, limit: int = 20) -> list[dict[str, object]]:
-    samples: list[dict[str, object]] = []
-    for root, dirs, files in os.walk(dir_path, topdown=True, followlinks=False):
-        dirs.sort()
-        files.sort()
-        rel_dir = os.path.relpath(root, dir_path).replace(os.sep, "/")
-        if rel_dir == ".":
-            rel_dir = ""
-        for f in files:
-            full = os.path.join(root, f)
-            rel = f"{rel_dir}/{f}" if rel_dir else f
-            try:
-                st = os.lstat(full)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                samples.append({"rel": rel, "kind": "symlink", "target": os.readlink(full)})
-            elif stat.S_ISREG(st.st_mode):
-                samples.append({"rel": rel, "kind": "file", "size": st.st_size})
-            if len(samples) >= limit:
-                return samples
-    return samples
+    def collect(skip_volatile: bool) -> list[dict[str, object]]:
+        samples: list[dict[str, object]] = []
+        for root, dirs, files in os.walk(dir_path, topdown=True, followlinks=False):
+            if skip_volatile:
+                dirs[:] = [d for d in dirs if d not in _VOLATILE_DIR_NAMES]
+            dirs.sort()
+            files.sort()
+            rel_dir = os.path.relpath(root, dir_path).replace(os.sep, "/")
+            if rel_dir == ".":
+                rel_dir = ""
+            for f in files:
+                if skip_volatile and f.endswith(_VOLATILE_FILE_SUFFIXES):
+                    continue
+                full = os.path.join(root, f)
+                rel = f"{rel_dir}/{f}" if rel_dir else f
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    samples.append({"rel": rel, "kind": "symlink", "target": os.readlink(full)})
+                elif stat.S_ISREG(st.st_mode):
+                    samples.append({"rel": rel, "kind": "file", "size": st.st_size})
+                if len(samples) >= limit:
+                    return samples
+        return samples
+
+    stable = collect(skip_volatile=True)
+    return stable if stable else collect(skip_volatile=False)
 
 
 def _snapshot_entry(kind: str, rel: str, abs_path: str) -> dict[str, object] | None:
@@ -315,13 +332,46 @@ def compute_plan(
     resolved_data_dirs: list[str] = []
 
     for cand_dd in candidate_docker_dirs:
+        cand_dd_abs = os.path.normpath(os.path.abspath(cand_dd))
+        cand_dd_real = os.path.realpath(cand_dd_abs) if os.path.exists(cand_dd_abs) else _resolve_existing_prefix(cand_dd_abs)
+
+        # Even if .env is absent or overrides CAC_DATA, always protect an existing docker/data
+        # symlink target so rsync --delete cannot delete an in-tree target behind docker/data.
+        default_data_link = os.path.join(cand_dd_real, "data")
+        if os.path.islink(default_data_link):
+            default_real_target = os.path.realpath(default_data_link)
+            for root_cand in (source_abs, source_real, cand_dd_abs, cand_dd_real):
+                if _rel_if_within(root_cand, default_real_target) is not None:
+                    raise ValueError(
+                        f"docker/data symlink ({default_data_link}) resolves to or is an ancestor of install path ({root_cand})"
+                    )
+            default_target_in_tree = False
+            for root_cand in (source_abs, source_real):
+                trel = _rel_if_within(default_real_target, root_cand)
+                if trel is not None:
+                    _check_source_conflict(trel, managed_paths, "./data")
+                    source_excludes.add(trel)
+                    if trel.startswith("docker/"):
+                        docker_items.add(trel[len("docker/") :])
+                    else:
+                        extra_source_paths.add(trel)
+                    default_target_in_tree = True
+                    break
+            if not default_target_in_tree:
+                trel_dd = _rel_if_within(default_real_target, cand_dd_real)
+                if trel_dd is not None:
+                    _check_docker_item_conflict(trel_dd, managed_paths, "./data")
+                    docker_items.add(trel_dd)
+                    source_excludes.add(f"docker/{trel_dd}")
+                    default_target_in_tree = True
+            if not default_target_in_tree:
+                external_paths.add(default_real_target)
+
         env_path = os.path.join(cand_dd, ".env")
         has_env, raw_cac_data = _read_cac_data_from_env(env_path)
         if not has_env:
             continue
         eff_raw = raw_cac_data if raw_cac_data else "./data"
-        cand_dd_abs = os.path.normpath(os.path.abspath(cand_dd))
-        cand_dd_real = os.path.realpath(cand_dd_abs) if os.path.exists(cand_dd_abs) else _resolve_existing_prefix(cand_dd_abs)
 
         # Compute logical path preserving a leaf symlink, plus canonical realpath.
         if os.path.isabs(eff_raw):
@@ -332,6 +382,15 @@ def compute_plan(
             logical_real_parent = _resolve_existing_prefix(os.path.join(cand_dd_real, eff_raw))
 
         real_target = os.path.realpath(logical_real_parent)
+
+        # Reject CAC_DATA when it equals or is an ancestor directory of source_dir / docker_dir.
+        for cand_data in (logical_abs, logical_real_parent, real_target):
+            for root_cand in (source_abs, source_real, cand_dd_abs, cand_dd_real):
+                if _rel_if_within(root_cand, cand_data) is not None:
+                    raise ValueError(
+                        f"CAC_DATA ({eff_raw!r}) resolves to or is an ancestor of install path ({root_cand})"
+                    )
+
         resolved_data_dirs.append(logical_real_parent)
 
         # Check relationship against source_dir (install tree) and cand_dd (old/current docker dir).
@@ -408,10 +467,26 @@ def compute_plan(
     sorted_external_paths = sorted(external_paths)
 
     verify_entries: list[dict[str, object]] = []
-    # Snapshot items from the active docker_dir (preferring docker_dir if it exists, else source_dir/docker).
+    # Snapshot items from the active docker_dir first, falling back to extra_docker_dirs
+    # when an item lives in a legacy/secondary docker directory during migration.
     snap_docker_dir = docker_real if os.path.exists(docker_abs) else os.path.join(source_real, "docker")
+    snapshot_docker_dirs: list[str] = []
+    seen_snap_dirs: set[str] = set()
+    for raw_dd in [snap_docker_dir, *candidate_docker_dirs]:
+        if not raw_dd:
+            continue
+        dd_abs = os.path.normpath(os.path.abspath(raw_dd))
+        dd_real = os.path.realpath(dd_abs) if os.path.exists(dd_abs) else _resolve_existing_prefix(dd_abs)
+        dd_key = _norm_cmp(dd_real)
+        if dd_key not in seen_snap_dirs:
+            seen_snap_dirs.add(dd_key)
+            snapshot_docker_dirs.append(dd_real)
     for item in sorted_docker_items:
-        snap = _snapshot_entry("docker_item", item, os.path.join(snap_docker_dir, item))
+        snap = None
+        for dd_cand in snapshot_docker_dirs:
+            snap = _snapshot_entry("docker_item", item, os.path.join(dd_cand, item))
+            if snap is not None:
+                break
         if snap is not None:
             verify_entries.append(snap)
     for rel in sorted_extra_source_paths:
@@ -507,29 +582,34 @@ def verify_manifest(
                 continue
             if entry.get("non_empty") and len(children) == 0:
                 errors.append(f"preserved directory became empty: {expected}")
-            for sample in entry.get("sample_files") or []:
+            samples = entry.get("sample_files") or []
+            surviving_samples = 0
+            for sample in samples:
                 srel = str(sample.get("rel", ""))
                 spath = os.path.join(expected, srel)
                 if not os.path.lexists(spath):
-                    errors.append(f"preserved file missing inside {expected}: {srel}")
+                    if mode != "in-place":
+                        errors.append(f"preserved file missing inside {expected}: {srel}")
                     continue
                 try:
                     sst = os.lstat(spath)
                 except OSError as exc:
-                    errors.append(f"cannot stat preserved file {spath}: {exc}")
+                    if mode != "in-place":
+                        errors.append(f"cannot stat preserved file {spath}: {exc}")
                     continue
+                surviving_samples += 1
                 if sample.get("kind") == "symlink":
-                    if not stat.S_ISLNK(sst.st_mode) or os.readlink(spath) != sample.get("target"):
+                    if not stat.S_ISLNK(sst.st_mode) or (
+                        mode != "in-place" and os.readlink(spath) != sample.get("target")
+                    ):
                         errors.append(f"preserved symlink mismatch inside {expected}: {srel}")
                 elif sample.get("kind") == "file":
                     expected_size = sample.get("size")
-                    size_bad = (
-                        sst.st_size < expected_size
-                        if mode == "in-place" and isinstance(expected_size, int)
-                        else sst.st_size != expected_size
-                    )
+                    size_bad = False if mode == "in-place" else (sst.st_size != expected_size)
                     if not stat.S_ISREG(sst.st_mode) or size_bad:
                         errors.append(f"preserved file size/type mismatch inside {expected}: {srel}")
+            if mode == "in-place" and len(samples) >= 2 and surviving_samples == 0:
+                errors.append(f"all sampled preserved files vanished inside {expected}")
         else:
             if stat.S_ISDIR(st.st_mode):
                 errors.append(f"preserved file became a directory: {expected}")

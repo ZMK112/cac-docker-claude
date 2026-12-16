@@ -153,6 +153,32 @@ class MountsRenderTests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"expected {bad_target} to be rejected"):
                     mounts.render_mounts_compose(state, home_env=tmp)
 
+    def test_darwin_case_insensitive_sensitive_host_blocking(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "Users" / "Alice"
+            (home / ".SSH").mkdir(parents=True)
+            (home / ".CAC" / "sub").mkdir(parents=True)
+            state = base / "mounts.json"
+
+            with mock.patch.object(sys, "platform", "darwin"):
+                for unsafe_host in (
+                    str(home / ".SSH"),
+                    str(home / ".CAC"),
+                    str(home / ".CAC" / "sub"),
+                    "/ETC",
+                    "/ETC/passwd",
+                    "/ROOT",
+                ):
+                    state.write_text(
+                        json.dumps([{"host_path": unsafe_host, "container_path": "/mnt/data"}]),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ValueError, msg=f"expected darwin case-insensitive block for {unsafe_host}"):
+                        mounts.render_mounts_compose(state, home_env=str(home), allow_unsafe=False)
+
 
 if __name__ == "__main__":
     unittest.main()

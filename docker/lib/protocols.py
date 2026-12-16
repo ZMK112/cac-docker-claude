@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -82,10 +83,48 @@ def _split_host_port(raw: str) -> tuple[str, int]:
 # ---------------------------------------------------------------------------
 
 def _parse_compact(uri: str) -> ProxyConfig:
+    if uri.startswith("["):
+        end = uri.find("]")
+        if end == -1:
+            raise ValueError(f"Invalid IPv6 compact format: {uri}")
+        server = uri[1:end].strip()
+        if not server:
+            raise ValueError("Missing IPv6 host in compact format")
+        rest = uri[end + 1:]
+        if not rest.startswith(":"):
+            raise ValueError(
+                "Invalid compact format (expect [ipv6]:port or [ipv6]:port:user:pass)"
+            )
+        tail = rest[1:].split(":", 2)
+        if len(tail) == 1:
+            return ProxyConfig(type="socks5", server=server, port=_parse_port_number(tail[0]))
+        if len(tail) == 3:
+            return ProxyConfig(
+                type="socks5",
+                server=server,
+                port=_parse_port_number(tail[0]),
+                username=tail[1],
+                password=tail[2],
+            )
+        raise ValueError(
+            "Invalid compact format (expect [ipv6]:port or [ipv6]:port:user:pass)"
+        )
+    try:
+        ipaddress.ip_address(uri)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(
+            "Invalid compact format (IPv6 must be bracketed: [ipv6]:port or [ipv6]:port:user:pass)"
+        )
     parts = uri.split(":", 3)
     if len(parts) == 2:
+        if not parts[0]:
+            raise ValueError("Missing host in compact format")
         return ProxyConfig(type="socks5", server=parts[0], port=_parse_port_number(parts[1]))
     if len(parts) == 4:
+        if not parts[0]:
+            raise ValueError("Missing host in compact format")
         return ProxyConfig(
             type="socks5",
             server=parts[0],
@@ -285,16 +324,24 @@ def _parse_vmess(uri: str) -> ProxyConfig:
     raw_port = "" if data.get("port") is None else str(data.get("port")).strip()
     if not raw_port:
         raise ValueError("Missing port in vmess URI")
-    port = int(raw_port)
-    raw_server = "" if data.get("add") is None else str(data.get("add")).strip()
+    port = _parse_port_number(raw_port)
+    raw_server = _strip_brackets("" if data.get("add") is None else str(data.get("add")).strip())
     if not raw_server:
         raise ValueError("Missing server in vmess URI")
     sni = str(data.get("sni") or data.get("host") or "")
-    transport = str(data.get("net") or "tcp").lower()
+    transport = str(data.get("net") or "tcp").strip().lower()
     if transport == "h2":
         transport = "http"
-    raw_alpn = str(data.get("alpn") or "").strip()
-    alpn = [p.strip() for p in raw_alpn.split(",") if p.strip()] if raw_alpn else []
+    elif transport in {"raw", "none"}:
+        transport = "tcp"
+    raw_tls = data.get("tls")
+    tls_enabled = raw_tls is True or str(raw_tls or "").strip().lower() in {"tls", "true", "1", "yes"}
+    raw_alpn_val = data.get("alpn")
+    if isinstance(raw_alpn_val, list):
+        alpn = [str(p).strip() for p in raw_alpn_val if p is not None and str(p).strip()]
+    else:
+        raw_alpn = str(raw_alpn_val or "").strip()
+        alpn = [p.strip() for p in raw_alpn.split(",") if p.strip()] if raw_alpn else []
     extra: dict = {
         "transport": transport,
         "host": str(data.get("host") or ""),
@@ -312,7 +359,7 @@ def _parse_vmess(uri: str) -> ProxyConfig:
         uuid="" if data.get("id") is None else str(data.get("id")),
         alter_id=alter_id,
         security=str(data.get("scy") or "auto"),
-        tls=("" if data.get("tls") is None else str(data.get("tls"))).lower() == "tls",
+        tls=tls_enabled,
         sni=sni,
         extra=extra,
     )
@@ -328,9 +375,11 @@ def _parse_vless(uri: str) -> ProxyConfig:
     host = _first_param(params, "host", "authority")
     security_mode = (_first_param(params, "security") or "none").lower()
     sni = _first_param(params, "sni", "servername", "serverName") or host or (parsed.hostname or "" if security_mode == "tls" else "")
-    transport = (_first_param(params, "type", "network") or "tcp").lower()
+    transport = (_first_param(params, "type", "network") or "tcp").strip().lower()
     if transport == "h2":
         transport = "http"
+    elif transport in {"raw", "none"}:
+        transport = "tcp"
     alpn = _split_csv_params(params, "alpn")
     extra: dict = {
         "flow": _first_param(params, "flow"),
@@ -378,9 +427,11 @@ def _parse_trojan(uri: str) -> ProxyConfig:
         raw_password = unquote(parsed.username or "")
     host = _first_param(params, "host", "authority")
     sni = _first_param(params, "sni", "peer", "servername", "serverName") or parsed.hostname or ""
-    transport = (_first_param(params, "type", "network") or "tcp").lower()
+    transport = (_first_param(params, "type", "network") or "tcp").strip().lower()
     if transport == "h2":
         transport = "http"
+    elif transport in {"raw", "none"}:
+        transport = "tcp"
     alpn = _split_csv_params(params, "alpn")
     extra: dict = {
         "transport": transport,

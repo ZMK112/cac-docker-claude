@@ -53,16 +53,35 @@ def _make_tree_removable(root: str) -> None:
             pass
 
 
-def _rmtree_onerror(func, path, _exc_info) -> None:
+def _rmtree_onerror(func, path, exc_info, _retried: set[str] | None = None) -> None:
+    # Non-fd shutil.rmtree (e.g. macOS) still calls os.rmdir(path) after an earlier
+    # os.scandir error handler already removed `path` recursively; ignore ENOENT.
+    if isinstance(exc_info[1], FileNotFoundError):
+        return
+    if _retried is not None:
+        if path in _retried:
+            raise exc_info[1]
+        _retried.add(path)
     parent = os.path.dirname(path)
     if parent:
         _make_writable(parent)
     _make_writable(path)
-    if func is os.open:
-        _make_tree_removable(path)
+    if func in (os.open, os.scandir, os.listdir, os.lstat, os.stat):
+        if os.path.isdir(path) and not os.path.islink(path):
+            _make_tree_removable(path)
+            if os.path.lexists(path):
+                if _retried is not None:
+                    shutil.rmtree(path, onerror=lambda f, p, e: _rmtree_onerror(f, p, e, _retried))
+                else:
+                    shutil.rmtree(path)
+            return
         if os.path.lexists(path):
-            shutil.rmtree(path, onerror=_rmtree_onerror)
-        return
+            try:
+                os.unlink(path)
+                return
+            except FileNotFoundError:
+                return
+        raise exc_info[1]
     try:
         func(path)
     except FileNotFoundError:
@@ -70,8 +89,9 @@ def _rmtree_onerror(func, path, _exc_info) -> None:
 
 
 def _safe_rmtree(path: str) -> None:
+    retried: set[str] = set()
     _make_tree_removable(path)
-    shutil.rmtree(path, onerror=_rmtree_onerror)
+    shutil.rmtree(path, onerror=lambda f, p, e: _rmtree_onerror(f, p, e, retried))
 
 
 def _safe_unlink(path: str) -> None:
@@ -91,6 +111,12 @@ def _replace_symlink(link_target: str, dst: str) -> None:
 
 
 def _copy_file_safe(src: str, dst: str) -> None:
+    if os.path.lexists(dst) and not os.path.islink(dst):
+        try:
+            if os.path.samefile(src, dst):
+                return
+        except OSError:
+            pass
     if os.path.isdir(dst) and not os.path.islink(dst):
         _safe_rmtree(dst)
     elif os.path.lexists(dst):
@@ -119,6 +145,8 @@ def sync_tree(
         raise FileNotFoundError(f"source directory does not exist: {src_root}")
     if not os.path.isdir(src_root):
         raise NotADirectoryError(f"source path is not a directory: {src_root}")
+    if os.path.exists(dst_root) and os.path.realpath(src_root) == os.path.realpath(dst_root):
+        return
 
     exclude_ancestors: set[str] = set()
     for ep in exclude_paths:
