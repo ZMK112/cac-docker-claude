@@ -3593,7 +3593,7 @@ PY
   [[ "$(_dk_mask_proxy_display '[::1]:1080')" == "[::1]:1080" ]]
   [[ "$(_dk_mask_proxy_display '[::1]:1080:user:secret')" == "[::1]:1080:***" ]]
 
-  # (c) ensure_claude_binary prunes stale versions (keeps active target + up to 2 newest).
+  # (c) ensure_claude_binary prunes stale versions (keeps up to 2 total: active target + at most 1 newest fallback).
   prune_home="$tmp_dir/claude-prune"
   mkdir -p "$prune_home/seed/versions" "$prune_home/home/.local/share/claude/versions" "$prune_home/home/.local/bin"
   printf '2.1.350\n' > "$prune_home/seed/version"
@@ -3619,6 +3619,33 @@ PY
   [[ -f "$prune_home/home/.local/share/claude/versions/2.1.350" ]]
   [[ -f "$prune_home/home/.local/share/claude/versions/2.1.347" ]]
   [[ ! -f "$prune_home/home/.local/share/claude/versions/2.1.340" ]]
+
+  # Edge case: active target is older than two newer versions — still cap total kept binaries at 2.
+  prune_old_active="$tmp_dir/claude-prune-old-active"
+  mkdir -p "$prune_old_active/seed/versions" "$prune_old_active/home/.local/share/claude/versions" "$prune_old_active/home/.local/bin"
+  printf '2.1.339\n' > "$prune_old_active/seed/version"
+  printf '#!/bin/sh\necho 2.1.339\n' > "$prune_old_active/seed/versions/2.1.339"
+  chmod 0755 "$prune_old_active/seed/versions/2.1.339"
+  for old_v in 2.1.340 2.1.347 2.1.350; do
+    printf '#!/bin/sh\necho %s\n' "$old_v" > "$prune_old_active/home/.local/share/claude/versions/$old_v"
+    chmod 0755 "$prune_old_active/home/.local/share/claude/versions/$old_v"
+  done
+  ln -sfn "$prune_old_active/home/.local/share/claude/versions/2.1.340" "$prune_old_active/home/.local/bin/claude"
+  python3 - "$repo_root/docker/entrypoint.sh" "$prune_old_active" <<'PY'
+import re, subprocess, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+vgt = re.search(r"^version_gt\(\) \{.*?^\}", text, re.M | re.S).group(0)
+fn = re.search(r"^ensure_claude_binary\(\) \{.*?^\}", text, re.M | re.S).group(0)
+fn = fn.replace("/usr/local/share/cac-claude-seed", f"{sys.argv[2]}/seed")
+script = f"set -euo pipefail\nPROFILE_HOME='{sys.argv[2]}/home'\n{vgt}\n{fn}\nensure_claude_binary\n"
+subprocess.run(["bash", "-c", script], check=True)
+PY
+  [[ "$(basename "$(readlink -f "$prune_old_active/home/.local/bin/claude")")" == "2.1.340" ]]
+  kept_old_cnt="$(find "$prune_old_active/home/.local/share/claude/versions" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
+  [[ "$kept_old_cnt" -eq 2 ]]
+  [[ -f "$prune_old_active/home/.local/share/claude/versions/2.1.340" ]]
+  [[ -f "$prune_old_active/home/.local/share/claude/versions/2.1.350" ]]
+  [[ ! -f "$prune_old_active/home/.local/share/claude/versions/2.1.347" ]]
 
   # (d) dind-entrypoint.sh strict validation (mode, GID bounds, pool/subnet overlap, empty DNS omission).
   ! CAC_DIND_MODE=bogus sh "$repo_root/docker/dind-entrypoint.sh" >/dev/null 2>&1
@@ -4852,6 +4879,7 @@ PY55D
       CAC_ENABLE_SSH=0
       CAC_ENABLE_DIND=1
       CAC_LAN_SUBNET="192.168.188.0/24"
+      # shellcheck disable=SC2034  # consumed inside dynamically sourced install_ssh_bypass_routes
       CAC_DIND_LAN_SUBNET="192.168.189.0/24"
       _WAN_ROUTE_SPECS=("eth0|10.0.0.5|100")
       # shellcheck source=/dev/null

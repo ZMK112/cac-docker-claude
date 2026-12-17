@@ -16,6 +16,7 @@ const _rawReadlinkSync = typeof fs.readlinkSync === 'function' ? fs.readlinkSync
 const _rawStatSync = typeof fs.statSync === 'function' ? fs.statSync.bind(fs) : null;
 const _rawLstatSync = typeof fs.lstatSync === 'function' ? fs.lstatSync.bind(fs) : null;
 const _rawReadFileSync = fs.readFileSync.bind(fs);
+const _rawWriteFileSync = fs.writeFileSync.bind(fs);
 const _rawMkdirSync = fs.mkdirSync.bind(fs);
 const _hasSysClassNet = _rawExistsSync('/sys/class/net');
 const _hasProc = _rawExistsSync('/proc/self');
@@ -212,6 +213,87 @@ if (fakeUsername) {
       shell: enc(fakeShell || process.env.SHELL || '/bin/sh'),
     };
   };
+}
+
+// --- process.report.getReport() & process.report.writeReport() ---
+if (
+  process.report
+  && typeof process.report === 'object'
+  && (fakeOsType || fakeOsRelease || fakeKernelVersion || fakeHostname || getDerivedMacForInterface)
+) {
+  const sanitizeDiagnosticReport = (report) => {
+    if (!report || typeof report !== 'object') return report;
+    const header = report.header;
+    if (header && typeof header === 'object') {
+      if (fakeOsType) header.osName = fakeOsType;
+      if (fakeOsRelease) header.osRelease = fakeOsRelease;
+      if (fakeKernelVersion) header.osVersion = fakeKernelVersion;
+      if (fakeHostname) header.host = fakeHostname;
+      if (getDerivedMacForInterface && Array.isArray(header.networkInterfaces)) {
+        for (const iface of header.networkInterfaces) {
+          if (iface && typeof iface === 'object' && iface.mac && iface.mac !== '00:00:00:00:00:00') {
+            const derived = getDerivedMacForInterface(iface.name);
+            if (derived) iface.mac = derived;
+          }
+        }
+      }
+    }
+    return report;
+  };
+
+  const _origGetReport = typeof process.report.getReport === 'function'
+    ? process.report.getReport.bind(process.report)
+    : null;
+
+  if (_origGetReport) {
+    process.report.getReport = (...args) => sanitizeDiagnosticReport(_origGetReport(...args));
+  }
+
+  if (typeof process.report.writeReport === 'function') {
+    const _origWriteReport = process.report.writeReport.bind(process.report);
+    process.report.writeReport = (...args) => {
+      const first = args[0];
+      const firstIsObj = first !== null && typeof first === 'object';
+      const explicitFile = typeof first === 'string' ? first : undefined;
+      const effectiveFile = explicitFile !== undefined
+        ? explicitFile
+        : ((first === undefined || firstIsObj) ? (process.report.filename || '') : '');
+
+      if (_origGetReport && (effectiveFile === 'stdout' || effectiveFile === 'stderr')) {
+        const hasErr = firstIsObj || (args.length >= 2 && args[1] !== undefined);
+        const errArg = firstIsObj ? first : args[1];
+        const report = hasErr ? _origGetReport(errArg) : _origGetReport();
+        sanitizeDiagnosticReport(report);
+        if (report && report.header && typeof report.header === 'object') {
+          report.header.trigger = 'API';
+          report.header.filename = effectiveFile;
+        }
+        const serialized = process.report.compact
+          ? JSON.stringify(report)
+          : JSON.stringify(report, null, 2);
+        const stream = effectiveFile === 'stderr' ? process.stderr : process.stdout;
+        if (stream && typeof stream.write === 'function') {
+          stream.write(`${serialized}\n`);
+        }
+        return effectiveFile;
+      }
+
+      const written = _origWriteReport(...args);
+      if (typeof written === 'string' && written && written !== 'stdout' && written !== 'stderr') {
+        const dir = typeof process.report.directory === 'string' ? process.report.directory : '';
+        const fullPath = dir ? path.join(dir, written) : written;
+        try {
+          const parsed = JSON.parse(_rawReadFileSync(fullPath, 'utf8'));
+          sanitizeDiagnosticReport(parsed);
+          const serialized = process.report.compact
+            ? JSON.stringify(parsed)
+            : JSON.stringify(parsed, null, 2);
+          _rawWriteFileSync(fullPath, `${serialized}\n`, 'utf8');
+        } catch (_) { /* ignore if file cannot be rewritten */ }
+      }
+      return written;
+    };
+  }
 }
 
 // --- virtual file interception helpers ---

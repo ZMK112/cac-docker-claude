@@ -432,19 +432,23 @@ ensure_claude_binary() {
     ln -sfn "$target_bin" "$target_link"
   fi
 
-  # Prune stale old Claude binaries (>300 MB each) keeping the active target plus up to 2 newest numeric versions.
-  local active_real="" keep_count=0 f=""
+  # Prune stale old Claude binaries (>300 MB each) keeping up to 2 versions total
+  # (the active target plus at most 1 newest fallback version).
+  local active_real="" target_dir_real="" max_other=2 other_kept=0 f=""
   active_real="$(readlink -f "$target_link" 2>/dev/null || true)"
+  target_dir_real="$(readlink -f "$target_dir" 2>/dev/null || printf '%s' "$target_dir")"
+  if [[ -n "$active_real" && -f "$active_real" && "$(dirname "$active_real")" == "$target_dir_real" ]]; then
+    max_other=1
+  fi
   while IFS= read -r f; do
     [[ -n "$f" && -f "$f" && ! -L "$f" ]] || continue
     local f_real=""
     f_real="$(readlink -f "$f" 2>/dev/null || printf '%s' "$f")"
     if [[ -n "$active_real" && "$f_real" == "$active_real" ]]; then
-      keep_count=$((keep_count + 1))
       continue
     fi
-    if (( keep_count < 2 )); then
-      keep_count=$((keep_count + 1))
+    if (( other_kept < max_other )); then
+      other_kept=$((other_kept + 1))
     else
       rm -f "$f" 2>/dev/null || true
     fi

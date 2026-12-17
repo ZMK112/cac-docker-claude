@@ -144,7 +144,7 @@ cac migrate --lan      # Update CLI from internal Gitea first, then run full mig
 | `cac docker restart [net]` | Restart stack & remount `/workspace`, or pass `net` to restart ONLY the gateway without stopping the workstation. | 重启栈并重挂 `/workspace`；加 `net` 只重启网关容器，主容器不断会话自动重连。 |
 | `cac docker net <restart\|proxy\|status\|logs>` | Hot-restart ONLY the network gateway (auto-reloading Mihomo YAML), switch proxy URI/YAML on the fly, or inspect gateway TUN/kill-switch/logs without stopping the main container. | 独立管理/热重启网络网关容器（支持直接 `net restart`、`net proxy <代理\|YAML>` 热切换代理、`net status` 与 `net logs`），主容器不断会话。 |
 | `cac docker dind <on\|off\|status\|logs\|prune>` | Manage isolated Docker-in-Docker sidecar (enabled by default: `privileged` on macOS VM, `rootless` on native Linux; dedicated `cac_dind_lan` + Unix socket volume, `/workspace`-only mount, zero host `docker.sock`). | 管理隔离 Docker-in-Docker 侧车容器（默认开启：macOS 为 `privileged`，原生 Linux 为 `rootless`；独立 `cac_dind_lan` 内网与专用 Unix socket 卷、仅挂 `/workspace`，不暴露宿主机 `docker.sock`）。 |
-| `cac docker cpp <on\|off\|status>` | Toggle the optional pinned C++ development toolchain image (`GCC 13.3.0`, `CMake 4.3.5`, `Ninja 1.11.1`, `Conan 2.32.0`, `clangd`/`clang-format`/`clang-tidy 19.1.1`, `gdb 15.1`, `perf 6.8.0`, `Valgrind 3.22.0`, `hyperfine 1.18.0`, `heaptrack 1.5.0`, `strace 6.8`, `nvim 0.12.7`, etc.; off by default). | 按需开启/关闭可选 C++ 开发工具链镜像（含固定版本 `GCC 13.3.0`、`CMake 4.3.5`、`Ninja 1.11.1`、`Conan 2.32.0`、`clangd`/`clang-format`/`clang-tidy 19.1.1`、`gdb 15.1`、`perf 6.8.0`、`Valgrind 3.22.0`、`hyperfine 1.18.0`、`heaptrack 1.5.0`、`strace 6.8`、`nvim 0.12.7` 等，默认关闭）。 |
+| `cac docker cpp <on\|off\|status>` | Toggle the optional pinned C++ development toolchain image (`GCC 13.3.0`, `CMake 4.3.5`, `Ninja 1.11.1`, `Conan 2.32.0`, `clangd`/`clang-format`/`clang-tidy 19.1.1`, `gdb 15.1`, `perf 6.8.x`, `Valgrind 3.22.0`, `hyperfine 1.18.0`, `heaptrack 1.5.0`, `strace 6.8`, `nvim 0.12.7`, etc.; off by default). | 按需开启/关闭可选 C++ 开发工具链镜像（含固定版本 `GCC 13.3.0`、`CMake 4.3.5`、`Ninja 1.11.1`、`Conan 2.32.0`、`clangd`/`clang-format`/`clang-tidy 19.1.1`、`gdb 15.1`、`perf 6.8.x`、`Valgrind 3.22.0`、`hyperfine 1.18.0`、`heaptrack 1.5.0`、`strace 6.8`、`nvim 0.12.7` 等，默认关闭）。 |
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, `[YTP]` YouTube Premium region availability, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、`[YTP]` YouTube Premium 地区可用性、单路径 `claude` 与 SSH。 |
@@ -189,7 +189,7 @@ cac docker direct rm timeresearch
 
 Proxy and direct-domain config changes only recreate the `net` gateway container (`cac docker restart net`). During the brief gateway restart, the workstation stays on the `internal: true` LAN (fail-closed, zero direct leak) while keeping `claude` and `tmux` sessions alive, then reconnects automatically via gratuitous ARP once the new gateway is up.
 
-By default, standard private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and Tailscale (`100.64.0.0/10`) CIDRs route directly via `CAC_ALLOW_LAN_CIDRS` across both URI and Mihomo YAML modes, while cloud metadata / link-local (`169.254.0.0/16`) remains rejected. Override `CAC_ALLOW_LAN_CIDRS` in `~/.cac/docker/.env` (or set it to `""` to block all private LANs).
+By default, standard private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and Tailscale (`100.64.0.0/10`) CIDRs route directly via `CAC_ALLOW_LAN_CIDRS` across both URI and Mihomo YAML modes, while cloud metadata / link-local (`169.254.0.0/16` and Alibaba Cloud IMDS `100.100.100.200/32`) remain rejected. Override `CAC_ALLOW_LAN_CIDRS` in `~/.cac/docker/.env` (or set it to `""` to block all private LANs).
 
 IPv6 is disabled on `all`/`default`/`lo` in both containers, on both Compose networks, and blocked via `nftables` on the gateway; QUIC (UDP/443) and STUN/WebRTC probing ports are rejected, and a gateway forward-chain kill-switch prevents any direct `LAN -> WAN` bypass.
 
@@ -239,6 +239,8 @@ Because terminal SSH paste transfers text only (while agents and desktop apps in
 ## zsh and tmux
 
 Default `~/.tmux.conf` is initialized automatically with `tmux-256color`, OSC52 clipboard (`set-clipboard on`), mouse support, `C-a` prefix, `%`/`"` and `|`/`-` splits, `h`/`u` pane hide/restore, vim-style resize, vi copy mode, top pane borders (`pane_id | pane_current_command`), and a compact status bar. Selecting `zsh` in `cac docker setup` also enables Oh My Zsh (`agnoster`), `zsh-autosuggestions`, `zsh-syntax-highlighting`, tmux/Claude shortcuts (`tl`, `tll`, `tn`, `tk`, `ta`, `tt`, `tkw`, `cc`), `CLAUDE_CODE_SHELL=/usr/bin/bash`, `AGY_CLI_AUTO_COMPACT_OVERRIDE=500K`, CMake/ccache defaults, and preserves user edits across restarts.
+
+To configure Antigravity CLI (`agy`) execution mode and routine permission rules safely (with backup and JSON merge into `~/.gemini/antigravity-cli/settings.json`), run `bash scripts/setup-agy-permissions.sh --dry-run` (or omit `--dry-run` to apply; see `--help` for options).
 
 ## Documentation
 

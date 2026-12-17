@@ -1752,6 +1752,157 @@ class FingerprintHookTests(unittest.TestCase):
             )
             self.assertEqual(sed_out.splitlines()[0], "systemd (1, #threads: 1)")
 
+    def test_process_report_sanitizes_header_fields(self) -> None:
+        env = os.environ.copy()
+        env.update(
+            {
+                "NODE_OPTIONS": f"--require {HOOK}",
+                "CAC_OS_TYPE": "Linux",
+                "CAC_OS_RELEASE": "6.6.31-spoofed-report",
+                "CAC_PROC_VERSION": "Linux version 6.6.31-spoofed-report (builder@host) #1 SMP PREEMPT_DYNAMIC",
+                "CAC_HOSTNAME": "report-host-01",
+                "CAC_MAC": "d8:bb:c1:44:55:66",
+            }
+        )
+        with tempfile.TemporaryDirectory() as td:
+            script = r"""
+            const fs = require('fs');
+            const os = require('os');
+            const path = require('path');
+            const tmpDir = process.argv[1];
+
+            const r1 = process.report.getReport();
+            const rErr = process.report.getReport(new Error('report-boom'));
+
+            const directPath = path.join(tmpDir, 'direct.json');
+            const w1 = process.report.writeReport(directPath);
+            const d1 = JSON.parse(fs.readFileSync(w1, 'utf8'));
+
+            process.report.directory = tmpDir;
+            process.report.compact = true;
+            const w2 = process.report.writeReport(new Error('dir-boom'));
+            const raw2 = fs.readFileSync(path.join(tmpDir, w2), 'utf8');
+            const d2 = JSON.parse(raw2);
+
+            let badGetCode = '';
+            try { process.report.getReport(123); } catch (e) { badGetCode = e.code; }
+            let badWriteCode = '';
+            try { process.report.writeReport(123); } catch (e) { badWriteCode = e.code; }
+
+            const nics = os.networkInterfaces();
+            const firstOsNonLo = Object.entries(nics)
+              .flatMap(([name, list]) => (list || []).map(x => ({ name, mac: x.mac })))
+              .find(x => x.mac && x.mac !== '00:00:00:00:00:00');
+            const firstRepNonLo = (r1.header.networkInterfaces || [])
+              .find(x => x && x.mac && x.mac !== '00:00:00:00:00:00');
+
+            console.log(JSON.stringify({
+              getHdr: {
+                osName: r1.header.osName,
+                osRelease: r1.header.osRelease,
+                osVersion: r1.header.osVersion,
+                host: r1.header.host,
+              },
+              errMsg: rErr.javascriptStack && rErr.javascriptStack.message,
+              errOsRelease: rErr.header.osRelease,
+              fileHdr: {
+                osName: d1.header.osName,
+                osRelease: d1.header.osRelease,
+                osVersion: d1.header.osVersion,
+                host: d1.header.host,
+                trigger: d1.header.trigger,
+              },
+              dirHdr: {
+                osRelease: d2.header.osRelease,
+                osVersion: d2.header.osVersion,
+                host: d2.header.host,
+                errMsg: d2.javascriptStack && d2.javascriptStack.message,
+                compactLines: raw2.trim().split('\n').length,
+              },
+              badGetCode,
+              badWriteCode,
+              firstOsMac: firstOsNonLo ? firstOsNonLo.mac : null,
+              firstRepMac: firstRepNonLo ? firstRepNonLo.mac : null,
+            }));
+            """
+            out = subprocess.run(
+                ["node", "-e", script, td],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            data = json.loads(out)
+            self.assertEqual(data["getHdr"], {
+                "osName": "Linux",
+                "osRelease": "6.6.31-spoofed-report",
+                "osVersion": "#1 SMP PREEMPT_DYNAMIC",
+                "host": "report-host-01",
+            })
+            self.assertIn("report-boom", data["errMsg"])
+            self.assertEqual(data["errOsRelease"], "6.6.31-spoofed-report")
+            self.assertEqual(data["fileHdr"], {
+                "osName": "Linux",
+                "osRelease": "6.6.31-spoofed-report",
+                "osVersion": "#1 SMP PREEMPT_DYNAMIC",
+                "host": "report-host-01",
+                "trigger": "API",
+            })
+            self.assertEqual(data["dirHdr"]["osRelease"], "6.6.31-spoofed-report")
+            self.assertEqual(data["dirHdr"]["osVersion"], "#1 SMP PREEMPT_DYNAMIC")
+            self.assertEqual(data["dirHdr"]["host"], "report-host-01")
+            self.assertIn("dir-boom", data["dirHdr"]["errMsg"])
+            self.assertEqual(data["dirHdr"]["compactLines"], 1)
+            self.assertEqual(data["badGetCode"], "ERR_INVALID_ARG_TYPE")
+            self.assertEqual(data["badWriteCode"], "ERR_INVALID_ARG_TYPE")
+            if data["firstOsMac"] is not None:
+                self.assertEqual(data["firstRepMac"], data["firstOsMac"])
+
+            # Verify writeReport('stdout') & process.report.filename = 'stderr' emit sanitized JSON
+            stdout_raw = subprocess.check_output(
+                ["node", "-e", "process.report.writeReport('stdout')"],
+                env=env,
+                text=True,
+            )
+            stdout_rep = json.loads(stdout_raw)
+            self.assertEqual(stdout_rep["header"]["osRelease"], "6.6.31-spoofed-report")
+            self.assertEqual(stdout_rep["header"]["osVersion"], "#1 SMP PREEMPT_DYNAMIC")
+            self.assertEqual(stdout_rep["header"]["host"], "report-host-01")
+            self.assertEqual(stdout_rep["header"]["filename"], "stdout")
+
+            stderr_proc = subprocess.run(
+                ["node", "-e", "process.report.filename='stderr'; process.report.writeReport()"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            stderr_rep = json.loads(stderr_proc.stderr)
+            self.assertEqual(stderr_rep["header"]["osRelease"], "6.6.31-spoofed-report")
+            self.assertEqual(stderr_rep["header"]["filename"], "stderr")
+
+            # Verify ESM `import process, { report } from 'node:process'` sees sanitized report
+            esm_out = subprocess.check_output(
+                [
+                    "node",
+                    "--input-type=module",
+                    "-e",
+                    "import proc, { report } from 'node:process'; "
+                    "const a = proc.report.getReport().header; "
+                    "const b = report.getReport().header; "
+                    "console.log(JSON.stringify({ aRel: a.osRelease, bRel: b.osRelease, aVer: a.osVersion, aHost: a.host }));",
+                ],
+                env=env,
+                text=True,
+            ).strip()
+            esm_data = json.loads(esm_out)
+            self.assertEqual(esm_data, {
+                "aRel": "6.6.31-spoofed-report",
+                "bRel": "6.6.31-spoofed-report",
+                "aVer": "#1 SMP PREEMPT_DYNAMIC",
+                "aHost": "report-host-01",
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

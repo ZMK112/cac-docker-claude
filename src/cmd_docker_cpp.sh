@@ -75,7 +75,7 @@ Subcommands:
 Preinstalled C++ toolchain versions (21 pinned tools when enabled):
   GCC 13.3.0, G++ 13.3.0, binutils 2.42, CMake 4.3.5, Ninja 1.11.1, Make 4.3,
   ccache 4.9.1, Conan 2.32.0, clangd/clang-format/clang-tidy 19.1.1,
-  gdb 15.1, perf 6.8.0, Valgrind 3.22.0, hyperfine 1.18.0,
+  gdb 15.1, perf 6.8.x, Valgrind 3.22.0, hyperfine 1.18.0,
   heaptrack 1.5.0, strace 6.8, nvim 0.12.7, git 2.43.0,
   curl 8.5.0, Python 3.12.3
 EOF

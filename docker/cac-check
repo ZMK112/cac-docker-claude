@@ -559,7 +559,7 @@ check_sudo_access() {
   fi
   if [[ "$(/usr/bin/id -u 2>/dev/null || echo 0)" != "0" ]]; then
     if [[ -r /root || -w /root || -x /root ]]; then
-      echo "root home /root is accessible to runtime user (VirtioFS /root bind mount — run cac docker migrate --apply)"
+      echo "root home /root is accessible to runtime user (VirtioFS /root bind mount — run cac docker migrate)"
       return 1
     fi
     if [[ -w /root/.bashrc || -w /root/.profile ]]; then
@@ -758,13 +758,24 @@ check_container_traces() {
     const p1cmd = fs.readFileSync("/proc/1/cmdline", "utf8");
     if (/entrypoint\.sh/i.test(p1cmd)) process.exit(7);
     const fakeMac = (process.env.CAC_MAC || "").toLowerCase();
+    let expectedMac = fakeMac;
     if (fakeMac && fs.existsSync("/sys/class/net/eth0/address")) {
       const nics = os.networkInterfaces();
-      const expectedMac = ((nics.eth0 && nics.eth0[0] && nics.eth0[0].mac) || fakeMac).toLowerCase();
+      expectedMac = ((nics.eth0 && nics.eth0[0] && nics.eth0[0].mac) || fakeMac).toLowerCase();
       const directMac = fs.readFileSync("/sys/class/net/eth0/address", "utf8").trim().toLowerCase();
       const realMac = fs.readFileSync(fs.realpathSync("/sys/class/net/eth0/address"), "utf8").trim().toLowerCase();
       const bypassMac = fs.readFileSync("/proc/self/root/../sys/class/net/eth0/address", "utf8").trim().toLowerCase();
       if (directMac !== expectedMac || realMac !== expectedMac || bypassMac !== expectedMac) process.exit(5);
+    }
+    if (process.report && typeof process.report.getReport === "function") {
+      const hdr = (process.report.getReport() || {}).header || {};
+      if (hdr.osRelease !== os.release() || hdr.osVersion !== os.version() || hdr.osName !== os.type() || hdr.host !== os.hostname()) {
+        process.exit(9);
+      }
+      if (expectedMac && Array.isArray(hdr.networkInterfaces)) {
+        const eth = hdr.networkInterfaces.find(x => x && x.name === "eth0" && x.mac && x.mac !== "00:00:00:00:00:00");
+        if (eth && eth.mac.toLowerCase() !== expectedMac) process.exit(10);
+      }
     }
   ' 2>/dev/null || return 1
   raw_cgroup="$(/bin/cat /proc/1/cgroup 2>/dev/null || true)"

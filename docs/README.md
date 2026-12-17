@@ -8,6 +8,7 @@ Index of documentation for `cac-docker-claude`.
 - [Clipboard Sync Subproject (`cac-clip/README.md`)](../cac-clip/README.md) — Standalone cross-platform hotkey-triggered image clipboard sync over SSH and `docker exec`.
 - [eBPF SOCKS5 Accelerator Subproject (`cac-ebpf/README.md`)](../cac-ebpf/README.md) — Standalone Go + `cilium/ebpf` transparent IPv4 SOCKS5 forwarder (`copy` / `splice(2)` / `sockmap` modes) with target anti-loop guard, RFC 1929 support, and minimal custom seccomp profile.
 - [Project Notes (`CLAUDE.md`)](../CLAUDE.md) — Architecture invariants and repository conventions for contributors and coding agents.
+- [Antigravity CLI Permission Helper (`scripts/setup-agy-permissions.sh`)](../scripts/setup-agy-permissions.sh) — Safely merges `agy` execution mode (`auto`/`accept-edits`) and routine allow/ask/deny permission rules into `~/.gemini/antigravity-cli/settings.json` with backup and `--dry-run` support.
 
 ## Design Docs (`docs/design/`)
 
