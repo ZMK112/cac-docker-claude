@@ -140,7 +140,7 @@ _dk_cmd_cpp() {
       _dk_write_env CAC_ENABLE_CPP "1" || return 1
 
       main_state="$(_dk_container_state)"
-      net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+      net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
       if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
         ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)" || return 1
         _info "Applying C++ development workstation image (${active_img})..."
@@ -183,7 +183,7 @@ _dk_cmd_cpp() {
       fi
 
       main_state="$(_dk_container_state)"
-      net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+      net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
       if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
         target_platform="$(_dk_docker_platform)" || return 1
         # Prepare lean base image BEFORE mutating .env so a failed pull/build or Ctrl-C
@@ -225,9 +225,11 @@ _dk_cmd_cpp() {
       printf "  Container:      %s (%s)\n" "${CAC_CONTAINER_NAME:-boris-main}" "$state"
 
       if [[ "$enabled" == "enabled" && "$state" == "running" ]]; then
+        local runtime_user=""
+        runtime_user="$(_dk_runtime_user_name)"
         echo ""
-        if _dk_compose exec -T "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
-          _dk_compose exec -T "$_dk_service" /usr/local/bin/cac-cpp-check || return 1
+        if _dk_compose exec -T -u "$runtime_user" "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
+          _dk_compose exec -T -u "$runtime_user" "$_dk_service" /usr/local/bin/cac-cpp-check || return 1
         else
           _warn "Running container does not have /usr/local/bin/cac-cpp-check (it may still be on the lean image)."
           _info "Apply the C++ image with: \033[1mcac docker cpp on\033[0m"

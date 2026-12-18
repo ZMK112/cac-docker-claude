@@ -85,12 +85,13 @@ def main() -> None:
     proxy.server = resolve_local_proxy_host(proxy.server)
     dns = os.environ.get("DNS_SERVER", "https://1.1.1.1/dns-query")
     direct_dns = os.environ.get("CAC_DIRECT_DNS_SERVER", "").strip() or "127.0.0.11"
+    bootstrap_dns = os.environ.get("CAC_BOOTSTRAP_DNS_SERVER", "").strip() or "127.0.0.11"
     if "CAC_DIRECT_DOMAIN_KEYWORDS" in os.environ:
         raw_direct_keywords = os.environ["CAC_DIRECT_DOMAIN_KEYWORDS"]
     else:
         raw_direct_keywords = DEFAULT_DIRECT_DOMAIN_KEYWORDS
     direct_keywords = split_csv(raw_direct_keywords)
-    tun_addr = os.environ.get("TUN_ADDRESS", "172.19.0.1/30")
+    tun_addr = os.environ.get("TUN_ADDRESS", "198.18.0.1/30")
     tun_mtu = int(os.environ.get("TUN_MTU", "9000"))
     gateway_listen_ip = os.environ.get("CAC_GATEWAY_IP", "").strip()
     lan_subnet = os.environ.get("CAC_LAN_SUBNET", "").strip()
@@ -117,6 +118,7 @@ def main() -> None:
         dind_gateway_listen_ip=dind_gateway_ip,
         dind_lan_subnet=dind_lan_subnet,
         dind_ip=dind_ip,
+        bootstrap_dns_server=bootstrap_dns,
     ))
 
 

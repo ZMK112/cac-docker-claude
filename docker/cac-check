@@ -124,10 +124,6 @@ check_isolation() {
 }
 
 check_ipv6_disabled() {
-  if [[ "${_CALLER_DISABLE_IPV6:-${CAC_DISABLE_IPV6:-}}" == "0" ]]; then
-    echo "IPv6 explicitly enabled (DISABLE_IPV6=0)"
-    return 0
-  fi
   local all_v6 def_v6 lo_v6 addrs
   addrs="$(ip -6 addr show 2>/dev/null || true)"
   if [[ ! -d /proc/sys/net/ipv6 ]]; then
@@ -136,6 +132,10 @@ check_ipv6_disabled() {
       return 1
     fi
     echo "IPv6 disabled at kernel level (0 IPv6 addresses)"
+    return 0
+  fi
+  if [[ "${_CALLER_DISABLE_IPV6:-${CAC_DISABLE_IPV6:-}}" == "0" ]]; then
+    echo "IPv6 explicitly enabled (DISABLE_IPV6=0)"
     return 0
   fi
   all_v6="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
@@ -375,19 +375,45 @@ check_arch() {
   echo "linux/${dpkg_arch} (${real_machine}, claude ${claude_ver})"
 }
 
+_is_shadowed_user_pkg_bin() {
+  local p="$1" npm_pref="${NPM_CONFIG_PREFIX:-}" pnpm_pref="${PNPM_HOME:-}"
+  case "$p" in
+    "${HOME}/.npm-global/"*|"${HOME}/.local/share/pnpm/"*|"${HOME}/.yarn/"*|"${HOME}/.cargo/"*) return 0 ;;
+  esac
+  if [[ -n "$npm_pref" && "$p" == "${npm_pref%/}/"* ]]; then
+    return 0
+  fi
+  if [[ -n "$pnpm_pref" && "$p" == "${pnpm_pref%/}/"* ]]; then
+    return 0
+  fi
+  return 1
+}
+
 check_claude_binary() {
-  local expected="${HOME}/.local/bin/claude" found_list count first
+  local expected="${HOME}/.local/bin/claude" found_list first extra=""
+  local -a unexpected_dups=() shadowed_dups=()
   found_list="$(type -aP claude 2>/dev/null | awk '!seen[$0]++' || true)"
   [[ -n "$found_list" ]] || { echo "claude binary not found in PATH"; return 1; }
-  count="$(printf '%s\n' "$found_list" | wc -l | tr -d '[:space:]')"
   first="$(printf '%s\n' "$found_list" | head -n1)"
-  if [[ "$count" != "1" ]]; then
-    echo "duplicate claude binaries in PATH: $(printf '%s' "$found_list" | tr '\n' ' ')"
-    return 1
-  fi
   if [[ "$first" != "$expected" ]]; then
     echo "claude resolves to $first (expected $expected)"
     return 1
+  fi
+  while IFS= read -r extra; do
+    [[ -n "$extra" && "$extra" != "$first" ]] || continue
+    if _is_shadowed_user_pkg_bin "$extra"; then
+      shadowed_dups+=("$extra")
+    else
+      unexpected_dups+=("$extra")
+    fi
+  done <<<"$found_list"
+  if [[ "${#unexpected_dups[@]}" -gt 0 ]]; then
+    echo "duplicate claude binaries in PATH: $first ${unexpected_dups[*]}"
+    return 1
+  fi
+  if [[ "${#shadowed_dups[@]}" -gt 0 ]]; then
+    echo "$first (shadowing user pkg copy: ${shadowed_dups[*]})"
+    return 0
   fi
   echo "$first"
 }
@@ -402,21 +428,33 @@ check_codex_binary() {
 }
 
 check_agy_binary() {
-  local expected="${HOME}/.local/bin/agy" found_list count first agy_ver=""
+  local expected="${HOME}/.local/bin/agy" found_list first agy_ver="" extra=""
+  local -a unexpected_dups=() shadowed_dups=()
   found_list="$(type -aP agy 2>/dev/null | awk '!seen[$0]++' || true)"
   [[ -n "$found_list" ]] || { echo "agy binary not found in PATH"; return 1; }
-  count="$(printf '%s\n' "$found_list" | wc -l | tr -d '[:space:]')"
   first="$(printf '%s\n' "$found_list" | head -n1)"
-  if [[ "$count" != "1" ]]; then
-    echo "duplicate agy binaries in PATH: $(printf '%s' "$found_list" | tr '\n' ' ')"
-    return 1
-  fi
   if [[ "$first" != "$expected" ]]; then
     echo "agy resolves to $first (expected $expected)"
     return 1
   fi
+  while IFS= read -r extra; do
+    [[ -n "$extra" && "$extra" != "$first" ]] || continue
+    if _is_shadowed_user_pkg_bin "$extra"; then
+      shadowed_dups+=("$extra")
+    else
+      unexpected_dups+=("$extra")
+    fi
+  done <<<"$found_list"
+  if [[ "${#unexpected_dups[@]}" -gt 0 ]]; then
+    echo "duplicate agy binaries in PATH: $first ${unexpected_dups[*]}"
+    return 1
+  fi
   agy_ver="$(agy --version 2>/dev/null | head -n1 || true)"
   [[ -n "$agy_ver" ]] || { echo "agy failed to run"; return 1; }
+  if [[ "${#shadowed_dups[@]}" -gt 0 ]]; then
+    echo "${first} (${agy_ver}; shadowing user pkg copy: ${shadowed_dups[*]})"
+    return 0
+  fi
   echo "${first} (${agy_ver})"
 }
 

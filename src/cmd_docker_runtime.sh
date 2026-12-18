@@ -9,7 +9,7 @@ _dk_container_state() {
   local container_name state
   container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
   container_name="${container_name:-boris-main}"
-  state="$(_dk_compose ps --format '{{.State}}' "$_dk_service" 2>/dev/null | head -n 1 || true)"
+  state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_service" 2>/dev/null | head -n 1 || true)"
   if [[ -n "$state" && "$state" != "not created" ]]; then
     printf '%s\n' "$state"
     return 0
@@ -53,6 +53,50 @@ _dk_image_registry_is_ephemeral_override() {
   return 0
 }
 
+_dk_image_tag_is_ephemeral_override() {
+  [[ -n "${CAC_DOCKER_IMAGE_TAG:-}" ]] || return 1
+  if declare -F _dk_env_is_loaded >/dev/null 2>&1 && _dk_env_is_loaded CAC_DOCKER_IMAGE_TAG; then
+    return 1
+  fi
+  if [[ "${_CAC_CALLER_SET_IMAGE_TAG:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ "$CAC_DOCKER_IMAGE_TAG" == "v${CAC_VERSION}" ]]; then
+    return 1
+  fi
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    local saved_tag=""
+    saved_tag="$(_dk_read_env CAC_DOCKER_IMAGE_TAG 2>/dev/null || true)"
+    [[ -n "$saved_tag" && "$saved_tag" == "$CAC_DOCKER_IMAGE_TAG" ]] && return 1
+  fi
+  return 0
+}
+
+_dk_is_managed_image_ref() {
+  local image="$1" repo="" name="" prefix="" saved_reg=""
+  [[ -n "$image" && "$image" != *@* ]] || return 1
+  repo="${image%:*}"
+  [[ "$repo" != "$image" ]] || return 1
+  name="${repo##*/}"
+  case "$name" in
+    cac-docker-claude|cac-docker-claude-net|cac-docker-claude-cpp|cac-docker-claude-dind|cac-docker-claude-dind-rootless|cac-docker|claude-docker|claude-docker-net) ;;
+    *) return 1 ;;
+  esac
+  prefix="${repo%/*}"
+  case "$prefix" in
+    ghcr.io/zmk112|ghcr.io/ZMK112|ghcr.io/nmhjklnm) return 0 ;;
+  esac
+  if [[ "$repo" == "${CAC_DOCKER_IMAGE_REPO:-}" || "$repo" == "${CAC_NET_IMAGE_REPO:-}" || "$repo" == "${CAC_CPP_IMAGE_REPO:-}" || "$repo" == "${CAC_DIND_IMAGE_REPO:-}" || "$repo" == "${CAC_DIND_ROOTLESS_IMAGE_REPO:-}" ]]; then
+    return 0
+  fi
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    saved_reg="$(_dk_read_env CAC_IMAGE_REGISTRY 2>/dev/null || true)"
+    saved_reg="${saved_reg%/}"
+    [[ -n "$saved_reg" && "$prefix" == "$saved_reg" ]] && return 0
+  fi
+  return 1
+}
+
 _dk_default_image_ref() {
   local reg="" tag=""
   reg="$(_dk_effective_image_registry)"
@@ -76,15 +120,25 @@ _dk_default_net_image_ref() {
 }
 
 _dk_is_legacy_default_image_ref() {
-  local image="$1" default_ref default_repo
+  local image="$1" default_ref default_repo eff_tag="" saved_reg=""
   default_ref="$(_dk_default_image_ref)"
   default_repo="${default_ref%:*}"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
   if [[ "$image" == "${default_repo}:v0."* ]]; then
     return 0
   fi
-  if _dk_image_registry_is_ephemeral_override && [[ "$image" == "ghcr.io/zmk112/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]; then
-    return 1
+  eff_tag="$(_dk_effective_image_tag)"
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    saved_reg="$(_dk_read_env CAC_IMAGE_REGISTRY 2>/dev/null || true)"
+    saved_reg="${saved_reg%/}"
+  fi
+  if _dk_image_registry_is_ephemeral_override; then
+    if [[ "$image" == "ghcr.io/zmk112/cac-docker-claude:${eff_tag}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude:${eff_tag}" || ( -n "$saved_reg" && "$image" == "${saved_reg}/cac-docker-claude:${eff_tag}" ) ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$saved_reg" && "$image" == "${saved_reg}/cac-docker-claude:v0."* ]]; then
+    return 0
   fi
   case "$image" in
     ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker:v1.4.4-zmk.*|ghcr.io/zmk112/cac-docker:v1.4.4-zmk.*|ghcr.io/ZMK112/cac-docker-claude:v0.*|ghcr.io/zmk112/cac-docker-claude:v0.*|ghcr.io/ZMK112/claude-docker:v0.*|ghcr.io/zmk112/claude-docker:v0.*)
@@ -95,15 +149,25 @@ _dk_is_legacy_default_image_ref() {
 }
 
 _dk_is_legacy_default_net_image_ref() {
-  local image="$1" default_ref default_repo
+  local image="$1" default_ref default_repo eff_tag="" saved_reg=""
   default_ref="$(_dk_default_net_image_ref)"
   default_repo="${default_ref%:*}"
   [[ -n "$image" && "$image" != "$default_ref" ]] || return 1
   if [[ "$image" == "${default_repo}:v0."* ]]; then
     return 0
   fi
-  if _dk_image_registry_is_ephemeral_override && [[ "$image" == "ghcr.io/zmk112/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]; then
-    return 1
+  eff_tag="$(_dk_effective_image_tag)"
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    saved_reg="$(_dk_read_env CAC_IMAGE_REGISTRY 2>/dev/null || true)"
+    saved_reg="${saved_reg%/}"
+  fi
+  if _dk_image_registry_is_ephemeral_override; then
+    if [[ "$image" == "ghcr.io/zmk112/cac-docker-claude-net:${eff_tag}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude-net:${eff_tag}" || ( -n "$saved_reg" && "$image" == "${saved_reg}/cac-docker-claude-net:${eff_tag}" ) ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$saved_reg" && "$image" == "${saved_reg}/cac-docker-claude-net:v0."* ]]; then
+    return 0
   fi
   case "$image" in
     ghcr.io/ZMK112/claude-docker-net:v0.*|ghcr.io/zmk112/claude-docker-net:v0.*|ghcr.io/ZMK112/cac-docker-claude-net:v0.*|ghcr.io/zmk112/cac-docker-claude-net:v0.*)
@@ -114,7 +178,7 @@ _dk_is_legacy_default_net_image_ref() {
 }
 
 _dk_is_legacy_default_dind_image_ref() {
-  local image="$1" mode="${2:-privileged}" default_ref="" default_repo=""
+  local image="$1" mode="${2:-privileged}" default_ref="" default_repo="" eff_tag="" saved_reg="" img_name=""
   if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
     default_ref="$(_dk_default_dind_image_ref "$mode" 2>/dev/null || true)"
   else
@@ -132,12 +196,23 @@ _dk_is_legacy_default_dind_image_ref() {
   if [[ "$image" == "${default_repo}:v0."* ]]; then
     return 0
   fi
+  eff_tag="$(_dk_effective_image_tag)"
+  if [[ "$mode" == "rootless" ]]; then
+    img_name="cac-docker-claude-dind-rootless"
+  else
+    img_name="cac-docker-claude-dind"
+  fi
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    saved_reg="$(_dk_read_env CAC_IMAGE_REGISTRY 2>/dev/null || true)"
+    saved_reg="${saved_reg%/}"
+  fi
   if _dk_image_registry_is_ephemeral_override; then
-    case "$mode:$image" in
-      "privileged:ghcr.io/zmk112/cac-docker-claude-dind:${CAC_DOCKER_IMAGE_TAG}"|"privileged:ghcr.io/ZMK112/cac-docker-claude-dind:${CAC_DOCKER_IMAGE_TAG}"|"rootless:ghcr.io/zmk112/cac-docker-claude-dind-rootless:${CAC_DOCKER_IMAGE_TAG}"|"rootless:ghcr.io/ZMK112/cac-docker-claude-dind-rootless:${CAC_DOCKER_IMAGE_TAG}")
-        return 1
-        ;;
-    esac
+    if [[ "$image" == "ghcr.io/zmk112/${img_name}:${eff_tag}" || "$image" == "ghcr.io/ZMK112/${img_name}:${eff_tag}" || ( -n "$saved_reg" && "$image" == "${saved_reg}/${img_name}:${eff_tag}" ) ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$saved_reg" && "$image" == "${saved_reg}/${img_name}:v0."* ]]; then
+    return 0
   fi
   case "$mode:$image" in
     privileged:ghcr.io/ZMK112/cac-docker-claude-dind:v0.*|privileged:ghcr.io/zmk112/cac-docker-claude-dind:v0.*|rootless:ghcr.io/ZMK112/cac-docker-claude-dind-rootless:v0.*|rootless:ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.*)
@@ -148,7 +223,7 @@ _dk_is_legacy_default_dind_image_ref() {
 }
 
 _dk_is_legacy_default_cpp_image_ref() {
-  local image="$1" default_ref="" default_repo=""
+  local image="$1" default_ref="" default_repo="" eff_tag="" saved_reg=""
   if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
     default_ref="$(_dk_default_cpp_image_ref 2>/dev/null || true)"
   else
@@ -162,8 +237,18 @@ _dk_is_legacy_default_cpp_image_ref() {
   if [[ "$image" == "${default_repo}:v0."* ]]; then
     return 0
   fi
-  if _dk_image_registry_is_ephemeral_override && [[ "$image" == "ghcr.io/zmk112/cac-docker-claude-cpp:${CAC_DOCKER_IMAGE_TAG}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude-cpp:${CAC_DOCKER_IMAGE_TAG}" ]]; then
-    return 1
+  eff_tag="$(_dk_effective_image_tag)"
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    saved_reg="$(_dk_read_env CAC_IMAGE_REGISTRY 2>/dev/null || true)"
+    saved_reg="${saved_reg%/}"
+  fi
+  if _dk_image_registry_is_ephemeral_override; then
+    if [[ "$image" == "ghcr.io/zmk112/cac-docker-claude-cpp:${eff_tag}" || "$image" == "ghcr.io/ZMK112/cac-docker-claude-cpp:${eff_tag}" || ( -n "$saved_reg" && "$image" == "${saved_reg}/cac-docker-claude-cpp:${eff_tag}" ) ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$saved_reg" && "$image" == "${saved_reg}/cac-docker-claude-cpp:v0."* ]]; then
+    return 0
   fi
   case "$image" in
     ghcr.io/ZMK112/cac-docker-claude-cpp:v0.*|ghcr.io/zmk112/cac-docker-claude-cpp:v0.*)
@@ -183,16 +268,48 @@ _dk_is_pinned_image_ref() {
   [[ -n "$tag" && "$tag" != "latest" ]]
 }
 
+_dk_apply_ephemeral_image_override() {
+  local saved="$1" default_ref="$2"
+  if _dk_is_managed_image_ref "$saved"; then
+    if _dk_image_tag_is_ephemeral_override; then
+      printf '%s\n' "$default_ref"
+      return 0
+    elif _dk_image_registry_is_ephemeral_override; then
+      if _dk_is_legacy_default_image_ref "$saved" ||
+         _dk_is_legacy_default_net_image_ref "$saved" ||
+         _dk_is_legacy_default_cpp_image_ref "$saved" ||
+         _dk_is_legacy_default_dind_image_ref "$saved" privileged ||
+         _dk_is_legacy_default_dind_image_ref "$saved" rootless; then
+        printf '%s\n' "$default_ref"
+        return 0
+      fi
+      local saved_tag="${saved##*:}" default_repo="${default_ref%:*}"
+      printf '%s:%s\n' "$default_repo" "$saved_tag"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$saved"
+}
+
+_dk_caller_set_env_var() {
+  local key="$1"
+  [[ -n "${!key:-}" ]] || return 1
+  if declare -F _dk_env_is_loaded >/dev/null 2>&1 && _dk_env_is_loaded "$key"; then
+    return 1
+  fi
+  return 0
+}
+
 _dk_resolve_service_image_ref() {
   local env_key="$1" default_ref="$2" saved=""
-  if [[ -n "${!env_key:-}" ]] && { ! declare -F _dk_env_is_loaded >/dev/null 2>&1 || ! _dk_env_is_loaded "$env_key"; }; then
+  if _dk_caller_set_env_var "$env_key"; then
     printf '%s\n' "${!env_key}"
     return 0
   fi
   if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
     saved="$(_dk_read_env "$env_key" 2>/dev/null || true)"
     if [[ -n "$saved" ]]; then
-      printf '%s\n' "$saved"
+      _dk_apply_ephemeral_image_override "$saved" "$default_ref"
       return 0
     fi
   fi
@@ -260,19 +377,26 @@ _dk_resolved_dind_image_ref() {
 }
 
 _dk_resolve_image_ref() {
-  local image explicit=""
+  local image explicit="" default_ref=""
   if [[ -n "${CAC_DOCKER_IMAGE:-}" ]] && { ! declare -F _dk_env_is_loaded >/dev/null 2>&1 || ! _dk_env_is_loaded CAC_DOCKER_IMAGE; }; then
     explicit="$CAC_DOCKER_IMAGE"
   fi
   image="${explicit:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
+  default_ref="$(_dk_default_image_ref)"
   if [[ -n "$image" ]]; then
-    if [[ -z "$explicit" ]] && _dk_is_legacy_default_image_ref "$image"; then
-      _dk_default_image_ref
-    else
-      printf '%s\n' "$image"
+    if [[ -z "$explicit" ]]; then
+      if _dk_image_registry_is_ephemeral_override || _dk_image_tag_is_ephemeral_override; then
+        _dk_apply_ephemeral_image_override "$image" "$default_ref"
+        return 0
+      fi
+      if _dk_is_legacy_default_image_ref "$image"; then
+        printf '%s\n' "$default_ref"
+        return 0
+      fi
     fi
+    printf '%s\n' "$image"
   else
-    _dk_default_image_ref
+    printf '%s\n' "$default_ref"
   fi
 }
 
@@ -280,27 +404,51 @@ _dk_pending_main_image=""
 _dk_pending_net_image=""
 
 _dk_resolve_effective_images_readonly() {
-  local raw_image raw_net_image default_main default_net
+  local raw_image raw_net_image default_main default_net ephemeral_override=0
+  local caller_main=0 caller_net=0
   default_main="$(_dk_default_image_ref)"
   default_net="$(_dk_default_net_image_ref)"
   _dk_pending_main_image=""
   _dk_pending_net_image=""
+  if _dk_image_registry_is_ephemeral_override || _dk_image_tag_is_ephemeral_override; then
+    ephemeral_override=1
+  fi
 
-  raw_image="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
+  if _dk_caller_set_env_var CAC_DOCKER_IMAGE; then
+    caller_main=1
+    raw_image="$CAC_DOCKER_IMAGE"
+  else
+    raw_image="$(_dk_read_env CAC_DOCKER_IMAGE)"
+    [[ -n "$raw_image" ]] || raw_image="${CAC_DOCKER_IMAGE:-}"
+  fi
   if [[ -n "$raw_image" ]]; then
-    _dk_image="$raw_image"
-    if [[ -z "${CAC_DOCKER_IMAGE:-}" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
-      _dk_pending_main_image="$default_main"
+    if [[ "$ephemeral_override" -eq 1 && "$caller_main" -eq 0 ]]; then
+      _dk_image="$(_dk_apply_ephemeral_image_override "$raw_image" "$default_main")"
+    else
+      _dk_image="$raw_image"
+      if [[ "$ephemeral_override" -eq 0 && "$caller_main" -eq 0 ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
+        _dk_pending_main_image="$default_main"
+      fi
     fi
   else
     _dk_image="$default_main"
   fi
 
-  raw_net_image="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
+  if _dk_caller_set_env_var CAC_NET_IMAGE; then
+    caller_net=1
+    raw_net_image="$CAC_NET_IMAGE"
+  else
+    raw_net_image="$(_dk_read_env CAC_NET_IMAGE)"
+    [[ -n "$raw_net_image" ]] || raw_net_image="${CAC_NET_IMAGE:-}"
+  fi
   if [[ -n "$raw_net_image" ]]; then
-    _dk_net_image="$raw_net_image"
-    if [[ -z "${CAC_NET_IMAGE:-}" ]] && _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
-      _dk_pending_net_image="$default_net"
+    if [[ "$ephemeral_override" -eq 1 && "$caller_net" -eq 0 ]]; then
+      _dk_net_image="$(_dk_apply_ephemeral_image_override "$raw_net_image" "$default_net")"
+    else
+      _dk_net_image="$raw_net_image"
+      if [[ "$ephemeral_override" -eq 0 && "$caller_net" -eq 0 ]] && _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
+        _dk_pending_net_image="$default_net"
+      fi
     fi
   else
     _dk_net_image="$default_net"
@@ -310,34 +458,57 @@ _dk_resolve_effective_images_readonly() {
 _dk_refresh_image_ref() {
   local raw_image raw_net_image raw_dind_image raw_dind_rootless_image raw_cpp_image target_ref=""
   local ephemeral_override=0
+  local caller_main=0 caller_net=0 caller_dind=0 caller_dind_rl=0 caller_cpp=0
   local -a migrate_ops=()
   _dk_pending_main_image=""
   _dk_pending_net_image=""
 
   # Never persist migrated image refs into .env when the caller supplied an ephemeral
   # CAC_IMAGE_REGISTRY or CAC_DOCKER_IMAGE_TAG override via process environment.
-  if _dk_image_registry_is_ephemeral_override || [[ "${_CAC_CALLER_SET_IMAGE_TAG:-0}" == "1" ]]; then
+  if _dk_image_registry_is_ephemeral_override || _dk_image_tag_is_ephemeral_override; then
     ephemeral_override=1
   fi
 
-  raw_image="${CAC_DOCKER_IMAGE:-$(_dk_read_env CAC_DOCKER_IMAGE)}"
+  if _dk_caller_set_env_var CAC_DOCKER_IMAGE; then
+    caller_main=1
+    raw_image="$CAC_DOCKER_IMAGE"
+  else
+    raw_image="$(_dk_read_env CAC_DOCKER_IMAGE)"
+    [[ -n "$raw_image" ]] || raw_image="${CAC_DOCKER_IMAGE:-}"
+  fi
   _dk_image="$(_dk_resolve_image_ref)"
-  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_DOCKER_IMAGE:-}" && -n "$raw_image" && "$raw_image" != "$_dk_image" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
+  if [[ "$ephemeral_override" -eq 0 && "$caller_main" -eq 0 && -n "$raw_image" && "$raw_image" != "$_dk_image" ]] && _dk_is_legacy_default_image_ref "$raw_image"; then
     _warn "Migrating old default Docker image ref '$raw_image' to '$(_dk_default_image_ref)'"
     migrate_ops+=(set CAC_DOCKER_IMAGE "$_dk_image")
   fi
-  raw_net_image="${CAC_NET_IMAGE:-$(_dk_read_env CAC_NET_IMAGE)}"
-  if [[ -z "${CAC_NET_IMAGE:-}" && -n "$raw_net_image" ]] && _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
-    _dk_net_image="$(_dk_default_net_image_ref)"
-    if [[ "$ephemeral_override" -eq 0 ]]; then
+  if _dk_caller_set_env_var CAC_NET_IMAGE; then
+    caller_net=1
+    raw_net_image="$CAC_NET_IMAGE"
+  else
+    raw_net_image="$(_dk_read_env CAC_NET_IMAGE)"
+    [[ -n "$raw_net_image" ]] || raw_net_image="${CAC_NET_IMAGE:-}"
+  fi
+  if [[ "$caller_net" -eq 0 && -n "$raw_net_image" ]]; then
+    if [[ "$ephemeral_override" -eq 1 ]]; then
+      _dk_net_image="$(_dk_apply_ephemeral_image_override "$raw_net_image" "$(_dk_default_net_image_ref)")"
+    elif _dk_is_legacy_default_net_image_ref "$raw_net_image"; then
+      _dk_net_image="$(_dk_default_net_image_ref)"
       _warn "Migrating old default gateway image ref '$raw_net_image' to '$_dk_net_image'"
       migrate_ops+=(set CAC_NET_IMAGE "$_dk_net_image")
+    else
+      _dk_net_image="$raw_net_image"
     fi
   else
     _dk_net_image="${raw_net_image:-$(_dk_default_net_image_ref)}"
   fi
-  raw_dind_image="${CAC_DIND_IMAGE:-$(_dk_read_env CAC_DIND_IMAGE)}"
-  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_DIND_IMAGE:-}" && -n "$raw_dind_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged"; then
+  if _dk_caller_set_env_var CAC_DIND_IMAGE; then
+    caller_dind=1
+    raw_dind_image="$CAC_DIND_IMAGE"
+  else
+    raw_dind_image="$(_dk_read_env CAC_DIND_IMAGE)"
+    [[ -n "$raw_dind_image" ]] || raw_dind_image="${CAC_DIND_IMAGE:-}"
+  fi
+  if [[ "$ephemeral_override" -eq 0 && "$caller_dind" -eq 0 && -n "$raw_dind_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_image" "privileged"; then
     if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
       target_ref="$(_dk_default_dind_image_ref privileged)"
     else
@@ -346,8 +517,14 @@ _dk_refresh_image_ref() {
     _warn "Migrating old default DinD image ref '$raw_dind_image' to '$target_ref'"
     migrate_ops+=(set CAC_DIND_IMAGE "$target_ref")
   fi
-  raw_dind_rootless_image="${CAC_DIND_ROOTLESS_IMAGE:-$(_dk_read_env CAC_DIND_ROOTLESS_IMAGE)}"
-  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_DIND_ROOTLESS_IMAGE:-}" && -n "$raw_dind_rootless_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless"; then
+  if _dk_caller_set_env_var CAC_DIND_ROOTLESS_IMAGE; then
+    caller_dind_rl=1
+    raw_dind_rootless_image="$CAC_DIND_ROOTLESS_IMAGE"
+  else
+    raw_dind_rootless_image="$(_dk_read_env CAC_DIND_ROOTLESS_IMAGE)"
+    [[ -n "$raw_dind_rootless_image" ]] || raw_dind_rootless_image="${CAC_DIND_ROOTLESS_IMAGE:-}"
+  fi
+  if [[ "$ephemeral_override" -eq 0 && "$caller_dind_rl" -eq 0 && -n "$raw_dind_rootless_image" ]] && _dk_is_legacy_default_dind_image_ref "$raw_dind_rootless_image" "rootless"; then
     if declare -F _dk_default_dind_image_ref >/dev/null 2>&1; then
       target_ref="$(_dk_default_dind_image_ref rootless)"
     else
@@ -356,8 +533,14 @@ _dk_refresh_image_ref() {
     _warn "Migrating old default rootless DinD image ref '$raw_dind_rootless_image' to '$target_ref'"
     migrate_ops+=(set CAC_DIND_ROOTLESS_IMAGE "$target_ref")
   fi
-  raw_cpp_image="${CAC_CPP_IMAGE:-$(_dk_read_env CAC_CPP_IMAGE)}"
-  if [[ "$ephemeral_override" -eq 0 && -z "${CAC_CPP_IMAGE:-}" && -n "$raw_cpp_image" ]] && _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image"; then
+  if _dk_caller_set_env_var CAC_CPP_IMAGE; then
+    caller_cpp=1
+    raw_cpp_image="$CAC_CPP_IMAGE"
+  else
+    raw_cpp_image="$(_dk_read_env CAC_CPP_IMAGE)"
+    [[ -n "$raw_cpp_image" ]] || raw_cpp_image="${CAC_CPP_IMAGE:-}"
+  fi
+  if [[ "$ephemeral_override" -eq 0 && "$caller_cpp" -eq 0 && -n "$raw_cpp_image" ]] && _dk_is_legacy_default_cpp_image_ref "$raw_cpp_image"; then
     if declare -F _dk_default_cpp_image_ref >/dev/null 2>&1; then
       target_ref="$(_dk_default_cpp_image_ref)"
     else
@@ -405,11 +588,18 @@ PY
   printf '%s\n' "$cwd"
 }
 
-_dk_workspace_host_current() {
+_dk_workspace_host_mounted() {
   local container_name source
   container_name=$(_dk_read_env CAC_CONTAINER_NAME)
   container_name="${container_name:-boris-main}"
   source=$(_dk_host_docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}' "$container_name" 2>/dev/null || true)
+  [[ -n "$source" ]] || return 1
+  printf '%s\n' "$source"
+}
+
+_dk_workspace_host_current() {
+  local source
+  source="$(_dk_workspace_host_mounted 2>/dev/null || true)"
   if [[ -n "$source" ]]; then
     printf '%s\n' "$source"
   else
@@ -460,9 +650,21 @@ _dk_init_readonly() {
   _dk_resolve_effective_images_readonly
 }
 
+_dk_refresh_legacy_tun_address() {
+  [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" && -w "$_dk_env_file" ]] || return 0
+  if _dk_caller_set_env_var TUN_ADDRESS; then
+    return 0
+  fi
+  if [[ "$(_dk_read_env TUN_ADDRESS 2>/dev/null || true)" == "172.19.0.1/30" ]]; then
+    _warn "Migrating legacy default TUN_ADDRESS (172.19.0.1/30 -> 198.18.0.1/30) in Docker .env"
+    _dk_write_env TUN_ADDRESS "198.18.0.1/30" || return 1
+  fi
+}
+
 _dk_init() {
   _dk_init_readonly || return 1
   _dk_refresh_image_ref || return 1
+  _dk_refresh_legacy_tun_address || return 1
   _dk_refresh_build_mode
   _dk_mounts_refresh_compose || return 1
   _dk_sync_secret_files || return 1
@@ -957,7 +1159,7 @@ _dk_prepare_pinned_runtime_image() {
   platform="$(_dk_docker_platform)" || return 1
 
   for img in "${targets[@]}"; do
-    if _dk_local_image_matches_platform "$img" "$platform"; then
+    if [[ "${CAC_DOCKER_REBUILD:-0}" != "1" ]] && _dk_local_image_matches_platform "$img" "$platform"; then
       _info "Pinned image already present: \033[1m${img}\033[0m (${platform})"
       continue
     fi
@@ -1039,14 +1241,54 @@ _dk_prompt_secret() {
 _dk_proxy_parse_tsv() {
   local uri="$1" docker_dir
   docker_dir="$(_docker_dir)"
-  python3 - "$docker_dir" "$uri" <<'PY'
+  python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from lib.protocols import parse
 
-proxy = parse(sys.argv[2])
+proxy = parse(sys.stdin.read().strip())
 print("\t".join([proxy.type, proxy.server, str(proxy.port), proxy.username, proxy.password]))
-PY
+' "$docker_dir" <<<"$uri"
+}
+
+_dk_validate_proxy_uri_for_singbox() {
+  local uri="$1" allow_unverified_hy2_pin="${2:-0}" raw_display="${3:-$1}" docker_dir="" py_err="" py_rc=0 line=""
+  docker_dir="$(_docker_dir)"
+  [[ -f "${docker_dir}/lib/protocols.py" ]] || return 0
+  py_err="$(CAC_ALLOW_UNVERIFIED_HY2_PIN="$allow_unverified_hy2_pin" python3 -c '
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from lib.protocols import parse
+
+try:
+    proxy = parse(sys.stdin.read().strip())
+except Exception:
+    raise SystemExit(2)
+
+if os.path.isfile(os.path.join(sys.argv[1], "lib", "singbox.py")):
+    from lib.singbox import build_outbound
+    try:
+        build_outbound(proxy)
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(3)
+' "$docker_dir" <<<"$uri" 2>&1 >/dev/null)" || py_rc=$?
+  if [[ "$py_rc" -eq 0 ]]; then
+    if [[ -n "$py_err" ]]; then
+      while IFS= read -r line; do
+        [[ -n "$line" ]] && _warn "${line#Warning: }"
+      done <<<"$py_err"
+    fi
+    return 0
+  fi
+  if [[ "$py_rc" -eq 3 && -n "$py_err" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && _err "$line"
+    done <<<"$py_err"
+    return 1
+  fi
+  _err "Unsupported or invalid proxy URI: $(_dk_mask_proxy_display "$raw_display")"
+  return 1
 }
 
 _dk_format_socks5_uri() {
@@ -1283,11 +1525,104 @@ _dk_net_tuning_bbr_enabled() {
   esac
 }
 
+_dk_ssh_enabled() {
+  local val=""
+  if [[ -n "${CAC_ENABLE_SSH+x}" && -n "${CAC_ENABLE_SSH}" ]]; then
+    val="$CAC_ENABLE_SSH"
+  elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
+    val="$(_dk_read_env CAC_ENABLE_SSH 2>/dev/null || true)"
+  fi
+  [[ "${val:-1}" != "0" ]]
+}
+
+_dk_host_ipv6_disabled() {
+  local host_os="" proc_dir="${CAC_HOST_IPV6_PROC_DIR:-/proc/sys/net/ipv6}"
+  host_os="$(_cac_host_os 2>/dev/null || echo macos)"
+  [[ "$host_os" == "linux" && ! -d "$proc_dir" ]]
+}
+
+_dk_compose_version_short() {
+  local raw=""
+  if [[ -n "${CAC_COMPOSE_VERSION_OVERRIDE:-}" ]]; then
+    printf '%s\n' "$CAC_COMPOSE_VERSION_OVERRIDE"
+    return 0
+  fi
+  raw="$(_dk_host_docker compose version --short 2>/dev/null | head -n 1 || true)"
+  raw="${raw%$'\r'}"
+  if [[ ! "$raw" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    raw="$(_dk_host_docker compose version 2>/dev/null | head -n 1 || true)"
+    raw="${raw%$'\r'}"
+    if [[ "$raw" =~ v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+      raw="${BASH_REMATCH[1]}"
+    fi
+  fi
+  printf '%s\n' "$raw"
+}
+
+_dk_compose_assert_yaml_tags_supported() {
+  local arg="" need_tags=0 ver="" major=0 minor=0 patch=0 reason_text="" i=0
+  local -a reasons=()
+  for arg in "$@"; do
+    case "$arg" in
+      */docker-compose.no-ipv6-sysctls.yml|docker-compose.no-ipv6-sysctls.yml)
+        need_tags=1
+        reasons+=("Linux ipv6.disable=1 host compatibility")
+        ;;
+      */docker-compose.dind.no-ipv6-sysctls.yml|docker-compose.dind.no-ipv6-sysctls.yml)
+        need_tags=1
+        ;;
+      */docker-compose.no-ssh.yml|docker-compose.no-ssh.yml)
+        need_tags=1
+        reasons+=("CAC_ENABLE_SSH=0")
+        ;;
+    esac
+  done
+  [[ "$need_tags" -eq 1 ]] || return 0
+  ver="$(_dk_compose_version_short)"
+  ver="${ver%$'\r'}"
+  if [[ "$ver" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    patch=$((10#${BASH_REMATCH[3]}))
+    if (( major < 2 || (major == 2 && (minor < 24 || (minor == 24 && patch < 4))) )); then
+      if (( ${#reasons[@]} > 0 )); then
+        reason_text="${reasons[0]}"
+        for (( i = 1; i < ${#reasons[@]}; i++ )); do
+          reason_text+=", ${reasons[$i]}"
+        done
+      else
+        reason_text="Compose override YAML tags (!override/!reset)"
+      fi
+      _err "Docker Compose v2.24.4+ is required for ${reason_text} (detected: ${ver})"
+      _info "Upgrade Docker Compose (e.g., docker-compose-plugin >= 2.24.4) and retry."
+      return 1
+    fi
+  fi
+  return 0
+}
+
 _dk_compose_files() {
-  local docker_dir mounts_file build_local=0 cpp_on=0 dind_on=0 dind_mode=""
+  local docker_dir mounts_file build_local=0 cpp_on=0 dind_on=0 dind_mode="" ipv6_disabled=0
   _dk_compose_files_result=()
   docker_dir=$(_docker_dir)
   _dk_compose_files_result+=("${_dk_compose_base[@]}")
+  if _dk_host_ipv6_disabled; then
+    ipv6_disabled=1
+    if [[ ! -f "${docker_dir}/docker-compose.no-ipv6-sysctls.yml" ]]; then
+      _err "Host kernel has IPv6 disabled, but required Compose override is missing: ${docker_dir}/docker-compose.no-ipv6-sysctls.yml"
+      _info "Restore docker/docker-compose.no-ipv6-sysctls.yml (or re-run 'cac update' / install.sh) before continuing."
+      return 1
+    fi
+    _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.no-ipv6-sysctls.yml")
+  fi
+  if ! _dk_ssh_enabled; then
+    if [[ ! -f "${docker_dir}/docker-compose.no-ssh.yml" ]]; then
+      _err "SSH is disabled (CAC_ENABLE_SSH=0), but required Compose override is missing: ${docker_dir}/docker-compose.no-ssh.yml"
+      _info "Restore docker/docker-compose.no-ssh.yml (or re-run 'cac update' / install.sh) before continuing."
+      return 1
+    fi
+    _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.no-ssh.yml")
+  fi
   if _dk_should_build_local; then
     build_local=1
     _dk_compose_files_result+=("-f" "${docker_dir}/${_dk_build_file}")
@@ -1328,6 +1663,14 @@ _dk_compose_files() {
     fi
     dind_mode="${dind_mode:-privileged}"
     _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind.yml")
+    if [[ "$ipv6_disabled" -eq 1 ]]; then
+      if [[ ! -f "${docker_dir}/docker-compose.dind.no-ipv6-sysctls.yml" ]]; then
+        _err "Host kernel has IPv6 disabled with DinD enabled, but required Compose override is missing: ${docker_dir}/docker-compose.dind.no-ipv6-sysctls.yml"
+        _info "Restore docker/docker-compose.dind.no-ipv6-sysctls.yml (or re-run 'cac update' / install.sh) before continuing."
+        return 1
+      fi
+      _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind.no-ipv6-sysctls.yml")
+    fi
     if [[ -f "${docker_dir}/docker-compose.dind-${dind_mode}.yml" ]]; then
       _dk_compose_files_result+=("-f" "${docker_dir}/docker-compose.dind-${dind_mode}.yml")
     fi
@@ -1341,12 +1684,265 @@ _dk_compose_files() {
   fi
 }
 
+_dk_normalize_compose_project_name() {
+  local raw="${1:-}" norm=""
+  norm="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+  while [[ -n "$norm" && "${norm:0:1}" != [a-z0-9] ]]; do
+    norm="${norm:1}"
+  done
+  printf '%s\n' "$norm"
+}
+
+_dk_default_compose_project() {
+  local base=""
+  base="$(_dk_normalize_compose_project_name "$(basename "$(_docker_dir)")")"
+  printf '%s\n' "${base:-docker}"
+}
+
+_dk_caller_compose_project_owns_dind_volume() {
+  local proj="$1" vol_suffix="" vol_out=""
+  [[ -n "$proj" && "$proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 1
+  for vol_suffix in cac_dind_data cac_dind_rootless_data; do
+    vol_out="$(_dk_host_docker volume inspect -f '{{.Name}}|{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}' "${proj}_${vol_suffix}" 2>/dev/null || true)"
+    vol_out="${vol_out//$'\r'/}"
+    vol_out="${vol_out%%$'\n'*}"
+    if [[ "$vol_out" == "${proj}_${vol_suffix}|${proj}|${vol_suffix}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+_dk_existing_compose_project() {
+  local include_dind=0 extra_dir=""
+  local -a owned_dirs=() owned_dirs_real=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --include-dind)
+        include_dind=1
+        shift
+        ;;
+      --extra-dir)
+        extra_dir="${2:-}"
+        if [[ -n "$extra_dir" ]]; then
+          owned_dirs+=("$extra_dir")
+          owned_dirs_real+=("$(cd -P "$extra_dir" 2>/dev/null && pwd || printf '%s' "$extra_dir")")
+        fi
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+
+  local docker_dir="" docker_dir_real="" net_name="" main_name="" dind_name=""
+  local entry="" cname="" expected_svc="" raw="" proj="" svc="" workdir="" cfg_files=""
+  local workdir_real="" cfg_item="" cfg_dir="" cfg_dir_real="" owned=0 od="" odr=""
+  local found_proj="" found_cname=""
+  local -a candidates=()
+
+  docker_dir="$(_docker_dir)"
+  docker_dir_real="$(cd -P "$docker_dir" 2>/dev/null && pwd || printf '%s' "$docker_dir")"
+  owned_dirs=("$docker_dir" ${owned_dirs[@]+"${owned_dirs[@]}"})
+  owned_dirs_real=("$docker_dir_real" ${owned_dirs_real[@]+"${owned_dirs_real[@]}"})
+
+  net_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || true)}"
+  net_name="${net_name:-boris-net}"
+  main_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME 2>/dev/null || true)}"
+  main_name="${main_name:-boris-main}"
+  candidates+=("${net_name}:${_dk_net_service}" "${main_name}:${_dk_service}")
+
+  if [[ "$include_dind" -eq 1 || "${_dk_force_dind_compose:-0}" == "1" ]] ||
+     { [[ "${_dk_suppress_dind_compose:-0}" != "1" ]] && declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; }; then
+    if declare -F _dk_dind_container_name >/dev/null 2>&1; then
+      dind_name="$(_dk_dind_container_name 2>/dev/null || true)"
+    else
+      dind_name="${CAC_DIND_CONTAINER_NAME:-$(_dk_read_env CAC_DIND_CONTAINER_NAME 2>/dev/null || true)}"
+      dind_name="${dind_name:-boris-dind}"
+    fi
+    [[ -n "$dind_name" ]] && candidates+=("${dind_name}:dind")
+  fi
+
+  for entry in "${candidates[@]}"; do
+    cname="${entry%%:*}"
+    expected_svc="${entry#*:}"
+    [[ -n "$cname" ]] || continue
+    raw="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cname" 2>/dev/null || true)"
+    raw="${raw//$'\r'/}"
+    raw="${raw%%$'\n'*}"
+    [[ "$raw" == *"|"* ]] || continue
+    IFS='|' read -r proj svc workdir cfg_files <<<"$raw"
+    [[ -n "$proj" && "$proj" != "<no value>" && "$proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
+    [[ "$svc" == "$expected_svc" ]] || continue
+
+    owned=0
+    if [[ -n "$workdir" && "$workdir" != "<no value>" ]]; then
+      workdir_real="$(cd -P "$workdir" 2>/dev/null && pwd || printf '%s' "$workdir")"
+      for od in "${owned_dirs[@]}"; do
+        [[ "$workdir" == "$od" ]] && { owned=1; break; }
+      done
+      if [[ "$owned" -eq 0 ]]; then
+        for odr in "${owned_dirs_real[@]}"; do
+          [[ "$workdir_real" == "$odr" ]] && { owned=1; break; }
+        done
+      fi
+    fi
+    if [[ "$owned" -eq 0 && -n "$cfg_files" && "$cfg_files" != "<no value>" ]]; then
+      while IFS= read -r cfg_item; do
+        [[ -n "$cfg_item" ]] || continue
+        cfg_dir="$(dirname "$cfg_item")"
+        cfg_dir_real="$(cd -P "$cfg_dir" 2>/dev/null && pwd || printf '%s' "$cfg_dir")"
+        for od in "${owned_dirs[@]}"; do
+          [[ "$cfg_dir" == "$od" ]] && { owned=1; break 2; }
+        done
+        for odr in "${owned_dirs_real[@]}"; do
+          [[ "$cfg_dir_real" == "$odr" ]] && { owned=1; break 2; }
+        done
+      done < <(printf '%s\n' "$cfg_files" | tr ',' '\n')
+    fi
+    [[ "$owned" -eq 1 ]] || continue
+
+    if [[ -n "$found_proj" && "$proj" != "$found_proj" ]]; then
+      _err "Conflicting Compose project labels across stack containers (${found_cname}=${found_proj}, ${cname}=${proj}); resolve the conflict or set COMPOSE_PROJECT_NAME (or CAC_COMPOSE_PROJECT_NAME) in docker/.env"
+      return 1
+    fi
+    found_proj="$proj"
+    found_cname="$cname"
+  done
+
+  [[ -n "$found_proj" ]] && printf '%s\n' "$found_proj"
+  return 0
+}
+
+# shellcheck disable=SC2120
+_dk_resolve_compose_project() {
+  local include_dind_flag="" existing_proj="" explicit_proj="" saved_proj="" caller_proj="" default_proj=""
+  [[ "${1:-}" == "--include-dind" ]] && include_dind_flag="--include-dind"
+
+  if [[ -n "${_dk_pinned_compose_project:-}" ]]; then
+    printf '%s\n' "$_dk_pinned_compose_project"
+    return 0
+  fi
+
+  explicit_proj="${CAC_COMPOSE_PROJECT_NAME:-$(_dk_read_env CAC_COMPOSE_PROJECT_NAME 2>/dev/null || true)}"
+  if [[ -n "$explicit_proj" ]]; then
+    if [[ ! "$explicit_proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+      _err "Invalid CAC_COMPOSE_PROJECT_NAME: ${explicit_proj}"
+      return 1
+    fi
+    printf '%s\n' "$explicit_proj"
+    return 0
+  fi
+
+  # Honor explicit COMPOSE_PROJECT_NAME saved in docker/.env (including as manual conflict resolution)
+  # before inspecting container labels; returning empty lets Docker Compose read it from docker/.env.
+  saved_proj="$(_dk_read_env COMPOSE_PROJECT_NAME 2>/dev/null || true)"
+  if [[ -n "$saved_proj" ]]; then
+    return 0
+  fi
+
+  existing_proj="$(_dk_existing_compose_project ${include_dind_flag:+"$include_dind_flag"})" || return 1
+  if [[ -n "$existing_proj" ]]; then
+    printf '%s\n' "$existing_proj"
+    return 0
+  fi
+
+  caller_proj="${COMPOSE_PROJECT_NAME:-}"
+  if [[ -n "$caller_proj" ]]; then
+    default_proj="$(_dk_default_compose_project)"
+    if [[ "$caller_proj" != "$default_proj" ]] && _dk_caller_compose_project_owns_dind_volume "$caller_proj"; then
+      printf '%s\n' "$caller_proj"
+      return 0
+    fi
+  fi
+
+  return 0
+}
+
+_dk_persist_compose_project_if_needed() {
+  local proj="$1" best_effort="${2:-0}" explicit_proj="" saved_proj="" default_proj=""
+  [[ -n "$proj" ]] || return 0
+  explicit_proj="${CAC_COMPOSE_PROJECT_NAME:-$(_dk_read_env CAC_COMPOSE_PROJECT_NAME 2>/dev/null || true)}"
+  if [[ -n "$explicit_proj" ]]; then
+    return 0
+  fi
+  saved_proj="$(_dk_read_env COMPOSE_PROJECT_NAME 2>/dev/null || true)"
+  default_proj="$(_dk_default_compose_project)"
+  if [[ -n "$saved_proj" || "$proj" == "$default_proj" ]]; then
+    return 0
+  fi
+  if [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" && -w "$_dk_env_file" ]] &&
+     _dk_write_env COMPOSE_PROJECT_NAME "$proj" >/dev/null 2>&1; then
+    _info "Preserved Compose project name '${proj}' in docker/.env"
+    return 0
+  fi
+  if [[ "$best_effort" -eq 1 ]]; then
+    _warn "Existing stack uses non-default Compose project '${proj}', but docker/.env could not be updated; set COMPOSE_PROJECT_NAME=${proj} in docker/.env before running 'cac docker start' to retain project-scoped volumes"
+    return 0
+  fi
+  _err "Existing stack uses non-default Compose project '${proj}', but docker/.env could not be updated"
+  _info "Set COMPOSE_PROJECT_NAME=${proj} in docker/.env and retry."
+  return 1
+}
+
+_dk_preserve_existing_compose_project() {
+  local best_effort=0 include_dind_flag="" explicit_proj="" discovered_proj="" saved_proj="" caller_proj="" default_proj=""
+  _dk_preserved_compose_project=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --best-effort) best_effort=1; shift ;;
+      --include-dind) include_dind_flag="--include-dind"; shift ;;
+      *) shift ;;
+    esac
+  done
+
+  if [[ -n "${_dk_pinned_compose_project:-}" ]]; then
+    _dk_preserved_compose_project="$_dk_pinned_compose_project"
+    return 0
+  fi
+
+  explicit_proj="${CAC_COMPOSE_PROJECT_NAME:-$(_dk_read_env CAC_COMPOSE_PROJECT_NAME 2>/dev/null || true)}"
+  if [[ -n "$explicit_proj" ]]; then
+    if [[ ! "$explicit_proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+      _err "Invalid CAC_COMPOSE_PROJECT_NAME: ${explicit_proj}"
+      return 1
+    fi
+    _dk_preserved_compose_project="$explicit_proj"
+    return 0
+  fi
+
+  saved_proj="$(_dk_read_env COMPOSE_PROJECT_NAME 2>/dev/null || true)"
+  if [[ -n "$saved_proj" ]]; then
+    return 0
+  fi
+
+  discovered_proj="$(_dk_existing_compose_project ${include_dind_flag:+"$include_dind_flag"})" || return 1
+  default_proj="$(_dk_default_compose_project)"
+
+  if [[ -z "$discovered_proj" ]]; then
+    caller_proj="${COMPOSE_PROJECT_NAME:-}"
+    if [[ -n "$caller_proj" && "$caller_proj" != "$default_proj" ]] && _dk_caller_compose_project_owns_dind_volume "$caller_proj"; then
+      discovered_proj="$caller_proj"
+    fi
+  fi
+
+  if [[ -z "$discovered_proj" ]]; then
+    return 0
+  fi
+
+  _dk_persist_compose_project_if_needed "$discovered_proj" "$best_effort" || return 1
+  _dk_preserved_compose_project="$discovered_proj"
+  return 0
+}
+
 # Resolve static Compose invocation arguments once for a bounded polling loop.
 # Callers declare local _dk_compose_prepared=1 and the _dk_prepared_* variables so
 # cached state is strictly scoped to that wait call and never leaks to later commands.
 _dk_compose_prepare_context() {
   _dk_compose_files || return 1
   _dk_prepared_compose_files=("${_dk_compose_files_result[@]}")
+  _dk_compose_assert_yaml_tags_supported "${_dk_prepared_compose_files[@]}" || return 1
   _dk_prepared_workspace_host="$(_dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
   _dk_prepared_platform="$(_dk_docker_platform)" || return 1
   _dk_prepared_uid="$(_dk_runtime_uid)"
@@ -1366,13 +1962,14 @@ _dk_compose_prepare_context() {
   _dk_prepared_dind_rootless_image="$(_dk_resolved_dind_image_ref rootless)"
   _dk_prepared_image_version="${CAC_IMAGE_VERSION:-$(_dk_effective_image_tag)}"
   _dk_prepared_ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND 2>/dev/null || true)}"
+  _dk_prepared_compose_project="$(_dk_resolve_compose_project)" || return 1
 }
 
 _dk_compose() {
   local workspace_host platform data_dir_abs subcmd="${1:-}" dind_mode="privileged" dind_ws_mode="rw"
-  local runtime_uid runtime_gid ssh_bind_raw=""
+  local runtime_uid runtime_gid ssh_bind_raw="" existing_proj=""
   local resolved_base_img="" resolved_net_img="" resolved_cpp_img="" resolved_dind_img="" resolved_dind_rl_img="" resolved_image_ver=""
-  local -a files=() compose_extra_env=()
+  local -a files=() compose_extra_env=() compose_unset_env=()
   if [[ "${_dk_compose_prepared:-0}" == "1" ]]; then
     files=("${_dk_prepared_compose_files[@]}")
     workspace_host="$_dk_prepared_workspace_host"
@@ -1388,6 +1985,7 @@ _dk_compose() {
     resolved_dind_rl_img="${_dk_prepared_dind_rootless_image:-$(_dk_resolved_dind_image_ref rootless)}"
     resolved_image_ver="${_dk_prepared_image_version:-v${CAC_VERSION:-dev}}"
     ssh_bind_raw="${_dk_prepared_ssh_bind:-}"
+    existing_proj="${_dk_prepared_compose_project:-}"
   else
     case "$subcmd" in
       up|create|run|restart)
@@ -1397,12 +1995,17 @@ _dk_compose() {
     esac
     _dk_compose_files || return 1
     files=("${_dk_compose_files_result[@]}")
+    _dk_compose_assert_yaml_tags_supported "${files[@]}" || return 1
     case "$subcmd" in
       stop|down|logs|ps|images|rm|config|build)
         workspace_host="$(_dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
         ;;
       *)
-        workspace_host=$(_dk_workspace_host_abs) || return 1
+        if [[ "${_dk_net_only_compose:-0}" == "1" ]]; then
+          workspace_host="$(_dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
+        else
+          workspace_host=$(_dk_workspace_host_abs) || return 1
+        fi
         ;;
     esac
     platform="$(_dk_docker_platform)" || return 1
@@ -1421,18 +2024,21 @@ _dk_compose() {
     resolved_dind_rl_img="$(_dk_resolved_dind_image_ref rootless)"
     resolved_image_ver="${CAC_IMAGE_VERSION:-$(_dk_effective_image_tag)}"
     ssh_bind_raw="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND 2>/dev/null || true)}"
+    existing_proj="$(_dk_resolve_compose_project)" || return 1
   fi
   case "$subcmd" in
     up|create|run)
       data_dir_abs="$(_dk_data_dir_abs)" || return 1
       _dk_assert_safe_data_dir_path "$data_dir_abs" || return 1
-      _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+      if [[ "${_dk_net_only_compose:-0}" != "1" ]]; then
+        _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+      fi
       if [[ "${_dk_suppress_dind_compose:-0}" != "1" ]] && declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
         _dk_dind_assert_mode_allowed "$dind_mode" || return 1
         if [[ "${_dk_skip_dind_host_preflight:-0}" != "1" ]] && declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
           _dk_dind_preflight_rootless_host "$dind_mode" || return 1
         fi
-        _dk_dind_warn_sensitive_workspace "$workspace_host"
+        [[ "${_dk_net_only_compose:-0}" != "1" ]] && _dk_dind_warn_sensitive_workspace "$workspace_host"
       fi
       mkdir -p "${data_dir_abs}/root" "${data_dir_abs}/home" 2>/dev/null || true
       ;;
@@ -1440,9 +2046,19 @@ _dk_compose() {
   if [[ "$ssh_bind_raw" == "localhost" ]]; then
     compose_extra_env+=(CAC_HOST_SSH_BIND=127.0.0.1)
   fi
-  env -u DOCKER_HOST -u DOCKER_CONTEXT \
-    -u PROXY_URI -u CAC_SINGBOX_CONFIG_B64 \
-    -u CAC_SSH_PASSWORD -u CAC_ROOT_PASSWORD -u CAC_ROOT_PASSWORD_HASH \
+  compose_unset_env=(
+    -u DOCKER_HOST -u DOCKER_CONTEXT
+    -u COMPOSE_ENV_FILES -u COMPOSE_DISABLE_ENV_FILE
+    -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_PATH_SEPARATOR -u COMPOSE_IGNORE_ORPHANS
+    -u PROXY_URI -u CAC_SINGBOX_CONFIG_B64
+    -u CAC_SSH_PASSWORD -u CAC_ROOT_PASSWORD -u CAC_ROOT_PASSWORD_HASH
+  )
+  if [[ -n "$existing_proj" ]]; then
+    compose_extra_env+=(COMPOSE_PROJECT_NAME="$existing_proj")
+  else
+    compose_unset_env+=(-u COMPOSE_PROJECT_NAME)
+  fi
+  env "${compose_unset_env[@]}" \
     BUILDKIT_PROGRESS="${BUILDKIT_PROGRESS:-plain}" \
     COMPOSE_PROGRESS="${COMPOSE_PROGRESS:-plain}" \
     CAC_DOCKER_PLATFORM="$platform" \
@@ -1465,7 +2081,7 @@ _dk_compose() {
 _dk_wait_runtime_ready() {
   local net_state="" dind_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail="" dind_on=0
   local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
-  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind=""
+  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind="" _dk_prepared_compose_project=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
   local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image="" _dk_prepared_image_version=""
   local -a _dk_prepared_compose_files=()
@@ -1535,7 +2151,7 @@ _dk_wait_runtime_ready() {
 
 _dk_wait_net_ready() {
   local net_state="" ready_rc="" singbox_enabled="" ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
-  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind=""
+  local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind="" _dk_prepared_compose_project=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
   local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image="" _dk_prepared_image_version=""
   local -a _dk_prepared_compose_files=()
@@ -1587,9 +2203,9 @@ _dk_restart_net_only() {
     _dk_load_env
   fi
   main_state="$(_dk_container_state)"
-  workspace_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
+  workspace_host="$(_dk_workspace_host_mounted 2>/dev/null || _dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
   _info "Restarting network gateway only (workstation container stays running)..."
-  _dk_skip_dind_host_preflight=1 CAC_WORKSPACE_HOST="$workspace_host" _dk_compose up -d --no-deps --force-recreate "$_dk_net_service" || return 1
+  _dk_net_only_compose=1 _dk_skip_dind_host_preflight=1 CAC_WORKSPACE_HOST="$workspace_host" _dk_compose up -d --no-deps --force-recreate "$_dk_net_service" || return 1
   if _dk_wait_net_ready; then
     if [[ "$main_state" == "running" ]]; then
       _ok "Network gateway restarted; workstation container stayed running and reconnected automatically"

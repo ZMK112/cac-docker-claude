@@ -28,7 +28,7 @@ LABEL com.cac-docker-claude.project="true" \
 USER root
 RUN --mount=type=cache,id=apk-cache-dind-${TARGETARCH},target=/etc/apk/cache,sharing=locked \
     set -eu; \
-    apk add su-exec iproute2 util-linux-misc
+    apk add su-exec iproute2 util-linux-misc libcap-getcap libcap-setcap
 
 COPY docker/dind-entrypoint.sh /usr/local/bin/cac-dind-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/cac-dind-entrypoint.sh

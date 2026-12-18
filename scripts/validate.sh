@@ -160,7 +160,7 @@ trap cleanup_tmp_work EXIT
 
 # Direct CLI end-to-end
 mkdir -p "${tmp_work}/direct/docker/lib"
-cp docker/docker-compose.yml "${tmp_work}/direct/docker/docker-compose.yml"
+cp docker/docker-compose.yml docker/docker-compose.no-ipv6-sysctls.yml "${tmp_work}/direct/docker/"
 cp docker/lib/dotenv.py "${tmp_work}/direct/docker/lib/dotenv.py"
 cat > "${tmp_work}/direct/docker/.env" <<'EOF'
 PROXY_URI=socks5h://host.docker.internal:17890

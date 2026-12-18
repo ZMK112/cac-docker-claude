@@ -331,8 +331,9 @@ if env_file and os.path.isfile(env_file):
     try:
         from lib.dotenv import parse
         env_data = dict(parse(Path(env_file)))
-    except Exception:
-        env_data = {}
+    except Exception as exc:
+        print(f"error: failed to parse Docker env file {env_file}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
 
 def resolve_secret(key: str) -> str:
     return env_data.get(key, "")
@@ -452,16 +453,24 @@ _dk_migrate_inspect_stack() {
   net_plat="$(_dk_image_platform "$target_net_img")"
   [[ "$dind_on" == "1" && -n "$target_dind_img" ]] && dind_plat="$(_dk_image_platform "$target_dind_img")"
 
-  python3 - "$main_json" "$net_json" "$dind_json" "$dind_on" "$dind_mode" \
+  python3 - "$dind_on" "$dind_mode" \
     "$target_main_id" "$target_net_id" "$target_dind_id" \
-    "$target_platform" "$main_plat" "$net_plat" "$dind_plat" <<'PY'
-import json, sys
+    "$target_platform" "$main_plat" "$net_plat" "$dind_plat" \
+    3<<<"$main_json" 4<<<"$net_json" 5<<<"$dind_json" <<'PY'
+import json, os, sys
 
 (
-    main_raw, net_raw, dind_raw, dind_on_s, dind_mode,
+    dind_on_s, dind_mode,
     target_main_id, target_net_id, target_dind_id,
     target_platform, main_plat, net_plat, dind_plat,
-) = sys.argv[1:13]
+) = sys.argv[1:10]
+
+with os.fdopen(3, "r", encoding="utf-8") as fh:
+    main_raw = fh.read()
+with os.fdopen(4, "r", encoding="utf-8") as fh:
+    net_raw = fh.read()
+with os.fdopen(5, "r", encoding="utf-8") as fh:
+    dind_raw = fh.read()
 
 def load_first(raw: str):
     if not raw.strip():
@@ -636,7 +645,11 @@ _dk_migrate_find_legacy_sidecars() {
 _dk_migrate_cleanup_conflicting_networks() {
   local lan_subnet="$1" dind_subnet="$2" docker_dir="$3"
   local current_proj="" net_list="" net_inspect=""
-  current_proj="$(basename "$docker_dir" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+  current_proj="${_dk_pinned_compose_project:-$(_dk_read_env COMPOSE_PROJECT_NAME 2>/dev/null || true)}"
+  current_proj="$(_dk_normalize_compose_project_name "$current_proj")"
+  if [[ -z "$current_proj" ]]; then
+    current_proj="$(_dk_normalize_compose_project_name "$(basename "$docker_dir")")"
+  fi
   net_list="$(_dk_host_docker network ls --format '{{.Name}}' 2>/dev/null || true)"
   [[ -n "$net_list" ]] || return 0
 
@@ -971,6 +984,7 @@ _dk_cmd_migrate() {
   local raw_cpp_image="" target_cpp_image_env="" need_cpp_image_update=0
   local need_ssh_pw_rotate=0 need_env_chmod=0 need_secrets_sync=0 need_mounts_refresh=0
   local need_mihomo_rerender=0 mihomo_rendered_b64="" mihomo_rendered_policy="" mihomo_source=""
+  local need_tun_addr_migrate=0
   local need_dind_mode_fix=0
   local need_root_cac_env_clean=0 has_legacy_root_state=0
   local -a legacy_root_symlinks=()
@@ -1112,6 +1126,11 @@ _dk_cmd_migrate() {
       actions+=("[env] Backfill ${#env_updates[@]} missing dual-container default key(s): ${upd_keys[*]}")
     fi
 
+    if [[ "$(_dk_read_env TUN_ADDRESS 2>/dev/null || true)" == "172.19.0.1/30" ]]; then
+      need_tun_addr_migrate=1
+      actions+=("[net] Migrate legacy default TUN_ADDRESS (172.19.0.1/30 -> 198.18.0.1/30) to avoid Docker bridge subnet overlap")
+    fi
+
     # SSH password hardening
     local ssh_enabled="" ssh_pw=""
     ssh_enabled="$(_dk_read_env CAC_ENABLE_SSH 2>/dev/null || true)"
@@ -1158,7 +1177,12 @@ _dk_cmd_migrate() {
       if [[ -n "$mihomo_source" && -f "$mihomo_source" ]]; then
         local direct_kw="" rendered=""
         direct_kw="$(_dk_effective_direct_keywords)"
-        if rendered="$(_dk_render_mihomo_chain_b64 "$mihomo_source" "$direct_kw" 2>/dev/null)"; then
+        if [[ "$need_tun_addr_migrate" -eq 1 && -z "${TUN_ADDRESS:-}" ]]; then
+          rendered="$(TUN_ADDRESS="198.18.0.1/30" _dk_render_mihomo_chain_b64 "$mihomo_source" "$direct_kw" 2>/dev/null || true)"
+        else
+          rendered="$(_dk_render_mihomo_chain_b64 "$mihomo_source" "$direct_kw" 2>/dev/null || true)"
+        fi
+        if [[ -n "$rendered" ]]; then
           IFS=$'\t' read -r mihomo_rendered_b64 mihomo_rendered_policy <<<"$rendered"
           if [[ -n "$mihomo_rendered_b64" && "$mihomo_rendered_b64" != "$existing_b64" ]]; then
             need_mihomo_rerender=1
@@ -1183,12 +1207,20 @@ _dk_cmd_migrate() {
     fi
 
     # .secrets sync
-    local secrets_dir=""
+    local secrets_dir="" secrets_rc=0
     secrets_dir="$(_dk_secrets_dir)" || secrets_dir="${docker_dir}/.secrets"
-    if [[ "$need_ssh_pw_rotate" -eq 1 || "$need_mihomo_rerender" -eq 1 ]] \
-      || _dk_migrate_secrets_need_sync "$secrets_dir" "$audit_env_file" "$docker_dir"; then
+    if [[ "$need_ssh_pw_rotate" -eq 1 || "$need_mihomo_rerender" -eq 1 ]]; then
       need_secrets_sync=1
       actions+=("[secrets] Sync isolated secret files (.secrets/net.env & .secrets/cac.env, mode 0600)")
+    else
+      _dk_migrate_secrets_need_sync "$secrets_dir" "$audit_env_file" "$docker_dir" || secrets_rc=$?
+      if [[ "$secrets_rc" -eq 0 ]]; then
+        need_secrets_sync=1
+        actions+=("[secrets] Sync isolated secret files (.secrets/net.env & .secrets/cac.env, mode 0600)")
+      elif [[ "$secrets_rc" -eq 2 ]]; then
+        _err "Cannot audit .secrets sync because ${audit_env_file} failed to parse; refusing to overwrite secret files."
+        return 1
+      fi
     fi
 
     # Extra mounts compose sync (also inspect legacy ~/.cac-dist/docker/mounts.json if pending migration)
@@ -1304,7 +1336,7 @@ _dk_cmd_migrate() {
       if [[ "${#obsolete_keys_found[@]}" -gt 0 || "${#env_updates[@]}" -gt 0 || "$need_image_update" -eq 1 \
         || "$need_net_image_update" -eq 1 || "$need_dind_image_update" -eq 1 || "$need_dind_rootless_update" -eq 1 \
         || "$need_cpp_image_update" -eq 1 || "$need_ssh_pw_rotate" -eq 1 || "$need_dind_mode_fix" -eq 1 \
-        || "$need_mihomo_rerender" -eq 1 || "$need_secrets_sync" -eq 1 || "$need_mounts_refresh" -eq 1 ]]; then
+        || "$need_tun_addr_migrate" -eq 1 || "$need_mihomo_rerender" -eq 1 || "$need_secrets_sync" -eq 1 || "$need_mounts_refresh" -eq 1 ]]; then
         config_mutated=1
       fi
 
@@ -1454,6 +1486,17 @@ _dk_cmd_migrate() {
     echo ""
   fi
 
+  # Snapshot existing owned Compose project BEFORE Phase 1 relinks ~/.cac/docker or removes ~/.cac-dist,
+  # so non-default project names (and their DinD data volumes) are preserved across layout migration.
+  local pre_migrate_proj=""
+  if [[ "$docker_ok" -eq 1 ]]; then
+    local -a pre_owned_dirs=()
+    [[ -e "${cac_home}/docker" || -L "${cac_home}/docker" ]] && pre_owned_dirs+=(--extra-dir "${cac_home}/docker")
+    [[ -d "${HOME}/.cac-dist/docker" ]] && pre_owned_dirs+=(--extra-dir "${HOME}/.cac-dist/docker")
+    [[ -d "$source_docker" ]] && pre_owned_dirs+=(--extra-dir "$source_docker")
+    pre_migrate_proj="$(_dk_existing_compose_project --include-dind ${pre_owned_dirs[@]+"${pre_owned_dirs[@]}"} 2>/dev/null || true)"
+  fi
+
   # ── Execute Phase 1: Host layout & legacy entrypoints ────────────
   if [[ "$manage_layout" -eq 1 ]]; then
     if [[ "$need_docker_link" -eq 1 ]]; then
@@ -1567,6 +1610,10 @@ _dk_cmd_migrate() {
       migrate_env_ops+=(set CAC_DIND_MODE "rootless" del CAC_DIND_ALLOW_LINUX_PRIVILEGED)
       migrate_env_notes+=("Switched CAC_DIND_MODE -> rootless for native Linux host")
     fi
+    if [[ "$need_tun_addr_migrate" -eq 1 ]]; then
+      migrate_env_ops+=(set TUN_ADDRESS "198.18.0.1/30")
+      migrate_env_notes+=("Updated legacy TUN_ADDRESS -> 198.18.0.1/30")
+    fi
     if [[ "$need_mihomo_rerender" -eq 1 && -n "$mihomo_rendered_b64" ]]; then
       migrate_env_ops+=(set CAC_SINGBOX_CONFIG_B64 "$mihomo_rendered_b64")
       [[ -n "$mihomo_rendered_policy" ]] && migrate_env_ops+=(set CAC_PROXY_CHAIN_POLICY "$mihomo_rendered_policy")
@@ -1647,6 +1694,15 @@ _dk_cmd_migrate() {
     fi
 
     if [[ "$need_recreate" -eq 1 ]]; then
+      local _dk_pinned_compose_project=""
+      _dk_preserve_existing_compose_project --best-effort --include-dind || return 1
+      _dk_pinned_compose_project="$_dk_preserved_compose_project"
+      if [[ -z "$_dk_pinned_compose_project" && -n "$pre_migrate_proj" && -z "$(_dk_read_env COMPOSE_PROJECT_NAME 2>/dev/null || true)" ]]; then
+        _dk_persist_compose_project_if_needed "$pre_migrate_proj" 1
+        if [[ "$pre_migrate_proj" != "$(_dk_default_compose_project)" ]]; then
+          _dk_pinned_compose_project="$pre_migrate_proj"
+        fi
+      fi
       _dk_port_stop_all
       _dk_clip_stop --quiet || true
       _info "Stopping existing containers (preserving ${data_dir_abs})..."

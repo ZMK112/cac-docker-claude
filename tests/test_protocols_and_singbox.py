@@ -640,6 +640,128 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             dom_idx = rules.index({"domain": ["corp.local"], "ip_is_private": True, "outbound": "internal-direct"})
             self.assertLess(imds_idx, dom_idx)
 
+    def test_default_tun_address_and_domain_direct_dns_bootstrap(self) -> None:
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from docker.lib.singbox import patch_gateway_config
+
+        root = Path(__file__).resolve().parents[1]
+        # 1. Default TUN_ADDRESS in config.py uses RFC 2544 198.18.0.1/30 (never Docker bridge 172.19.0.1/30).
+        env = os.environ.copy()
+        env.pop("TUN_ADDRESS", None)
+        env["PYTHONPATH"] = str(root / "docker")
+        env["PROXY_URI"] = "socks5://198.51.100.20:1080"
+        cfg_default = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env, text=True))
+        tun_ib = next(ib for ib in cfg_default["inbounds"] if ib["type"] == "tun")
+        self.assertEqual(tun_ib["address"], ["198.18.0.1/30"])
+        self.assertFalse(any(s.get("tag") == "bootstrap-dns" for s in cfg_default["dns"]["servers"]))
+
+        # 2. Domain-based CAC_DIRECT_DNS_SERVER adds IP bootstrap-dns and points direct-dns.domain_resolver to it.
+        cfg_dom = render(
+            parse("socks5://198.51.100.20:1080"),
+            dns_server="https://1.1.1.1/dns-query",
+            direct_dns_server="https://dns.alidns.com/dns-query",
+            direct_domain_keywords=["internal.example"],
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            bootstrap_dns_server="127.0.0.11",
+        )
+        srv_by_tag = {s["tag"]: s for s in cfg_dom["dns"]["servers"]}
+        self.assertIn("bootstrap-dns", srv_by_tag)
+        self.assertEqual(srv_by_tag["bootstrap-dns"]["server"], "127.0.0.11")
+        self.assertEqual(srv_by_tag["direct-dns"]["server"], "dns.alidns.com")
+        self.assertEqual(srv_by_tag["direct-dns"]["domain_resolver"], "bootstrap-dns")
+
+        # Non-IP bootstrap_dns_server is rejected.
+        with self.assertRaises(ValueError):
+            render(
+                parse("socks5://198.51.100.20:1080"),
+                dns_server="https://1.1.1.1/dns-query",
+                direct_dns_server="https://dns.alidns.com/dns-query",
+                direct_domain_keywords=[],
+                tun_address="198.18.0.1/30",
+                tun_mtu=9000,
+                bootstrap_dns_server="dns.google",
+            )
+
+        # 3. patch_gateway_config also wires bootstrap-dns for domain-based direct-dns (Mihomo mode).
+        with tempfile.TemporaryDirectory() as td:
+            p = f"{td}/mihomo-dom-dns.json"
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "dns": {"servers": [{"tag": "direct-dns", "type": "udp", "server": "127.0.0.11"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                    "outbounds": [{"type": "direct", "tag": "internal-direct"}],
+                    "route": {"rules": [{"ip_is_private": True, "action": "reject"}]},
+                }, fh)
+            patch_gateway_config(
+                p,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_dns_server="tls://dns.alidns.com",
+                bootstrap_dns_server="127.0.0.11",
+            )
+            with open(p, "r", encoding="utf-8") as fh:
+                patched = json.load(fh)
+            psrv = {s["tag"]: s for s in patched["dns"]["servers"]}
+            self.assertEqual(psrv["bootstrap-dns"]["server"], "127.0.0.11")
+            self.assertEqual(psrv["direct-dns"]["type"], "tls")
+            self.assertEqual(psrv["direct-dns"]["server"], "dns.alidns.com")
+            self.assertEqual(psrv["direct-dns"]["domain_resolver"], "bootstrap-dns")
+
+            # 4. patch_gateway_config preserves custom baked DoH direct-dns when direct_dns_server="",
+            #    rewrites baked type="local" direct-dns to bootstrap_dns_server, and patches tun_address.
+            p_baked = f"{td}/mihomo-baked-preserve.json"
+            with open(p_baked, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "dns": {"servers": [{"tag": "direct-dns", "type": "https", "server": "dns.alidns.com", "path": "/dns-query"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"]}],
+                    "outbounds": [{"type": "direct", "tag": "internal-direct"}],
+                    "route": {"rules": [{"ip_is_private": True, "action": "reject"}]},
+                }, fh)
+            patch_gateway_config(
+                p_baked,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_dns_server="",
+                bootstrap_dns_server="127.0.0.11",
+                tun_address="198.18.0.1/30",
+            )
+            with open(p_baked, "r", encoding="utf-8") as fh:
+                patched_baked = json.load(fh)
+            bsrv = {s["tag"]: s for s in patched_baked["dns"]["servers"]}
+            self.assertEqual(bsrv["direct-dns"]["type"], "https")
+            self.assertEqual(bsrv["direct-dns"]["server"], "dns.alidns.com")
+            self.assertEqual(bsrv["direct-dns"]["domain_resolver"], "bootstrap-dns")
+            self.assertEqual(bsrv["bootstrap-dns"]["server"], "127.0.0.11")
+            tun_ib = next(ib for ib in patched_baked["inbounds"] if ib.get("type") == "tun")
+            self.assertEqual(tun_ib["address"], ["198.18.0.1/30"])
+
+            p_local = f"{td}/mihomo-baked-local.json"
+            with open(p_local, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "dns": {"servers": [{"tag": "direct-dns", "type": "local"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                    "outbounds": [{"type": "direct", "tag": "internal-direct"}],
+                    "route": {"rules": [{"ip_is_private": True, "action": "reject"}]},
+                }, fh)
+            patch_gateway_config(
+                p_local,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_dns_server="",
+                bootstrap_dns_server="127.0.0.11",
+            )
+            with open(p_local, "r", encoding="utf-8") as fh:
+                patched_local = json.load(fh)
+            lsrv = {s["tag"]: s for s in patched_local["dns"]["servers"]}
+            self.assertEqual(lsrv["direct-dns"]["type"], "udp")
+            self.assertEqual(lsrv["direct-dns"]["server"], "127.0.0.11")
+
 
 if __name__ == "__main__":
     unittest.main()

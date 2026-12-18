@@ -3,9 +3,15 @@
 services:
   dind:
     image: ${CAC_DIND_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind:v0.2.35}
+    environment:
+      CAC_DIND_MODE: privileged
     privileged: true
     volumes:
       - cac_dind_data:/var/lib/docker
+
+  cac:
+    environment:
+      CAC_DIND_MODE: privileged
 
 volumes:
   cac_dind_data:

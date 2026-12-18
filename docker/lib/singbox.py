@@ -52,6 +52,7 @@ def render(
     dind_gateway_listen_ip: str = "",
     dind_lan_subnet: str = "",
     dind_ip: str = "",
+    bootstrap_dns_server: str = "127.0.0.11",
 ) -> dict[str, Any]:
     """Build a complete sing-box TUN (+ optional LAN DNS gateway) config dict."""
     extra_excludes = [dind_lan_subnet] if dind_lan_subnet else []
@@ -65,7 +66,12 @@ def render(
         dns_inbound_tags.append("dns-in-dind")
     return {
         "log": {"level": "warn"},
-        "dns": dns_section(dns_server, direct_dns_server, direct_domain_keywords),
+        "dns": dns_section(
+            dns_server,
+            direct_dns_server,
+            direct_domain_keywords,
+            bootstrap_dns_server=bootstrap_dns_server,
+        ),
         "inbounds": inbounds,
         "outbounds": [build_outbound(proxy), {"type": "direct", "tag": "direct"}],
         "route": _route_section(
@@ -90,7 +96,13 @@ def is_ip_address(value: str) -> bool:
         return False
 
 
-def dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
+def dns_server(
+    tag: str,
+    server: str,
+    detour: str | None,
+    *,
+    domain_resolver: str | None = None,
+) -> dict[str, Any]:
     raw_server = (server or "").strip()
     if not raw_server:
         raise ValueError(f"DNS server for {tag!r} cannot be empty")
@@ -133,11 +145,23 @@ def dns_server(tag: str, server: str, detour: str | None) -> dict[str, Any]:
     }
     if server_type in {"https", "h3"}:
         item["path"] = parsed.path or "/dns-query"
-    if host and tag != "direct-dns" and not is_ip_address(host):
-        item["domain_resolver"] = "direct-dns"
+    if host and not is_ip_address(host):
+        if domain_resolver:
+            item["domain_resolver"] = domain_resolver
+        elif tag != "direct-dns":
+            item["domain_resolver"] = "direct-dns"
     if detour:
         item["detour"] = detour
     return item
+
+
+def _bootstrap_dns_entry(bootstrap_dns_server: str) -> dict[str, Any]:
+    raw = (bootstrap_dns_server or "").strip() or "127.0.0.11"
+    entry = dns_server("bootstrap-dns", raw, None)
+    host = str(entry.get("server") or "").strip()
+    if entry.get("type") == "local" or not host or not is_ip_address(host):
+        raise ValueError(f"Bootstrap DNS server must be a literal IP address, got: {raw!r}")
+    return entry
 
 
 def dns_section(
@@ -147,11 +171,16 @@ def dns_section(
     *,
     final_policy: str = "proxy",
     internal_domains: list[str] | None = None,
+    bootstrap_dns_server: str = "127.0.0.11",
 ) -> dict[str, Any]:
-    servers = [
-        dns_server("direct-dns", direct_server, None),
-        dns_server("remote-dns", server, final_policy),
-    ]
+    direct_srv = dns_server("direct-dns", direct_server, None)
+    servers: list[dict[str, Any]] = []
+    direct_host = str(direct_srv.get("server") or "").strip()
+    if direct_host and not is_ip_address(direct_host):
+        servers.append(_bootstrap_dns_entry(bootstrap_dns_server))
+        direct_srv["domain_resolver"] = "bootstrap-dns"
+    servers.append(direct_srv)
+    servers.append(dns_server("remote-dns", server, final_policy))
     dns: dict[str, Any] = {
         "servers": servers,
         "final": "remote-dns",
@@ -587,6 +616,8 @@ def patch_gateway_config(
     dind_ip: str = "",
     allow_lan_cidrs_raw: str | None = None,
     direct_dns_server: str = "",
+    bootstrap_dns_server: str = "",
+    tun_address: str = "",
 ) -> None:
     """Normalize a pre-rendered (base64 Mihomo) sing-box JSON config for gateway use.
 
@@ -612,6 +643,7 @@ def patch_gateway_config(
 
     # Align direct-dns server with pre-TUN DNS / CAC_DIRECT_DNS_SERVER (avoiding `local` self-loop).
     clean_direct_dns = (direct_dns_server or "").strip()
+    fallback_bootstrap_ip = (bootstrap_dns_server or "").strip() or "127.0.0.11"
     dns_cfg = cfg.get("dns")
     if isinstance(dns_cfg, dict) and isinstance(dns_cfg.get("servers"), list):
         for srv in dns_cfg["servers"]:
@@ -624,20 +656,85 @@ def patch_gateway_config(
                     f"Refusing non-direct-dns server {srv.get('tag')!r} with type=local "
                     "(would bypass proxy or self-loop)"
                 )
+        existing_direct_idx = next(
+            (
+                idx
+                for idx, srv in enumerate(dns_cfg["servers"])
+                if isinstance(srv, dict) and srv.get("tag") == "direct-dns"
+            ),
+            None,
+        )
+        existing_direct = dns_cfg["servers"][existing_direct_idx] if existing_direct_idx is not None else None
+        existing_direct_is_local = (
+            isinstance(existing_direct, dict)
+            and str(existing_direct.get("type") or "").strip().lower() == "local"
+        )
         if clean_direct_dns and clean_direct_dns.lower() != "local":
             new_srv = dns_server("direct-dns", clean_direct_dns, None)
-            replaced_dns = False
-            for idx, srv in enumerate(dns_cfg["servers"]):
-                if isinstance(srv, dict) and srv.get("tag") == "direct-dns":
-                    dns_cfg["servers"][idx] = new_srv
-                    replaced_dns = True
-                    break
-            if not replaced_dns:
+            if existing_direct_idx is not None:
+                dns_cfg["servers"][existing_direct_idx] = new_srv
+            else:
                 dns_cfg["servers"].insert(0, new_srv)
+        elif existing_direct is None or existing_direct_is_local:
+            # Replace missing or `type=local` direct-dns so overwriting /etc/resolv.conf with
+            # TUN_DNS never self-loops, while preserving custom baked servers (e.g. DoH).
+            safe_srv = dns_server("direct-dns", fallback_bootstrap_ip, None)
+            if existing_direct_idx is not None:
+                dns_cfg["servers"][existing_direct_idx] = safe_srv
+            else:
+                dns_cfg["servers"].insert(0, safe_srv)
+        # If direct-dns uses a domain hostname (e.g. https://dns.alidns.com/dns-query),
+        # ensure an IP bootstrap-dns resolver exists so default_domain_resolver=direct-dns cannot deadlock.
+        direct_srv = next(
+            (srv for srv in dns_cfg["servers"] if isinstance(srv, dict) and srv.get("tag") == "direct-dns"),
+            None,
+        )
+        direct_host = str(direct_srv.get("server") or "").strip() if isinstance(direct_srv, dict) else ""
+        if isinstance(direct_srv, dict) and direct_host and not is_ip_address(direct_host):
+            bootstrap_srv = _bootstrap_dns_entry(fallback_bootstrap_ip)
+            replaced_bs = False
+            for idx, srv in enumerate(dns_cfg["servers"]):
+                if isinstance(srv, dict) and srv.get("tag") == "bootstrap-dns":
+                    dns_cfg["servers"][idx] = bootstrap_srv
+                    replaced_bs = True
+                    break
+            if not replaced_bs:
+                dns_cfg["servers"].insert(0, bootstrap_srv)
+            direct_srv["domain_resolver"] = "bootstrap-dns"
+
+    clean_tun_addr = (tun_address or "").strip()
+    if clean_tun_addr:
+        tun_iface = ipaddress.ip_interface(clean_tun_addr)
+        if tun_iface.version != 4:
+            raise ValueError(f"Expected IPv4 TUN_ADDRESS CIDR, got: {clean_tun_addr!r}")
 
     inbounds = cfg.setdefault("inbounds", [])
     for ib in inbounds:
         if ib.get("type") == "tun":
+            if clean_tun_addr:
+                raw_addrs = ib.get("address") or []
+                if isinstance(raw_addrs, str):
+                    raw_addrs = [raw_addrs]
+                new_addrs: list[str] = []
+                replaced_v4 = False
+                for item in raw_addrs:
+                    text = str(item).strip()
+                    if not text:
+                        continue
+                    try:
+                        parsed_if = ipaddress.ip_interface(text)
+                    except ValueError:
+                        new_addrs.append(text)
+                        continue
+                    if parsed_if.version == 4:
+                        if not replaced_v4:
+                            new_addrs.append(clean_tun_addr)
+                            replaced_v4 = True
+                    else:
+                        new_addrs.append(text)
+                if not replaced_v4:
+                    new_addrs.insert(0, clean_tun_addr)
+                ib["address"] = new_addrs
             excludes = list(ib.get("route_exclude_address") or [])
             if lan_subnet and lan_subnet not in excludes:
                 excludes.append(lan_subnet)

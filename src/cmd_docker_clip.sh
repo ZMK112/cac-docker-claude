@@ -302,6 +302,118 @@ _dk_clip_validate_effective_compress_threshold() {
   return 0
 }
 
+# Matches Go ParseHotkeyWithOptions in cac-clip/hotkey.go so invalid or conflicting hotkeys
+# are rejected BEFORE persisting config or stopping any currently running clipboard daemon.
+_dk_clip_validate_hotkey() {
+  local raw="${1:-}" allow_paste="${2:-0}" host_os=""
+  host_os="$(_cac_host_os 2>/dev/null || echo linux)"
+  python3 - "$raw" "$allow_paste" "$host_os" <<'PY'
+import sys
+
+spec, allow_paste_raw, host_os = sys.argv[1:4]
+allow_paste = allow_paste_raw == "1"
+default_hk = "ctrl+opt+v" if host_os == "macos" else "ctrl+alt+v"
+
+supported_named = {
+    "space": "space",
+    "ins": "insert",
+    "insert": "insert",
+    "home": "home",
+    "end": "end",
+    "pgup": "pageup",
+    "pageup": "pageup",
+    "page_up": "pageup",
+    "pgdn": "pagedown",
+    "pagedown": "pagedown",
+    "page_down": "pagedown",
+    "grave": "`",
+    "backtick": "`",
+    "minus": "-",
+    "equal": "=",
+    "equals": "=",
+    "comma": ",",
+    "period": ".",
+    "dot": ".",
+    "slash": "/",
+    "backslash": "\\",
+    "semicolon": ";",
+    "quote": "'",
+}
+
+def is_fkey(tok: str) -> bool:
+    if not tok.startswith("f") or not (2 <= len(tok) <= 3):
+        return False
+    if not tok[1:].isdigit():
+        return False
+    n = int(tok[1:])
+    return 1 <= n <= 12
+
+def norm_key(tok: str):
+    if tok in supported_named:
+        return supported_named[tok]
+    if len(tok) == 1:
+        ch = tok[0]
+        if ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in "`-=[]\\;',./":
+            return tok
+    if is_fkey(tok):
+        return tok
+    return None
+
+trimmed = spec.strip().lower()
+if not trimmed:
+    print("empty hotkey specification")
+    raise SystemExit(1)
+
+if "+" in trimmed:
+    raw_tokens = trimmed.split("+")
+elif trimmed.endswith("--"):
+    raw_tokens = trimmed[:-2].split("-") + ["-"]
+else:
+    raw_tokens = trimmed.split("-")
+tokens = [p.strip() for p in raw_tokens if p.strip()]
+if not tokens:
+    print("empty hotkey specification")
+    raise SystemExit(1)
+
+ctrl = alt = shift = super_k = False
+key = ""
+for tok in tokens:
+    if tok in ("ctrl", "control", "ctl"):
+        ctrl = True
+    elif tok in ("alt", "opt", "option"):
+        alt = True
+    elif tok == "shift":
+        shift = True
+    elif tok in ("cmd", "command", "super", "win", "meta"):
+        super_k = True
+    else:
+        if key:
+            print(f"hotkey {spec!r} specifies multiple keys ({key!r} and {tok!r})")
+            raise SystemExit(1)
+        nk = norm_key(tok)
+        if nk is None:
+            print(f"unsupported key {tok!r} in hotkey {spec!r}")
+            raise SystemExit(1)
+        key = nk
+
+if not key:
+    print(f"hotkey {spec!r} has no trigger key")
+    raise SystemExit(1)
+if not (ctrl or alt or shift or super_k) and not is_fkey(key):
+    print(f"hotkey {spec!r} must include at least one modifier (ctrl/alt/opt/shift/cmd) or use a function key f1-f12")
+    raise SystemExit(1)
+
+if not allow_paste:
+    mods = (ctrl, alt, shift, super_k)
+    if key == "v" and mods in ((True, False, False, False), (False, False, False, True), (True, False, True, False)):
+        print(f"hotkey {spec!r} conflicts with paste; use {default_hk} or pass --allow-paste-override")
+        raise SystemExit(1)
+    if key == "c" and mods in ((True, False, False, False), (False, False, False, True), (True, False, True, False)):
+        print(f"hotkey {spec!r} conflicts with copy/interrupt shortcuts; use {default_hk} or pass --allow-paste-override")
+        raise SystemExit(1)
+PY
+}
+
 _dk_clip_read_docker_env_optional() {
   local key="$1"
   if [[ -n "${_dk_env_file:-}" && -f "${_dk_env_file}" ]]; then
@@ -1382,6 +1494,13 @@ _dk_clip_start() {
   if ! _dk_clip_validate_max_file_bytes "$_clip_eff_max_file_bytes"; then
     [[ "$quiet" != "1" ]] && _err "Invalid max file bytes '${_clip_eff_max_file_bytes}' (use e.g. 50MB, 10MB, up to 128MiB)"
     return 1
+  fi
+  if [[ "$_clip_eff_no_hotkey" != "1" ]]; then
+    local hk_err=""
+    if ! hk_err="$(_dk_clip_validate_hotkey "$_clip_eff_hotkey" "$_clip_eff_allow_paste")"; then
+      [[ "$quiet" != "1" ]] && _err "Invalid hotkey '${_clip_eff_hotkey}': ${hk_err}"
+      return 1
+    fi
   fi
   _dk_clip_ensure_binary "$quiet" || return 1
 

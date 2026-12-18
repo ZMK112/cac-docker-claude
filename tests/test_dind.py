@@ -136,6 +136,8 @@ source '{ROOT}/src/cmd_docker_env.sh'
 source '{ROOT}/src/cmd_docker_runtime.sh'
 source '{ROOT}/src/cmd_docker_dind.sh'
 _docker_dir() {{ printf '%s\\n' '{docker_dir}'; }}
+mkdir -p '{td_path}/fake-proc-ipv6'
+export CAC_HOST_IPV6_PROC_DIR='{td_path}/fake-proc-ipv6'
 _dk_should_build_local() {{ return 0; }}
 _dk_mounts_compose_file() {{ printf '%s\\n' '{td_path}/missing-mounts.yml'; }}
 _dk_compose_base=(-f '{docker_dir}/docker-compose.yml')
@@ -371,6 +373,16 @@ fi
         self.assertIn("systempaths=unconfined", rootless_compose)
         self.assertIn("/dev/net/tun:/dev/net/tun", rootless_compose)
         self.assertIn("cac_dind_rootless_data:/home/rootless/.local/share/docker", rootless_compose)
+        self.assertIn("CAC_DIND_MODE: rootless", rootless_compose)
+        self.assertIn('net.ipv4.ip_unprivileged_port_start: "0"', rootless_compose)
+        self.assertIn("id -u rootless", rootless_compose)
+        self.assertIn("CAC_DIND_HEALTH_START_PERIOD", rootless_compose)
+        self.assertIn("CAC_DIND_HEALTH_RETRIES", rootless_compose)
+
+        self.assertIn("CAC_DIND_SOCK_UID:", dind_compose)
+        self.assertIn("CAC_DIND_LOG_MAX_SIZE:", dind_compose)
+        self.assertIn("CAC_DIND_LOG_MAX_FILE:", dind_compose)
+        self.assertIn("driver: json-file", dind_compose)
 
         priv_compose = (ROOT / "docker/docker-compose.dind-privileged.yml").read_text(encoding="utf-8")
         self.assertIn("privileged: true", priv_compose)
@@ -392,10 +404,33 @@ fi
         self.assertIn('ip -4 route replace unreachable "${bridge_ip}/32"', dind_ep)
         self.assertIn('"ipv6": false', dind_ep)
         self.assertIn("dockerd-entrypoint.sh \\\n    dockerd \\", dind_ep)
-        # Rootless DinD must reset HOME/USER/XDG_RUNTIME_DIR, align primary GID with CAC_DIND_SOCK_GID,
-        # pass --group="" to dockerd, use 2750 socket dir, and never chown -R .local.
+        # Rootless DinD must reset HOME/USER/XDG_RUNTIME_DIR, align UID & primary GID with CAC_DIND_SOCK_UID/GID,
+        # keep umask 022 (never 007), configure json-file log rotation, pass --group="" to dockerd,
+        # use 2750 socket dir, and never recursively chown all of .local.
         self.assertIn("HOME=/home/rootless", dind_ep)
-        self.assertIn('rootless:x:1000:${CAC_DIND_SOCK_GID}:', dind_ep)
+        self.assertIn('rootless:x:${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}:', dind_ep)
+        self.assertIn('umask 022', dind_ep)
+        self.assertNotIn('umask 007', dind_ep)
+        self.assertIn('-mindepth 1 -xdev -user "$_from_uid"', dind_ep)
+        self.assertIn('-perm -4000 -o -perm -2000 -o -perm -1000', dind_ep)
+        self.assertIn('.cac-mig.state', dind_ep)
+        self.assertIn('.cac-mig-modes.journal', dind_ep)
+        self.assertIn('chmod "$_orig_mode" "$_orig_path"', dind_ep)
+        self.assertIn('.cac-mig-caps.journal', dind_ep)
+        self.assertIn('base64 -d', dind_ep)
+        self.assertIn('getcap -n {} +', dind_ep)
+        self.assertIn('setcap -n "$_rid" "$_spec" "$_path"', dind_ep)
+        self.assertIn("awk '/^[0-9]+[kmgKMG]?$/ && /[1-9]/", dind_ep)
+        self.assertIn("awk '/^[0-9]+$/ && ($0 + 0) >= 1", dind_ep)
+        self.assertIn('-exec chown -h "$_to_uid" {} +', dind_ep)
+        self.assertIn('-mindepth 1 -xdev -group "$_from_gid"', dind_ep)
+        self.assertIn('-exec chgrp -h "$_to_gid" {} +', dind_ep)
+        # Privileged mode must NOT validate CAC_DIND_SOCK_UID / CAC_DIND_SOCK_GID (< 100000); 1..99999 cap appears only inside rootless branch.
+        rootless_branch_idx = dind_ep.index('if [ "$CAC_DIND_MODE" = "rootless" ]; then')
+        self.assertGreater(dind_ep.index('invalid CAC_DIND_SOCK_UID'), rootless_branch_idx)
+        self.assertGreater(dind_ep.index('expected 1-99999 in rootless mode'), rootless_branch_idx)
+        self.assertNotIn('expected 1-99999)"', dind_ep[:rootless_branch_idx])
+        self.assertIn('"log-driver": "json-file"', dind_ep)
         self.assertIn('--group=""', dind_ep)
         self.assertIn("chmod 2750 \"$CAC_DIND_SOCK_DIR\"", dind_ep)
         self.assertNotIn("chmod 2770", dind_ep)
@@ -406,6 +441,8 @@ fi
         self.assertIn("/etc/sysctl.d/99-cac-userns.conf", dind_ep)
         dind_df = (ROOT / "docker/Dockerfile.dind").read_text(encoding="utf-8")
         self.assertIn("util-linux-misc", dind_df)
+        self.assertIn("libcap-getcap", dind_df)
+        self.assertIn("libcap-setcap", dind_df)
 
         # 3) Gateway kill-switch forward chain must drop all non-tun0 WAN forwarding and strictly guard SSH input.
         net_ep = (ROOT / "docker/net-entrypoint.sh").read_text(encoding="utf-8")
@@ -548,6 +585,8 @@ source '{ROOT}/src/cmd_docker_env.sh'
 source '{ROOT}/src/cmd_docker_runtime.sh'
 source '{ROOT}/src/cmd_docker_dind.sh'
 _docker_dir() {{ printf '%s\\n' '{docker_dir}'; }}
+mkdir -p '{td_path}/fake-proc-ipv6'
+export CAC_HOST_IPV6_PROC_DIR='{td_path}/fake-proc-ipv6'
 _dk_env_file='{docker_dir}/.env'
 _dk_compose_base=(-f '{docker_dir}/docker-compose.yml')
 _dk_build_file='docker-compose.build.yml'

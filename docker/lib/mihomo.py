@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -581,17 +582,140 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     return build_outbound(cfg, tag=tag, detour=detour)
 
 
-def group_to_selector(group: dict[str, Any], reachable: set[str]) -> dict[str, Any]:
+_SINGBOX_DEFAULT_URLTEST_INTERVAL_SECONDS = 180.0
+_SINGBOX_DEFAULT_IDLE_TIMEOUT_SECONDS = 1800.0
+_DYNAMIC_GROUP_TYPES = frozenset({"url-test", "fallback", "load-balance"})
+_APPROXIMATED_DYNAMIC_GROUP_TYPES = frozenset({"fallback", "load-balance"})
+
+
+def _describe_group_approximation(group: dict[str, Any]) -> dict[str, str] | None:
+    tag = _opt_str(group.get("name")).strip()
+    gtype = _opt_str(group.get("type")).strip().lower()
+    if gtype not in _APPROXIMATED_DYNAMIC_GROUP_TYPES:
+        return None
+    if gtype == "fallback":
+        note = "sing-box has no native fallback outbound; approximated with urltest (selects fastest healthy member)"
+    else:
+        note = "sing-box has no native load-balance outbound; approximated with urltest (selects fastest healthy member)"
+    return {
+        "name": tag,
+        "mihomo_type": gtype,
+        "singbox_type": "urltest",
+        "note": note,
+    }
+
+
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)")
+_COMPOUND_DURATION_RE = re.compile(r"(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+")
+_DURATION_UNIT_SECONDS: dict[str, float] = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "ms": 1e-3,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
+
+
+def _normalize_urltest_interval(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        secs = int(raw)
+        return f"{secs}s" if secs > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        secs = int(text)
+        return f"{secs}s" if secs > 0 else None
+    if _COMPOUND_DURATION_RE.fullmatch(text):
+        secs = _duration_to_seconds(text)
+        return text if secs is not None and math.isfinite(secs) and secs > 0 else None
+    return None
+
+
+def _duration_to_seconds(text: str) -> float | None:
+    stripped = text.strip()
+    if not _COMPOUND_DURATION_RE.fullmatch(stripped):
+        return None
+    total = 0.0
+    for m in _DURATION_TOKEN_RE.finditer(stripped):
+        val = float(m.group(1))
+        if not math.isfinite(val):
+            return None
+        total += val * _DURATION_UNIT_SECONDS[m.group(2)]
+    return total if math.isfinite(total) else None
+
+
+def group_to_outbound(group: dict[str, Any], reachable: set[str]) -> dict[str, Any]:
     tag = _opt_str(group.get("name")).strip()
     members = [_opt_str(x) for x in (group.get("proxies") or []) if x is not None and _opt_str(x) in reachable]
     if not tag or not members:
         raise SystemExit(f"group {tag or '<unnamed>'} has no reachable proxy members")
+    group_type = _opt_str(group.get("type")).strip().lower()
+    if group_type in _DYNAMIC_GROUP_TYPES:
+        out: dict[str, Any] = {
+            "type": "urltest",
+            "tag": tag,
+            "outbounds": members,
+        }
+        url = _opt_str(group.get("url")).strip()
+        if url:
+            out["url"] = url
+        interval = _normalize_urltest_interval(group.get("interval"))
+        interval_secs = _duration_to_seconds(interval) if interval else None
+        if interval:
+            out["interval"] = interval
+        raw_idle = group.get("idle-timeout")
+        if raw_idle is None:
+            raw_idle = group.get("idle_timeout")
+        idle_timeout = _normalize_urltest_interval(raw_idle)
+        idle_secs = _duration_to_seconds(idle_timeout) if idle_timeout else None
+        effective_interval_secs = (
+            interval_secs if interval_secs is not None else _SINGBOX_DEFAULT_URLTEST_INTERVAL_SECONDS
+        )
+        if idle_secs is not None:
+            if idle_secs < effective_interval_secs:
+                # sing-box 1.12 defaults urltest interval to 3m and rejects interval > idle_timeout.
+                out["idle_timeout"] = (
+                    f"{int(math.ceil(max(effective_interval_secs * 2.0, _SINGBOX_DEFAULT_IDLE_TIMEOUT_SECONDS)))}s"
+                )
+            else:
+                out["idle_timeout"] = idle_timeout
+        elif interval_secs is not None and interval_secs > _SINGBOX_DEFAULT_IDLE_TIMEOUT_SECONDS:
+            # sing-box 1.12 defaults idle_timeout to 30m and rejects interval > idle_timeout.
+            out["idle_timeout"] = f"{int(math.ceil(interval_secs * 2.0))}s"
+        raw_tol = group.get("tolerance")
+        if raw_tol is not None and not isinstance(raw_tol, bool):
+            if isinstance(raw_tol, float) and not math.isfinite(raw_tol):
+                tol = None
+            else:
+                try:
+                    tol = int(raw_tol)
+                except (TypeError, ValueError, OverflowError):
+                    tol = None
+            if tol is not None:
+                if tol > 65535:
+                    raise SystemExit(
+                        f"group {tag} has tolerance {tol} exceeding sing-box uint16 limit (0..65535)"
+                    )
+                if tol >= 0:
+                    out["tolerance"] = tol
+        return out
     return {
         "type": "selector",
         "tag": tag,
         "outbounds": members,
         "default": members[0],
     }
+
+
+def group_to_selector(group: dict[str, Any], reachable: set[str]) -> dict[str, Any]:
+    return group_to_outbound(group, reachable)
 
 
 def collect_reachable(
@@ -629,34 +753,137 @@ def collect_reachable(
     return ordered
 
 
+def _collect_first_hops(
+    tag: str,
+    proxies: dict[str, dict[str, Any]],
+    groups: dict[str, dict[str, Any]],
+    visiting: set[str] | None = None,
+    memo: dict[str, set[str]] | None = None,
+) -> set[str]:
+    if memo is None:
+        memo = {}
+    if tag in memo:
+        return memo[tag]
+    visiting = visiting if visiting is not None else set()
+    if tag in visiting:
+        return set()
+    visiting.add(tag)
+    hops: set[str] = set()
+    if tag in groups:
+        for member in groups[tag].get("proxies") or []:
+            mtag = str(member)
+            if mtag in {"DIRECT", "REJECT"}:
+                continue
+            hops.update(_collect_first_hops(mtag, proxies, groups, visiting, memo))
+    elif tag in proxies:
+        detour = proxies[tag].get("dialer-proxy")
+        if detour:
+            hops.update(_collect_first_hops(str(detour), proxies, groups, visiting, memo))
+        else:
+            hops.add(tag)
+    else:
+        hops.add(tag)
+    visiting.discard(tag)
+    memo[tag] = hops
+    return hops
+
+
 def describe_chain(
     policy: str,
     proxies: dict[str, dict[str, Any]],
     groups: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     selected = policy
-    if policy in groups:
-        members = [str(x) for x in (groups[policy].get("proxies") or []) if str(x) not in {"DIRECT", "REJECT"}]
-        if members:
-            selected = members[0]
+    seen_groups: set[str] = set()
+    while selected in groups and selected not in seen_groups:
+        seen_groups.add(selected)
+        grp = groups[selected]
+        members = [str(x) for x in (grp.get("proxies") or []) if str(x) not in {"DIRECT", "REJECT"}]
+        gtype = _opt_str(grp.get("type")).strip().lower() or "select"
+        if gtype in _DYNAMIC_GROUP_TYPES and len(members) > 1:
+            hops = _collect_first_hops(selected, proxies, groups)
+            dyn_label = f"dynamic({selected})"
+            first_hop = next(iter(hops)) if len(hops) == 1 else dyn_label
+            logical_path = [first_hop, dyn_label] if first_hop != dyn_label else [dyn_label]
+            return {
+                "selected_outbound": selected,
+                "dynamic_selection": True,
+                "selection_mode": gtype,
+                "candidate_outbounds": members,
+                "dial_first_hop": first_hop,
+                "exit_outbound": dyn_label,
+                "logical_path": logical_path,
+            }
+        if not members:
+            break
+        selected = members[0]
 
     detours: list[str] = []
     cursor = selected
     seen: set[str] = set()
-    while cursor in proxies and cursor not in seen:
+    dynamic_selection = False
+    selection_mode: str | None = None
+    candidate_outbounds: list[str] | None = None
+    dial_first_hop: str | None = None
+
+    while cursor not in seen:
         seen.add(cursor)
+        if cursor not in proxies:
+            break
         detour = proxies[cursor].get("dialer-proxy")
         if not detour:
             break
-        cursor = str(detour)
-        detours.append(cursor)
+        nxt = str(detour)
+        if nxt in groups:
+            grp_cursor = nxt
+            resolved_proxy: str | None = None
+            while grp_cursor in groups and grp_cursor not in seen:
+                seen.add(grp_cursor)
+                grp = groups[grp_cursor]
+                members = [str(x) for x in (grp.get("proxies") or []) if str(x) not in {"DIRECT", "REJECT"}]
+                gtype = _opt_str(grp.get("type")).strip().lower() or "select"
+                if gtype in _DYNAMIC_GROUP_TYPES and len(members) > 1:
+                    hops = _collect_first_hops(grp_cursor, proxies, groups)
+                    dyn_label = f"dynamic({grp_cursor})"
+                    detours.append(dyn_label)
+                    first_hop = next(iter(hops)) if len(hops) == 1 else dyn_label
+                    if first_hop != dyn_label:
+                        detours.append(first_hop)
+                    dynamic_selection = True
+                    selection_mode = gtype
+                    candidate_outbounds = members
+                    dial_first_hop = first_hop
+                    resolved_proxy = None
+                    break
+                if not members:
+                    detours.append(grp_cursor)
+                    resolved_proxy = None
+                    break
+                grp_cursor = members[0]
+            else:
+                if grp_cursor not in seen:
+                    resolved_proxy = grp_cursor
+            if resolved_proxy is None:
+                break
+            detours.append(resolved_proxy)
+            cursor = resolved_proxy
+        else:
+            detours.append(nxt)
+            cursor = nxt
 
-    return {
+    result: dict[str, Any] = {
         "selected_outbound": selected,
-        "dial_first_hop": detours[-1] if detours else selected,
+        "dynamic_selection": dynamic_selection,
+        "dial_first_hop": dial_first_hop if dial_first_hop is not None else (detours[-1] if detours else selected),
         "exit_outbound": selected,
         "logical_path": list(reversed(detours)) + [selected],
     }
+    if dynamic_selection:
+        if selection_mode:
+            result["selection_mode"] = selection_mode
+        if candidate_outbounds is not None:
+            result["candidate_outbounds"] = candidate_outbounds
+    return result
 
 
 def parse_rule_parts(line: str) -> tuple[str, str, str] | None:
@@ -717,9 +944,13 @@ def build_config(
     reachable = set(reachable_chain)
 
     outbounds: list[dict[str, Any]] = []
+    approximated_groups: list[dict[str, str]] = []
     for tag in reachable_chain:
         if tag in groups:
-            outbounds.append(group_to_selector(groups[tag], reachable))
+            outbounds.append(group_to_outbound(groups[tag], reachable))
+            approx = _describe_group_approximation(groups[tag])
+            if approx is not None:
+                approximated_groups.append(approx)
         elif tag in proxies:
             outbounds.append(proxy_to_outbound(proxies[tag]))
     outbounds.append({"type": "direct", "tag": "internal-direct"})
@@ -769,7 +1000,7 @@ def build_config(
     ])
 
     config = {
-        "log": {"level": "info", "timestamp": True},
+        "log": {"level": "warn", "timestamp": True},
         "dns": dns_section(
             dns_server,
             direct_dns_server,
@@ -789,6 +1020,8 @@ def build_config(
     summary = {
         "policy": policy,
         "reachable_chain": reachable_chain,
+        "dynamic_selection": bool(chain_description.get("dynamic_selection", False)),
+        "approximated_groups": approximated_groups,
         "dial_first_hop": chain_description["dial_first_hop"],
         "exit_outbound": chain_description["exit_outbound"],
         "logical_path": chain_description["logical_path"],
@@ -887,7 +1120,7 @@ def main() -> None:
         default=[],
         help="Domain keyword allowed to use internal-direct, with DNS resolved through direct DNS.",
     )
-    parser.add_argument("--tun-address", default="172.19.0.1/30")
+    parser.add_argument("--tun-address", default="198.18.0.1/30")
     parser.add_argument("--tun-mtu", type=int, default=9000)
     parser.add_argument("--gateway-listen-ip", default="", help="Optional LAN gateway IP for port-53 DNS inbound")
     parser.add_argument("--lan-subnet", default="", help="Optional isolated LAN CIDR excluded from tun0")
@@ -960,6 +1193,13 @@ def main() -> None:
 
     if args.summary:
         print(json.dumps(summary, ensure_ascii=False, indent=2), file=sys.stderr)
+    elif summary.get("approximated_groups"):
+        for item in summary["approximated_groups"]:
+            print(
+                f"Warning: Mihomo group '{item['name']}' (type={item['mihomo_type']}) "
+                f"approximated as sing-box {item['singbox_type']}: {item['note']}",
+                file=sys.stderr,
+            )
 
 
 if __name__ == "__main__":

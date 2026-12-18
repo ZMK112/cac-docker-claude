@@ -211,7 +211,7 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
     }; \
     apt-get update && apt-get install -y --no-install-recommends \
       build-essential bubblewrap ca-certificates curl git iproute2 \
-      jq fd-find locales procps python3 python3-venv \
+      jq fd-find locales procps python3 python3-dev python3-venv \
       openssh-server openssl ripgrep sqlite3 sudo tree unzip util-linux uuid-runtime zip tzdata \
       vim tmux less bat zsh fonts-powerline \
     && sed -i 's/^# *\(en_US\|en_GB\|en_AU\|ja_JP\|ko_KR\|zh_TW\|de_DE\|fr_FR\)\.UTF-8/\1.UTF-8/' /etc/locale.gen \
@@ -490,7 +490,9 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     LC_ALL=ja_JP.UTF-8 \
     LANGUAGE=ja_JP:ja \
     TERM="xterm-256color" \
-    BASH_ENV="/etc/cac/bash-env.sh"
+    BASH_ENV="/etc/cac/bash-env.sh" \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT="0" \
+    UV_LINK_MODE="copy"
 
 COPY docker/cac-cpp-check /usr/local/bin/cac-cpp-check
 RUN chmod 0755 /usr/local/bin/cac-cpp-check && /usr/local/bin/cac-cpp-check
@@ -555,7 +557,9 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     LC_ALL=ja_JP.UTF-8 \
     LANGUAGE=ja_JP:ja \
     TERM="xterm-256color" \
-    BASH_ENV="/etc/cac/bash-env.sh"
+    BASH_ENV="/etc/cac/bash-env.sh" \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT="0" \
+    UV_LINK_MODE="copy"
 
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

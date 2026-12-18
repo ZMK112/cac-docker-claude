@@ -1,0 +1,5 @@
+# Loaded automatically by `cac docker` when CAC_ENABLE_SSH=0 so the gateway does not publish a host SSH port.
+# Requires Docker Compose v2.24.4+ (!reset YAML merge tag).
+services:
+  net:
+    ports: !reset []

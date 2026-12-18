@@ -25,12 +25,15 @@ services:
       CAC_DIND_GATEWAY_IP: ${CAC_DIND_GATEWAY_IP:-192.168.189.2}
       CAC_DIND_LAN_SUBNET: ${CAC_DIND_LAN_SUBNET:-192.168.189.0/24}
       CAC_LAN_SUBNET: ${CAC_LAN_SUBNET:-192.168.188.0/24}
-      TUN_ADDRESS: ${TUN_ADDRESS:-172.19.0.1/30}
+      TUN_ADDRESS: ${TUN_ADDRESS:-198.18.0.1/30}
       CAC_DIND_BIP: ${CAC_DIND_BIP:-172.26.0.1/16}
       CAC_DIND_POOL_BASE: ${CAC_DIND_POOL_BASE:-172.27.0.0/16}
       CAC_DIND_POOL_SIZE: ${CAC_DIND_POOL_SIZE:-24}
       CAC_DIND_SOCK_DIR: /run/cac-dind
+      CAC_DIND_SOCK_UID: ${CAC_FAKE_UID:-1001}
       CAC_DIND_SOCK_GID: ${CAC_FAKE_GID:-1001}
+      CAC_DIND_LOG_MAX_SIZE: ${CAC_DIND_LOG_MAX_SIZE:-10m}
+      CAC_DIND_LOG_MAX_FILE: ${CAC_DIND_LOG_MAX_FILE:-3}
       DISABLE_IPV6: ${DISABLE_IPV6:-1}
       DOCKER_TLS_CERTDIR: ""
     volumes:
@@ -44,6 +47,11 @@ services:
       cac_dind_lan:
         ipv4_address: ${CAC_DIND_IP:-192.168.189.20}
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "${CAC_LOG_MAX_SIZE:-20m}"
+        max-file: "${CAC_LOG_MAX_FILE:-3}"
     healthcheck:
       test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && [ \"$$(stat -c %g /run/cac-dind/docker.sock 2>/dev/null)\" = \"${CAC_FAKE_GID:-1001}\" ] && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1"]
       interval: 10s

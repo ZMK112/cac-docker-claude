@@ -2,6 +2,8 @@
 services:
   dind:
     image: ${CAC_DIND_ROOTLESS_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind-rootless:v0.2.35}
+    environment:
+      CAC_DIND_MODE: rootless
     cap_add:
       - NET_ADMIN
       - SYS_ADMIN
@@ -12,10 +14,18 @@ services:
     devices:
       - /dev/fuse:/dev/fuse
       - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
     volumes:
       - cac_dind_rootless_data:/home/rootless/.local/share/docker
     healthcheck:
-      test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && [ \"$$(stat -c %g /run/cac-dind/docker.sock 2>/dev/null)\" = \"${CAC_FAKE_GID:-1001}\" ] && su-exec rootless env HOME=/home/rootless XDG_RUNTIME_DIR=/run/user/1000 DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1"]
+      test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && [ \"$$(stat -c %g /run/cac-dind/docker.sock 2>/dev/null)\" = \"${CAC_FAKE_GID:-1001}\" ] && su-exec rootless env HOME=/home/rootless XDG_RUNTIME_DIR=/run/user/$$(id -u rootless) DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1"]
+      start_period: ${CAC_DIND_HEALTH_START_PERIOD:-300s}
+      retries: ${CAC_DIND_HEALTH_RETRIES:-30}
+
+  cac:
+    environment:
+      CAC_DIND_MODE: rootless
 
 volumes:
   cac_dind_rootless_data:

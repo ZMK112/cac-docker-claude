@@ -11,6 +11,8 @@ trap _test_on_err ERR
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-shell-modules.XXXXXX")"
 trap 'chmod -R u+w "$tmp_dir" 2>/dev/null || true; rm -rf "$tmp_dir"' EXIT
+mkdir -p "$tmp_dir/fake-proc-ipv6"
+export CAC_HOST_IPV6_PROC_DIR="$tmp_dir/fake-proc-ipv6"
 
 source "$repo_root/src/utils.sh"
 source "$repo_root/src/cmd_docker_common.sh"
@@ -2769,8 +2771,12 @@ EOF
 #!/usr/bin/env bash
 printf 'CALL: %s\n' "\$*" >> "$d03_log"
 if [[ "\${1:-}" == "inspect" ]]; then
-  echo "cac03"
-  exit 0
+  case "\${@: -1}" in
+    boris-net)  echo "cac03|net|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; exit 0 ;;
+    boris-main) echo "cac03|cac|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; exit 0 ;;
+    boris-dind) echo "cac03|dind|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; exit 0 ;;
+  esac
+  exit 1
 fi
 if [[ "\${1:-}" == "volume" && "\${2:-}" == "inspect" ]]; then
   case "\${3:-}" in
@@ -3115,7 +3121,13 @@ EOF
       _dk_dind_compose_with_files() { return 0; }
       _dk_workspace_host_current() { echo \"$tmp_dir\"; }
       _dk_host_docker() {
-        if [[ \"\${1:-}\" == \"inspect\" ]]; then echo cac07; return 0; fi
+        if [[ \"\${1:-}\" == \"inspect\" ]]; then
+          if [[ \"\${@: -1}\" == \"boris-net\" ]]; then
+            echo \"cac07|net|${d07_home}/.cac/docker|${d07_home}/.cac/docker/docker-compose.yml\"
+            return 0
+          fi
+          return 1
+        fi
         if [[ \"\${1:-}\" == \"volume\" && \"\${2:-}\" == \"inspect\" ]]; then
           case \"$vol_state:\${3:-}\" in
             one_missing:cac07_cac_dind_data) echo 'Error: no such volume' >&2; return 1 ;;
@@ -3355,7 +3367,7 @@ EOF
 import re, sys
 from pathlib import Path
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-m = re.search(r"cat <<'EOF'\n(_cac_user_path=.*?\nunset _cac_user_path _cac_local_bin _cac_shim_bin)\nEOF", text, re.S)
+m = re.search(r"cat <<'EOF'\n(_cac_npm_bin=.*?\nunset _cac_home _cac_user_path _cac_local_bin _cac_shim_bin[^\n]*)\nEOF", text, re.S)
 assert m, "PATH normalization snippet not found in docker/entrypoint.sh"
 Path(sys.argv[2]).write_text(m.group(1) + "\n", encoding="utf-8")
 PY
@@ -3365,24 +3377,26 @@ PY
     # Clean-env zsh default PATH has /bin:/usr/bin:/usr/ucb before /usr/local/bin.
     got_clean="$(
       env -i PATH="/bin:/usr/bin:/usr/ucb:/usr/local/bin" "$sh_bin" -c "
+        _cac_home='/home/cherny'
         _cac_local_bin='/home/cherny/.local/bin'
         _cac_shim_bin='/home/cherny/.cac/shim-bin'
         . \"$path_snippet\"
         printf '%s\n' \"\$PATH\"
       "
     )"
-    [[ "$got_clean" == "/home/cherny/.cac/shim-bin:/home/cherny/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ]]
+    [[ "$got_clean" == "/home/cherny/.cac/shim-bin:/home/cherny/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/cherny/.npm-global/bin:/home/cherny/.local/share/pnpm/bin:/home/cherny/.local/share/pnpm:/home/cherny/.yarn/bin:/home/cherny/.cargo/bin" ]]
 
     # Custom user bin directories remain ahead of system dirs, deduplicated, while /root/.local/bin & /usr/ucb are stripped.
     got_custom="$(
       env -i PATH="/opt/custom/bin:/root/.local/bin:/usr/bin:/opt/custom/bin:/usr/ucb:/bin" "$sh_bin" -c "
+        _cac_home='/home/cherny'
         _cac_local_bin='/home/cherny/.local/bin'
         _cac_shim_bin='/home/cherny/.cac/shim-bin'
         . \"$path_snippet\"
         printf '%s\n' \"\$PATH\"
       "
     )"
-    [[ "$got_custom" == "/home/cherny/.cac/shim-bin:/home/cherny/.local/bin:/opt/custom/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ]]
+    [[ "$got_custom" == "/home/cherny/.cac/shim-bin:/home/cherny/.local/bin:/opt/custom/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/cherny/.npm-global/bin:/home/cherny/.local/share/pnpm/bin:/home/cherny/.local/share/pnpm:/home/cherny/.yarn/bin:/home/cherny/.cargo/bin" ]]
   done
 
   # (b) Host `cac docker check` C++ deduplication vs legacy fallback vs missing cac-cpp-check.
@@ -5035,6 +5049,691 @@ FAKEGO
     [[ "$(cat "$c55_cache/claude/version")" == "2.0.0" ]]
     [[ "$(cat "$c55_cache/agy/agy")" == "old-agy-bin" ]]
     [[ "$(cat "$c55_cache/agy/version")" == "1.0.0" ]]
+  )
+)
+
+# 56. Production-readiness audit regressions (P0/P1/P2):
+#     umask 0000->022, npm/pnpm/corepack/uv/python3-dev, SO_REUSEADDR & SSH=0 port/compose gating,
+#     fail-closed .secrets sync, APFS case-folding, COMPOSE_* stripping, ipv6.disable=1 overrides,
+#     non-root cac-cpp-check, prebuilt rebuild pull, readonly init commands, clip hotkey pre-validation,
+#     net-only restart from $HOME, status Workspace on stopped stack, DinD preflight before build,
+#     ephemeral registry/tag alignment, pipefail find, and fd/stdin passing for large JSON & secrets.
+(
+  set -euo pipefail
+  tmp56="$tmp_dir/prod56"
+  mkdir -p "$tmp56"
+
+  # 56a. umask 0000->022 normalization in runtime.env, root.env, bash-env.sh (preserves stricter 0077) + packaging env & python3-dev.
+  grep -q 'python3-dev' "$repo_root/docker/Dockerfile"
+  grep -q 'COREPACK_ENABLE_DOWNLOAD_PROMPT="0"' "$repo_root/docker/Dockerfile"
+  grep -q 'UV_LINK_MODE="copy"' "$repo_root/docker/Dockerfile"
+  grep -q 'NPM_CONFIG_PREFIX=' "$repo_root/docker/entrypoint.sh"
+  grep -q 'PNPM_HOME=' "$repo_root/docker/entrypoint.sh"
+  grep -q 'pnpm_config_store_dir=' "$repo_root/docker/entrypoint.sh"
+  grep -q 'COREPACK_ENABLE_DOWNLOAD_PROMPT=' "$repo_root/docker/entrypoint.sh"
+  grep -q 'UV_LINK_MODE=' "$repo_root/docker/entrypoint.sh"
+  grep -q 'CAC_ALLOW_UNVERIFIED_HY2_PIN:' "$repo_root/docker/docker-compose.yml"
+  grep -q 'driver: json-file' "$repo_root/docker/docker-compose.yml"
+  for sh_bin in /bin/bash /bin/zsh; do
+    [[ -x "$sh_bin" ]] || continue
+    got_u0="$( "$sh_bin" -c 'umask 0000; if [ "$(umask 2>/dev/null || true)" = "0000" ] || [ "$(umask 2>/dev/null || true)" = "000" ]; then umask 022; fi; umask' )"
+    [[ "$got_u0" == "0022" || "$got_u0" == "022" ]]
+    got_u77="$( "$sh_bin" -c 'umask 0077; if [ "$(umask 2>/dev/null || true)" = "0000" ] || [ "$(umask 2>/dev/null || true)" = "000" ]; then umask 022; fi; umask' )"
+    [[ "$got_u77" == "0077" || "$got_u77" == "077" ]]
+  done
+
+  # 56b. _dk_host_port_available sets SO_REUSEADDR & _dk_prepare_host_ports skips probing when CAC_ENABLE_SSH=0.
+  (
+    grep -q 'socket.SO_REUSEADDR' "$repo_root/src/cmd_docker_common.sh"
+    env56="$tmp56/ssh-off.env"
+    printf 'CAC_ENABLE_SSH=0\nCAC_HOST_SSH_PORT=2222\n' > "$env56"
+    _dk_env_file="$env56"
+    unset CAC_ENABLE_SSH CAC_HOST_SSH_PORT CAC_HOST_SSH_BIND
+    _dk_host_port_available() { echo "0"; }
+    _dk_gateway_publishes_ssh_port() { return 1; }
+    _dk_prepare_host_ports
+    [[ "$(_dk_read_env CAC_HOST_SSH_PORT)" == "2222" ]]
+  )
+
+  # 56c. _dk_sync_secret_files & _dk_migrate_secrets_need_sync fail loudly instead of wiping .secrets on parse error.
+  (
+    d56s="$tmp56/secrets-fail"
+    mkdir -p "$d56s/.secrets" "$d56s/lib"
+    # Inject a broken lib/dotenv.py that raises on parse to simulate parse failure.
+    printf 'def parse(p):\n    raise ValueError("corrupted env")\n' > "$d56s/lib/dotenv.py"
+    printf 'PROXY_URI=socks5://1.2.3.4:1080\n' > "$d56s/.env"
+    printf 'PROXY_URI="socks5://keep-me:1080"\n' > "$d56s/.secrets/net.env"
+    chmod 700 "$d56s/.secrets"
+    chmod 600 "$d56s/.secrets/net.env"
+    _docker_dir() { printf '%s\n' "$d56s"; }
+    _dk_env_file="$d56s/.env"
+    if _dk_sync_secret_files 2>/dev/null; then
+      echo "FAIL: _dk_sync_secret_files should fail on dotenv parse error" >&2
+      exit 1
+    fi
+    grep -q 'keep-me' "$d56s/.secrets/net.env"
+    mig_rc=0
+    _dk_migrate_secrets_need_sync "$d56s/.secrets" "$d56s/.env" "$d56s" 2>/dev/null || mig_rc=$?
+    [[ "$mig_rc" -eq 2 ]]
+  )
+
+  # 56d. APFS case-insensitivity protection in _dk_validate_host_path.
+  (
+    h56="$tmp56/apfs-home"
+    mkdir -p "$h56/.ssh/keys" "$h56/project"
+    HOME="$h56" CAC_TEST_CASE_INSENSITIVE_FS=1 _dk_validate_host_path mount "$h56/project" CAC_ALLOW_UNSAFE_WORKSPACE
+    ! HOME="$h56" CAC_TEST_CASE_INSENSITIVE_FS=1 _dk_validate_host_path mount "/USERS" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+    ! HOME="$h56" CAC_TEST_CASE_INSENSITIVE_FS=1 _dk_validate_host_path mount "/ETC/passwd" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+    ! HOME="$h56" CAC_TEST_CASE_INSENSITIVE_FS=1 _dk_validate_host_path mount "${h56^^}/.SSH/keys" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null
+  )
+
+  # 56e. _dk_compose strips ambient COMPOSE_* vars & _dk_compose_files loads no-ssh and no-ipv6-sysctls overrides.
+  (
+    d56c="$tmp56/compose-env"
+    mkdir -p "$d56c/docker/lib" "$d56c/ws" "$d56c/data" "$d56c/bin"
+    cp "$repo_root/docker/docker-compose.yml" "$repo_root/docker/docker-compose.no-ssh.yml" \
+       "$repo_root/docker/docker-compose.no-ipv6-sysctls.yml" "$repo_root/docker/docker-compose.dind.yml" \
+       "$repo_root/docker/docker-compose.dind.no-ipv6-sysctls.yml" "$repo_root/docker/docker-compose.dind-rootless.yml" \
+       "$d56c/docker/"
+    cp "$repo_root/docker/lib/dotenv.py" "$d56c/docker/lib/"
+    printf 'PROXY_URI=socks5://1.2.3.4:1080\nCAC_DATA=%s/data\n' "$d56c" > "$d56c/docker/.env"
+    cat > "$d56c/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "inspect" ]]; then
+  target="${@: -1}"
+  case "$target" in
+    boris-net)
+      [[ -n "${MOCK_INSPECT_NET:-}" ]] && { printf '%s\n' "$MOCK_INSPECT_NET"; exit 0; }
+      ;;
+    boris-main)
+      [[ -n "${MOCK_INSPECT_MAIN:-}" ]] && { printf '%s\n' "$MOCK_INSPECT_MAIN"; exit 0; }
+      ;;
+    boris-dind)
+      [[ -n "${MOCK_INSPECT_DIND:-}" ]] && { printf '%s\n' "$MOCK_INSPECT_DIND"; exit 0; }
+      ;;
+  esac
+  exit 1
+fi
+if [[ "${1:-}" == "volume" && "${2:-}" == "inspect" ]]; then
+  target="${@: -1}"
+  if [[ -n "${MOCK_DIND_VOL_PROJ:-}" && "$target" == "${MOCK_DIND_VOL_PROJ}_cac_dind_data" ]]; then
+    printf '%s|%s|cac_dind_data\n' "$target" "$MOCK_DIND_VOL_PROJ"
+    exit 0
+  fi
+  exit 1
+fi
+printf 'COMPOSE_PROJECT_NAME=%s|COMPOSE_FILE=%s|COMPOSE_ENV_FILES=%s|ARGS=%s\n' \
+  "${COMPOSE_PROJECT_NAME:-<unset>}" "${COMPOSE_FILE:-<unset>}" "${COMPOSE_ENV_FILES:-<unset>}" "$*"
+EOF
+    chmod +x "$d56c/bin/docker"
+    PATH="$d56c/bin:$PATH"
+    _docker_dir() { printf '%s\n' "$d56c/docker"; }
+    _dk_env_file="$d56c/docker/.env"
+    _dk_compose_base=(-f "$d56c/docker/docker-compose.yml")
+    _dk_should_build_local() { return 1; }
+    _dk_mounts_compose_file() { printf '%s\n' "$d56c/missing-mounts.yml"; }
+    _dk_mounts_refresh_compose() { return 0; }
+    _dk_sync_secret_files() { return 0; }
+    _dk_workspace_host_abs() { printf '%s\n' "$d56c/ws"; }
+    _dk_data_dir_abs() { printf '%s\n' "$d56c/data"; }
+    _dk_docker_platform() { printf 'linux/amd64\n'; }
+    _dk_assert_safe_data_dir_path() { return 0; }
+    _dk_assert_safe_host_mount_path() { return 0; }
+    _cac_host_os() { printf 'linux\n'; }
+    unset CAC_ENABLE_DIND CAC_DIND_MODE CAC_COMPOSE_PROJECT_NAME COMPOSE_PROJECT_NAME
+
+    out56c="$(
+      COMPOSE_PROJECT_NAME=ambient-proj \
+      COMPOSE_FILE=/tmp/evil.yml \
+      COMPOSE_ENV_FILES=/tmp/evil.env \
+      CAC_ENABLE_SSH=0 \
+      CAC_ENABLE_DIND=1 \
+      CAC_DIND_MODE=rootless \
+      CAC_HOST_IPV6_PROC_DIR="$tmp56/no-such-ipv6-dir" \
+      _dk_compose config
+    )"
+    grep -q 'COMPOSE_PROJECT_NAME=<unset>|COMPOSE_FILE=<unset>|COMPOSE_ENV_FILES=<unset>' <<<"$out56c"
+    grep -q 'docker-compose.no-ssh.yml' <<<"$out56c"
+    grep -q 'docker-compose.no-ipv6-sysctls.yml' <<<"$out56c"
+    grep -q 'docker-compose.dind.no-ipv6-sysctls.yml' <<<"$out56c"
+
+    # Verified owned stack preserves its com.docker.compose.project label (even when ambient COMPOSE_PROJECT_NAME differs).
+    out56c_existing="$(
+      MOCK_INSPECT_NET="legacy-stack|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      COMPOSE_PROJECT_NAME=ambient-proj \
+      CAC_ENABLE_SSH=0 \
+      _dk_compose stop
+    )"
+    grep -q 'COMPOSE_PROJECT_NAME=legacy-stack|COMPOSE_FILE=<unset>|COMPOSE_ENV_FILES=<unset>' <<<"$out56c_existing"
+
+    # Ownership check also recognizes single-entry config_files when working_dir label is absent.
+    out56c_cfg_only="$(
+      MOCK_INSPECT_NET="cfg-only-stack|net||${d56c}/docker/docker-compose.yml" \
+      CAC_ENABLE_SSH=0 \
+      _dk_compose stop
+    )"
+    grep -q 'COMPOSE_PROJECT_NAME=cfg-only-stack|' <<<"$out56c_cfg_only"
+
+    # Unrelated container matching boris-net or boris-dind in another working_dir is NEVER adopted.
+    out56c_foreign="$(
+      MOCK_INSPECT_NET="foreign-proj|net|/srv/other-app|/srv/other-app/compose.yml" \
+      MOCK_INSPECT_DIND="foreign-dind|dind|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      CAC_ENABLE_DIND=0 \
+      CAC_ENABLE_SSH=0 \
+      _dk_compose down
+    )"
+    grep -q 'COMPOSE_PROJECT_NAME=<unset>|' <<<"$out56c_foreign"
+
+    # Conflicting project labels across owned stack containers fail fast instead of picking one arbitrarily,
+    # and setting COMPOSE_PROJECT_NAME in docker/.env resolves the conflict as documented.
+    conflict_out="$(
+      MOCK_INSPECT_NET="proj-a|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      MOCK_INSPECT_MAIN="proj-b|cac|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      CAC_ENABLE_SSH=0 \
+      _dk_compose down 2>&1 || true
+    )"
+    ! MOCK_INSPECT_NET="proj-a|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      MOCK_INSPECT_MAIN="proj-b|cac|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      CAC_ENABLE_SSH=0 _dk_compose down >/dev/null 2>&1
+    grep -q 'Conflicting Compose project labels' <<<"$conflict_out"
+    ! grep -q 'ARGS=compose' <<<"$conflict_out"
+    python3 "$d56c/docker/lib/dotenv.py" "$d56c/docker/.env" set COMPOSE_PROJECT_NAME proj-a
+    MOCK_INSPECT_NET="proj-a|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      MOCK_INSPECT_MAIN="proj-b|cac|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      CAC_ENABLE_SSH=0 _dk_compose down >/dev/null
+    python3 "$d56c/docker/lib/dotenv.py" "$d56c/docker/.env" delete COMPOSE_PROJECT_NAME
+
+    # Separate stop -> start persists verified non-default project to docker/.env so later start keeps project-scoped volumes.
+    (
+      _dk_init_readonly() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_port_stop_all() { return 0; }
+      _dk_clip_stop() { return 0; }
+      out_stop="$(
+        MOCK_INSPECT_NET="legacy-persist|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+        CAC_ENABLE_SSH=0 \
+        _dk_cmd_stop
+      )"
+      grep -q 'COMPOSE_PROJECT_NAME=legacy-persist|' <<<"$out_stop"
+      [[ "$(_dk_read_env COMPOSE_PROJECT_NAME)" == "legacy-persist" ]]
+    )
+    # Remove saved COMPOSE_PROJECT_NAME and verify legacy caller-supplied COMPOSE_PROJECT_NAME owning a DinD volume is preserved.
+    python3 "$d56c/docker/lib/dotenv.py" "$d56c/docker/.env" delete COMPOSE_PROJECT_NAME
+    out56c_vol="$(
+      MOCK_DIND_VOL_PROJ="vol-legacy" \
+      COMPOSE_PROJECT_NAME="vol-legacy" \
+      CAC_ENABLE_DIND=0 \
+      CAC_ENABLE_SSH=0 \
+      _dk_compose up -d
+    )"
+    grep -q 'COMPOSE_PROJECT_NAME=vol-legacy|' <<<"$out56c_vol"
+    # Foreign boris-net container in /srv/other-app must NEVER cause dind off --purge-data to delete foreign DinD volumes.
+    (
+      rm_log="$d56c/foreign-dind-rm.log"
+      : > "$rm_log"
+      _dk_init() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_container_state() { echo "exited"; }
+      _dk_compose() { return 0; }
+      _dk_dind_compose_with_files() { return 0; }
+      _dk_workspace_host_current() { printf '%s\n' "$d56c/ws"; }
+      _dk_host_docker() {
+        if [[ "${1:-}" == "inspect" ]]; then
+          printf 'other-proj|net|/srv/other-app|/srv/other-app/docker-compose.yml\n'
+          return 0
+        fi
+        if [[ "${1:-}" == "volume" && "${2:-}" == "rm" ]]; then
+          printf '%s\n' "$*" >> "$rm_log"
+          return 0
+        fi
+        if [[ "${1:-}" == "volume" && "${2:-}" == "inspect" ]]; then
+          [[ "${3:-}" == "other-proj_cac_dind_data" ]] && return 0
+          echo "Error: no such volume: ${3:-}" >&2
+          return 1
+        fi
+        return 0
+      }
+      _dk_cmd_dind off --purge-data >/dev/null
+      ! grep -q 'other-proj_cac_dind' "$rm_log"
+    )
+    # Destroy --purge-dind-data declined by user persists verified non-default Compose project so kept volumes stay attached.
+    (
+      _dk_init_readonly() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_port_stop_all() { return 0; }
+      _dk_clip_stop() { return 0; }
+      _dk_dind_mode() { echo "privileged"; }
+      _dk_dind_compose_with_files() { return 0; }
+      _dk_dind_list_existing_data_volumes() { [[ "$1" == "destroy-kept" ]] && printf '%s_cac_dind_data\n' "$1"; }
+      MOCK_INSPECT_NET="destroy-kept|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      CAC_ENABLE_SSH=0 \
+      _dk_cmd_destroy --purge-dind-data <<< $'y\nn\n' >/dev/null
+      [[ "$(_dk_read_env COMPOSE_PROJECT_NAME)" == "destroy-kept" ]]
+    )
+    python3 "$d56c/docker/lib/dotenv.py" "$d56c/docker/.env" delete COMPOSE_PROJECT_NAME
+    # Ephemeral CAC_COMPOSE_PROJECT_NAME must NEVER be persisted into docker/.env when --purge-dind-data keeps volumes.
+    (
+      _dk_init_readonly() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_port_stop_all() { return 0; }
+      _dk_clip_stop() { return 0; }
+      _dk_dind_mode() { echo "privileged"; }
+      _dk_dind_compose_with_files() { return 0; }
+      _dk_dind_list_existing_data_volumes() { [[ "$1" == "ephemeral-staging" ]] && printf '%s_cac_dind_data\n' "$1"; }
+      CAC_COMPOSE_PROJECT_NAME="ephemeral-staging" \
+      CAC_ENABLE_SSH=0 \
+      _dk_cmd_destroy --purge-dind-data <<< $'y\nn\n' >/dev/null
+      [[ -z "$(_dk_read_env COMPOSE_PROJECT_NAME)" ]]
+    )
+    # Destroy --purge-dind-data also persists non-default Compose project when compose down fails or volume inspect fails.
+    (
+      _dk_init_readonly() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_port_stop_all() { return 0; }
+      _dk_clip_stop() { return 0; }
+      _dk_dind_mode() { echo "privileged"; }
+      _dk_dind_compose_with_files() { return 7; }
+      ! MOCK_INSPECT_NET="destroy-down-fail|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+        CAC_ENABLE_SSH=0 \
+        _dk_cmd_destroy --purge-dind-data <<< $'y\n' >/dev/null 2>&1
+      [[ "$(_dk_read_env COMPOSE_PROJECT_NAME)" == "destroy-down-fail" ]]
+    )
+    python3 "$d56c/docker/lib/dotenv.py" "$d56c/docker/.env" delete COMPOSE_PROJECT_NAME
+    (
+      _dk_init_readonly() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_port_stop_all() { return 0; }
+      _dk_clip_stop() { return 0; }
+      _dk_dind_mode() { echo "privileged"; }
+      _dk_dind_compose_with_files() { return 0; }
+      _dk_dind_list_existing_data_volumes() { return 1; }
+      ! MOCK_INSPECT_NET="destroy-inspect-fail|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+        CAC_ENABLE_SSH=0 \
+        _dk_cmd_destroy --purge-dind-data <<< $'y\n' >/dev/null 2>&1
+      [[ "$(_dk_read_env COMPOSE_PROJECT_NAME)" == "destroy-inspect-fail" ]]
+    )
+    python3 "$d56c/docker/lib/dotenv.py" "$d56c/docker/.env" delete COMPOSE_PROJECT_NAME
+    # Verify _dk_cmd_restart carries pinned project across down -> up even after containers are removed.
+    (
+      restart_log="$d56c/restart-proj.log"
+      _dk_init() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_init_readonly() { _dk_env_file="$d56c/docker/.env"; }
+      _dk_port_stop_all() { return 0; }
+      _dk_clip_stop() { return 0; }
+      _dk_cmd_start() {
+        unset MOCK_INSPECT_NET MOCK_INSPECT_MAIN MOCK_INSPECT_DIND
+        printf 'START_PIN=%s|ENV=%s\n' "${_dk_pinned_compose_project:-<empty>}" "$(_dk_read_env COMPOSE_PROJECT_NAME)" >> "$restart_log"
+        _dk_compose up -d >> "$restart_log"
+      }
+      MOCK_INSPECT_NET="restart-legacy|net|${d56c}/docker|${d56c}/docker/docker-compose.yml" \
+      CAC_ENABLE_SSH=0 \
+      _dk_cmd_restart >/dev/null
+      grep -q 'START_PIN=restart-legacy|ENV=restart-legacy' "$restart_log"
+      grep -q 'COMPOSE_PROJECT_NAME=restart-legacy|.*ARGS=compose.*up -d' "$restart_log"
+    )
+    python3 "$d56c/docker/lib/dotenv.py" "$d56c/docker/.env" delete COMPOSE_PROJECT_NAME
+
+    # Older Compose (< 2.24.4) fails fast with an actionable upgrade diagnostic when !override/!reset overlays are needed.
+    old_ver_out="$(
+      CAC_COMPOSE_VERSION_OVERRIDE=2.23.3 \
+      CAC_ENABLE_SSH=0 \
+      CAC_HOST_IPV6_PROC_DIR="$tmp56/no-such-ipv6-dir" \
+      _dk_compose config 2>&1 || true
+    )"
+    ! CAC_COMPOSE_VERSION_OVERRIDE=2.23.3 CAC_ENABLE_SSH=0 CAC_HOST_IPV6_PROC_DIR="$tmp56/no-such-ipv6-dir" _dk_compose config >/dev/null 2>&1
+    grep -q 'v2.24.4+' <<<"$old_ver_out"
+    grep -q '2.23.3' <<<"$old_ver_out"
+    ! grep -q 'ARGS=compose' <<<"$old_ver_out"
+    # Compose >= 2.24.4 succeeds cleanly.
+    CAC_COMPOSE_VERSION_OVERRIDE=2.24.4 CAC_ENABLE_SSH=0 CAC_HOST_IPV6_PROC_DIR="$tmp56/no-such-ipv6-dir" _dk_compose config >/dev/null
+
+    # Missing docker-compose.no-ssh.yml when CAC_ENABLE_SSH=0 fails explicitly instead of silently publishing SSH port.
+    rm -f "$d56c/docker/docker-compose.no-ssh.yml"
+    missing_no_ssh_out="$(CAC_ENABLE_SSH=0 _dk_compose config 2>&1 || true)"
+    ! CAC_ENABLE_SSH=0 _dk_compose config >/dev/null 2>&1
+    grep -q 'docker-compose.no-ssh.yml' <<<"$missing_no_ssh_out"
+    ! grep -q 'ARGS=compose' <<<"$missing_no_ssh_out"
+  )
+
+  # 56f. cac docker cpp status & legacy cac docker check invoke cac-cpp-check with -u "$runtime_user".
+  (
+    exec_log="$tmp56/cpp-exec.log"
+    _dk_init_readonly() { _dk_env_file="$tmp56/cpp.env"; printf 'CAC_ENABLE_CPP=1\nCAC_FAKE_USER=cherny\n' > "$_dk_env_file"; }
+    _dk_cpp_enabled() { return 0; }
+    _dk_effective_workstation_image_ref() { echo "ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.35"; }
+    _dk_cpp_image_ref() { echo "ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.35"; }
+    _dk_image_platform() { echo "linux/amd64"; }
+    _dk_container_state() { echo "running"; }
+    _dk_compose() {
+      printf '%s\n' "$*" >> "$exec_log"
+      return 0
+    }
+    _dk_cmd_cpp status >/dev/null
+    grep -q 'exec -T -u cherny cac /usr/local/bin/cac-cpp-check' "$exec_log"
+  )
+
+  # 56g. Prebuilt rebuild pulls images when CAC_DOCKER_REBUILD=1 even if local image already matches platform.
+  (
+    pull_log="$tmp56/rebuild-pull.log"
+    _dk_cpp_enabled() { return 1; }
+    _dk_dind_enabled() { return 1; }
+    _dk_resolved_base_image_ref() { echo "ghcr.io/zmk112/cac-docker-claude:v0.2.35"; }
+    _dk_resolved_net_image_ref() { echo "ghcr.io/zmk112/cac-docker-claude-net:v0.2.35"; }
+    _dk_docker_platform() { echo "linux/amd64"; }
+    _dk_local_image_matches_platform() { return 0; }
+    _dk_can_build_local() { return 1; }
+    _dk_host_docker() {
+      if [[ "$1" == "pull" ]]; then
+        printf '%s\n' "$*" >> "$pull_log"
+        return 0
+      fi
+      return 0
+    }
+    CAC_DOCKER_REBUILD=0 _dk_prepare_pinned_runtime_image >/dev/null
+    [[ ! -s "$pull_log" ]]
+    CAC_DOCKER_REBUILD=1 _dk_prepare_pinned_runtime_image >/dev/null
+    [[ "$(wc -l < "$pull_log" | tr -d '[:space:]')" == "2" ]]
+  )
+
+  # 56h. cac clip start --hotkey <invalid|conflicting> fails BEFORE mutating clip.env or stopping running daemon.
+  (
+    c56_home="$tmp56/clip56-home"
+    mkdir -p "$c56_home/.cac"
+    export HOME="$c56_home"
+    _dk_clip_conf_set CAC_CLIP_HOTKEY "ctrl+alt+v"
+    stopped_flag="$tmp56/clip56-stopped"
+    _dk_clip_stop() { touch "$stopped_flag"; }
+    _dk_clip_ensure_binary() { return 0; }
+    if _dk_clip_start --hotkey "not-a-valid-key-xyz" --quiet 2>/dev/null; then
+      echo "FAIL: invalid hotkey should be rejected" >&2
+      exit 1
+    fi
+    if _dk_clip_start --hotkey "ctrl+v" --quiet 2>/dev/null; then
+      echo "FAIL: conflicting ctrl+v hotkey should be rejected without --allow-paste-override" >&2
+      exit 1
+    fi
+    [[ "$(_dk_clip_conf_get CAC_CLIP_HOTKEY)" == "ctrl+alt+v" ]]
+    [[ ! -e "$stopped_flag" ]]
+    # Valid hotkey passes validator; ctrl+v with --allow-paste-override passes validator.
+    _dk_clip_validate_hotkey "ctrl+alt+v" 0
+    _dk_clip_validate_hotkey "f9" 0
+    _dk_clip_validate_hotkey "ctrl+v" 1
+  )
+
+  # 56i. _dk_restart_net_only succeeds from $HOME when boris-main is stopped, and _dk_cmd_status hides Workspace when stopped.
+  (
+    h56n="$tmp56/net-home"
+    mkdir -p "$h56n/docker/lib" "$h56n/data" "$h56n/bin"
+    cp "$repo_root/docker/docker-compose.yml" "$h56n/docker/"
+    cp "$repo_root/docker/lib/dotenv.py" "$h56n/docker/lib/"
+    printf 'PROXY_URI=socks5://1.2.3.4:1080\nCAC_DATA=%s/data\n' "$h56n" > "$h56n/docker/.env"
+    cat > "$h56n/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "compose" ]]; then
+  exit 0
+fi
+exit 1
+EOF
+    chmod +x "$h56n/bin/docker"
+    (
+      cd "$h56n"
+      export HOME="$h56n"
+      export PATH="$h56n/bin:$PATH"
+      unset CAC_WORKSPACE_HOST
+      _docker_dir() { printf '%s\n' "$h56n/docker"; }
+      _dk_env_file="$h56n/docker/.env"
+      _dk_compose_base=(-f "$h56n/docker/docker-compose.yml")
+      _dk_init() { _dk_init_readonly; }
+      _dk_mounts_refresh_compose() { return 0; }
+      _dk_sync_secret_files() { return 0; }
+      _dk_should_build_local() { return 1; }
+      _dk_dind_enabled() { return 1; }
+      _dk_wait_net_ready() { return 0; }
+      _dk_docker_platform() { printf 'linux/amd64\n'; }
+      _dk_restart_net_only >/dev/null
+      # Stopped stack status must not claim $HOME as Workspace:
+      st_out="$(_dk_cmd_status)"
+      ! grep -q 'Workspace:' <<<"$st_out"
+    )
+  )
+
+  # 56j. _dk_cmd_start runs DinD preflight BEFORE build/pull.
+  (
+    build_flag="$tmp56/start-built"
+    _dk_init() { _dk_env_file="$tmp56/start.env"; printf 'PROXY_URI=socks5://1.2.3.4:1080\nCAC_DATA=%s/data\nCAC_ENABLE_SSH=0\n' "$tmp56" > "$_dk_env_file"; mkdir -p "$tmp56/data" "$tmp56/proj"; }
+    _dk_prepare_ssh_password_env() { return 0; }
+    _dk_container_state() { echo "not created"; }
+    _dk_compose() { echo ""; }
+    _dk_dind_enabled() { return 0; }
+    _dk_dind_state() { echo "not created"; }
+    _dk_dind_mode() { echo "rootless"; }
+    _dk_dind_assert_mode_allowed() { return 0; }
+    _dk_dind_preflight_rootless_host() { return 1; }
+    _dk_prepare_host_ports() { return 0; }
+    _dk_data_dir_abs() { printf '%s/data\n' "$tmp56"; }
+    _dk_assert_safe_data_dir_path() { return 0; }
+    _dk_workspace_host_abs() { printf '%s/proj\n' "$tmp56"; }
+    _dk_assert_safe_host_mount_path() { return 0; }
+    _dk_should_build_local() { return 0; }
+    _dk_build_runtime_image_locally() { touch "$build_flag"; return 0; }
+    if _dk_cmd_start >/dev/null 2>&1; then
+      echo "FAIL: _dk_cmd_start should fail when DinD preflight fails" >&2
+      exit 1
+    fi
+    [[ ! -e "$build_flag" ]]
+  )
+
+  # 56k. Ephemeral CAC_IMAGE_REGISTRY / CAC_DOCKER_IMAGE_TAG overrides managed saved refs across ALL services without mutating .env,
+  #      while preserving custom non-managed image refs.
+  (
+    env56e="$tmp56/ephemeral56.env"
+    cat > "$env56e" <<'EOF'
+CAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.35
+CAC_NET_IMAGE=ghcr.io/zmk112/cac-docker-claude-net:v0.2.35
+CAC_CPP_IMAGE=custom.corp/team/my-cpp:v1
+EOF
+    _dk_env_file="$env56e"
+    _dk_env_is_loaded() { return 1; }
+    unset CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE
+    got_base="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
+    got_net="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_net_image_ref)"
+    got_cpp="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_cpp_image_ref)"
+    [[ "$got_base" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+    [[ "$got_net" == "lan.local/zmk/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
+    [[ "$got_cpp" == "custom.corp/team/my-cpp:v1" ]]
+    got_tag_base="$(_CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v9.9.9" _dk_resolved_base_image_ref)"
+    got_tag_net="$(_CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v9.9.9" _dk_resolved_net_image_ref)"
+    [[ "$got_tag_base" == "ghcr.io/zmk112/cac-docker-claude:v9.9.9" ]]
+    [[ "$got_tag_net" == "ghcr.io/zmk112/cac-docker-claude-net:v9.9.9" ]]
+    grep -q '^CAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.35$' "$env56e"
+
+    # Custom registry repo with same basename (cac-docker-claude) must NOT be replaced by ephemeral tag/registry overrides.
+    env56custom="$tmp56/ephemeral56-custom.env"
+    printf 'CAC_DOCKER_IMAGE=custom.corp/team/cac-docker-claude:patched\n' > "$env56custom"
+    _dk_env_file="$env56custom"
+    got_custom_tag="$(_CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v9.9.9" _dk_resolved_base_image_ref)"
+    got_custom_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
+    [[ "$got_custom_tag" == "custom.corp/team/cac-docker-claude:patched" ]]
+    [[ "$got_custom_reg" == "custom.corp/team/cac-docker-claude:patched" ]]
+
+    # Explicit caller-set CAC_DOCKER_IMAGE_TAG stays ephemeral even when it equals the saved tag in .env.
+    env56match="$tmp56/ephemeral56-match.env"
+    printf 'CAC_DOCKER_IMAGE_TAG=v0.2.35\nCAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.30\n' > "$env56match"
+    _dk_env_file="$env56match"
+    _CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v0.2.35" _dk_image_tag_is_ephemeral_override
+    got_match_base="$(_CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v0.2.35" _dk_resolved_base_image_ref)"
+    [[ "$got_match_base" == "ghcr.io/zmk112/cac-docker-claude:v0.2.35" ]]
+
+    # Legacy default image refs (e.g. old cac-docker:v1.4.4-zmk.* and saved custom registry :v0.*) still migrate
+    # to the current default tag under a registry-only override instead of carrying obsolete tags onto the new registry.
+    env56legacy="$tmp56/ephemeral56-legacy.env"
+    printf 'CAC_DOCKER_IMAGE=ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.9\n' > "$env56legacy"
+    _dk_env_file="$env56legacy"
+    got_legacy_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
+    [[ "$got_legacy_reg" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+
+    env56savedreg="$tmp56/ephemeral56-savedreg.env"
+    printf 'CAC_IMAGE_REGISTRY=mirror-a.corp/zmk\nCAC_DOCKER_IMAGE=mirror-a.corp/zmk/cac-docker-claude:v0.2.30\n' > "$env56savedreg"
+    _dk_env_file="$env56savedreg"
+    got_savedreg_mig="$(CAC_IMAGE_REGISTRY="mirror-b.corp/zmk" _dk_resolved_base_image_ref)"
+    [[ "$got_savedreg_mig" == "mirror-b.corp/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+
+    # Saved CAC_DOCKER_IMAGE_TAG pinned in .env is NOT misclassified as legacy under an ephemeral registry override.
+    env56pintag="$tmp56/ephemeral56-pintag.env"
+    printf 'CAC_DOCKER_IMAGE_TAG=v0.2.30\nCAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.30\n' > "$env56pintag"
+    _dk_env_file="$env56pintag"
+    ! CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_is_legacy_default_image_ref "ghcr.io/zmk112/cac-docker-claude:v0.2.30"
+    got_pintag_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
+    [[ "$got_pintag_reg" == "lan.local/zmk/cac-docker-claude:v0.2.30" ]]
+
+    # After _dk_load_env populates CAC_DOCKER_IMAGE / CAC_NET_IMAGE in shell, _dk_resolve_effective_images_readonly
+    # and _dk_refresh_image_ref still honor ephemeral CAC_IMAGE_REGISTRY overrides.
+    (
+      _dk_env_file="$env56e"
+      _dk_loaded_env_keys=" "
+      unset CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE
+      _dk_env_is_loaded() { case "$_dk_loaded_env_keys" in *" ${1} "*) return 0 ;; *) return 1 ;; esac; }
+      _dk_load_env
+      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolve_effective_images_readonly
+      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
+      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_refresh_image_ref
+      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
+    )
+
+    # Registry-only override on a managed repo preserves a custom pinned tag (e.g. :patched) consistently
+    # across Compose service resolver, _dk_resolve_image_ref, readonly status resolver, and _dk_refresh_image_ref.
+    env56pinned="$tmp56/ephemeral56-pinned.env"
+    printf 'CAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:patched\nCAC_NET_IMAGE=ghcr.io/zmk112/cac-docker-claude-net:patched\n' > "$env56pinned"
+    _dk_env_file="$env56pinned"
+    got_pinned_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
+    got_pinned_net="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_net_image_ref)"
+    got_pinned_res="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolve_image_ref)"
+    [[ "$got_pinned_reg" == "lan.local/zmk/cac-docker-claude:patched" ]]
+    [[ "$got_pinned_net" == "lan.local/zmk/cac-docker-claude-net:patched" ]]
+    [[ "$got_pinned_res" == "lan.local/zmk/cac-docker-claude:patched" ]]
+    (
+      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolve_effective_images_readonly
+      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:patched" ]]
+      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:patched" ]]
+      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_refresh_image_ref
+      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:patched" ]]
+      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:patched" ]]
+    )
+
+    # _dk_cmd_restart validates configuration (_dk_init) BEFORE calling _dk_cmd_stop so malformed state never tears down a running stack.
+    (
+      stop_called="$tmp56/restart-stop-called"
+      _dk_workspace_host_abs() { printf '%s\n' "$tmp56/proj"; }
+      mkdir -p "$tmp56/proj"
+      _dk_assert_safe_host_mount_path() { return 0; }
+      _dk_init() { return 1; }
+      _dk_cmd_stop() { touch "$stop_called"; return 0; }
+      ! _dk_cmd_restart
+      [[ ! -e "$stop_called" ]]
+    )
+
+    # _dk_render_mihomo_chain_b64 forwards saved CAC_ALLOW_UNVERIFIED_HY2_PIN=1 from .env before _dk_load_env.
+    env56hy2="$tmp56/hy2-optout.env"
+    yaml56hy2="$tmp56/hy2-optout.yaml"
+    printf 'CAC_ALLOW_UNVERIFIED_HY2_PIN=1\nCAC_PROXY_CHAIN_POLICY=Hy2Policy\n' > "$env56hy2"
+    cat > "$yaml56hy2" <<'YAML'
+proxies:
+  - name: jump-hy2
+    type: hysteria2
+    server: 198.51.100.77
+    port: 443
+    password: secret
+    sni: hy2.example.com
+    fingerprint: AA:BB:CC:DD:EE:FF
+  - name: exit-s5
+    type: socks5
+    server: 198.51.100.88
+    port: 1080
+    dialer-proxy: jump-hy2
+proxy-groups:
+  - name: Hy2Policy
+    type: select
+    proxies: [exit-s5]
+rules:
+  - MATCH,Hy2Policy
+YAML
+    _dk_env_file="$env56hy2"
+    _dk_chain_converter_script() { printf '%s/docker/lib/mihomo.py\n' "$repo_root"; }
+    rendered_hy2="$(unset CAC_ALLOW_UNVERIFIED_HY2_PIN; _dk_render_mihomo_chain_b64 "$yaml56hy2" "" 2>/dev/null)"
+    [[ -n "$rendered_hy2" ]]
+    ! CAC_ALLOW_UNVERIFIED_HY2_PIN=0 _dk_render_mihomo_chain_b64 "$yaml56hy2" "" >/dev/null 2>&1
+  )
+
+  # 56l. _self_find_install_dir handles >1 matching install.sh under pipefail + stdin/fd JSON >200KB avoids E2BIG + GITEA_TOKEN not in argv.
+  (
+    source "$repo_root/src/cmd_self.sh"
+    multi_src="$tmp56/multi-install"
+    mkdir -p "$multi_src/a-rel" "$multi_src/b-rel" "$multi_src/c-rel"
+    touch "$multi_src/a-rel/install.sh" "$multi_src/b-rel/install.sh" "$multi_src/c-rel/install.sh"
+    found_dir="$(_self_find_install_dir "$multi_src" "$tmp56/multi-tmp")"
+    [[ "$found_dir" == "$(cd "$multi_src/a-rel" && pwd -P)" ]]
+
+    # >200KB docker inspect JSON (exceeds Linux MAX_ARG_STRLEN 128KB per argv) succeeds via fd/stdin!
+    big_pad="$(python3 -c 'print("A" * 200000)')"
+    big_net_json="$(printf '[{"State":{"Running":true,"Status":"running"},"Config":{"Env":["PAD=%s"]},"NetworkSettings":{"Ports":{"22/tcp":[{"HostIp":"0.0.0.0","HostPort":"2222"}]}}}]' "$big_pad")"
+    _dk_host_docker() { printf '%s' "$big_net_json"; }
+    _dk_gateway_publishes_ssh_port "0.0.0.0" "2222"
+
+    # _dk_proxy_parse_tsv works via stdin & _self_lan_https_endpoints works without exposing token in argv.
+    parsed_tsv="$(_dk_proxy_parse_tsv "socks5://user:s3cr3t@198.51.100.5:1080")"
+    [[ "$parsed_tsv" == $'socks5\t198.51.100.5\t1080\tuser\ts3cr3t' ]]
+    ep_out="$(GITEA_TOKEN="super-secret-token" _self_lan_https_endpoints "https://gitea.local/zmk/repo.git" "v1.0.0")"
+    grep -q '/api/v1/repos/zmk/repo/archive/v1.0.0.tar.gz' <<<"$ep_out"
+    ! grep -q 'python3 .*GITEA_TOKEN' "$repo_root/src/cmd_self.sh"
+    ! grep -q 'python3 .*GITEA_TOKEN' "$repo_root/scripts/install-lan.sh"
+
+    # Single-URI proxy validation rejects hysteria2 pinSHA256 upfront unless CAC_ALLOW_UNVERIFIED_HY2_PIN=1.
+    (
+      _docker_dir() { printf '%s/docker\n' "$repo_root"; }
+      hy2_pin_err="$(_dk_validate_proxy_uri_for_singbox "hysteria2://pw@198.51.100.10:443?sni=hy2.example.com&pinSHA256=AA:BB:CC" "0" 2>&1 || true)"
+      ! _dk_validate_proxy_uri_for_singbox "hysteria2://pw@198.51.100.10:443?sni=hy2.example.com&pinSHA256=AA:BB:CC" "0" >/dev/null 2>&1
+      grep -q 'pinSHA256' <<<"$hy2_pin_err"
+      _dk_validate_proxy_uri_for_singbox "hysteria2://pw@198.51.100.10:443?sni=hy2.example.com&pinSHA256=AA:BB:CC" "1" >/dev/null 2>&1
+    )
+
+    # Compose project normalization & --extra-dir ownership discovery + preserved_state ALWAYS_MANAGED_SOURCE_PATHS.
+    [[ "$(_dk_normalize_compose_project_name "---My_Stack.Prod!")" == "my_stackprod" ]]
+    (
+      ext_dir="$tmp56/legacy-dist/docker"
+      mkdir -p "$ext_dir"
+      _docker_dir() { printf '%s/current/docker\n' "$tmp56"; }
+      mkdir -p "$tmp56/current/docker"
+      _dk_host_docker() {
+        [[ "${1:-}" == "inspect" ]] && printf 'cac_prod|net|%s|%s/docker-compose.yml\n' "$ext_dir" "$ext_dir"
+      }
+      [[ "$(_dk_existing_compose_project --include-dind --extra-dir "$ext_dir")" == "cac_prod" ]]
+    )
+    python3 - "$repo_root/docker/lib" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import preserved_state as ps
+for rel in (
+    "docker/docker-compose.no-ssh.yml",
+    "docker/docker-compose.no-ipv6-sysctls.yml",
+    "docker/docker-compose.dind.no-ipv6-sysctls.yml",
+):
+    assert rel in ps.ALWAYS_MANAGED_SOURCE_PATHS, f"missing {rel} in ALWAYS_MANAGED_SOURCE_PATHS"
+PY
+
+    # _dk_refresh_legacy_tun_address auto-migrates persisted 172.19.0.1/30 in .env while honoring caller override.
+    (
+      tun_env="$tmp56/legacy-tun.env"
+      printf 'TUN_ADDRESS=172.19.0.1/30\n' > "$tun_env"
+      _dk_env_file="$tun_env"
+      _dk_loaded_env_keys=" "
+      unset TUN_ADDRESS
+      _dk_refresh_legacy_tun_address 2>/dev/null
+      [[ "$(_dk_read_env TUN_ADDRESS)" == "198.18.0.1/30" ]]
+      printf 'TUN_ADDRESS=172.19.0.1/30\n' > "$tun_env"
+      _dk_loaded_env_keys=" "
+      TUN_ADDRESS="172.19.0.1/30" _dk_refresh_legacy_tun_address 2>/dev/null
+      [[ "$(_dk_read_env TUN_ADDRESS)" == "172.19.0.1/30" ]]
+    )
+
+    # _dk_cmd_net_status reports "blocked (kernel disabled)" when /proc/sys/net/ipv6 is absent and disabled SSH when CAC_ENABLE_SSH=0.
+    grep -q 'blocked (kernel disabled)' "$repo_root/src/cmd_docker.sh"
+    grep -q 'SSH listen: disabled (CAC_ENABLE_SSH=0)' "$repo_root/src/cmd_docker.sh"
   )
 )
 

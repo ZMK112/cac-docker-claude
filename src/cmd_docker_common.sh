@@ -50,6 +50,10 @@ _dk_env_file=""
 # shellcheck disable=SC2034
 _dk_compose_base=()
 # shellcheck disable=SC2034
+_dk_preserved_compose_project=""
+# shellcheck disable=SC2034
+_dk_pinned_compose_project=""
+# shellcheck disable=SC2034
 _dk_service="cac"
 # shellcheck disable=SC2034
 _dk_net_service="net"
@@ -93,6 +97,7 @@ for probe_host in probes:
         pass
     s = socket.socket(fam, socket.SOCK_STREAM)
     try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((probe_host, port))
     except OSError:
         print("0")
@@ -180,6 +185,12 @@ target = os.path.realpath(raw_path)
 home = os.path.realpath(home_env) if home_env else ""
 docker_dir = os.path.realpath(docker_dir_raw) if docker_dir_raw else ""
 
+case_fold = sys.platform == "darwin" or os.environ.get("CAC_TEST_CASE_INSENSITIVE_FS") == "1"
+def norm_cmp(p: str) -> str:
+    return p.lower() if case_fold else p
+
+target_cmp = norm_cmp(target)
+
 blocked = {}
 for base, desc in (
     ("/", "host filesystem root '/'"),
@@ -195,66 +206,66 @@ for base, desc in (
     ("/var/run", "host /var/run"),
     ("/var/lib/docker", "host /var/lib/docker"),
 ):
-    blocked[base] = desc
-    blocked[os.path.realpath(base)] = desc
+    blocked[norm_cmp(base)] = desc
+    blocked[norm_cmp(os.path.realpath(base))] = desc
 
 secrets_dir = ""
 lib_dir = ""
 if mode == "data" and docker_dir:
-    blocked[docker_dir] = f"Docker config root ({docker_dir})"
+    blocked[norm_cmp(docker_dir)] = f"Docker config root ({docker_dir})"
     secrets_dir = os.path.realpath(os.path.join(docker_dir, ".secrets"))
     lib_dir = os.path.realpath(os.path.join(docker_dir, "lib"))
-    blocked[secrets_dir] = "Docker secrets directory (.secrets)"
-    blocked[lib_dir] = "Docker runtime library directory (docker/lib)"
+    blocked[norm_cmp(secrets_dir)] = "Docker secrets directory (.secrets)"
+    blocked[norm_cmp(lib_dir)] = "Docker runtime library directory (docker/lib)"
 
 sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker") if mode == "data" else (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".cac")
 if home:
-    blocked[home] = f"host home directory ({home})"
+    blocked[norm_cmp(home)] = f"host home directory ({home})"
     for sub in sensitive_home_subs:
         sub_abs = os.path.realpath(os.path.join(home, sub))
-        blocked[sub_abs] = f"host sensitive directory (~/{sub})"
+        blocked[norm_cmp(sub_abs)] = f"host sensitive directory (~/{sub})"
     if mode == "data":
         cac_root = os.path.realpath(os.path.join(home, ".cac"))
-        blocked[cac_root] = "host ~/.cac root directory"
+        blocked[norm_cmp(cac_root)] = "host ~/.cac root directory"
         for cac_sub in ("bin", "source"):
             sub_abs = os.path.realpath(os.path.join(cac_root, cac_sub))
-            blocked[sub_abs] = f"host ~/.cac/{cac_sub} directory"
+            blocked[norm_cmp(sub_abs)] = f"host ~/.cac/{cac_sub} directory"
 
-if target in blocked:
-    print(blocked[target])
+if target_cmp in blocked:
+    print(blocked[target_cmp])
     raise SystemExit(1)
 
 for sys_dir in ("/root", "/etc", "/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker"):
     for prefix in {sys_dir, os.path.realpath(sys_dir)}:
-        if target.startswith(prefix.rstrip("/") + "/"):
+        if target_cmp.startswith(norm_cmp(prefix).rstrip("/") + "/"):
             print(f"path under {sys_dir}")
             raise SystemExit(1)
 
 is_docker_data_subdir = False
 if mode == "data" and docker_dir:
-    if secrets_dir and target.startswith(secrets_dir.rstrip("/") + "/"):
+    if secrets_dir and target_cmp.startswith(norm_cmp(secrets_dir).rstrip("/") + "/"):
         print("path inside Docker .secrets directory")
         raise SystemExit(1)
-    if lib_dir and target.startswith(lib_dir.rstrip("/") + "/"):
+    if lib_dir and target_cmp.startswith(norm_cmp(lib_dir).rstrip("/") + "/"):
         print("path inside Docker runtime library directory (docker/lib)")
         raise SystemExit(1)
-    if target.startswith(docker_dir.rstrip("/") + "/"):
+    if target_cmp.startswith(norm_cmp(docker_dir).rstrip("/") + "/"):
         is_docker_data_subdir = True
 
 if home:
     for sub in sensitive_home_subs:
         sub_abs = os.path.realpath(os.path.join(home, sub))
-        if target.startswith(sub_abs.rstrip("/") + "/"):
+        if target_cmp.startswith(norm_cmp(sub_abs).rstrip("/") + "/"):
             print(f"path inside sensitive directory (~/{sub})")
             raise SystemExit(1)
     if mode == "data":
         cac_root = os.path.realpath(os.path.join(home, ".cac"))
         bin_abs = os.path.realpath(os.path.join(cac_root, "bin"))
-        if target.startswith(bin_abs.rstrip("/") + "/"):
+        if target_cmp.startswith(norm_cmp(bin_abs).rstrip("/") + "/"):
             print("path inside ~/.cac/bin")
             raise SystemExit(1)
         src_abs = os.path.realpath(os.path.join(cac_root, "source"))
-        if not is_docker_data_subdir and target.startswith(src_abs.rstrip("/") + "/"):
+        if not is_docker_data_subdir and target_cmp.startswith(norm_cmp(src_abs).rstrip("/") + "/"):
             print("path inside ~/.cac/source")
             raise SystemExit(1)
 PY
@@ -499,8 +510,9 @@ if env_file and os.path.isfile(env_file):
     try:
         from lib.dotenv import parse
         env_data = dict(parse(Path(env_file)))
-    except Exception:
-        env_data = {}
+    except Exception as exc:
+        print(f"error: failed to parse Docker env file {env_file}: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
 def resolve_secret(key: str) -> str:
     if key in os.environ:
@@ -675,10 +687,11 @@ _dk_gateway_publishes_ssh_port() {
   ssh_cport="${ssh_cport:-22}"
   inspect_json="$(_dk_host_docker inspect "$net_name" 2>/dev/null || true)"
   [[ -n "$inspect_json" ]] || return 1
-  python3 - "$want_bind" "$want_port" "$ssh_cport" "$inspect_json" <<'PY'
+  python3 -c '
 import json, sys
 
-want_bind, want_port, ssh_cport, raw = sys.argv[1:5]
+want_bind, want_port, ssh_cport = sys.argv[1:4]
+raw = sys.stdin.read()
 
 def norm_ip(ip: str) -> str:
     ip = (ip or "").strip()
@@ -722,11 +735,14 @@ for entry in bindings:
         raise SystemExit(0)
 
 raise SystemExit(1)
-PY
+' "$want_bind" "$want_port" "$ssh_cport" <<<"$inspect_json"
 }
 
 _dk_prepare_host_ports() {
-  local _unused_state="${1:-}" ssh_bind ssh_port next_port
+  local ssh_enabled ssh_bind ssh_port next_port
+  ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
+  ssh_enabled="${ssh_enabled:-1}"
+  [[ "$ssh_enabled" != "0" ]] || return 0
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
   ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"

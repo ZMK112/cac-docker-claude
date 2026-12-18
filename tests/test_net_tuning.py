@@ -86,6 +86,8 @@ source '{ROOT}/src/cmd_docker_common.sh'
 source '{ROOT}/src/cmd_docker_env.sh'
 source '{ROOT}/src/cmd_docker_runtime.sh'
 _docker_dir() {{ printf '%s\\n' '{docker_dir}'; }}
+mkdir -p '{tmp_path}/fake-proc-ipv6'
+export CAC_HOST_IPV6_PROC_DIR='{tmp_path}/fake-proc-ipv6'
 _dk_should_build_local() {{ return 1; }}
 _dk_mounts_compose_file() {{ printf '%s\\n' '{tmp_path}/missing-mounts.yml'; }}
 _dk_compose_base=(-f '{docker_dir}/docker-compose.yml')
@@ -477,6 +479,142 @@ install_ssh_bypass_routes
             )
             res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
             self.assertEqual(res.stdout.strip(), "auto_redirect=0 nft_called=0")
+
+    def test_tun_overlap_detection_and_ipv6_kernel_disabled_healthcheck(self) -> None:
+        ep = ROOT / "docker/net-entrypoint.sh"
+        fn_overlap = _extract_shell_func(ep, "validate_tun_address_no_overlap")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg_collide = td_path / "collide.json"
+            cfg_collide.write_text(
+                '{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}\n',
+                encoding="utf-8",
+            )
+            cfg_ok = td_path / "ok.json"
+            cfg_ok.write_text(
+                '{"inbounds":[{"type":"tun","address":["198.18.0.1/30"]}]}\n',
+                encoding="utf-8",
+            )
+            mock_ifaces = (
+                "2: eth0    inet 172.19.0.2/16 brd 172.19.255.255 scope global eth0\\n"
+                "3: eth1    inet 192.168.188.2/24 brd 192.168.188.255 scope global eth1\\n"
+            )
+            bad = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"set -euo pipefail\nip() {{ printf '{mock_ifaces}'; }}\n{fn_overlap}\nvalidate_tun_address_no_overlap '{cfg_collide}'\n",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("overlaps gateway interface eth0", bad.stderr)
+            self.assertIn("198.18.0.1/30", bad.stderr)
+
+            good = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"set -euo pipefail\nip() {{ printf '{mock_ifaces}'; }}\n{fn_overlap}\nvalidate_tun_address_no_overlap '{cfg_ok}'\n",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(good.returncode, 0, good.stderr)
+
+            # Baked b64 overlap instructs re-importing Mihomo YAML / regenerating CAC_SINGBOX_CONFIG_B64
+            # even after _NET_SINGBOX_B64 has been cleared before calling validate_tun_address_no_overlap.
+            bad_b64 = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"set -euo pipefail\n_NET_SINGBOX_B64=''\nip() {{ printf '{mock_ifaces}'; }}\n{fn_overlap}\nvalidate_tun_address_no_overlap '{cfg_collide}' 1\n",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_b64.returncode, 0)
+            self.assertIn("CAC_SINGBOX_CONFIG_B64", bad_b64.stderr)
+            self.assertIn("cac docker net proxy", bad_b64.stderr)
+            ep_text = ep.read_text(encoding="utf-8")
+            self.assertIn('_config_from_b64=1', ep_text)
+            self.assertIn('validate_tun_address_no_overlap /etc/sing-box/config.json "$_config_from_b64"', ep_text)
+
+            # Healthcheck with ipv6_kernel_disabled=true succeeds even when `nft list table ip6 cac_block_v6` fails.
+            mock_bin = td_path / "bin"
+            mock_bin.mkdir()
+            (mock_bin / "nft").write_text(
+                "#!/usr/bin/env bash\n"
+                "[[ \"$*\" == *\"ip6 cac_block_v6\"* ]] && exit 1\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "nft").chmod(0o755)
+            ready_file = td_path / "ready"
+            status_file = td_path / "status.json"
+            ready_file.write_text("77777\n", encoding="utf-8")
+            status_file.write_text(
+                '{"schema_version":1,"instance_id":"77777","ready":true,"configured_mode":"ssh-only",'
+                '"effective_mode":"ssh-only","backend":"none","backend_pid":0,"tun_dev":"",'
+                '"ssh_enabled":false,"ssh_pid":0,"ipv6_blocked":true,"ipv6_kernel_disabled":true}\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+            env["CAC_NET_READY_FILE"] = str(ready_file)
+            env["CAC_NET_STATUS_FILE"] = str(status_file)
+            env["CAC_NET_TEST_INSTANCE_ID"] = "77777"
+            res_hc = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
+            self.assertEqual(res_hc.returncode, 0, res_hc.stderr)
+
+    def test_restore_pre_tun_resolv_conf_handles_custom_b64_and_changed_tun_subnet(self) -> None:
+        import base64
+        ep = ROOT / "docker/net-entrypoint.sh"
+        fn_valid = _extract_shell_func(ep, "_net_valid_ipv4")
+        fn_dns = _extract_shell_func(ep, "compute_tun_dns")
+        fn_b64 = _extract_shell_func(ep, "extract_b64_tun_v4_cidr")
+        fn_restore = _extract_shell_func(ep, "restore_pre_tun_resolv_conf")
+
+        b64_custom = base64.b64encode(
+            b'{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}'
+        ).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            resolv = td_path / "resolv.conf"
+            orig_ns = td_path / "orig-nameserver"
+            tun_ns = td_path / "tun-nameserver"
+            resolv.write_text("nameserver 127.0.0.11\noptions ndots:0\n", encoding="utf-8")
+
+            script = f"""
+set -euo pipefail
+CAC_NET_RESOLV_CONF='{resolv}'
+CAC_NET_ORIG_NS_FILE='{orig_ns}'
+CAC_NET_TUN_NS_FILE='{tun_ns}'
+{fn_valid}
+{fn_dns}
+{fn_b64}
+{fn_restore}
+# First boot with custom b64 TUN 172.19.0.1/30 while env TUN_ADDRESS is 198.18.0.1/30
+b64_cidr="$(extract_b64_tun_v4_cidr <<<'{b64_custom}')"
+[[ "$b64_cidr" == "172.19.0.1/30" ]]
+tun1="$(compute_tun_dns "$b64_cidr")"
+[[ "$tun1" == "172.19.0.2" ]]
+restore_pre_tun_resolv_conf "$tun1"
+[[ "$(cat "$CAC_NET_ORIG_NS_FILE")" == "127.0.0.11" ]]
+printf '%s\\n' "$tun1" > "$CAC_NET_TUN_NS_FILE"
+printf 'nameserver %s\\noptions ndots:0\\n' "$tun1" > "$CAC_NET_RESOLV_CONF"
+
+# Second in-place boot switching to new TUN 198.18.0.1/30 must NOT mistake 172.19.0.2 for upstream DNS!
+tun2="$(compute_tun_dns '198.18.0.1/30')"
+[[ "$tun2" == "198.18.0.2" ]]
+restore_pre_tun_resolv_conf "$tun2"
+[[ "$(cat "$CAC_NET_ORIG_NS_FILE")" == "127.0.0.11" ]]
+grep -q '^nameserver 127\\.0\\.0\\.11$' "$CAC_NET_RESOLV_CONF"
+"""
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

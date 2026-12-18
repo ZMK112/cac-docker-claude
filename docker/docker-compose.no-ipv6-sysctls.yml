@@ -1,0 +1,11 @@
+# Loaded automatically on Linux hosts booted with ipv6.disable=1 (/proc/sys/net/ipv6 absent)
+# so Docker does not fail trying to write non-existent net.ipv6.* sysctl paths.
+# Requires Docker Compose v2.24.4+ (!override / !reset YAML merge tags).
+services:
+  net:
+    sysctls: !override
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
+  cac:
+    sysctls: !reset {}

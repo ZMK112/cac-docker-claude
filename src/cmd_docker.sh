@@ -136,7 +136,7 @@ _dk_effective_direct_keywords() {
 
 _dk_render_mihomo_chain_b64() {
   local proxy_chain_yaml="$1" direct_keywords="$2"
-  local converter chain_policy chain_internal_cidrs allow_lan_cidrs allow_lan_cidrs_explicit=0 chain_internal_domains chain_direct_dns dns_server tun_address tun_mtu gateway_ip lan_subnet main_cfg main_b64
+  local converter chain_policy chain_internal_cidrs allow_lan_cidrs allow_lan_cidrs_explicit=0 chain_internal_domains chain_direct_dns dns_server tun_address tun_mtu gateway_ip lan_subnet allow_unverified_hy2_pin main_cfg main_b64
   local -a chain_extra_args=()
 
   if [[ -z "$proxy_chain_yaml" || ! -f "$proxy_chain_yaml" ]]; then
@@ -168,13 +168,15 @@ _dk_render_mihomo_chain_b64() {
   dns_server="${DNS_SERVER:-$(_dk_read_env DNS_SERVER)}"
   dns_server="${dns_server:-https://1.1.1.1/dns-query}"
   tun_address="${TUN_ADDRESS:-$(_dk_read_env TUN_ADDRESS)}"
-  tun_address="${tun_address:-172.19.0.1/30}"
+  tun_address="${tun_address:-198.18.0.1/30}"
   tun_mtu="${TUN_MTU:-$(_dk_read_env TUN_MTU)}"
   tun_mtu="${tun_mtu:-9000}"
   gateway_ip="${CAC_GATEWAY_IP:-$(_dk_read_env CAC_GATEWAY_IP)}"
   gateway_ip="${gateway_ip:-192.168.188.2}"
   lan_subnet="${CAC_LAN_SUBNET:-$(_dk_read_env CAC_LAN_SUBNET)}"
   lan_subnet="${lan_subnet:-192.168.188.0/24}"
+  allow_unverified_hy2_pin="${CAC_ALLOW_UNVERIFIED_HY2_PIN:-$(_dk_read_env CAC_ALLOW_UNVERIFIED_HY2_PIN)}"
+  allow_unverified_hy2_pin="${allow_unverified_hy2_pin:-0}"
 
   if [[ "$allow_lan_cidrs_explicit" -eq 1 ]]; then
     chain_extra_args+=(--no-default-lan)
@@ -186,7 +188,7 @@ _dk_render_mihomo_chain_b64() {
   [[ -n "$chain_direct_dns" ]] && chain_extra_args+=(--direct-dns-server "$chain_direct_dns")
 
   main_cfg="$(mktemp)" || return 1
-  if ! python3 "$converter" "$proxy_chain_yaml" \
+  if ! CAC_ALLOW_UNVERIFIED_HY2_PIN="$allow_unverified_hy2_pin" python3 "$converter" "$proxy_chain_yaml" \
     --policy "$chain_policy" \
     --dns-server "$dns_server" \
     --tun-address "$tun_address" \
@@ -238,7 +240,7 @@ _dk_cmd_mount() {
 
   case "$action" in
     add)
-      _dk_init || return 1
+      _dk_init_readonly || return 1
       local host_input="${1:-}" target_input="${2:-}" host_path="" target_path="" current_state existing_host recreate_workspace=""
       if [[ -z "$host_input" ]]; then
         _err "Usage: cac docker mount add <host_dir> [container_path]"
@@ -281,6 +283,7 @@ _dk_cmd_mount() {
         _warn "Aborted."
         return 1
       fi
+      _dk_init || return 1
 
       local state_file="" backup_file="" had_state=0
       state_file="$(_dk_mounts_state_file)"
@@ -535,7 +538,7 @@ _dk_cmd_setup() {
   local running_workspace new_workspace preferred_shell shell_choice shell_changed=0 data_dir_changed=0
   local prior_cpp_enabled="0" cpp_enabled="0" cpp_changed=0 cpp_default_prompt="N"
   local restart_reason="saved settings" direct_keywords direct_dns runtime_user build_local
-  local chain_main_b64="" chain_policy="" host_os="" host_arch="" docker_platform=""
+  local chain_main_b64="" chain_policy="" host_os="" host_arch="" docker_platform="" allow_unverified_hy2_pin="" raw_proxy_input=""
   host_os="$(_cac_host_os)" || return 1
   host_arch="$(_cac_host_arch)" || return 1
   docker_platform="$(_dk_docker_platform)" || return 1
@@ -553,7 +556,10 @@ _dk_cmd_setup() {
   if [[ "$prior_proxy_kind" == "mihomo-chain" ]]; then
     prompt_proxy_default="${prior_chain_source:-mihomo-chain://generated}"
   fi
+  allow_unverified_hy2_pin="${CAC_ALLOW_UNVERIFIED_HY2_PIN:-$(_dk_read_env CAC_ALLOW_UNVERIFIED_HY2_PIN)}"
+  allow_unverified_hy2_pin="${allow_unverified_hy2_pin:-0}"
   proxy=$(_dk_prompt_value "Proxy URI (host:port, http:// / socks5h://, YAML path, or share links socks:// / ss:// / vmess:// / vless:// / trojan:// / hysteria2://)" "$prompt_proxy_default" 1) || return 1
+  raw_proxy_input="$proxy"
 
   if proxy_chain_yaml="$(_dk_yaml_file_abs "$proxy" 2>/dev/null)"; then
     proxy_kind="mihomo-chain"
@@ -571,6 +577,7 @@ _dk_cmd_setup() {
   else
     proxy_chain_yaml=""
     proxy="$(_dk_normalize_proxy_uri "$proxy")"
+    _dk_validate_proxy_uri_for_singbox "$proxy" "$allow_unverified_hy2_pin" "$raw_proxy_input" || return 1
   fi
   if [[ "$proxy_kind" == "mihomo-chain" && "$prior_proxy_kind" == "mihomo-chain" ]]; then
     [[ "$keep_prior_chain" -eq 0 && "$proxy_chain_yaml" != "$prior_chain_source" ]] && proxy_changed=1
@@ -930,11 +937,25 @@ PY
       return 0
     fi
 
-    running_workspace="$(_dk_workspace_host_current 2>/dev/null || true)"
-    new_workspace="$(_dk_workspace_host_abs)"
+    local restart_workspace=""
+    running_workspace="$(_dk_workspace_host_mounted 2>/dev/null || true)"
+    new_workspace="$(_dk_workspace_host_abs 2>/dev/null || true)"
+    if [[ -n "$new_workspace" ]] && _dk_validate_host_mount_path "$new_workspace" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null 2>&1; then
+      restart_workspace="$new_workspace"
+    elif [[ -n "$running_workspace" && -d "$running_workspace" ]] && _dk_validate_host_mount_path "$running_workspace" CAC_ALLOW_UNSAFE_WORKSPACE >/dev/null 2>&1; then
+      restart_workspace="$running_workspace"
+    else
+      restart_workspace="$new_workspace"
+    fi
     _warn "Workstation settings changed; restarting both containers is required to apply them."
     [[ -n "$running_workspace" ]] && _info "Current running workspace: \033[1m${running_workspace}\033[0m"
-    _info "If you restart now from this shell, /workspace will mount: \033[1m${new_workspace}\033[0m"
+    if [[ -n "$restart_workspace" ]]; then
+      if [[ "$restart_workspace" == "$running_workspace" && "$new_workspace" != "$running_workspace" ]]; then
+        _info "Restarting from this directory will keep the running /workspace: \033[1m${restart_workspace}\033[0m"
+      else
+        _info "If you restart now from this shell, /workspace will mount: \033[1m${restart_workspace}\033[0m"
+      fi
+    fi
     if [[ "$cpp_changed" -eq 1 ]]; then
       restart_reason="updated C++ toolchain setting"
     elif [[ "$root_password_changed" -eq 1 ]]; then
@@ -947,8 +968,32 @@ PY
       restart_reason="saved data directory"
     fi
     if _dk_prompt_yes_no "Restart both containers now to apply the ${restart_reason}?" "N"; then
+      if [[ -z "$restart_workspace" || ! -d "$restart_workspace" ]]; then
+        _err "Workspace directory does not exist: ${CAC_WORKSPACE_HOST:-$(pwd 2>/dev/null || echo unknown)}"
+        return 1
+      fi
+      _dk_assert_safe_host_mount_path "$restart_workspace" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+      if [[ "$cpp_changed" -eq 1 ]]; then
+        # Prepare the updated workstation image BEFORE stopping the currently running stack
+        # so a pull/build error leaves the active session untouched.
+        _dk_load_env
+        local setup_plat="" setup_ws_img=""
+        setup_plat="$(_dk_docker_platform)" || return 1
+        if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
+          setup_ws_img="$(_dk_effective_workstation_image_ref)"
+        else
+          setup_ws_img="$_dk_image"
+        fi
+        if ! _dk_local_image_matches_platform "$setup_ws_img" "$setup_plat"; then
+          if _dk_should_build_local; then
+            _dk_build_runtime_image_locally || return 1
+          else
+            _dk_prepare_pinned_runtime_image || return 1
+          fi
+        fi
+      fi
       _warn "Restarting now so the saved settings take effect..."
-      _dk_cmd_restart || return 1
+      CAC_WORKSPACE_HOST="$restart_workspace" _dk_cmd_restart || return 1
       echo ""
       _info "Next: \033[1mcac docker check\033[0m"
       return 0
@@ -997,9 +1042,14 @@ _dk_cmd_start() {
   if [[ -n "$override_workspace" ]]; then
     CAC_WORKSPACE_HOST="$override_workspace"
   fi
+  local _dk_pinned_compose_project="${_dk_pinned_compose_project:-}"
+  if [[ -z "$_dk_pinned_compose_project" ]]; then
+    _dk_preserve_existing_compose_project || return 1
+    _dk_pinned_compose_project="$_dk_preserved_compose_project"
+  fi
   _dk_prepare_ssh_password_env
   current_state="$(_dk_container_state)"
-  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
   local dind_on=0 dind_state="running"
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     dind_on=1
@@ -1037,6 +1087,18 @@ _dk_cmd_start() {
     _info "Check with:   \033[1mcac docker check\033[0m"
     return 0
   fi
+  if [[ "${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}" == "mihomo-chain" ]]; then
+    local start_chain_src=""
+    start_chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+    if [[ -n "$start_chain_src" && -f "$start_chain_src" ]]; then
+      if _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
+        _dk_load_env
+        if [[ -n "$override_workspace" ]]; then
+          CAC_WORKSPACE_HOST="$override_workspace"
+        fi
+      fi
+    fi
+  fi
   _dk_prepare_host_ports || return 1
   local target_platform start_workspace="" data_dir_abs=""
   data_dir_abs="$(_dk_data_dir_abs)" || return 1
@@ -1046,6 +1108,14 @@ _dk_cmd_start() {
     return 1
   }
   _dk_assert_safe_host_mount_path "$start_workspace" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+  if [[ "$dind_on" -eq 1 ]]; then
+    local start_dind_mode=""
+    start_dind_mode="$(_dk_dind_mode)" || return 1
+    _dk_dind_assert_mode_allowed "$start_dind_mode" || return 1
+    if declare -F _dk_dind_preflight_rootless_host >/dev/null 2>&1; then
+      _dk_dind_preflight_rootless_host "$start_dind_mode" || return 1
+    fi
+  fi
   target_platform="$(_dk_docker_platform)" || return 1
   local need_prepare=0 dind_img="" cpp_on=0 ws_img=""
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
@@ -1077,7 +1147,7 @@ _dk_cmd_start() {
   elif [[ "$need_prepare" -eq 1 ]]; then
     _dk_prepare_pinned_runtime_image || return 1
   fi
-  _dk_compose up -d || return 1
+  _dk_skip_dind_host_preflight=1 _dk_compose up -d || return 1
 
   local state
   if _dk_wait_runtime_ready; then
@@ -1108,7 +1178,12 @@ _dk_cmd_start() {
 }
 
 _dk_cmd_stop() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
+  local _dk_pinned_compose_project="${_dk_pinned_compose_project:-}"
+  if [[ -z "$_dk_pinned_compose_project" ]]; then
+    _dk_preserve_existing_compose_project --best-effort || return 1
+    _dk_pinned_compose_project="$_dk_preserved_compose_project"
+  fi
   _dk_port_stop_all
   _dk_clip_stop --quiet || true
   _info "Stopping container..."
@@ -1139,6 +1214,11 @@ _dk_cmd_restart() {
     return 1
   }
   _dk_assert_safe_host_mount_path "$workspace_host" "/workspace" CAC_ALLOW_UNSAFE_WORKSPACE || return 1
+  # Validate .env, mounts.json, and secret files BEFORE tearing down the active session.
+  _dk_init || return 1
+  local _dk_pinned_compose_project=""
+  _dk_preserve_existing_compose_project || return 1
+  _dk_pinned_compose_project="$_dk_preserved_compose_project"
   _info "Restarting with workspace: \033[1m${workspace_host}\033[0m → /workspace"
   _dk_cmd_stop || return $?
   _dk_cmd_start "$workspace_host"
@@ -1170,11 +1250,11 @@ _dk_net_set_proxy() {
       set CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml" || return 1
     _ok "Saved Mihomo chain proxy (policy: ${chain_policy})"
   else
+    local allow_unverified_hy2_pin=""
+    allow_unverified_hy2_pin="${CAC_ALLOW_UNVERIFIED_HY2_PIN:-$(_dk_read_env CAC_ALLOW_UNVERIFIED_HY2_PIN)}"
+    allow_unverified_hy2_pin="${allow_unverified_hy2_pin:-0}"
     proxy="$(_dk_normalize_proxy_uri "$raw_proxy")"
-    if [[ -f "$(_docker_dir)/lib/protocols.py" ]] && ! _dk_proxy_parse_tsv "$proxy" >/dev/null 2>&1; then
-      _err "Unsupported or invalid proxy URI: $(_dk_mask_proxy_display "$raw_proxy")"
-      return 1
-    fi
+    _dk_validate_proxy_uri_for_singbox "$proxy" "$allow_unverified_hy2_pin" "$raw_proxy" || return 1
     case "$proxy" in
       host.docker.internal:*|*://*host.docker.internal:*)
         _info "Rewrote loopback proxy to \033[1m$(_dk_mask_proxy_display "$proxy")\033[0m for gateway access"
@@ -1199,13 +1279,15 @@ _dk_cmd_net_status() {
   _dk_init_readonly || return 1
   _dk_load_env
   local net_state net_health net_platform main_state proxy_kind proxy _h _p _rest
-  local ssh_bind ssh_port tun_status="inactive" ks_status="inactive" v6_status="unknown"
-  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
-  net_health="$(_dk_compose ps --format '{{.Health}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  local ssh_enabled ssh_bind ssh_port tun_status="inactive" ks_status="inactive" v6_status="unknown"
+  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  net_health="$(_dk_compose ps --all --format '{{.Health}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
   net_platform="$(_dk_image_platform "$_dk_net_image")"
   main_state="$(_dk_container_state)"
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
   proxy="$(_dk_read_env PROXY_URI)"
+  ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
+  ssh_enabled="${ssh_enabled:-1}"
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
   ssh_bind="${ssh_bind:-0.0.0.0}"
   ssh_port="${CAC_HOST_SSH_PORT:-$(_dk_read_env CAC_HOST_SSH_PORT)}"
@@ -1225,7 +1307,11 @@ _dk_cmd_net_status() {
     printf "  Proxy:      \033[33mnot configured\033[0m\n"
   fi
   printf "  LAN subnet: %s (gw %s -> main %s)\n" "${CAC_LAN_SUBNET:-192.168.188.0/24}" "${CAC_GATEWAY_IP:-192.168.188.2}" "${CAC_MAIN_IP:-192.168.188.10}"
-  printf "  SSH listen: %s:%s -> %s:%s\n" "$ssh_bind" "$ssh_port" "${CAC_MAIN_IP:-192.168.188.10}" "${CAC_SSH_CONTAINER_PORT:-22}"
+  if [[ "$ssh_enabled" == "0" ]]; then
+    printf "  SSH listen: disabled (CAC_ENABLE_SSH=0)\n"
+  else
+    printf "  SSH listen: %s:%s -> %s:%s\n" "$ssh_bind" "$ssh_port" "${CAC_MAIN_IP:-192.168.188.10}" "${CAC_SSH_CONTAINER_PORT:-22}"
+  fi
 
   if [[ "$net_state" == "running" ]]; then
     local net_status_line=""
@@ -1238,7 +1324,16 @@ _dk_cmd_net_status() {
     ' 2>/dev/null | tr -d '\r' | head -n1 || true)"
     [[ -n "$net_status_line" ]] && tun_status="$net_status_line"
     _dk_compose exec -T "$_dk_net_service" sh -c 'nft list table inet cac_killswitch 2>/dev/null | grep -q "policy drop"' 2>/dev/null && ks_status="enforced (forward drop)"
-    _dk_compose exec -T "$_dk_net_service" sh -c 'test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" && nft list table ip6 cac_block_v6 2>/dev/null | grep -q "policy drop"' 2>/dev/null && v6_status="blocked" || v6_status="partial"
+    v6_status="$(_dk_compose exec -T "$_dk_net_service" sh -c '
+      if [ ! -d /proc/sys/net/ipv6 ]; then
+        printf "%s\n" "blocked (kernel disabled)"
+      elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" ] && nft list table ip6 cac_block_v6 2>/dev/null | grep -q "policy drop"; then
+        printf "%s\n" "blocked"
+      else
+        printf "%s\n" "partial"
+      fi
+    ' 2>/dev/null | tr -d '\r' | head -n1 || echo "unknown")"
+    [[ -n "$v6_status" ]] || v6_status="unknown"
     printf "  Backend:    %s\n" "$tun_status"
     printf "  KillSwitch: %s\n" "$ks_status"
     printf "  IPv6:       %s\n" "$v6_status"
@@ -1512,7 +1607,19 @@ EOF
   echo ""
   if [[ "$state" == "running" || "$state" == "exited" || "$state" == "created" || "$state" == "restarting" ]]; then
     _dk_load_env
-    _dk_prepare_host_ports || return 1
+    if [[ "${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}" == "mihomo-chain" ]]; then
+    local start_chain_src=""
+    start_chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+    if [[ -n "$start_chain_src" && -f "$start_chain_src" ]]; then
+      if _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
+        _dk_load_env
+        if [[ -n "$override_workspace" ]]; then
+          CAC_WORKSPACE_HOST="$override_workspace"
+        fi
+      fi
+    fi
+  fi
+  _dk_prepare_host_ports || return 1
     if [[ "$built_locally" -eq 1 ]]; then
       _info "Recreating existing container to use the rebuilt image..."
     else
@@ -1539,7 +1646,7 @@ EOF
 }
 
 _dk_cmd_enter() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   local shell_path runtime_user
   runtime_user="$(_dk_runtime_user_name)"
   shell_path="${CAC_FAKE_SHELL:-$(_dk_read_env CAC_FAKE_SHELL)}"
@@ -1548,7 +1655,7 @@ _dk_cmd_enter() {
 }
 
 _dk_cmd_root() {
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   if [[ $# -gt 0 ]]; then
     _dk_compose exec -u root -e HOME=/root -e USER=root -e LOGNAME=root "$_dk_service" "$@"
   else
@@ -1589,7 +1696,7 @@ _dk_cmd_check() {
   singbox_enabled="${singbox_enabled:-1}"
 
   printf "\033[1mGateway Container\033[0m\n"
-  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
   if [[ "$net_state" == "running" ]]; then
     if [[ "$singbox_enabled" == "1" ]]; then
       if _dk_compose exec -T "$_dk_net_service" sh -c 'if [ -x /usr/local/bin/net-entrypoint.sh ] && grep -q -- "--healthcheck" /usr/local/bin/net-entrypoint.sh 2>/dev/null; then /usr/local/bin/net-entrypoint.sh --healthcheck; else ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; fi' 2>/dev/null; then
@@ -1646,14 +1753,14 @@ _dk_cmd_check() {
     rc=1
   fi
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
-    if ! _dk_compose exec -T "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
+    if ! _dk_compose exec -T -u "$runtime_user" "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
       printf "\033[1mC++ Toolchain\033[0m\n"
       _err "C++ toolchain enabled in .env, but running container lacks /usr/local/bin/cac-cpp-check (apply: cac docker cpp on)"
       rc=1
       echo ""
-    elif ! _dk_compose exec -T "$_dk_service" grep -q 'check_cpp_toolchain' /usr/local/bin/cac-check 2>/dev/null; then
+    elif ! _dk_compose exec -T -u "$runtime_user" "$_dk_service" grep -q 'check_cpp_toolchain' /usr/local/bin/cac-check 2>/dev/null; then
       printf "\033[1mC++ Toolchain\033[0m\n"
-      if _dk_compose exec -T "$_dk_service" /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
+      if _dk_compose exec -T -u "$runtime_user" "$_dk_service" /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
         _ok "All 21 pinned C++ development tools verified (details: cac docker cpp status)"
       else
         _err "C++ toolchain version check failed (run: cac docker cpp status)"
@@ -1757,7 +1864,7 @@ _dk_cmd_port() {
       _dk_port_list
       ;;
     stop)
-      _dk_init || return 1
+      _dk_init_readonly || return 1
       if [[ -z "$port" ]]; then
         _dk_port_stop_all; _ok "All port forwarders stopped"
       else
@@ -1765,7 +1872,7 @@ _dk_cmd_port() {
       fi ;;
     *)
       if _dk_validate_port "$subcmd"; then
-        _dk_init || return 1
+        _dk_init_readonly || return 1
         _dk_port_forward "$subcmd"
       else
         echo "Usage:"
@@ -1821,7 +1928,7 @@ _dk_cmd_status() {
   fi
   local_platform="$(_dk_image_platform "$effective_ws_img")"
   net_local_platform="$(_dk_image_platform "$_dk_net_image")"
-  net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
   [[ -n "${_dk_pending_main_image:-}" && "$effective_ws_img" == "$_dk_image" ]] && main_img_note="; pending update: ${_dk_pending_main_image}"
   [[ -n "${_dk_pending_net_image:-}" ]] && net_img_note="; pending update: ${_dk_pending_net_image}"
   printf "  Platform:   %s/%s (target: %s)\n" "$host_os" "$host_arch" "$target_platform"
@@ -1837,7 +1944,7 @@ _dk_cmd_status() {
   fi
 
   local workspace_host ssh_enabled ssh_port data_dir_raw data_dir_abs data_state_summary mount_lines host_path target_path mode state health
-  workspace_host=$(_dk_workspace_host_current 2>/dev/null || echo "")
+  workspace_host=$(_dk_workspace_host_mounted 2>/dev/null || echo "")
   ssh_enabled=$(_dk_read_env CAC_ENABLE_SSH)
   ssh_enabled="${ssh_enabled:-1}"
   ssh_port=$(_dk_read_env CAC_HOST_SSH_PORT)
@@ -1866,7 +1973,7 @@ _dk_cmd_status() {
     *)       printf "  Status:     \033[33m%s\033[0m\n" "$state" ;;
   esac
 
-  health=$(_dk_compose ps --format '{{.Health}}' "$_dk_service" 2>/dev/null || echo "")
+  health=$(_dk_compose ps --all --format '{{.Health}}' "$_dk_service" 2>/dev/null || echo "")
   [[ -n "$health" ]] && printf "  Health:     %s\n" "$health"
 
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
@@ -1897,7 +2004,11 @@ _dk_cmd_status() {
   elif [[ "$clip_mode" == "0" || "$clip_mode" == "false" || "$clip_mode" == "off" || "$clip_mode" == "disabled" ]]; then
     printf "  Clipboard:  disabled (hotkey: %s)\n" "$clip_hotkey"
   elif ! _dk_clip_host_has_desktop; then
-    printf "  Clipboard:  headless host (remote: %s)\n" "$(_dk_clip_remote_command_hint)"
+    if [[ "$ssh_enabled" == "0" ]]; then
+      printf "  Clipboard:  headless host (enable CAC_ENABLE_SSH=1 for remote clipboard tunnel)\n"
+    else
+      printf "  Clipboard:  headless host (remote: %s)\n" "$(_dk_clip_remote_command_hint)"
+    fi
   else
     printf "  Clipboard:  \033[33mstopped\033[0m (hotkey: %s; run: cac clip start)\n" "$clip_hotkey"
   fi
@@ -1944,7 +2055,7 @@ _dk_cmd_destroy() {
     esac
   done
 
-  _dk_init || return 1
+  _dk_init_readonly || return 1
   local down_rc=0 dind_mode="privileged" proj_name="" vol="" existing_out=""
   local -a existing_dind_vols=()
   if _dk_prompt_yes_no "Remove containers, networks, and local images? (DinD persistent data volumes will be preserved)" "N"; then
@@ -1953,12 +2064,22 @@ _dk_cmd_destroy() {
     if declare -F _dk_dind_mode >/dev/null 2>&1; then
       dind_mode="$(_dk_dind_mode 2>/dev/null || echo privileged)"
     fi
-    proj_name="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || echo boris-net)}" 2>/dev/null || true)"
+    local _dk_pinned_compose_project=""
+    if [[ "$purge_dind_data" -eq 0 ]]; then
+      _dk_preserve_existing_compose_project --best-effort --include-dind || return 1
+      _dk_pinned_compose_project="$_dk_preserved_compose_project"
+    else
+      _dk_pinned_compose_project="$(_dk_resolve_compose_project --include-dind)" || return 1
+    fi
+    proj_name="$_dk_pinned_compose_project"
+    if [[ -z "$proj_name" ]]; then
+      proj_name="$(_dk_normalize_compose_project_name "$(_dk_read_env COMPOSE_PROJECT_NAME 2>/dev/null || true)")"
+    fi
     if [[ -z "$proj_name" ]]; then
       proj_name="$(_dk_compose config --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name",""))' 2>/dev/null || true)"
     fi
     if [[ -z "$proj_name" ]]; then
-      proj_name="$(basename "$(_docker_dir)" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+      proj_name="$(_dk_default_compose_project)"
     fi
     if [[ -f "$(_docker_dir)/docker-compose.dind.yml" ]] && declare -F _dk_dind_compose_with_files >/dev/null 2>&1; then
       _dk_dind_compose_with_files "$dind_mode" down --rmi local --remove-orphans || down_rc=$?
@@ -1971,6 +2092,9 @@ _dk_cmd_destroy() {
       _dk_host_docker network rm "${proj_name}_cac_dind_lan" >/dev/null 2>&1 || true
     fi
     if [[ "$down_rc" -ne 0 ]]; then
+      if [[ "$purge_dind_data" -eq 1 && -n "$proj_name" ]]; then
+        _dk_persist_compose_project_if_needed "$proj_name" 1
+      fi
       _err "Failed to remove one or more containers/networks/images (exit ${down_rc})"
       return "$down_rc"
     fi
@@ -1979,6 +2103,7 @@ _dk_cmd_destroy() {
     if [[ -n "$proj_name" ]] && declare -F _dk_dind_list_existing_data_volumes >/dev/null 2>&1; then
       if [[ "$purge_dind_data" -eq 1 ]]; then
         if ! existing_out="$(_dk_dind_list_existing_data_volumes "$proj_name")"; then
+          _dk_persist_compose_project_if_needed "$proj_name" 1
           return 1
         fi
         while IFS= read -r vol; do
@@ -1993,8 +2118,12 @@ _dk_cmd_destroy() {
             printf '  • %s\n' "$vol"
           done
           if _dk_prompt_yes_no "Permanently delete these DinD persistent data volume(s)?" "N"; then
-            _dk_dind_purge_data_volumes "$proj_name" "${existing_dind_vols[@]}" || return 1
+            if ! _dk_dind_purge_data_volumes "$proj_name" "${existing_dind_vols[@]}"; then
+              _dk_persist_compose_project_if_needed "$proj_name" 1
+              return 1
+            fi
           else
+            _dk_persist_compose_project_if_needed "$proj_name" 1
             _info "Kept DinD persistent data volume(s): ${existing_dind_vols[*]}"
           fi
         fi

@@ -355,16 +355,21 @@ run_git() {
       )
     fi
   fi
-  env "${env_args[@]}" git ${git_args[@]+"${git_args[@]}"} "$@"
+  (
+    [[ "${#env_args[@]}" -gt 0 ]] && export "${env_args[@]}"
+    exec git ${git_args[@]+"${git_args[@]}"} "$@"
+  )
 }
 
 gitea_https_endpoints() {
-  local base_url="$1" ref="$2"
-  python3 - "$base_url" "$ref" "${GITEA_TOKEN:-}" <<'PY'
+  local base_url="$1" ref="$2" has_token="0"
+  [[ -n "${GITEA_TOKEN:-}" ]] && has_token="1"
+  python3 - "$base_url" "$ref" "$has_token" <<'PY'
 import sys
 from urllib.parse import quote, urlsplit
 
-raw_url, ref, token = sys.argv[1:4]
+raw_url, ref, has_token = sys.argv[1:4]
+token = has_token == "1"
 parts = urlsplit(raw_url.rstrip("/"))
 if parts.scheme.lower() != "https" or not parts.netloc:
     raise SystemExit(1)
@@ -554,7 +559,7 @@ PY
             rm -rf "$unpack_dir"
             mkdir -p "$unpack_dir"
             unzip -q "$z_path" -d "$unpack_dir" || return 2
-            install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
+            install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | LC_ALL=C sort | awk 'NR==1{print}' || true)"
             [[ -n "$install_file" ]] || return 2
             local src_root=""
             src_root="$(cd "$(dirname "$install_file")" && pwd -P)"
@@ -579,7 +584,7 @@ PY
       verify_downloaded_archive "$archive_path" "" "$sig_path" || return 2
       mkdir -p "$unpack_dir"
       if tar -xzf "$archive_path" -C "$unpack_dir" 2>/dev/null; then
-        install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | awk 'NR==1{print}' || true)"
+        install_file="$(find "$unpack_dir" -maxdepth 3 -type f -name install.sh -print 2>/dev/null | LC_ALL=C sort | awk 'NR==1{print}' || true)"
         if [[ -n "$install_file" ]]; then
           (cd "$(dirname "$install_file")" && pwd -P)
           return 0

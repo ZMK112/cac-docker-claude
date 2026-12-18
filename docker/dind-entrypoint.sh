@@ -3,6 +3,9 @@
 # Runs on an internal-only LAN (`cac_dind_lan`), routes all egress through `net` gateway,
 # disables IPv6, and exposes `dockerd` ONLY over a dedicated Unix socket directory volume.
 set -eu
+if [ "$(umask 2>/dev/null || true)" = "0000" ] || [ "$(umask 2>/dev/null || true)" = "000" ]; then
+  umask 022
+fi
 
 CAC_DIND_MODE="${CAC_DIND_MODE:-privileged}"
 CAC_DIND_GATEWAY_IP="${CAC_DIND_GATEWAY_IP:-192.168.189.2}"
@@ -10,7 +13,10 @@ CAC_DIND_BIP="${CAC_DIND_BIP:-172.26.0.1/16}"
 CAC_DIND_POOL_BASE="${CAC_DIND_POOL_BASE:-172.27.0.0/16}"
 CAC_DIND_POOL_SIZE="${CAC_DIND_POOL_SIZE:-24}"
 CAC_DIND_SOCK_DIR="${CAC_DIND_SOCK_DIR:-/run/cac-dind}"
+CAC_DIND_SOCK_UID="${CAC_DIND_SOCK_UID:-${CAC_FAKE_UID:-1000}}"
 CAC_DIND_SOCK_GID="${CAC_DIND_SOCK_GID:-${CAC_FAKE_GID:-1001}}"
+CAC_DIND_LOG_MAX_SIZE="${CAC_DIND_LOG_MAX_SIZE:-10m}"
+CAC_DIND_LOG_MAX_FILE="${CAC_DIND_LOG_MAX_FILE:-3}"
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
 
 # Never expose TCP 2375/2376 listeners on the sidecar; control plane is strictly Unix socket.
@@ -98,8 +104,16 @@ done
 case "$CAC_DIND_SOCK_GID" in
   ''|*[!0-9]*) echo "error: invalid CAC_DIND_SOCK_GID: ${CAC_DIND_SOCK_GID}" >&2; exit 1 ;;
 esac
-if [ "$CAC_DIND_SOCK_GID" -lt 1 ] || [ "$CAC_DIND_SOCK_GID" -ge 100000 ]; then
-  echo "error: invalid CAC_DIND_SOCK_GID: ${CAC_DIND_SOCK_GID} (expected 1-99999)" >&2
+if [ "$CAC_DIND_SOCK_GID" -lt 1 ]; then
+  echo "error: invalid CAC_DIND_SOCK_GID: ${CAC_DIND_SOCK_GID} (expected >= 1)" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$CAC_DIND_LOG_MAX_SIZE" | awk '/^[0-9]+[kmgKMG]?$/ && /[1-9]/ { ok=1 } END { exit ok ? 0 : 1 }'; then
+  echo "error: invalid CAC_DIND_LOG_MAX_SIZE: ${CAC_DIND_LOG_MAX_SIZE} (expected positive integer with optional k/m/g suffix, e.g. 10m)" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$CAC_DIND_LOG_MAX_FILE" | awk '/^[0-9]+$/ && ($0 + 0) >= 1 { ok=1 } END { exit ok ? 0 : 1 }'; then
+  echo "error: invalid CAC_DIND_LOG_MAX_FILE: ${CAC_DIND_LOG_MAX_FILE} (expected positive integer >= 1)" >&2
   exit 1
 fi
 
@@ -163,6 +177,11 @@ write_daemon_json() {
       printf '%s\n' "$dns_line"
     fi
     printf '  "ipv6": false,\n'
+    printf '  "log-driver": "json-file",\n'
+    printf '  "log-opts": {\n'
+    printf '    "max-size": "%s",\n' "${CAC_DIND_LOG_MAX_SIZE:-10m}"
+    printf '    "max-file": "%s"\n' "${CAC_DIND_LOG_MAX_FILE:-3}"
+    printf '  },\n'
     printf '  "features": {\n'
     printf '    "buildkit": true\n'
     printf '  },\n'
@@ -171,30 +190,243 @@ write_daemon_json() {
   } > "$target_path"
 }
 
+migrate_rootless_data_dir() {
+  _mig_dir="$1"
+  _from_uid="$2"
+  _from_gid="$3"
+  _to_uid="$4"
+  _to_gid="$5"
+  _state="${_mig_dir}/.cac-mig.state"
+  _state_tmp="${_state}.tmp"
+  _modes="${_mig_dir}/.cac-mig-modes.journal"
+  _modes_tmp="${_modes}.tmp"
+  _caps="${_mig_dir}/.cac-mig-caps.journal"
+  _caps_tmp="${_caps}.tmp"
+  _caps_raw="${_caps}.raw"
+  _nl='
+'
+  _need_uid=0
+  _need_gid=0
+  if [ -n "$_from_uid" ] && [ "$_from_uid" != "0" ] && [ "$_from_uid" -lt 100000 ] 2>/dev/null && [ "$_from_uid" != "$_to_uid" ]; then
+    _need_uid=1
+  fi
+  if [ -n "$_from_gid" ] && [ "$_from_gid" != "0" ] && [ "$_from_gid" -lt 100000 ] 2>/dev/null && [ "$_from_gid" != "$_to_gid" ]; then
+    _need_gid=1
+  fi
+  if [ "$_need_uid" = "0" ] && [ "$_need_gid" = "0" ]; then
+    rm -f "$_state" "$_state_tmp" "$_modes" "$_modes_tmp" "$_caps" "$_caps_tmp" "$_caps_raw"
+    return 0
+  fi
+  echo "info: migrating rootless DinD volume ownership (${_from_uid}:${_from_gid} -> ${_to_uid}:${_to_gid})..." >&2
+
+  # 1. Journal special permission modes and file capabilities (base64-encoded paths handle
+  # arbitrary bytes including spaces and embedded/trailing newlines) before changing ownership.
+  if [ ! -f "$_modes" ]; then
+    rm -f "$_modes_tmp"
+    find "$_mig_dir" -mindepth 1 -xdev \
+      ! -path "${_mig_dir}/.cac-mig*" \
+      ! -type l \( -perm -4000 -o -perm -2000 -o -perm -1000 \) \
+      -exec sh -c 'set -eu
+if [ "$(umask 2>/dev/null || true)" = "0000" ] || [ "$(umask 2>/dev/null || true)" = "000" ]; then
+  umask 022
+fi; for p do printf "%s %s\n" "$(stat -c %a "$p")" "$(printf "%s" "$p" | base64 | tr -d "\n")"; done' _ {} + > "$_modes_tmp"
+    mv "$_modes_tmp" "$_modes"
+  fi
+  if command -v getcap >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
+    if [ ! -f "$_caps" ]; then
+      rm -f "$_caps_tmp" "$_caps_raw"
+      : > "$_caps_tmp"
+      # Paths with embedded newlines: inspect one-by-one and strip exact path prefix.
+      find "$_mig_dir" -mindepth 1 -xdev -type f \
+        ! -path "${_mig_dir}/.cac-mig*" \
+        -path "*${_nl}*" \
+        -exec sh -c '
+          set -eu
+if [ "$(umask 2>/dev/null || true)" = "0000" ] || [ "$(umask 2>/dev/null || true)" = "000" ]; then
+  umask 022
+fi
+          for p do
+            out="$(getcap -n "$p")"
+            [ -n "$out" ] || continue
+            rest="${out#"$p"}"
+            rest="${rest# }"
+            rest="${rest#= }"
+            rid="0"
+            case "$rest" in
+              *" [rootid="[0-9]*"]")
+                rid="${rest##*\[rootid=}"
+                rid="${rid%\]}"
+                rest="${rest% \[rootid=*}"
+                ;;
+            esac
+            printf "%s %s %s\n" "$rid" "$(printf "%s" "$rest" | base64 | tr -d "\n")" "$(printf "%s" "$p" | base64 | tr -d "\n")"
+          done
+        ' _ {} + >> "$_caps_tmp"
+      # Normal paths (no embedded newlines): fast batched getcap scan without hiding find errors in a pipe.
+      find "$_mig_dir" -mindepth 1 -xdev -type f \
+        ! -path "${_mig_dir}/.cac-mig*" \
+        ! -path "*${_nl}*" \
+        -exec getcap -n {} + > "$_caps_raw"
+      while IFS= read -r _cap_line; do
+        [ -n "$_cap_line" ] || continue
+        _rid="0"
+        _rest="$_cap_line"
+        case "$_rest" in
+          *" [rootid="[0-9]*"]")
+            _rid="${_rest##*\[rootid=}"
+            _rid="${_rid%\]}"
+            _rest="${_rest% \[rootid=*}"
+            ;;
+        esac
+        _spec=""
+        _path="$_rest"
+        while [ "${_path#* }" != "$_path" ]; do
+          _tok="${_path##* }"
+          _path="${_path% *}"
+          if [ -n "$_spec" ]; then
+            _spec="${_tok} ${_spec}"
+          else
+            _spec="${_tok}"
+          fi
+          if [ -f "$_path" ]; then
+            break
+          fi
+          if [ "${_path% =}" != "$_path" ] && [ -f "${_path% =}" ]; then
+            _path="${_path% =}"
+            break
+          fi
+        done
+        if [ ! -f "$_path" ] || [ -z "$_spec" ]; then
+          echo "error: failed to parse file capability record during rootless volume migration: ${_cap_line}" >&2
+          exit 1
+        fi
+        printf '%s %s %s\n' "$_rid" "$(printf '%s' "$_spec" | base64 | tr -d '\n')" "$(printf '%s' "$_path" | base64 | tr -d '\n')" >> "$_caps_tmp"
+      done < "$_caps_raw"
+      rm -f "$_caps_raw"
+      mv "$_caps_tmp" "$_caps"
+    fi
+  elif [ -f "$_caps" ] || [ -n "$(find "$_mig_dir" -mindepth 1 -maxdepth 1 ! -path "${_mig_dir}/.cac-mig*" 2>/dev/null || true)" ]; then
+    echo "error: getcap/setcap required to migrate existing rootless DinD volume without stripping file capabilities" >&2
+    exit 1
+  fi
+
+  # 2. Record source and target identities before changing ownership so an interrupted migration
+  # is always finished consistently before accepting any changed or reverted target UID/GID.
+  if [ ! -f "$_state" ]; then
+    printf 'FROM_UID=%s\nFROM_GID=%s\nTO_UID=%s\nTO_GID=%s\n' "$_from_uid" "$_from_gid" "$_to_uid" "$_to_gid" > "$_state_tmp"
+    mv "$_state_tmp" "$_state"
+  fi
+
+  # 3. Migrate UID and primary GID separately (-mindepth 1), never touching subordinate IDs (100000+).
+  if [ "$_need_uid" = "1" ]; then
+    find "$_mig_dir" -mindepth 1 -xdev -user "$_from_uid" \
+      ! -path "${_mig_dir}/.cac-mig*" \
+      -exec chown -h "$_to_uid" {} +
+  fi
+  if [ "$_need_gid" = "1" ]; then
+    find "$_mig_dir" -mindepth 1 -xdev -group "$_from_gid" \
+      ! -path "${_mig_dir}/.cac-mig*" \
+      -exec chgrp -h "$_to_gid" {} +
+  fi
+
+  # 4. Restore journaled special modes (before setcap) and file capabilities (remapping v3 rootid).
+  if [ -f "$_modes" ]; then
+    while IFS=' ' read -r _orig_mode _b64_path; do
+      [ -n "$_orig_mode" ] || continue
+      _orig_path="$(printf '%s' "$_b64_path" | base64 -d; printf x)"
+      _orig_path="${_orig_path%x}"
+      [ -e "$_orig_path" ] && chmod "$_orig_mode" "$_orig_path"
+    done < "$_modes"
+  fi
+  if [ -f "$_caps" ]; then
+    while IFS=' ' read -r _rid _b64_spec _b64_path; do
+      [ -n "$_rid" ] || continue
+      _spec="$(printf '%s' "$_b64_spec" | base64 -d; printf x)"
+      _spec="${_spec%x}"
+      _path="$(printf '%s' "$_b64_path" | base64 -d; printf x)"
+      _path="${_path%x}"
+      [ -f "$_path" ] || continue
+      if [ "$_rid" != "0" ]; then
+        if [ "$_need_uid" = "1" ] && [ "$_rid" = "$_from_uid" ]; then
+          _rid="$_to_uid"
+        fi
+        setcap -n "$_rid" "$_spec" "$_path"
+      else
+        setcap "$_spec" "$_path"
+      fi
+    done < "$_caps"
+  fi
+
+  # 5. Commit migration by flipping top-level ownership, then remove journals and state.
+  chown "${_to_uid}:${_to_gid}" "$_mig_dir"
+  rm -f "$_state" "$_state_tmp" "$_modes" "$_modes_tmp" "$_caps" "$_caps_tmp" "$_caps_raw"
+  echo "info: rootless DinD volume ownership migration complete (${_to_uid}:${_to_gid})." >&2
+}
+
 mkdir -p "$CAC_DIND_SOCK_DIR"
 rm -f "${CAC_DIND_SOCK_DIR}/docker.sock"
 
 if [ "$CAC_DIND_MODE" = "rootless" ]; then
-  # Align rootless primary GID with CAC_DIND_SOCK_GID so newuidmap pw_gid matches
-  # and dockerd (--group="") creates /run/cac-dind/docker.sock owned by 1000:CAC_DIND_SOCK_GID (0660).
+  # Validate CAC_DIND_SOCK_UID / CAC_DIND_SOCK_GID < 100000 only in rootless mode
+  # (so subordinate /etc/subuid & /etc/subgid 100000..165535 never overlap; privileged mode accepts high enterprise GIDs/UIDs).
+  case "$CAC_DIND_SOCK_UID" in
+    ''|*[!0-9]*) echo "error: invalid CAC_DIND_SOCK_UID: ${CAC_DIND_SOCK_UID}" >&2; exit 1 ;;
+  esac
+  if [ "$CAC_DIND_SOCK_UID" -lt 1 ] || [ "$CAC_DIND_SOCK_UID" -ge 100000 ]; then
+    echo "error: invalid CAC_DIND_SOCK_UID: ${CAC_DIND_SOCK_UID} (expected 1-99999)" >&2
+    exit 1
+  fi
+  if [ "$CAC_DIND_SOCK_GID" -ge 100000 ]; then
+    echo "error: invalid CAC_DIND_SOCK_GID: ${CAC_DIND_SOCK_GID} (expected 1-99999 in rootless mode)" >&2
+    exit 1
+  fi
+  # Align rootless UID and primary GID with CAC_DIND_SOCK_UID / CAC_DIND_SOCK_GID so:
+  # - /workspace bind-mounts owned by the Linux host UID stay accessible inside rootless DinD,
+  # - newuidmap/newgidmap pw_uid/pw_gid match, and
+  # - dockerd (--group="") creates /run/cac-dind/docker.sock owned by UID:GID (0660).
+  conflict_user="$(awk -F: -v u="$CAC_DIND_SOCK_UID" '$1 != "rootless" && $3 == u {print $1; exit}' /etc/passwd 2>/dev/null || true)"
+  if [ -n "$conflict_user" ]; then
+    echo "error: CAC_DIND_SOCK_UID (${CAC_DIND_SOCK_UID}) collides with system user '${conflict_user}' in DinD image" >&2
+    exit 1
+  fi
+  cur_rootless_uid="$(awk -F: '$1=="rootless"{print $3; exit}' /etc/passwd 2>/dev/null || true)"
   cur_rootless_gid="$(awk -F: '$1=="rootless"{print $4; exit}' /etc/passwd 2>/dev/null || true)"
-  if [ "$cur_rootless_gid" != "$CAC_DIND_SOCK_GID" ]; then
-    sed -i "s|^rootless:x:1000:[0-9]*:|rootless:x:1000:${CAC_DIND_SOCK_GID}:|" /etc/passwd
+  if [ "$cur_rootless_uid" != "$CAC_DIND_SOCK_UID" ] || [ "$cur_rootless_gid" != "$CAC_DIND_SOCK_GID" ]; then
+    sed -i "s|^rootless:x:[0-9]*:[0-9]*:|rootless:x:${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}:|" /etc/passwd
     if ! grep -qE "^[^:]+:x:${CAC_DIND_SOCK_GID}:" /etc/group; then
       sed -i "s|^rootless:x:[0-9]*:|rootless:x:${CAC_DIND_SOCK_GID}:|" /etc/group
     fi
   fi
-  chown 1000:"${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
+  chown "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
   chmod 2750 "$CAC_DIND_SOCK_DIR"
   write_daemon_json /home/rootless/.config/docker/daemon.json
-  mkdir -p /home/rootless/.local/share/docker /run/user/1000
-  # Only chown .config recursively; never recursively chown /home/rootless/.local/share/docker
-  # because rootless image layers and container volumes use mapped subordinate UIDs (100000+).
-  chown -R 1000:"${CAC_DIND_SOCK_GID}" /home/rootless/.config 2>/dev/null || true
-  chown 1000:"${CAC_DIND_SOCK_GID}" /home/rootless /home/rootless/.local /home/rootless/.local/share /home/rootless/.local/share/docker 2>/dev/null || true
-  chown 1000:"${CAC_DIND_SOCK_GID}" /run/user/1000
-  chmod 0700 /run/user/1000
-  umask 007
+  rootless_runtime_dir="/run/user/${CAC_DIND_SOCK_UID}"
+  mkdir -p /home/rootless/.local/share/docker "$rootless_runtime_dir"
+  dind_data_dir="/home/rootless/.local/share/docker"
+  mig_state="${dind_data_dir}/.cac-mig.state"
+  if [ -f "$mig_state" ]; then
+    rec_from_uid="$(awk -F= '$1=="FROM_UID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
+    rec_from_gid="$(awk -F= '$1=="FROM_GID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
+    rec_to_uid="$(awk -F= '$1=="TO_UID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
+    rec_to_gid="$(awk -F= '$1=="TO_GID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
+    if [ -n "$rec_from_uid" ] && [ -n "$rec_from_gid" ] && [ -n "$rec_to_uid" ] && [ -n "$rec_to_gid" ]; then
+      migrate_rootless_data_dir "$dind_data_dir" "$rec_from_uid" "$rec_from_gid" "$rec_to_uid" "$rec_to_gid"
+    else
+      echo "error: corrupted rootless DinD migration state file: ${mig_state}" >&2
+      exit 1
+    fi
+  fi
+  prev_data_uid="$(stat -c %u "$dind_data_dir" 2>/dev/null || true)"
+  prev_data_gid="$(stat -c %g "$dind_data_dir" 2>/dev/null || true)"
+  migrate_rootless_data_dir "$dind_data_dir" "$prev_data_uid" "$prev_data_gid" "$CAC_DIND_SOCK_UID" "$CAC_DIND_SOCK_GID"
+  find /home/rootless -mindepth 1 -maxdepth 1 ! -name '.local' -exec chown -R "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" {} + 2>/dev/null || true
+  chown "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" /home/rootless /home/rootless/.local /home/rootless/.local/share "$dind_data_dir"
+  chown "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" "$rootless_runtime_dir"
+  chmod 0700 "$rootless_runtime_dir"
+  # Keep default umask 022 so child container /etc/hosts & /etc/hostname stay 0644 (world-readable
+  # for non-root child containers like postgres/nginx/node). Socket isolation is enforced by
+  # /run/cac-dind (2750) and dockerd's explicit 0660 socket chmod.
+  umask 022
   aa_userns_path="${CAC_APPARMOR_USERNS_SYSCTL_PATH:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
   if [ -r "$aa_userns_path" ] && [ "$(tr -d ' \t\r\n' < "$aa_userns_path" 2>/dev/null || true)" = "1" ]; then
     if ! command -v unshare >/dev/null 2>&1 || ! su-exec rootless unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
@@ -213,7 +445,7 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
   exec env \
     HOME=/home/rootless \
     USER=rootless \
-    XDG_RUNTIME_DIR=/run/user/1000 \
+    XDG_RUNTIME_DIR="$rootless_runtime_dir" \
     su-exec rootless dockerd-entrypoint.sh \
     dockerd \
     --host="unix://${CAC_DIND_SOCK_DIR}/docker.sock" \

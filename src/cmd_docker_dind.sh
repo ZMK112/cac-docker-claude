@@ -240,8 +240,8 @@ _dk_dind_host_inspect_check() {
   main_json="$(_dk_host_docker inspect "$main_name" 2>/dev/null)" || main_json=""
 
   local py_rc=0
-  python3 - "$dind_json" "$main_json" "$mode" "$ws_mode" <<'PY' || py_rc=$?
-import json, sys
+  python3 - "$mode" "$ws_mode" 3<<<"$dind_json" 4<<<"$main_json" <<'PY' || py_rc=$?
+import json, os, sys
 
 def load_first(raw: str):
     if not raw.strip():
@@ -254,7 +254,11 @@ def load_first(raw: str):
         return parsed[0]
     return None
 
-dind_raw, main_raw, expected_mode, expected_ws_mode = sys.argv[1:5]
+expected_mode, expected_ws_mode = sys.argv[1:3]
+with os.fdopen(3, "r", encoding="utf-8") as fh:
+    dind_raw = fh.read()
+with os.fdopen(4, "r", encoding="utf-8") as fh:
+    main_raw = fh.read()
 dind = load_first(dind_raw)
 if dind is None:
     print("FAIL:dind container inspect returned empty result")
@@ -529,7 +533,7 @@ _dk_cmd_dind() {
       _dk_write_env_batch "${dind_env_ops[@]}" || return 1
 
       main_state="$(_dk_container_state)"
-      net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+      net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
       if [[ "$main_state" == "running" || "$net_state" == "running" ]]; then
         _info "Applying DinD sidecar to running stack (recreating gateway, dind, and workstation)..."
         CAC_WORKSPACE_HOST="$ws_host" _dk_compose up -d --force-recreate || return 1
@@ -563,9 +567,13 @@ _dk_cmd_dind() {
 
       prev_mode="$(_dk_dind_mode 2>/dev/null || echo "privileged")"
       dind_name="$(_dk_dind_container_name)"
+      local _dk_pinned_compose_project=""
+      _dk_preserve_existing_compose_project --best-effort --include-dind || return 1
+      _dk_pinned_compose_project="$_dk_preserved_compose_project"
+      proj_name="$_dk_pinned_compose_project"
       ws_host="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
       main_state="$(_dk_container_state)"
-      net_state="$(_dk_compose ps --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+      net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
 
       # Always tear down `dind` BEFORE writing CAC_ENABLE_DIND=0 so Compose still sees the dind service.
       _info "Stopping and removing isolated DinD sidecar (${dind_name})..."
@@ -581,12 +589,17 @@ _dk_cmd_dind() {
         _dk_wait_runtime_ready || { _err "Workstation did not become ready after disabling DinD"; return 1; }
       fi
 
-      proj_name="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "${CAC_NET_CONTAINER_NAME:-boris-net}" 2>/dev/null || true)"
+      if [[ -z "$proj_name" ]]; then
+        proj_name="$(_dk_normalize_compose_project_name "$(_dk_read_env COMPOSE_PROJECT_NAME 2>/dev/null || true)")"
+      fi
+      if [[ -z "$proj_name" ]]; then
+        proj_name="$(_dk_existing_compose_project --include-dind 2>/dev/null || true)"
+      fi
       if [[ -z "$proj_name" ]]; then
         proj_name="$(_dk_compose config --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name",""))' 2>/dev/null || true)"
       fi
       if [[ -z "$proj_name" ]]; then
-        proj_name="$(basename "$(_docker_dir)" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+        proj_name="$(_dk_default_compose_project)"
       fi
       if [[ -n "$proj_name" ]]; then
         _dk_host_docker volume rm "${proj_name}_cac_dind_sock" >/dev/null 2>&1 || true

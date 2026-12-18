@@ -1,0 +1,5 @@
+# Loaded automatically alongside docker-compose.dind.yml on Linux hosts booted with ipv6.disable=1.
+# Requires Docker Compose v2.24.4+ (!reset YAML merge tag).
+services:
+  dind:
+    sysctls: !reset {}

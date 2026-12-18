@@ -44,7 +44,7 @@ Hard-isolated dual-container Docker runtime for Claude Code workspaces.
 ## Requirements
 
 - Supported host: macOS or Linux (`x86_64`).
-- Docker with Docker Compose v2.
+- Docker with Docker Compose v2 (v2.24.4+ recommended; required for `CAC_ENABLE_SSH=0` and `ipv6.disable=1` Linux hosts).
 - `bash`, `curl`, `python3`, `rsync`, `unzip` on the host.
 - A Docker host that can run `/dev/net/tun` inside the gateway container.
 - A working proxy URI or a Mihomo YAML file.

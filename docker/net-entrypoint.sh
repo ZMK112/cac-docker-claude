@@ -30,16 +30,17 @@ tun_dev = str(data.get("tun_dev") or "")
 ssh_enabled = 1 if data.get("ssh_enabled") else 0
 ssh_pid = int(data.get("ssh_pid") or 0)
 ipv6_blocked = 1 if data.get("ipv6_blocked") else 0
-print(f"{backend}|{backend_pid}|{tun_dev}|{ssh_enabled}|{ssh_pid}|{ipv6_blocked}")
+ipv6_kernel_disabled = 1 if data.get("ipv6_kernel_disabled") else 0
+print(f"{backend}|{backend_pid}|{tun_dev}|{ssh_enabled}|{ssh_pid}|{ipv6_blocked}|{ipv6_kernel_disabled}")
 PY
   )"
   [[ -n "$parsed" ]] || return 1
-  local backend="" backend_pid="" tun_dev="" ssh_enabled="" ssh_pid="" ipv6_blocked=""
-  IFS='|' read -r backend backend_pid tun_dev ssh_enabled ssh_pid ipv6_blocked <<<"$parsed"
+  local backend="" backend_pid="" tun_dev="" ssh_enabled="" ssh_pid="" ipv6_blocked="" ipv6_kernel_disabled=""
+  IFS='|' read -r backend backend_pid tun_dev ssh_enabled ssh_pid ipv6_blocked ipv6_kernel_disabled <<<"$parsed"
 
   nft list chain inet cac_killswitch forward >/dev/null 2>&1 || return 1
   nft list chain inet cac_killswitch input >/dev/null 2>&1 || return 1
-  if [[ "$ipv6_blocked" == "1" ]]; then
+  if [[ "$ipv6_blocked" == "1" && "$ipv6_kernel_disabled" != "1" ]]; then
     nft list table ip6 cac_block_v6 >/dev/null 2>&1 || return 1
   fi
   if [[ "$backend" != "none" ]]; then
@@ -61,6 +62,10 @@ PY
 if [[ "${1:-}" == "--healthcheck" ]]; then
   check_net_health
   exit $?
+fi
+
+if [[ "$(umask 2>/dev/null || true)" == "0000" || "$(umask 2>/dev/null || true)" == "000" ]]; then
+  umask 022
 fi
 
 # Lock down IPv4 forwarding immediately at container start (closes the pre-killswitch
@@ -152,25 +157,34 @@ if [[ -w /proc/sys/net/ipv4/ip_forward ]]; then
   printf '0\n' > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
 fi
 
+_NET_IPV6_PROC_DIR="${CAC_NET_IPV6_PROC_DIR:-/proc/sys/net/ipv6}"
+_NET_IPV6_KERNEL_DISABLED=0
+if [[ ! -d "$_NET_IPV6_PROC_DIR" ]]; then
+  _NET_IPV6_KERNEL_DISABLED=1
+fi
 if [[ "$DISABLE_IPV6" == "1" ]]; then
-  sysctl -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
-  sysctl -w net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
-  sysctl -w net.ipv6.conf.lo.disable_ipv6=1 2>/dev/null || true
-  for _v6 in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
-    [[ -w "$_v6" ]] && printf '1\n' > "$_v6" 2>/dev/null || true
-  done
-  nft delete table ip6 cac_block_v6 2>/dev/null || true
-  nft -f - <<'EOF' || { echo "Failed to install IPv6 block nftables rules" >&2; exit 1; }
+  if [[ "$_NET_IPV6_KERNEL_DISABLED" == "1" ]]; then
+    echo "Kernel IPv6 is disabled (${_NET_IPV6_PROC_DIR} absent); skipping ip6 nftables block table"
+  else
+    sysctl -w net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
+    sysctl -w net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
+    sysctl -w net.ipv6.conf.lo.disable_ipv6=1 2>/dev/null || true
+    for _v6 in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+      [[ -w "$_v6" ]] && printf '1\n' > "$_v6" 2>/dev/null || true
+    done
+    nft delete table ip6 cac_block_v6 2>/dev/null || true
+    nft -f - <<'EOF' || { echo "Failed to install IPv6 block nftables rules" >&2; exit 1; }
 table ip6 cac_block_v6 {
   chain input   { type filter hook input priority filter; policy drop; }
   chain forward { type filter hook forward priority filter; policy drop; }
   chain output  { type filter hook output priority filter; policy drop; }
 }
 EOF
-  nft list table ip6 cac_block_v6 >/dev/null 2>&1 || {
-    echo "IPv6 block nftables table verification failed" >&2
-    exit 1
-  }
+    nft list table ip6 cac_block_v6 >/dev/null 2>&1 || {
+      echo "IPv6 block nftables table verification failed" >&2
+      exit 1
+    }
+  fi
 fi
 
 iface_for_ip() {
@@ -715,15 +729,17 @@ strip_pinned_proxy_hosts() {
 
 patch_gateway_singbox_config() {
   # Delegate to shared singbox.patch_gateway_config so URI mode and base64 Mihomo mode stay aligned.
-  python3 - "$1" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" "${CAC_DIRECT_DNS_SERVER:-}" <<'PY'
+  local cfg_path="$1" explicit_direct_dns="${2:-}" patch_tun_addr="${3:-}"
+  python3 - "$cfg_path" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" "$explicit_direct_dns" "$patch_tun_addr" <<'PY'
 import os, sys
 try:
     from ccimage.singbox import patch_gateway_config
 except ImportError:
     from lib.singbox import patch_gateway_config
 
-path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip, direct_dns = sys.argv[1:9]
+path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip, direct_dns, tun_addr = sys.argv[1:10]
 allow_raw = os.environ["CAC_ALLOW_LAN_CIDRS"] if "CAC_ALLOW_LAN_CIDRS" in os.environ else None
+bootstrap_dns = os.environ.get("CAC_BOOTSTRAP_DNS_SERVER", "")
 patch_gateway_config(
     path,
     gateway_ip=gw_ip,
@@ -734,12 +750,14 @@ patch_gateway_config(
     dind_ip=dind_ip,
     allow_lan_cidrs_raw=allow_raw,
     direct_dns_server=direct_dns,
+    bootstrap_dns_server=bootstrap_dns,
+    tun_address=tun_addr,
 )
 PY
 }
 
 compute_tun_dns() {
-  python3 - "${TUN_ADDRESS:-172.19.0.1/30}" <<'PY'
+  python3 - "${1:-${TUN_ADDRESS:-198.18.0.1/30}}" <<'PY'
 import ipaddress, sys
 iface = ipaddress.ip_interface(sys.argv[1])
 net = iface.network
@@ -759,9 +777,15 @@ PY
 }
 
 restore_pre_tun_resolv_conf() {
-  local tun_dns="$1" saved_ns_file="/run/cac-net/orig-nameserver" cur_ns="" orig_ns=""
-  cur_ns="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)"
-  if [[ -n "$cur_ns" && "$cur_ns" != "$tun_dns" ]]; then
+  local tun_dns="$1" saved_ns_file="${CAC_NET_ORIG_NS_FILE:-/run/cac-net/orig-nameserver}"
+  local last_tun_file="${CAC_NET_TUN_NS_FILE:-/run/cac-net/tun-nameserver}"
+  local resolv_file="${CAC_NET_RESOLV_CONF:-/etc/resolv.conf}"
+  local cur_ns="" orig_ns="" prev_tun_ns=""
+  cur_ns="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' "$resolv_file" 2>/dev/null || true)"
+  if [[ -r "$last_tun_file" ]]; then
+    prev_tun_ns="$(tr -d '[:space:]' < "$last_tun_file" 2>/dev/null || true)"
+  fi
+  if [[ -n "$cur_ns" && "$cur_ns" != "$tun_dns" && ( -z "$prev_tun_ns" || "$cur_ns" != "$prev_tun_ns" ) ]]; then
     # Record real pre-TUN nameserver (e.g. Docker 127.0.0.11) for future in-place restarts.
     printf '%s\n' "$cur_ns" > "$saved_ns_file"
     return 0
@@ -770,13 +794,163 @@ restore_pre_tun_resolv_conf() {
   if [[ -r "$saved_ns_file" ]]; then
     orig_ns="$(tr -d '[:space:]' < "$saved_ns_file" 2>/dev/null || true)"
   fi
-  if [[ -z "$orig_ns" || "$orig_ns" == "$tun_dns" ]] || ! _net_valid_ipv4 "$orig_ns"; then
+  if [[ -z "$orig_ns" || "$orig_ns" == "$tun_dns" || ( -n "$prev_tun_ns" && "$orig_ns" == "$prev_tun_ns" ) ]] || ! _net_valid_ipv4 "$orig_ns"; then
     orig_ns="127.0.0.11"
   fi
-  printf 'nameserver %s\noptions ndots:0\n' "$orig_ns" > /etc/resolv.conf
+  printf 'nameserver %s\noptions ndots:0\n' "$orig_ns" > "$resolv_file"
 }
 
-TUN_DNS="$(compute_tun_dns)"
+extract_b64_tun_v4_cidr() {
+  python3 -c '
+import base64, ipaddress, json, sys
+raw = sys.stdin.read().strip()
+if not raw:
+    raise SystemExit(0)
+try:
+    cfg = json.loads(base64.b64decode(raw).decode("utf-8"))
+except Exception:
+    raise SystemExit(0)
+for ib in cfg.get("inbounds") or []:
+    if not isinstance(ib, dict) or ib.get("type") != "tun":
+        continue
+    addrs = ib.get("address") or []
+    if isinstance(addrs, str):
+        addrs = [addrs]
+    for item in addrs:
+        try:
+            iface = ipaddress.ip_interface(str(item).strip())
+        except ValueError:
+            continue
+        if iface.version == 4:
+            print(str(iface))
+            raise SystemExit(0)
+' 2>/dev/null || true
+}
+
+extract_config_tun_v4_cidr() {
+  python3 - "$1" <<'PY' 2>/dev/null || true
+import ipaddress, json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+for ib in cfg.get("inbounds") or []:
+    if not isinstance(ib, dict) or ib.get("type") != "tun":
+        continue
+    addrs = ib.get("address") or []
+    if isinstance(addrs, str):
+        addrs = [addrs]
+    for raw in addrs:
+        try:
+            iface = ipaddress.ip_interface(str(raw).strip())
+        except ValueError:
+            continue
+        if iface.version == 4:
+            print(str(iface))
+            raise SystemExit(0)
+PY
+}
+
+validate_tun_address_no_overlap() {
+  local cfg_path="${1:-}" from_b64="${2:-}" fallback_tun="${TUN_ADDRESS:-198.18.0.1/30}" iface_lines=""
+  if [[ -z "$from_b64" ]]; then
+    if [[ -n "${_NET_SINGBOX_B64:-}" ]]; then
+      from_b64="1"
+    else
+      from_b64="0"
+    fi
+  fi
+  iface_lines="$(ip -o -4 addr show scope global 2>/dev/null || true)"
+  python3 - "$cfg_path" "$fallback_tun" "$iface_lines" "$from_b64" <<'PY'
+import ipaddress, json, sys
+
+cfg_path, fallback_tun, iface_lines, from_b64_raw = sys.argv[1:5]
+from_b64 = from_b64_raw == "1"
+tun_cidrs: list[str] = []
+if cfg_path:
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        for ib in cfg.get("inbounds") or []:
+            if not isinstance(ib, dict) or ib.get("type") != "tun":
+                continue
+            addrs = ib.get("address") or []
+            if isinstance(addrs, str):
+                addrs = [addrs]
+            for raw in addrs:
+                text = str(raw).strip()
+                if text and text not in tun_cidrs:
+                    tun_cidrs.append(text)
+    except Exception:
+        pass
+if not tun_cidrs and fallback_tun:
+    tun_cidrs.append(fallback_tun)
+
+tun_nets: list[tuple[str, ipaddress.IPv4Network]] = []
+for raw in tun_cidrs:
+    try:
+        iface = ipaddress.ip_interface(raw)
+    except ValueError as exc:
+        print(f"error: invalid TUN_ADDRESS {raw!r}: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if iface.version == 4:
+        tun_nets.append((raw, iface.network))
+
+for line in iface_lines.splitlines():
+    parts = line.split()
+    if len(parts) < 4:
+        continue
+    dev = parts[1].split("@", 1)[0]
+    if dev in ("lo", "tun0"):
+        continue
+    try:
+        idx = parts.index("inet")
+        cidr = parts[idx + 1]
+    except (ValueError, IndexError):
+        continue
+    try:
+        dev_iface = ipaddress.ip_interface(cidr)
+    except ValueError:
+        continue
+    if dev_iface.version != 4:
+        continue
+    for raw_tun, tun_net in tun_nets:
+        if tun_net.overlaps(dev_iface.network):
+            if from_b64:
+                print(
+                    f"error: baked TUN address ({raw_tun}) in CAC_SINGBOX_CONFIG_B64 overlaps gateway interface {dev} ({cidr}); "
+                    f"set a non-overlapping TUN_ADDRESS (e.g. 198.18.0.1/30) in docker/.env and re-import your Mihomo YAML "
+                    f"with 'cac docker net proxy <mihomo.yaml>' (or regenerate CAC_SINGBOX_CONFIG_B64)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"error: TUN_ADDRESS ({raw_tun}) overlaps gateway interface {dev} ({cidr}); "
+                    f"set a non-overlapping TUN_ADDRESS (e.g. 198.18.0.1/30) in docker/.env and run 'cac docker net restart'",
+                    file=sys.stderr,
+                )
+            raise SystemExit(1)
+PY
+}
+
+_configured_tun_cidr="${TUN_ADDRESS:-198.18.0.1/30}"
+_effective_tun_cidr="$_configured_tun_cidr"
+_patch_b64_tun_cidr=""
+if [[ -n "$_NET_SINGBOX_B64" ]]; then
+  _b64_tun_cidr="$(extract_b64_tun_v4_cidr <<<"$_NET_SINGBOX_B64")"
+  if [[ -n "$_b64_tun_cidr" ]]; then
+    # Transparently migrate legacy v0.2.35 default 172.19.0.1/30 baked into CAC_SINGBOX_CONFIG_B64
+    # (or apply any explicit custom TUN_ADDRESS configured in docker/.env) even if the source YAML was moved.
+    if [[ "$_b64_tun_cidr" == "172.19.0.1/30" && "$_configured_tun_cidr" != "172.19.0.1/30" ]]; then
+      _patch_b64_tun_cidr="$_configured_tun_cidr"
+      _effective_tun_cidr="$_configured_tun_cidr"
+    elif [[ -n "${TUN_ADDRESS:-}" && "${TUN_ADDRESS}" != "198.18.0.1/30" && "${TUN_ADDRESS}" != "172.19.0.1/30" && "$_b64_tun_cidr" != "${TUN_ADDRESS}" ]]; then
+      _patch_b64_tun_cidr="${TUN_ADDRESS}"
+      _effective_tun_cidr="${TUN_ADDRESS}"
+    else
+      _effective_tun_cidr="$_b64_tun_cidr"
+    fi
+  fi
+fi
+TUN_DNS="$(compute_tun_dns "$_effective_tun_cidr")"
 restore_pre_tun_resolv_conf "$TUN_DNS"
 strip_pinned_proxy_hosts
 
@@ -797,7 +971,17 @@ if [[ "$SINGBOX_ENABLE" == "1" ]]; then
   if [[ -z "$_orig_ns" || "$_orig_ns" == "$TUN_DNS" ]]; then
     _orig_ns="127.0.0.11"
   fi
-  _direct_dns_norm="$(printf '%s' "${CAC_DIRECT_DNS_SERVER:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  export CAC_BOOTSTRAP_DNS_SERVER="$_orig_ns"
+  _direct_dns_raw="${CAC_DIRECT_DNS_SERVER:-}"
+  _direct_dns_norm="$(printf '%s' "$_direct_dns_raw" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  _explicit_b64_direct_dns=""
+  if [[ -n "$_direct_dns_norm" ]]; then
+    if [[ "$_direct_dns_norm" == "local" ]]; then
+      _explicit_b64_direct_dns="$_orig_ns"
+    else
+      _explicit_b64_direct_dns="$_direct_dns_raw"
+    fi
+  fi
   if [[ -z "$_direct_dns_norm" || "$_direct_dns_norm" == "local" ]]; then
     export CAC_DIRECT_DNS_SERVER="$_orig_ns"
   fi
@@ -806,7 +990,9 @@ if [[ "$SINGBOX_ENABLE" == "1" ]]; then
     echo "Refusing DNS_SERVER=local: remote DNS must not use container /etc/resolv.conf (would bypass proxy or self-loop)" >&2
     exit 1
   fi
+  _config_from_b64=0
   if [[ -n "$_NET_SINGBOX_B64" ]]; then
+    _config_from_b64=1
     python3 -c '
 import base64, sys
 try:
@@ -815,7 +1001,7 @@ except Exception as exc:
     print(f"Failed to decode CAC_SINGBOX_CONFIG_B64: {exc}", file=sys.stderr)
     raise SystemExit(1)
 ' <<<"$_NET_SINGBOX_B64" > /etc/sing-box/config.json
-    patch_gateway_singbox_config /etc/sing-box/config.json
+    patch_gateway_singbox_config /etc/sing-box/config.json "$_explicit_b64_direct_dns" "$_patch_b64_tun_cidr"
   else
     export CAC_GATEWAY_IP CAC_LAN_SUBNET CAC_ENABLE_DIND CAC_DIND_GATEWAY_IP CAC_DIND_LAN_SUBNET CAC_DIND_IP
     PROXY_URI="$_NET_PROXY_URI" python3 -m ccimage > /etc/sing-box/config.json \
@@ -825,6 +1011,12 @@ except Exception as exc:
   _NET_PROXY_URI=""
   _NET_SINGBOX_B64=""
   umask 022
+
+  validate_tun_address_no_overlap /etc/sing-box/config.json "$_config_from_b64"
+  _cfg_tun_cidr="$(extract_config_tun_v4_cidr /etc/sing-box/config.json)"
+  if [[ -n "$_cfg_tun_cidr" ]]; then
+    TUN_DNS="$(compute_tun_dns "$_cfg_tun_cidr")"
+  fi
 
   sing-box run -c /etc/sing-box/config.json &
   _SINGBOX_PID=$!
@@ -868,6 +1060,7 @@ except Exception as exc:
   _NET_BACKEND_PID="$_SINGBOX_PID"
   _NET_TUN_DEV="tun0"
 
+  printf '%s\n' "$TUN_DNS" > /run/cac-net/tun-nameserver
   printf 'nameserver %s\noptions ndots:0\n' "$TUN_DNS" > /etc/resolv.conf
 
   for _spec in "${_PROXY_ROUTE_SPECS[@]}"; do
@@ -958,6 +1151,7 @@ write_net_status() {
     "$CAC_ENABLE_SSH" \
     "${_SOCAT_PID:-0}" \
     "$DISABLE_IPV6" \
+    "$_NET_IPV6_KERNEL_DISABLED" \
     "$_NET_FALLBACK_REASON" <<'PY'
 import json, os, sys, time
 
@@ -973,8 +1167,9 @@ import json, os, sys, time
     ssh_enabled,
     ssh_pid,
     ipv6_blocked,
+    ipv6_kernel_disabled,
     fallback_reason,
-) = sys.argv[1:13]
+) = sys.argv[1:14]
 
 payload = {
     "schema_version": 1,
@@ -989,6 +1184,7 @@ payload = {
     "ssh_pid": int(ssh_pid or 0),
     "killswitch_active": True,
     "ipv6_blocked": ipv6_blocked == "1",
+    "ipv6_kernel_disabled": ipv6_kernel_disabled == "1",
     "fallback_reason": fallback_reason,
     "updated_at": int(time.time()),
 }
@@ -1031,7 +1227,7 @@ while true; do
     echo "Gateway nftables kill-switch missing; stopping gateway immediately" >&2
     exit 1
   fi
-  if [[ "$DISABLE_IPV6" == "1" ]] && ! nft list table ip6 cac_block_v6 >/dev/null 2>&1; then
+  if [[ "$DISABLE_IPV6" == "1" && "$_NET_IPV6_KERNEL_DISABLED" != "1" ]] && ! nft list table ip6 cac_block_v6 >/dev/null 2>&1; then
     echo "Gateway IPv6 block nftables table missing; stopping gateway immediately" >&2
     exit 1
   fi

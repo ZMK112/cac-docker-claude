@@ -708,6 +708,229 @@ proxy-groups:
         with self.assertRaises(SystemExit):
             validate_internal_cidrs(["::ffff:169.254.169.254/128"])
 
+    def test_urltest_fallback_groups_and_warn_log_level(self) -> None:
+        doc = {
+            "proxies": [
+                {"name": "jump", "type": "socks5", "server": "198.51.100.1", "port": 1080},
+                {"name": "n1", "type": "ss", "server": "198.51.100.2", "port": 443, "cipher": "aes-128-gcm", "password": "pw", "dialer-proxy": "jump"},
+                {"name": "n2", "type": "ss", "server": "198.51.100.3", "port": 443, "cipher": "aes-128-gcm", "password": "pw", "dialer-proxy": "jump"},
+            ],
+            "proxy-groups": [
+                {
+                    "name": "AutoFast",
+                    "type": "url-test",
+                    "proxies": ["n1", "n2"],
+                    "url": "https://www.gstatic.com/generate_204",
+                    "interval": 300,
+                    "tolerance": 75,
+                },
+                {
+                    "name": "AutoFallback",
+                    "type": "fallback",
+                    "proxies": ["n1", "n2"],
+                    "interval": "5m",
+                },
+                {
+                    "name": "ManualSelect",
+                    "type": "select",
+                    "proxies": ["AutoFast", "AutoFallback"],
+                },
+            ],
+            "rules": ["MATCH,ManualSelect"],
+        }
+        cfg, summary_sel = mcs.build_config(
+            doc,
+            policy="ManualSelect",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=[],
+            internal_domains=[],
+            direct_domain_keywords=[],
+            direct_dns_server="127.0.0.11",
+        )
+        self.assertEqual(cfg["log"]["level"], "warn")
+        self.assertEqual(
+            [(a["name"], a["mihomo_type"], a["singbox_type"]) for a in summary_sel["approximated_groups"]],
+            [("AutoFallback", "fallback", "urltest")],
+        )
+        obs = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertEqual(obs["ManualSelect"]["type"], "selector")
+        self.assertEqual(obs["ManualSelect"]["default"], "AutoFast")
+        self.assertEqual(obs["AutoFast"]["type"], "urltest")
+        self.assertEqual(obs["AutoFast"]["outbounds"], ["n1", "n2"])
+        self.assertEqual(obs["AutoFast"]["url"], "https://www.gstatic.com/generate_204")
+        self.assertEqual(obs["AutoFast"]["interval"], "300s")
+        self.assertEqual(obs["AutoFast"]["tolerance"], 75)
+        self.assertNotIn("default", obs["AutoFast"])
+        self.assertEqual(obs["AutoFallback"]["type"], "urltest")
+        self.assertEqual(obs["AutoFallback"]["interval"], "5m")
+        self.assertNotIn("default", obs["AutoFallback"])
+        self.assertNotIn("idle_timeout", obs["AutoFast"])
+
+        # Summary reports dynamic selection instead of falsely pinning first member as static exit.
+        _, summary_dyn = mcs.build_config(
+            doc,
+            policy="AutoFast",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=[],
+            internal_domains=[],
+            direct_domain_keywords=[],
+            direct_dns_server="127.0.0.11",
+        )
+        self.assertTrue(summary_dyn["dynamic_selection"])
+        self.assertEqual(summary_dyn["dial_first_hop"], "jump")
+        self.assertEqual(summary_dyn["exit_outbound"], "dynamic(AutoFast)")
+        self.assertEqual(summary_dyn["logical_path"], ["jump", "dynamic(AutoFast)"])
+
+        # Long interval (> 30m default idle_timeout) emits a compatible idle_timeout >= interval.
+        doc_long = {
+            "proxies": [
+                {"name": "n1", "type": "ss", "server": "198.51.100.2", "port": 443, "cipher": "aes-128-gcm", "password": "pw"},
+                {"name": "n2", "type": "ss", "server": "198.51.100.3", "port": 443, "cipher": "aes-128-gcm", "password": "pw"},
+            ],
+            "proxy-groups": [
+                {"name": "SlowAuto", "type": "url-test", "proxies": ["n1", "n2"], "interval": 3600},
+            ],
+            "rules": ["MATCH,SlowAuto"],
+        }
+        cfg_long, summary_long = mcs.build_config(
+            doc_long,
+            policy="SlowAuto",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=[],
+            internal_domains=[],
+            direct_domain_keywords=[],
+            direct_dns_server="127.0.0.11",
+        )
+        slow_ob = next(o for o in cfg_long["outbounds"] if o["tag"] == "SlowAuto")
+        self.assertEqual(slow_ob["interval"], "3600s")
+        self.assertEqual(slow_ob["idle_timeout"], "7200s")
+        self.assertTrue(summary_long["dynamic_selection"])
+        self.assertEqual(summary_long["dial_first_hop"], "dynamic(SlowAuto)")
+        self.assertEqual(summary_long["exit_outbound"], "dynamic(SlowAuto)")
+
+        # idle-timeout smaller than sing-box default interval (3m) when interval is omitted must be raised.
+        doc_short_idle = {
+            "proxies": [
+                {"name": "n1", "type": "ss", "server": "198.51.100.2", "port": 443, "cipher": "aes-128-gcm", "password": "pw"},
+                {"name": "n2", "type": "ss", "server": "198.51.100.3", "port": 443, "cipher": "aes-128-gcm", "password": "pw"},
+            ],
+            "proxy-groups": [
+                {"name": "ShortIdle", "type": "url-test", "proxies": ["n1", "n2"], "idle-timeout": 60},
+                {"name": "ValidIdle", "type": "url-test", "proxies": ["n1", "n2"], "idle-timeout": 600},
+                {"name": "RootSel", "type": "select", "proxies": ["ShortIdle", "ValidIdle"]},
+            ],
+            "rules": ["MATCH,RootSel"],
+        }
+        cfg_idle, _ = mcs.build_config(
+            doc_short_idle,
+            policy="RootSel",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=[],
+            internal_domains=[],
+            direct_domain_keywords=[],
+            direct_dns_server="127.0.0.11",
+        )
+        idle_obs = {o["tag"]: o for o in cfg_idle["outbounds"]}
+        self.assertNotIn("interval", idle_obs["ShortIdle"])
+        self.assertEqual(idle_obs["ShortIdle"]["idle_timeout"], "1800s")
+        self.assertEqual(idle_obs["ValidIdle"]["idle_timeout"], "600s")
+
+        # Shared diamond DAG of 30 nested dynamic groups must stay linear (O(V+E), never 2^30).
+        dag_proxies = [
+            {"name": "jump", "type": "ss", "server": "198.51.100.1", "port": 443, "cipher": "aes-128-gcm", "password": "pw"},
+            {"name": "leaf1", "type": "ss", "server": "198.51.100.2", "port": 443, "cipher": "aes-128-gcm", "password": "pw", "dialer-proxy": "jump"},
+            {"name": "leaf2", "type": "ss", "server": "198.51.100.3", "port": 443, "cipher": "aes-128-gcm", "password": "pw", "dialer-proxy": "jump"},
+        ]
+        dag_groups = []
+        prev = ["leaf1", "leaf2"]
+        for lvl in range(30):
+            cur = [f"G{lvl}a", f"G{lvl}b"]
+            for name in cur:
+                dag_groups.append({"name": name, "type": "url-test", "proxies": list(prev)})
+            prev = cur
+        dag_groups.append({"name": "DagRoot", "type": "url-test", "proxies": list(prev)})
+        _, dag_summary = mcs.build_config(
+            {"proxies": dag_proxies, "proxy-groups": dag_groups, "rules": ["MATCH,DagRoot"]},
+            policy="DagRoot",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=[],
+            internal_domains=[],
+            direct_domain_keywords=[],
+            direct_dns_server="127.0.0.11",
+        )
+        self.assertTrue(dag_summary["dynamic_selection"])
+        self.assertEqual(dag_summary["dial_first_hop"], "jump")
+        self.assertEqual(dag_summary["logical_path"], ["jump", "dynamic(DagRoot)"])
+
+        # Fixed exit proxy using a dynamic url-test group as dialer-proxy reports dynamic_selection=True
+        # while retaining the fixed exit outbound.
+        doc_detour_dyn = {
+            "proxies": [
+                {"name": "front1", "type": "ss", "server": "198.51.100.11", "port": 443, "cipher": "aes-128-gcm", "password": "pw"},
+                {"name": "front2", "type": "ss", "server": "198.51.100.12", "port": 443, "cipher": "aes-128-gcm", "password": "pw"},
+                {"name": "fixed-exit", "type": "socks5", "server": "198.51.100.99", "port": 1080, "dialer-proxy": "FrontAuto"},
+            ],
+            "proxy-groups": [
+                {"name": "FrontAuto", "type": "url-test", "proxies": ["front1", "front2"], "tolerance": 65535},
+                {"name": "ChainPolicy", "type": "select", "proxies": ["fixed-exit"]},
+            ],
+            "rules": ["MATCH,ChainPolicy"],
+        }
+        cfg_detour_dyn, summary_detour_dyn = mcs.build_config(
+            doc_detour_dyn,
+            policy="ChainPolicy",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=[],
+            internal_domains=[],
+            direct_domain_keywords=[],
+            direct_dns_server="127.0.0.11",
+        )
+        front_ob = next(o for o in cfg_detour_dyn["outbounds"] if o["tag"] == "FrontAuto")
+        self.assertEqual(front_ob["tolerance"], 65535)
+        self.assertTrue(summary_detour_dyn["dynamic_selection"])
+        self.assertEqual(summary_detour_dyn["exit_outbound"], "fixed-exit")
+        self.assertEqual(summary_detour_dyn["dial_first_hop"], "dynamic(FrontAuto)")
+        self.assertEqual(summary_detour_dyn["logical_path"], ["dynamic(FrontAuto)", "fixed-exit"])
+
+        # Tolerance > uint16 max (65535) must fail cleanly instead of emitting undecodable sing-box JSON.
+        with self.assertRaises(SystemExit) as tol_ctx:
+            mcs.group_to_outbound(
+                {"name": "BadTol", "type": "url-test", "proxies": ["front1", "front2"], "tolerance": 65536},
+                {"front1", "front2"},
+            )
+        self.assertIn("65535", str(tol_ctx.exception))
+
+        # Compound Go/Mihomo durations (1m30s, 1h30m) and non-finite YAML floats (.inf/.nan) are handled safely.
+        compound_ob = mcs.group_to_outbound(
+            {
+                "name": "CompoundDur",
+                "type": "url-test",
+                "proxies": ["front1", "front2"],
+                "interval": "45m",
+                "idle-timeout": "1h30m",
+                "tolerance": float("nan"),
+            },
+            {"front1", "front2"},
+        )
+        self.assertEqual(compound_ob["interval"], "45m")
+        self.assertEqual(compound_ob["idle_timeout"], "1h30m")
+        self.assertNotIn("tolerance", compound_ob)
+        self.assertIsNone(mcs._normalize_urltest_interval(float("inf")))
+        self.assertIsNone(mcs._normalize_urltest_interval(float("nan")))
+        self.assertEqual(mcs._normalize_urltest_interval("1m30s"), "1m30s")
+
 
 if __name__ == "__main__":
     unittest.main()
