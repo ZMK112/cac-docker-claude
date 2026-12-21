@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf/asm"
 )
 
 func TestSnapshotTCPOutBaselineRetriesConcurrentACK(t *testing.T) {
@@ -218,5 +220,54 @@ func TestSockmapOrderingInvariants(t *testing.T) {
 	}
 	if strings.Count(attachSection, "e.handoffToCopyWhileAttached(") < 3 {
 		t.Fatalf("expected all 3 partial attach error paths (upstream sockhash + 2 peer_map updates) to call handoffToCopyWhileAttached, got:\n%s", attachSection)
+	}
+}
+
+func TestEmbeddedBPFBytecodeAtomicAndStickySKPassLatch(t *testing.T) {
+	spec, err := loadBpf()
+	if err != nil {
+		t.Fatalf("loadBpf() failed: %v", err)
+	}
+	prog := spec.Programs["cac_sockmap_verdict"]
+	if prog == nil {
+		t.Fatal("missing cac_sockmap_verdict program in embedded bpf_bpfel.o")
+	}
+
+	redirectIdx := -1
+	skPassCheckIdx := -1
+	redirectErrCheckIdx := -1
+	hasAtomicRedirectedBytes := false
+
+	for i, ins := range prog.Instructions {
+		if ins.OpCode.JumpOp() == asm.Call && ins.Constant == int64(asm.FnSkRedirectHash) {
+			if redirectIdx < 0 {
+				redirectIdx = i
+			}
+		}
+		if ins.OpCode.Class() == asm.LdXClass && ins.OpCode.Size() == asm.Word {
+			if ins.Offset == 20 && skPassCheckIdx < 0 {
+				skPassCheckIdx = i
+			}
+			if ins.Offset == 16 && redirectErrCheckIdx < 0 {
+				redirectErrCheckIdx = i
+			}
+		}
+		// BPF_ATOMIC (0xc0) | BPF_DW (0x18) | BPF_STX (0x03) == 0xdb (64-bit atomic add)
+		if ins.OpCode == asm.OpCode(0xdb) && ins.Offset == 8 {
+			hasAtomicRedirectedBytes = true
+		}
+	}
+
+	if redirectIdx < 0 {
+		t.Fatal("bpf_sk_redirect_hash call not found in embedded bpf_bpfel.o")
+	}
+	if skPassCheckIdx < 0 || skPassCheckIdx >= redirectIdx {
+		t.Fatalf("sticky meta->sk_pass_count (+20) check (idx=%d) must precede bpf_sk_redirect_hash (idx=%d)", skPassCheckIdx, redirectIdx)
+	}
+	if redirectErrCheckIdx < 0 || redirectErrCheckIdx >= redirectIdx {
+		t.Fatalf("sticky meta->redirect_errors (+16) check (idx=%d) must precede bpf_sk_redirect_hash (idx=%d)", redirectErrCheckIdx, redirectIdx)
+	}
+	if !hasAtomicRedirectedBytes {
+		t.Fatal("embedded bpf_bpfel.o is stale: missing 64-bit BPF_ATOMIC update on meta->redirected_bytes (+8)")
 	}
 }

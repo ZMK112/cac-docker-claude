@@ -615,8 +615,9 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
                 patched_scoped = json.load(fh)
             self.assertIn({"ip_is_private": True, "action": "reject"}, patched_scoped["route"]["rules"])
 
-            # Items 7 & 23: IMDS reject precedes internal-domain direct rules even when allow_lan_cidrs_raw="",
-            # and domain_suffix: ["localhost"] is stripped on unscoped direct rules.
+            # Items 7 & 23 (and #3/#6): IMDS reject precedes all routing rules even when
+            # allow_lan_cidrs_raw="", domain_suffix: ["localhost"] is stripped, AND legacy
+            # sniff-spoofable domain + ip_is_private -> internal-direct rules are stripped.
             p_imds = f"{td}/imds.json"
             with open(p_imds, "w", encoding="utf-8") as fh:
                 json.dump({
@@ -636,9 +637,10 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
                 patched_imds = json.load(fh)
             rules = patched_imds["route"]["rules"]
             self.assertFalse(any("domain_suffix" in r for r in rules))
+            self.assertFalse(any(r.get("outbound") == "internal-direct" and r.get("ip_is_private") is True for r in rules))
             imds_idx = rules.index({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
-            dom_idx = rules.index({"domain": ["corp.local"], "ip_is_private": True, "outbound": "internal-direct"})
-            self.assertLess(imds_idx, dom_idx)
+            priv_idx = rules.index({"ip_is_private": True, "action": "reject"})
+            self.assertLess(imds_idx, priv_idx)
 
     def test_default_tun_address_and_domain_direct_dns_bootstrap(self) -> None:
         import json
@@ -770,6 +772,7 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from docker.lib.singbox import (
+            IMDS_REJECT_CIDRS,
             UNSET_DIRECT_KEYWORDS_SENTINEL,
             dns_server,
             patch_gateway_config,
@@ -906,8 +909,13 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
                         "outbounds": [{"type": "direct", "tag": "internal-direct"}],
                         "route": {
                             "rules": [
+                                {"action": "sniff"},
+                                {"protocol": "dns", "action": "hijack-dns"},
+                                {"network": "udp", "port": [443], "action": "reject"},
+                                {"source_ip_cidr": ["192.168.188.10/32"], "outbound": "Chain"},
                                 {"ip_is_private": True, "action": "reject"},
                                 {"domain_suffix": ["ads.new-corp.example"], "action": "reject"},
+                                {"domain_suffix": ["private.new-corp.example"], "outbound": "Chain"},
                             ]
                         },
                     },
@@ -922,6 +930,12 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             with open(p_audit, "r", encoding="utf-8") as fh:
                 audit_revoked = json.load(fh)
             self.assertEqual(audit_revoked["dns"].get("rules", []), [])
+            # IMDS reject MUST precede pre_internal_rules (source_ip_cidr -> Chain).
+            rev_rules = audit_revoked["route"]["rules"]
+            imds_i = rev_rules.index({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
+            src_i = rev_rules.index({"source_ip_cidr": ["192.168.188.10/32"], "outbound": "Chain"})
+            self.assertLess(imds_i, src_i)
+
             patch_gateway_config(
                 p_audit,
                 gateway_ip="192.168.188.2",
@@ -932,9 +946,16 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
                 audit_added = json.load(fh)
             arules = audit_added["route"]["rules"]
             user_rej_i = arules.index({"domain_suffix": ["ads.new-corp.example"], "action": "reject"})
+            pol_i = arules.index({"domain_suffix": ["private.new-corp.example"], "outbound": "Chain"})
             new_kw_i = arules.index({"domain_keyword": ["new-corp"], "outbound": "internal-direct"})
+            imds_i2 = arules.index({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
+            src_i2 = arules.index({"source_ip_cidr": ["192.168.188.10/32"], "outbound": "Chain"})
+            self.assertLess(imds_i2, src_i2)
             self.assertLess(user_rej_i, new_kw_i)
+            self.assertLess(pol_i, new_kw_i)
 
+            # Default direct domain keywords are empty (zero unscoped SNI/Host spoofing bypass),
+            # and sniffing is scoped to DNS-only until explicit domain rules are configured.
             root = Path(__file__).resolve().parents[1]
             env = os.environ.copy()
             env.update({
@@ -943,9 +964,34 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
                 "CAC_DIRECT_DOMAIN_KEYWORDS": UNSET_DIRECT_KEYWORDS_SENTINEL,
             })
             cli_cfg = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env, text=True))
-            self.assertTrue(
-                any("timeresearch" in (r.get("domain_keyword") or []) for r in cli_cfg["route"]["rules"])
+            self.assertFalse(
+                any("domain_keyword" in r for r in cli_cfg["route"]["rules"])
             )
+            self.assertIn({"action": "sniff", "sniffer": ["dns"]}, cli_cfg["route"]["rules"])
+            # Adding explicit keyword upgrades sniff rule; revoking tightens back to DNS-only.
+            p_uri_sniff = f"{td}/uri-sniff.json"
+            with open(p_uri_sniff, "w", encoding="utf-8") as fh:
+                json.dump(cli_cfg, fh)
+            patch_gateway_config(
+                p_uri_sniff,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_domain_keywords_raw="corp.example",
+            )
+            with open(p_uri_sniff, "r", encoding="utf-8") as fh:
+                sniff_on = json.load(fh)
+            self.assertIn({"action": "sniff"}, sniff_on["route"]["rules"])
+            self.assertIn({"domain_keyword": ["corp.example"], "outbound": "direct"}, sniff_on["route"]["rules"])
+            patch_gateway_config(
+                p_uri_sniff,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_domain_keywords_raw="",
+            )
+            with open(p_uri_sniff, "r", encoding="utf-8") as fh:
+                sniff_off = json.load(fh)
+            self.assertIn({"action": "sniff", "sniffer": ["dns"]}, sniff_off["route"]["rules"])
+            self.assertFalse(any("domain_keyword" in r for r in sniff_off["route"]["rules"]))
 
 
 if __name__ == "__main__":

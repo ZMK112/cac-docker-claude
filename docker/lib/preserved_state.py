@@ -104,8 +104,43 @@ def _resolve_existing_prefix(path: str) -> str:
         cur = parent
 
 
+def _is_case_insensitive_fs() -> bool:
+    return sys.platform == "darwin"
+
+
 def _norm_cmp(p: str) -> str:
-    return p.lower() if sys.platform == "darwin" else p
+    return p.lower() if _is_case_insensitive_fs() else p
+
+
+def _canonicalize_on_disk_case(path: str) -> str:
+    """Resolve existing path components to exact on-disk casing on case-insensitive filesystems.
+
+    Does not follow leaf symlinks: matches directory entries via os.scandir() at each level.
+    """
+    norm = os.path.normpath(path)
+    if not _is_case_insensitive_fs() or not os.path.isabs(norm):
+        return norm
+    parts = [p for p in norm.split(os.sep) if p]
+    cur = os.sep
+    for idx, part in enumerate(parts):
+        try:
+            with os.scandir(cur) as it:
+                exact_match: str | None = None
+                folded_match: str | None = None
+                part_low = part.lower()
+                for entry in it:
+                    if entry.name == part:
+                        exact_match = entry.name
+                        break
+                    if folded_match is None and entry.name.lower() == part_low:
+                        folded_match = entry.name
+            chosen = exact_match if exact_match is not None else folded_match
+        except OSError:
+            chosen = None
+        if chosen is None:
+            return os.path.normpath(os.path.join(cur, part, *parts[idx + 1 :]))
+        cur = os.path.join(cur, chosen)
+    return os.path.normpath(cur)
 
 
 def _rel_if_within(path: str, root: str) -> str | None:
@@ -310,10 +345,14 @@ def compute_plan(
     extra_docker_dirs: list[str],
     incoming_src: str | None,
 ) -> dict[str, object]:
-    source_abs = os.path.normpath(os.path.abspath(source_dir))
-    source_real = os.path.realpath(source_abs) if os.path.exists(source_abs) else _resolve_existing_prefix(source_abs)
-    docker_abs = os.path.normpath(os.path.abspath(docker_dir))
-    docker_real = os.path.realpath(docker_abs) if os.path.exists(docker_abs) else _resolve_existing_prefix(docker_abs)
+    source_abs = _canonicalize_on_disk_case(os.path.normpath(os.path.abspath(source_dir)))
+    source_real = _canonicalize_on_disk_case(
+        os.path.realpath(source_abs) if os.path.exists(source_abs) else _resolve_existing_prefix(source_abs)
+    )
+    docker_abs = _canonicalize_on_disk_case(os.path.normpath(os.path.abspath(docker_dir)))
+    docker_real = _canonicalize_on_disk_case(
+        os.path.realpath(docker_abs) if os.path.exists(docker_abs) else _resolve_existing_prefix(docker_abs)
+    )
 
     managed_paths = _collect_managed_paths(incoming_src)
 
@@ -327,7 +366,7 @@ def compute_plan(
     for d in [docker_dir, *extra_docker_dirs]:
         if not d:
             continue
-        key = os.path.normpath(os.path.abspath(d))
+        key = _norm_cmp(_canonicalize_on_disk_case(os.path.normpath(os.path.abspath(d))))
         if key not in seen_dd:
             seen_dd.add(key)
             candidate_docker_dirs.append(d)
@@ -335,14 +374,30 @@ def compute_plan(
     resolved_data_dirs: list[str] = []
 
     for cand_dd in candidate_docker_dirs:
-        cand_dd_abs = os.path.normpath(os.path.abspath(cand_dd))
-        cand_dd_real = os.path.realpath(cand_dd_abs) if os.path.exists(cand_dd_abs) else _resolve_existing_prefix(cand_dd_abs)
+        cand_dd_abs = _canonicalize_on_disk_case(os.path.normpath(os.path.abspath(cand_dd)))
+        cand_dd_real = _canonicalize_on_disk_case(
+            os.path.realpath(cand_dd_abs) if os.path.exists(cand_dd_abs) else _resolve_existing_prefix(cand_dd_abs)
+        )
+
+        # On case-insensitive filesystems (macOS APFS), record actual on-disk casing for any
+        # existing base preserved items (e.g. docker/Data or docker/.Env) so case-sensitive
+        # rsync --delete excludes never delete them.
+        if _is_case_insensitive_fs() and os.path.isdir(cand_dd_real):
+            base_low = {item.lower() for item in BASE_DOCKER_ITEMS}
+            try:
+                with os.scandir(cand_dd_real) as it:
+                    for entry in it:
+                        if entry.name.lower() in base_low and entry.name not in docker_items:
+                            docker_items.add(entry.name)
+                            source_excludes.add(f"docker/{entry.name}")
+            except OSError:
+                pass
 
         # Even if .env is absent or overrides CAC_DATA, always protect an existing docker/data
         # symlink target so rsync --delete cannot delete an in-tree target behind docker/data.
-        default_data_link = os.path.join(cand_dd_real, "data")
+        default_data_link = _canonicalize_on_disk_case(os.path.join(cand_dd_real, "data"))
         if os.path.islink(default_data_link):
-            default_real_target = os.path.realpath(default_data_link)
+            default_real_target = _canonicalize_on_disk_case(os.path.realpath(default_data_link))
             for root_cand in (source_abs, source_real, cand_dd_abs, cand_dd_real):
                 if _rel_if_within(root_cand, default_real_target) is not None:
                     raise ValueError(
@@ -354,7 +409,7 @@ def compute_plan(
                 if trel is not None:
                     _check_source_conflict(trel, managed_paths, "./data")
                     source_excludes.add(trel)
-                    if trel.startswith("docker/"):
+                    if _norm_cmp(trel).startswith("docker/"):
                         docker_items.add(trel[len("docker/") :])
                     else:
                         extra_source_paths.add(trel)
@@ -370,7 +425,7 @@ def compute_plan(
             if not default_target_in_tree:
                 external_paths.add(default_real_target)
 
-        env_path = os.path.join(cand_dd, ".env")
+        env_path = _canonicalize_on_disk_case(os.path.join(cand_dd, ".env"))
         has_env, raw_cac_data = _read_cac_data_from_env(env_path)
         if not has_env:
             continue
@@ -378,13 +433,13 @@ def compute_plan(
 
         # Compute logical path preserving a leaf symlink, plus canonical realpath.
         if os.path.isabs(eff_raw):
-            logical_abs = os.path.normpath(eff_raw)
-            logical_real_parent = _resolve_existing_prefix(logical_abs)
+            logical_abs = _canonicalize_on_disk_case(os.path.normpath(eff_raw))
+            logical_real_parent = _canonicalize_on_disk_case(_resolve_existing_prefix(logical_abs))
         else:
-            logical_abs = os.path.normpath(os.path.join(cand_dd_abs, eff_raw))
-            logical_real_parent = _resolve_existing_prefix(os.path.join(cand_dd_real, eff_raw))
+            logical_abs = _canonicalize_on_disk_case(os.path.normpath(os.path.join(cand_dd_abs, eff_raw)))
+            logical_real_parent = _canonicalize_on_disk_case(_resolve_existing_prefix(os.path.join(cand_dd_real, eff_raw)))
 
-        real_target = os.path.realpath(logical_real_parent)
+        real_target = _canonicalize_on_disk_case(os.path.realpath(logical_real_parent))
 
         # Reject CAC_DATA when it equals or is an ancestor directory of source_dir / docker_dir.
         for cand_data in (logical_abs, logical_real_parent, real_target):
@@ -404,7 +459,7 @@ def compute_plan(
                 if rel is not None:
                     _check_source_conflict(rel, managed_paths, eff_raw)
                     source_excludes.add(rel)
-                    if rel.startswith("docker/"):
+                    if _norm_cmp(rel).startswith("docker/"):
                         docker_items.add(rel[len("docker/") :])
                     else:
                         extra_source_paths.add(rel)
@@ -433,7 +488,7 @@ def compute_plan(
                 if trel is not None:
                     _check_source_conflict(trel, managed_paths, eff_raw)
                     source_excludes.add(trel)
-                    if trel.startswith("docker/"):
+                    if _norm_cmp(trel).startswith("docker/"):
                         docker_items.add(trel[len("docker/") :])
                     else:
                         extra_source_paths.add(trel)
@@ -455,7 +510,7 @@ def compute_plan(
                 if trel is not None:
                     _check_source_conflict(trel, managed_paths, eff_raw)
                     source_excludes.add(trel)
-                    if trel.startswith("docker/"):
+                    if _norm_cmp(trel).startswith("docker/"):
                         docker_items.add(trel[len("docker/") :])
                     else:
                         extra_source_paths.add(trel)

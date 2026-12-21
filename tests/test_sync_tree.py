@@ -213,6 +213,31 @@ class SyncTreeTests(unittest.TestCase):
             finally:
                 nested.chmod(0o755)
 
+    def test_sync_tree_case_insensitive_delete_preserves_mismatched_case_excludes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            dst = root / "dst"
+            (src / "docker").mkdir(parents=True)
+            (src / "docker" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (dst / "docker" / "MyData").mkdir(parents=True)
+            (dst / "docker" / "MyData" / "keep.txt").write_text("precious\n", encoding="utf-8")
+            (dst / "docker" / "stale_dir").mkdir(parents=True)
+            (dst / "docker" / "stale_dir" / "old.txt").write_text("bye\n", encoding="utf-8")
+
+            sync_tree.sync_tree(
+                str(src),
+                str(dst),
+                exclude_paths={"docker/mydata"},
+                exclude_names=(".DS_Store",),
+                delete=True,
+                case_insensitive=True,
+            )
+
+            self.assertEqual((dst / "docker" / "MyData" / "keep.txt").read_text(encoding="utf-8"), "precious\n")
+            self.assertFalse((dst / "docker" / "stale_dir").exists())
+            self.assertEqual((dst / "docker" / "Dockerfile").read_text(encoding="utf-8"), "FROM scratch\n")
+
 
 if __name__ == "__main__":
     unittest.main()

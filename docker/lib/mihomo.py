@@ -1089,24 +1089,27 @@ def build_config(
     internal_rules.extend(pre_internal_rules)
     if internal_cidrs:
         internal_rules.append({"ip_cidr": internal_cidrs, "outbound": "internal-direct"})
-    route_internal_domains = [
-        d for d in internal_domains
-        if d.rstrip(".").lower() != "localhost" and not d.rstrip(".").lower().endswith(".localhost")
-    ]
-    if route_internal_domains:
-        internal_rules.append({"domain": route_internal_domains, "ip_is_private": True, "outbound": "internal-direct"})
+    # Internal domains are resolved via direct-dns (dns.rules), while private-IP routing
+    # stays strictly bound to approved internal_cidrs so spoofed TLS SNI / HTTP Host headers
+    # cannot bypass ip_is_private: reject for unapproved RFC1918/CGNAT destinations.
     internal_rules.append({"ip_is_private": True, "action": "reject"})
     internal_rules.extend(post_private_rules)
     if direct_domain_keywords:
         internal_rules.append({"domain_keyword": direct_domain_keywords, "outbound": "internal-direct"})
+
+    domain_keys = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
+    has_domain_route_rules = bool(direct_domain_keywords) or any(
+        any(k in r for k in domain_keys) for r in rules
+    )
 
     inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet)]
     pre_rules: list[dict[str, Any]] = []
     if gateway_listen_ip:
         inbounds.append(dns_inbound(gateway_listen_ip))
         pre_rules.append({"inbound": "dns-in", "action": "hijack-dns"})
+    sniff_rule: dict[str, Any] = {"action": "sniff"} if has_domain_route_rules else {"action": "sniff", "sniffer": ["dns"]}
     pre_rules.extend([
-        {"action": "sniff"},
+        sniff_rule,
         {"protocol": "dns", "action": "hijack-dns"},
         {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
     ])
@@ -1118,24 +1121,19 @@ def build_config(
         final_policy=policy,
         internal_domains=internal_domains,
     )
-    domain_keys = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
-    has_domain_reject = any(
-        r.get("action") == "reject" and any(k in r for k in domain_keys)
-        for r in rules
-    )
-    if has_domain_reject:
-        mihomo_dns_rules: list[dict[str, Any]] = []
-        for r in rules:
-            dom_match = {k: r[k] for k in domain_keys if k in r}
-            if not dom_match:
-                continue
-            if r.get("action") == "reject":
-                dr: dict[str, Any] = {**dom_match, "action": "reject"}
-                if "method" in r:
-                    dr["method"] = r["method"]
-                mihomo_dns_rules.append(dr)
-            elif r.get("outbound") == policy:
-                mihomo_dns_rules.append({**dom_match, "server": "remote-dns"})
+    mihomo_dns_rules: list[dict[str, Any]] = []
+    for r in rules:
+        dom_match = {k: r[k] for k in domain_keys if k in r}
+        if not dom_match:
+            continue
+        if r.get("action") == "reject":
+            dr: dict[str, Any] = {**dom_match, "action": "reject"}
+            if "method" in r:
+                dr["method"] = r["method"]
+            mihomo_dns_rules.append(dr)
+        elif r.get("outbound") == policy:
+            mihomo_dns_rules.append({**dom_match, "server": "remote-dns"})
+    if mihomo_dns_rules:
         existing_dns_rules = list(dns_cfg.get("rules") or [])
         kw_dns_idx = next(
             (i for i, dr in enumerate(existing_dns_rules) if dr.get("server") == "direct-dns" and "domain_keyword" in dr),
@@ -1220,7 +1218,9 @@ def verify_no_bypass(config: dict[str, Any], summary: dict[str, Any]) -> None:
         if outbound is None or outbound == policy:
             continue
         if outbound == "internal-direct":
-            if not any(key in rule for key in ("ip_cidr", "domain", "domain_keyword")):
+            if rule.get("ip_is_private") is True:
+                raise SystemExit(f"internal-direct rule must not bypass ip_is_private via domain/sniff: {rule}")
+            if not any(key in rule for key in ("ip_cidr", "domain_keyword")):
                 raise SystemExit(f"internal-direct rule is too broad: {rule}")
             if "ip_cidr" in rule:
                 raw_list = rule["ip_cidr"] if isinstance(rule["ip_cidr"], list) else [rule["ip_cidr"]]

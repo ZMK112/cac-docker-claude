@@ -91,9 +91,19 @@ int cac_sockmap_verdict(struct __sk_buff *skb) {
 		return SK_PASS;
 	}
 
+	struct sock_meta *meta = bpf_map_lookup_elem(&meta_map, &src_cookie);
+	if (meta && (meta->sk_pass_count > 0 || meta->redirect_errors > 0)) {
+		// Sticky SK_PASS latch: once an earlier segment on this socket took SK_PASS
+		// into psock->ingress_msg (e.g., arriving between sock_hash insert and peer_map
+		// population, or after a redirect error), never redirect subsequent segments
+		// directly into the peer TX queue or the TCP stream would be reordered ([P2, P1]).
+		__sync_fetch_and_add(&meta->sk_pass_count, 1);
+		inc_stat(STAT_NO_PEER, 1);
+		return SK_PASS;
+	}
+
 	__u64 *dst_cookie = bpf_map_lookup_elem(&peer_map, &src_cookie);
 	if (!dst_cookie) {
-		struct sock_meta *meta = bpf_map_lookup_elem(&meta_map, &src_cookie);
 		if (meta) {
 			__sync_fetch_and_add(&meta->sk_pass_count, 1);
 		}
@@ -109,7 +119,6 @@ int cac_sockmap_verdict(struct __sk_buff *skb) {
 		// and NEVER return SK_DROP (would drop TCP-ACKed bytes).
 		bpf_map_delete_elem(&peer_map, &src_cookie);
 
-		struct sock_meta *meta = bpf_map_lookup_elem(&meta_map, &src_cookie);
 		if (meta) {
 			__sync_fetch_and_add(&meta->redirect_errors, 1);
 			__sync_fetch_and_add(&meta->sk_pass_count, 1);
@@ -119,7 +128,6 @@ int cac_sockmap_verdict(struct __sk_buff *skb) {
 	}
 
 	__u64 len = (__u64)skb->len;
-	struct sock_meta *meta = bpf_map_lookup_elem(&meta_map, &src_cookie);
 	if (meta) {
 		meta->last_redirect_ns = bpf_ktime_get_ns();
 		__sync_fetch_and_add(&meta->redirected_bytes, len);

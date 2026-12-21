@@ -653,7 +653,7 @@ if path.endswith(".git"):
 print(f"https://{p.netloc}/api/v1/repos/{path}/releases/tags/{quote(sys.argv[2], safe='')}")
 PY
 )"
-  if [[ -z "$api_url" ]] || ! _secure_https_download "$api_url" "$rel_json" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+  if [[ -z "$api_url" ]] || ! _secure_https_download "$api_url" "$rel_json" "$auth_header" "$ca_bundle" "1" "$base_url" 2>/dev/null; then
     rm -rf "$dl_dir"
     return 1
   fi
@@ -672,13 +672,13 @@ PY
     return 1
   fi
 
-  if ! _secure_https_download "$bin_url" "${dl_dir}/${art}" "$auth_header" "$ca_bundle" "1" 2>/dev/null \
-    || ! _secure_https_download "$sha_url" "${dl_dir}/${art}.sha256" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+  if ! _secure_https_download "$bin_url" "${dl_dir}/${art}" "$auth_header" "$ca_bundle" "1" "$base_url" 2>/dev/null \
+    || ! _secure_https_download "$sha_url" "${dl_dir}/${art}.sha256" "$auth_header" "$ca_bundle" "1" "$base_url" 2>/dev/null; then
     rm -rf "$dl_dir"
     return 1
   fi
   if [[ -n "$verify_pubkey" ]]; then
-    if [[ -z "$sig_url" ]] || ! _secure_https_download "$sig_url" "${dl_dir}/${art}.sig" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+    if [[ -z "$sig_url" ]] || ! _secure_https_download "$sig_url" "${dl_dir}/${art}.sig" "$auth_header" "$ca_bundle" "1" "$base_url" 2>/dev/null; then
       rm -rf "$dl_dir"
       return 1
     fi

@@ -1114,7 +1114,7 @@ _dk_cmd_migrate() {
       env_updates+=("CAC_HOST_SSH_BIND=127.0.0.1")
     fi
     if ! _dk_has_env CAC_DIRECT_DOMAIN_KEYWORDS; then
-      env_updates+=("CAC_DIRECT_DOMAIN_KEYWORDS=akamai-access.com,timeresearch,rockbund")
+      env_updates+=("CAC_DIRECT_DOMAIN_KEYWORDS=")
     fi
     if ! _dk_has_env CAC_DOCKER_BUILD_LOCAL && _dk_can_build_local; then
       env_updates+=("CAC_DOCKER_BUILD_LOCAL=1")

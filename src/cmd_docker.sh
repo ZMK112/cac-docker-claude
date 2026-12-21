@@ -130,7 +130,7 @@ _dk_effective_direct_keywords() {
   elif _dk_has_env CAC_DIRECT_DOMAIN_KEYWORDS; then
     _dk_read_env CAC_DIRECT_DOMAIN_KEYWORDS
   else
-    printf '%s\n' "akamai-access.com,timeresearch,rockbund"
+    printf '%s\n' ""
   fi
 }
 
@@ -1665,18 +1665,15 @@ EOF
   if [[ "$state" == "running" || "$state" == "exited" || "$state" == "created" || "$state" == "restarting" ]]; then
     _dk_load_env
     if [[ "${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}" == "mihomo-chain" ]]; then
-    local start_chain_src=""
-    start_chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
-    if [[ -n "$start_chain_src" && -f "$start_chain_src" ]]; then
-      if _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
-        _dk_load_env
-        if [[ -n "$override_workspace" ]]; then
-          CAC_WORKSPACE_HOST="$override_workspace"
+      local start_chain_src=""
+      start_chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+      if [[ -n "$start_chain_src" && -f "$start_chain_src" ]]; then
+        if _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
+          _dk_load_env
         fi
       fi
     fi
-  fi
-  _dk_prepare_host_ports || return 1
+    _dk_prepare_host_ports || return 1
     if [[ "$built_locally" -eq 1 ]]; then
       _info "Recreating existing container to use the rebuilt image..."
     else

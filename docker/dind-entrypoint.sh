@@ -493,6 +493,7 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
 elif [ "$CAC_DIND_MODE" = "privileged" ]; then
   chown 0:"${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
   chmod 2750 "$CAC_DIND_SOCK_DIR"
+  mount -o remount,bind,noexec,nosuid,nodev "$CAC_DIND_SOCK_DIR" 2>/dev/null || true
   write_daemon_json /etc/docker/daemon.json
   # Pass explicit `dockerd` as $1 so upstream dockerd-entrypoint.sh does NOT inject tcp://0.0.0.0:2375 or /var/run/docker.sock.
   exec dockerd-entrypoint.sh \

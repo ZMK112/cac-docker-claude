@@ -401,6 +401,46 @@ class PreservedStateTests(unittest.TestCase):
             self.assertIn("custom-data", snap_rels)
             self.assertIn(".env", snap_rels)
 
+            # Finding #8: macOS case-insensitive filesystem canonicalizes on-disk casing for
+            # CAC_DATA, base items, and absolute Docker/ prefix paths so rsync/sync_tree --delete
+            # never deletes mismatched-case user state directories.
+            from unittest import mock
+
+            inst_ci = root / "inst-ci"
+            dd_ci = inst_ci / "docker"
+            (dd_ci / "MyData").mkdir(parents=True)
+            (dd_ci / "MyData" / "session.txt").write_text("keep\n", encoding="utf-8")
+            (dd_ci / "Data").mkdir(parents=True)
+            (dd_ci / "Data" / "legacy.txt").write_text("keep2\n", encoding="utf-8")
+            (dd_ci / ".env").write_text("CAC_DATA=./mydata\n", encoding="utf-8")
+            with mock.patch.object(preserved_state, "_is_case_insensitive_fs", return_value=True):
+                plan_ci = preserved_state.compute_plan(
+                    source_dir=str(inst_ci),
+                    docker_dir=str(dd_ci),
+                    extra_docker_dirs=[],
+                    incoming_src=None,
+                )
+            self.assertIn("MyData", plan_ci["docker_items"])
+            self.assertIn("Data", plan_ci["docker_items"])
+            self.assertIn("docker/MyData", plan_ci["source_excludes"])
+            self.assertIn("docker/Data", plan_ci["source_excludes"])
+            self.assertIn("--exclude=/docker/MyData", plan_ci["rsync_args"])
+            self.assertIn("--exclude=/docker/Data", plan_ci["rsync_args"])
+
+            # Also verify absolute path with mismatched "Docker/" directory casing resolves to docker_items.
+            (dd_ci / ".env").write_text(f"CAC_DATA={inst_ci}/Docker/SubState\n", encoding="utf-8")
+            (dd_ci / "SubState").mkdir(parents=True)
+            with mock.patch.object(preserved_state, "_is_case_insensitive_fs", return_value=True):
+                plan_abs_ci = preserved_state.compute_plan(
+                    source_dir=str(inst_ci),
+                    docker_dir=str(dd_ci),
+                    extra_docker_dirs=[],
+                    incoming_src=None,
+                )
+            self.assertIn("SubState", plan_abs_ci["docker_items"])
+            self.assertIn("docker/SubState", plan_abs_ci["source_excludes"])
+            self.assertIn("--exclude=/docker/SubState", plan_abs_ci["rsync_args"])
+
 
 if __name__ == "__main__":
     unittest.main()

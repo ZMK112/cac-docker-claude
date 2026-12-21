@@ -140,8 +140,8 @@ _verify_git_ref_signature() {
 }
 
 _secure_https_download() {
-  local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-${CAC_HTTPS_CA_BUNDLE:-}}" same_origin_only="${5:-1}"
-  CAC_HTTPS_AUTH_HEADER="${token_header:-${CAC_HTTPS_AUTH_HEADER:-}}" python3 - "$url" "$output" "$ca_bundle" "$same_origin_only" <<'PY'
+  local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-${CAC_HTTPS_CA_BUNDLE:-}}" same_origin_only="${5:-1}" expected_origin_url="${6:-}"
+  CAC_HTTPS_AUTH_HEADER="${token_header:-${CAC_HTTPS_AUTH_HEADER:-}}" python3 - "$url" "$output" "$ca_bundle" "$same_origin_only" "$expected_origin_url" <<'PY'
 import os
 import shutil
 import ssl
@@ -150,7 +150,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-url, out_path, ca_bundle, same_origin_flag = sys.argv[1:5]
+url, out_path, ca_bundle, same_origin_flag, expected_origin_url = sys.argv[1:6]
 token_header = os.environ.get("CAC_HTTPS_AUTH_HEADER", "")
 same_origin_only = same_origin_flag == "1"
 
@@ -159,7 +159,22 @@ if parsed.scheme.lower() != "https" or not parsed.netloc:
     sys.stderr.write(f"error: refusing insecure or invalid HTTPS URL: {url}\n")
     raise SystemExit(2)
 
-authorized_origin = (parsed.scheme.lower(), parsed.netloc.lower())
+request_origin = (parsed.scheme.lower(), parsed.netloc.lower())
+if expected_origin_url:
+    exp = urllib.parse.urlsplit(expected_origin_url)
+    if exp.scheme.lower() != "https" or not exp.netloc:
+        sys.stderr.write(f"error: refusing invalid expected HTTPS origin: {expected_origin_url}\n")
+        raise SystemExit(2)
+    authorized_origin = (exp.scheme.lower(), exp.netloc.lower())
+else:
+    authorized_origin = request_origin
+
+if request_origin != authorized_origin:
+    if same_origin_only or token_header:
+        sys.stderr.write(
+            f"error: refusing cross-origin HTTPS download from {request_origin[1]} (expected {authorized_origin[1]}): {url}\n"
+        )
+        raise SystemExit(2)
 
 
 class ConstrainedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):

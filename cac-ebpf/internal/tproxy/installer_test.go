@@ -170,3 +170,123 @@ func TestInstallerPreflightConflictCoexistAndDoubleInstallGuard(t *testing.T) {
 		t.Fatalf("re-Install() after Rollback() failed: %v", err)
 	}
 }
+
+func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) {
+	cfg := InstallConfig{
+		ListenPort:   12345,
+		LANSubnets:   []netip.Prefix{netip.MustParsePrefix("192.168.188.0/24")},
+		AllowCoexist: true,
+	}
+	ins, err := NewInstaller(cfg)
+	if err != nil {
+		t.Fatalf("NewInstaller: %v", err)
+	}
+
+	const singBoxDump = `table inet sing-box {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		meta l4proto tcp redirect to :7892 # handle 11
+	}
+	chain output {
+		type route hook output priority mangle; policy accept;
+	}
+}`
+	const killswitchDump = `table inet cac_killswitch {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname "lo" accept # handle 2
+		iifname "eth1" drop # handle 5
+	}
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+	}
+}`
+
+	var cmds []string
+	ins.run = func(_ string, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, line)
+		switch line {
+		case "nft list tables":
+			return []byte("table inet sing-box\ntable inet cac_killswitch\n"), nil
+		case "ip -4 rule show":
+			return []byte("0:\tfrom all lookup local\n9001:\tfrom all fwmark 0x2023 lookup 2022\n"), nil
+		case "nft -a list table inet sing-box":
+			return []byte(singBoxDump), nil
+		case "nft -a list table inet cac_killswitch":
+			return []byte(killswitchDump), nil
+		}
+		if strings.HasPrefix(line, "nft -a -e insert rule inet sing-box prerouting ") {
+			return []byte(`insert rule inet sing-box prerouting meta mark 0x2080 accept comment "cac-ebpf-coexist-0x2080" # handle 41`), nil
+		}
+		if strings.HasPrefix(line, "nft -a -e insert rule inet cac_killswitch input ") {
+			return []byte(`insert rule inet cac_killswitch input meta l4proto tcp meta mark 0x2080 socket transparent 1 accept comment "cac-ebpf-tproxy-0x2080" # handle 42`), nil
+		}
+		return nil, nil
+	}
+
+	if err := ins.Install(); err != nil {
+		t.Fatalf("Install() failed: %v", err)
+	}
+	if err := ins.Rollback(); err != nil {
+		t.Fatalf("Rollback() failed: %v", err)
+	}
+
+	joined := strings.Join(cmds, "\n")
+	for _, must := range []string{
+		`nft -a -e insert rule inet sing-box prerouting meta mark 0x2080 accept comment "cac-ebpf-coexist-0x2080"`,
+		`nft -a -e insert rule inet cac_killswitch input meta l4proto tcp meta mark 0x2080 socket transparent 1 accept comment "cac-ebpf-tproxy-0x2080"`,
+		"nft delete rule inet cac_killswitch input handle 42",
+		"nft delete rule inet sing-box prerouting handle 41",
+		"nft delete table inet cac_ebpf_tproxy",
+	} {
+		if !strings.Contains(joined, must) {
+			t.Fatalf("expected command %q in:\n%s", must, joined)
+		}
+	}
+	if strings.Index(joined, "nft delete rule inet cac_killswitch input handle 42") >= strings.Index(joined, "nft delete rule inet sing-box prerouting handle 41") {
+		t.Fatalf("expected LIFO rollback order for injected rules:\n%s", joined)
+	}
+
+	// Partial failure on killswitch injection must roll back sing-box rule + TPROXY table + ip rule + route.
+	insFail, err := NewInstaller(cfg)
+	if err != nil {
+		t.Fatalf("NewInstaller(fail): %v", err)
+	}
+	var failCmds []string
+	insFail.run = func(_ string, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		failCmds = append(failCmds, line)
+		switch line {
+		case "nft list tables":
+			return []byte("table inet sing-box\ntable inet cac_killswitch\n"), nil
+		case "ip -4 rule show":
+			return []byte("0:\tfrom all lookup local\n"), nil
+		case "nft -a list table inet sing-box":
+			return []byte(singBoxDump), nil
+		case "nft -a list table inet cac_killswitch":
+			return []byte(killswitchDump), nil
+		}
+		if strings.HasPrefix(line, "nft -a -e insert rule inet sing-box prerouting ") {
+			return []byte(`insert rule inet sing-box prerouting meta mark 0x2080 accept comment "cac-ebpf-coexist-0x2080" # handle 77`), nil
+		}
+		if strings.HasPrefix(line, "nft -a -e insert rule inet cac_killswitch input ") {
+			return []byte("permission denied"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	if err := insFail.Install(); err == nil || !strings.Contains(err.Error(), "cac_killswitch") {
+		t.Fatalf("expected cac_killswitch injection failure, got %v", err)
+	}
+	failJoined := strings.Join(failCmds, "\n")
+	for _, must := range []string{
+		"nft delete rule inet sing-box prerouting handle 77",
+		"nft delete table inet cac_ebpf_tproxy",
+		"ip -4 rule del pref 90 fwmark 0x2080 lookup 2080",
+		"ip -4 route del local 0.0.0.0/0 dev lo table 2080",
+	} {
+		if !strings.Contains(failJoined, must) {
+			t.Fatalf("expected rollback command %q after partial failure:\n%s", must, failJoined)
+		}
+	}
+}

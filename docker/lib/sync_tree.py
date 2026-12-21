@@ -130,6 +130,10 @@ def _walk_onerror(err: OSError) -> None:
     raise err
 
 
+def _is_case_insensitive_fs() -> bool:
+    return sys.platform == "darwin"
+
+
 def sync_tree(
     src_root: str,
     dst_root: str,
@@ -137,6 +141,7 @@ def sync_tree(
     exclude_paths: set[str],
     exclude_names: tuple[str, ...],
     delete: bool = False,
+    case_insensitive: bool | None = None,
 ) -> None:
     src_root = os.path.abspath(src_root)
     dst_root = os.path.abspath(dst_root)
@@ -148,21 +153,30 @@ def sync_tree(
     if os.path.exists(dst_root) and os.path.realpath(src_root) == os.path.realpath(dst_root):
         return
 
+    ci = _is_case_insensitive_fs() if case_insensitive is None else case_insensitive
+
+    def norm_rel(p: str) -> str:
+        return p.lower() if ci else p
+
+    exclude_paths_cmp = {norm_rel(ep) for ep in exclude_paths}
+    exclude_names_cmp = tuple(norm_rel(pat) for pat in exclude_names)
+
     exclude_ancestors: set[str] = set()
-    for ep in exclude_paths:
+    for ep in exclude_paths_cmp:
         parts = ep.split("/")
         for i in range(1, len(parts)):
             exclude_ancestors.add("/".join(parts[:i]))
 
     def is_excluded(rel: str) -> bool:
-        parts = rel.split("/")
+        rel_cmp = norm_rel(rel)
+        parts = rel_cmp.split("/")
         for part in parts:
-            if any(fnmatch.fnmatch(part, pat) for pat in exclude_names):
+            if any(fnmatch.fnmatch(part, pat) for pat in exclude_names_cmp):
                 return True
-        if rel in exclude_paths:
+        if rel_cmp in exclude_paths_cmp:
             return True
-        for ep in exclude_paths:
-            if rel.startswith(ep + "/"):
+        for ep in exclude_paths_cmp:
+            if rel_cmp.startswith(ep + "/"):
                 return True
         return False
 
@@ -186,10 +200,10 @@ def sync_tree(
             src_d = os.path.join(root, d)
             dst_d = os.path.join(dst_root, r)
             if os.path.islink(src_d):
-                expected_files.add(r)
+                expected_files.add(norm_rel(r))
                 links_to_sync.append((os.readlink(src_d), dst_d))
             else:
-                expected_dirs.add(r)
+                expected_dirs.add(norm_rel(r))
                 dirs_to_sync.append((src_d, dst_d))
                 kept_dirs.append(d)
         dirs[:] = kept_dirs
@@ -198,7 +212,7 @@ def sync_tree(
             r = f"{rel_dir}/{f}" if rel_dir else f
             if is_excluded(r):
                 continue
-            expected_files.add(r)
+            expected_files.add(norm_rel(r))
             src_f = os.path.join(root, f)
             dst_f = os.path.join(dst_root, r)
             if os.path.islink(src_f):
@@ -234,14 +248,15 @@ def sync_tree(
                 r = f"{rel_dir}/{d}" if rel_dir else d
                 if is_excluded(r):
                     continue
+                r_cmp = norm_rel(r)
                 dst_d = os.path.join(root, d)
-                if r in exclude_ancestors:
+                if r_cmp in exclude_ancestors:
                     if not os.path.islink(dst_d):
                         kept_dirs.append(d)
                 elif os.path.islink(dst_d):
-                    if r not in expected_files:
+                    if r_cmp not in expected_files:
                         _safe_unlink(dst_d)
-                elif r not in expected_dirs:
+                elif r_cmp not in expected_dirs:
                     _safe_rmtree(dst_d)
                 else:
                     kept_dirs.append(d)
@@ -250,7 +265,7 @@ def sync_tree(
                 r = f"{rel_dir}/{f}" if rel_dir else f
                 if is_excluded(r):
                     continue
-                if r not in expected_files:
+                if norm_rel(r) not in expected_files:
                     _safe_unlink(os.path.join(root, f))
 
     # Phase 4: Apply directory metadata bottom-up so read-only source dirs do not block child writes.

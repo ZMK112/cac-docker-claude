@@ -997,7 +997,7 @@ _self_lan_verify_archive() {
 }
 
 _self_lan_stage_release_clip_binary() {
-  local rel_json="$1" src_root="$2" tmp_dir="$3" auth_header="${4:-}" ca_bundle="${5:-}" verify_pubkey="${6:-}"
+  local rel_json="$1" src_root="$2" tmp_dir="$3" auth_header="${4:-}" ca_bundle="${5:-}" verify_pubkey="${6:-}" origin_url="${7:-}"
   local art="" clip_info="${tmp_dir}/lan-clip-asset-info" clip_dl="${tmp_dir}/lan-clip-dl"
   local bin_url="" sha_url="" sig_url=""
   [[ -f "$rel_json" && -d "$src_root" ]] || return 0
@@ -1037,7 +1037,7 @@ PY
 
   rm -rf "$clip_dl"
   mkdir -p "$clip_dl" || return 2
-  _secure_https_download "$sha_url" "${clip_dl}/${art}.sha256" "$auth_header" "$ca_bundle" "1" || return 2
+  _secure_https_download "$sha_url" "${clip_dl}/${art}.sha256" "$auth_header" "$ca_bundle" "1" "$origin_url" || return 2
 
   local existing_clip="${HOME}/.cac/bin/cac-clip"
   if [[ -x "$existing_clip" ]] && python3 - "$existing_clip" "${clip_dl}/${art}.sha256" "$art" <<'PY' 2>/dev/null
@@ -1060,7 +1060,7 @@ raise SystemExit(0 if h.hexdigest().lower() == expected else 1)
 PY
   then
     if [[ -n "$verify_pubkey" ]]; then
-      _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$ca_bundle" "1" || return 2
+      _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$ca_bundle" "1" "$origin_url" || return 2
       _verify_ssh_signature "$existing_clip" "${clip_dl}/${art}.sig" "$verify_pubkey" || return 2
     fi
     echo "  Reusing existing $art (SHA-256 matches)" >&2
@@ -1071,10 +1071,10 @@ PY
   fi
 
   echo "  Downloading LAN release asset: $art" >&2
-  _secure_https_download "$bin_url" "${clip_dl}/${art}" "$auth_header" "$ca_bundle" "1" || return 2
+  _secure_https_download "$bin_url" "${clip_dl}/${art}" "$auth_header" "$ca_bundle" "1" "$origin_url" || return 2
   _verify_sha256_file "$clip_dl" "${art}.sha256" "$art" || return 2
   if [[ -n "$verify_pubkey" ]]; then
-    _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$ca_bundle" "1" || return 2
+    _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$ca_bundle" "1" "$origin_url" || return 2
     _verify_ssh_signature "${clip_dl}/${art}" "${clip_dl}/${art}.sig" "$verify_pubkey" || return 2
   fi
   mkdir -p "${src_root}/dist/clip" || return 2
@@ -1094,7 +1094,7 @@ _self_lan_fetch_https_archive() {
     [[ -n "$url" ]] || continue
     if [[ "$kind" == "RELEASE_API" ]]; then
       rm -f "$rel_json" "$info_file"
-      if _secure_https_download "$url" "$rel_json" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+      if _secure_https_download "$url" "$rel_json" "$auth_header" "$ca_bundle" "1" "$base_url" 2>/dev/null; then
         if python3 - "$rel_json" > "$info_file" 2>/dev/null <<'PY'
 import json, re, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
@@ -1128,18 +1128,18 @@ PY
           if [[ -n "$z_name" && -n "$z_url" ]]; then
             command -v unzip >/dev/null 2>&1 || { printf '%b\n' "$(_red "error:") unzip is required" >&2; return 1; }
             z_path="$tmp_dir/$z_name"
-            _secure_https_download "$z_url" "$z_path" "$auth_header" "$ca_bundle" "1" || return 2
+            _secure_https_download "$z_url" "$z_path" "$auth_header" "$ca_bundle" "1" "$base_url" || return 2
             if [[ -z "$s_name" || -z "$s_url" ]] && [[ -z "$expected_sha256" ]]; then
               printf '%b\n' "$(_red "error:") release ${ref} is missing required .sha256 checksum asset" >&2
               return 2
             fi
             if [[ -n "$s_name" && -n "$s_url" ]]; then
               s_path="$tmp_dir/$s_name"
-              _secure_https_download "$s_url" "$s_path" "$auth_header" "$ca_bundle" "1" || return 2
+              _secure_https_download "$s_url" "$s_path" "$auth_header" "$ca_bundle" "1" "$base_url" || return 2
             fi
             if [[ -n "$g_name" && -n "$g_url" ]]; then
               g_path="$tmp_dir/$g_name"
-              _secure_https_download "$g_url" "$g_path" "$auth_header" "$ca_bundle" "1" || return 2
+              _secure_https_download "$g_url" "$g_path" "$auth_header" "$ca_bundle" "1" "$base_url" || return 2
             fi
             _self_lan_verify_archive "$z_path" "$expected_sha256" "$verify_pubkey" "$s_path" "$g_path" || return 2
             rm -rf "$unpack_dir"
@@ -1149,7 +1149,7 @@ PY
             [[ -n "$install_file" ]] || return 2
             local src_root=""
             src_root="$(cd "$(dirname "$install_file")" && pwd -P)"
-            _self_lan_stage_release_clip_binary "$rel_json" "$src_root" "$tmp_dir" "$auth_header" "$ca_bundle" "$verify_pubkey" || return 2
+            _self_lan_stage_release_clip_binary "$rel_json" "$src_root" "$tmp_dir" "$auth_header" "$ca_bundle" "$verify_pubkey" "$base_url" || return 2
             printf '%s\n' "$src_root"
             return 0
           fi
@@ -1160,9 +1160,9 @@ PY
 
     local archive_path="$tmp_dir/source.tar.gz" sig_path="$tmp_dir/source.tar.gz.sig" install_file
     rm -rf "$unpack_dir" "$archive_path" "$sig_path"
-    if _secure_https_download "$url" "$archive_path" "$auth_header" "$ca_bundle" "1"; then
+    if _secure_https_download "$url" "$archive_path" "$auth_header" "$ca_bundle" "1" "$base_url"; then
       if [[ -n "$verify_pubkey" ]]; then
-        if ! _secure_https_download "${url}.sig" "$sig_path" "$auth_header" "$ca_bundle" "1" 2>/dev/null; then
+        if ! _secure_https_download "${url}.sig" "$sig_path" "$auth_header" "$ca_bundle" "1" "$base_url" 2>/dev/null; then
           rm -f "$archive_path" "$sig_path"
           return 1
         fi

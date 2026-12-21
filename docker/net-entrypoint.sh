@@ -250,6 +250,15 @@ install_killswitch() {
   input_rules+="    iifname \"lo\" accept"$'\n'
   input_rules+="    ct state established,related accept"$'\n'
   input_rules+="    ct status dnat accept"$'\n'
+  if [[ "${CAC_EBPF_TPROXY:-0}" == "1" ]]; then
+    local tproxy_mark="${CAC_EBPF_TPROXY_MARK:-0x2080}"
+    if [[ "$tproxy_mark" =~ ^(0x[0-9a-fA-F]+|[1-9][0-9]*)$ ]]; then
+      input_rules+="    meta l4proto tcp meta mark ${tproxy_mark} socket transparent 1 accept"$'\n'
+    else
+      echo "Invalid CAC_EBPF_TPROXY_MARK: ${tproxy_mark}" >&2
+      exit 1
+    fi
+  fi
   if [[ -n "$lan_dev" ]]; then
     input_rules+="    iifname \"${lan_dev}\" ip daddr ${CAC_GATEWAY_IP} udp dport 53 accept"$'\n'
     input_rules+="    iifname \"${lan_dev}\" ip daddr ${CAC_GATEWAY_IP} tcp dport 53 accept"$'\n'

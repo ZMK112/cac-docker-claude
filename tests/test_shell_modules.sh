@@ -1660,7 +1660,7 @@ EOF
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_NET_CONTAINER_NAME)" == "boris-net" ]]
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_LAN_SUBNET)" == "192.168.188.0/24" ]]
   [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_PROXY_CONFIG_KIND)" == "uri" ]]
-  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIRECT_DOMAIN_KEYWORDS)" == "akamai-access.com,timeresearch,rockbund" ]]
+  [[ "$(python3 "$dotenv_py" "$m_home/.cac/docker/.env" get CAC_DIRECT_DOMAIN_KEYWORDS)" == "" ]]
   ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has DEPLOY_MODE
   ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has MACVLAN_SUBNET
   ! python3 "$dotenv_py" "$m_home/.cac/docker/.env" has CAC_DOCKER_PROXY_NAME
@@ -5009,8 +5009,8 @@ FAKEGO
     # Item 36: --docker/--local followed by --ssh must be rejected.
     ! _dk_clip_parse_opts "start" --docker boris-main --ssh cherny@host:2222 2>/dev/null
     ! _dk_clip_parse_opts "start" --local --ssh cherny@host:2222 2>/dev/null
-    # Item 29: cmd_self.sh hard-fails (return 2) on LAN release zip download failure.
-    grep -q '_secure_https_download "\$z_url" "\$z_path" "\$auth_header" "\$ca_bundle" "1" || return 2' "$repo_root/src/cmd_self.sh"
+    # Item 29: cmd_self.sh hard-fails (return 2) on LAN release zip download failure and pins base_url origin.
+    grep -q '_secure_https_download "\$z_url" "\$z_path" "\$auth_header" "\$ca_bundle" "1" "\$base_url" || return 2' "$repo_root/src/cmd_self.sh"
     # Item 12: cmd_self.sh no longer copies cac-clip into ~/.cac/source/dist/clip/.
     ! grep -q '\.cac/source/dist/clip' "$repo_root/src/cmd_self.sh"
   )
@@ -6043,5 +6043,229 @@ EOF
     grep -q 'CAC_SSH_CONTAINER_PORT: running=22 vs config=2222' <<<"$drift_out"
     grep -q 'CAC_MAIN_IP: running=192.168.188.10 vs config=192.168.188.20' <<<"$drift_out"
     [[ "$mihomo_refreshed" -eq 0 ]]
+  )
+)
+
+# 58. Full-codebase audit v0.2.38 regressions:
+#     (a) /run/cac-dind mount hardened with noexec,nosuid,nodev in entrypoint.sh & dind-entrypoint.sh
+#     (b) direct install.sh re-run after crash verifies preserved backup before deleting it
+#     (c) _dk_cmd_rebuild succeeds for mihomo-chain under set -euo pipefail (no unbound override_workspace)
+#     (d) _secure_https_download refuses cross-origin Gitea asset URLs before transmitting GITEA_TOKEN
+#     (e) net-entrypoint.sh install_killswitch supports CAC_EBPF_TPROXY=1 & fails closed on invalid mark
+(
+  tmp58="$(mktemp -d)"
+  trap 'chmod -R u+rwX "$tmp58" 2>/dev/null || true; rm -rf "$tmp58"' EXIT
+
+  # 58a (#1): harden_workspace_mount Python selector emits noexec,nosuid,nodev for /run/cac-dind
+  # while continuing to skip /run/cac-secrets and /run/sshd.
+  (
+    grep -q 'mount -o remount,bind,noexec,nosuid,nodev "\$CAC_DIND_SOCK_DIR"' "$repo_root/docker/dind-entrypoint.sh"
+    python3 - "$repo_root/docker/entrypoint.sh" "$tmp58" <<'PY'
+import os, re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+tmp = sys.argv[2]
+m = re.search(r'harden_workspace_mount\(\).*?<<\x27PY\x27.*?\n(.*?)\nPY\n', src, re.S)
+assert m, "harden_workspace_mount python snippet not found"
+snippet = m.group(1)
+
+fake_dind = os.path.join(tmp, "run-cac-dind")
+fake_sec = os.path.join(tmp, "run-cac-secrets")
+fake_ws = os.path.join(tmp, "workspace")
+for p in (fake_dind, fake_sec, fake_ws):
+    os.makedirs(p, exist_ok=True)
+
+mountinfo = (
+    f"357 343 0:38 /vol /run/cac-dind rw,noatime master:69 - btrfs /dev/sda1 rw\n"
+    f"358 343 0:38 /sec /run/cac-secrets ro,relatime - tmpfs tmpfs ro\n"
+    f"359 343 0:38 /ws /workspace rw,relatime - ext4 /dev/sda1 rw\n"
+)
+# Patch open('/proc/self/mountinfo') and os.path.exists/islink cleanly in isolated namespace.
+import io
+orig_open = open
+def fake_open(path, *a, **kw):
+    if path == "/proc/self/mountinfo":
+        return io.StringIO(mountinfo)
+    return orig_open(path, *a, **kw)
+
+out_lines = []
+ns = {
+    "__builtins__": {**__builtins__.__dict__, "open": fake_open, "print": lambda *a: out_lines.append(" ".join(str(x) for x in a))},
+}
+orig_exists = os.path.exists
+orig_islink = os.path.islink
+orig_isdir = os.path.isdir
+os.path.exists = lambda p: p in ("/run/cac-dind", "/run/cac-secrets", "/workspace") or orig_exists(p)
+os.path.islink = lambda p: False if p in ("/run/cac-dind", "/run/cac-secrets", "/workspace") else orig_islink(p)
+os.path.isdir = lambda p: True if p in ("/run/cac-dind", "/run/cac-secrets", "/workspace") else orig_isdir(p)
+try:
+    exec(snippet, ns)
+finally:
+    os.path.exists = orig_exists
+    os.path.islink = orig_islink
+    os.path.isdir = orig_isdir
+
+rows = dict((line.split("\t")[2], line.split("\t")[1]) for line in out_lines)
+assert "/run/cac-dind" in rows, f"/run/cac-dind missing from hardened mounts: {rows}"
+dind_flags = set(rows["/run/cac-dind"].split(","))
+assert {"noexec", "nosuid", "nodev", "noatime"} <= dind_flags, f"unexpected flags for /run/cac-dind: {dind_flags}"
+assert "/run/cac-secrets" not in rows, f"/run/cac-secrets must stay skipped: {rows}"
+assert "/workspace" in rows and {"nosuid", "nodev"} <= set(rows["/workspace"].split(","))
+PY
+  )
+
+  # 58b (#2): Direct install.sh re-run after interrupted rollback (reused_backup=1 with ~/.cac/docker missing)
+  # MUST fail verify_preserved_backup and restore user state from backup instead of deleting the backup.
+  (
+    h58_rec="$tmp58/recover-rerun"
+    mkdir -p "$h58_rec/.cac/source/docker" "$h58_rec/.cac/bin"
+    bk58="$h58_rec/.cac/.upgrade-backup.crashed"
+    mkdir -p "$bk58/source/docker" "$bk58/docker-dir/data" "$bk58/docker-dir/.secrets"
+    printf 'PROXY_URI=socks5://198.51.100.77:1080\n' > "$bk58/docker-dir/.env"
+    printf 'precious-session\n' > "$bk58/docker-dir/data/session.txt"
+    printf 'CAC_SSH_PASSWORD=secret\n' > "$bk58/docker-dir/.secrets/cac.env"
+    printf '1\n' > "$bk58/docker-non-in-place"
+    printf '1\n' > "$bk58/backup-complete"
+    printf '1\n' > "$bk58/has-cac-entry"
+    ln -s "$h58_rec/.cac/source/cac" "$bk58/cac-entry"
+    cp -R "$repo_root/src" "$bk58/source/src"
+    cp "$repo_root/cac" "$bk58/source/cac"
+    cp "$repo_root/docker/lib/preserved_state.py" "$bk58/source/docker/preserved_state.py"
+    mkdir -p "$bk58/source/docker/lib"
+    cp "$repo_root/docker/lib/preserved_state.py" "$bk58/source/docker/lib/preserved_state.py"
+    # Build real preserved-manifest.json matching the pre-crash backup state.
+    python3 "$repo_root/docker/lib/preserved_state.py" plan \
+      --source-dir "$h58_rec/.cac/source" \
+      --docker-dir "$bk58/docker-dir" \
+      --manifest-out "$bk58/preserved-manifest.json" \
+      --excludes-out "$bk58/preserved-excludes.txt" \
+      --rsync-args-out "$bk58/preserved-rsync-args.txt" >/dev/null
+    cat > "$h58_rec/.cac/.install-state" <<EOF
+PID=999999
+STAGE=rolling_back
+BACKUP_DIR=${bk58}
+EOF
+    # Notice ~/.cac/docker does NOT exist (simulating crash mid-rollback after rm ~/.cac/docker).
+    if HOME="$h58_rec" bash "$repo_root/install.sh" --yes >/dev/null 2>&1; then
+      echo "expected install.sh to fail verify_preserved_backup and trigger rollback instead of deleting backup" >&2
+      exit 1
+    fi
+    [[ -f "$h58_rec/.cac/docker/.env" ]]
+    grep -q '198.51.100.77:1080' "$h58_rec/.cac/docker/.env"
+    [[ "$(cat "$h58_rec/.cac/docker/data/session.txt")" == "precious-session" ]]
+    [[ ! -e "$h58_rec/.cac/.install-state" ]]
+  )
+
+  # 58c (#5): _dk_cmd_rebuild with mihomo-chain succeeds under set -euo pipefail (no unbound override_workspace).
+  (
+    d58_reb="$tmp58/rebuild-mihomo/docker"
+    mkdir -p "$d58_reb/lib"
+    cp "$repo_root/docker/lib/dotenv.py" "$d58_reb/lib/dotenv.py"
+    cp "$repo_root/docker/docker-compose.yml" "$d58_reb/docker-compose.yml"
+    printf 'proxies: []\n' > "$tmp58/chain.yaml"
+    cat > "$d58_reb/.env" <<EOF
+CAC_PROXY_CONFIG_KIND='mihomo-chain'
+CAC_PROXY_CHAIN_SOURCE='${tmp58}/chain.yaml'
+CAC_DOCKER_BUILD_LOCAL='0'
+EOF
+    # shellcheck disable=SC1091
+    source "$repo_root/src/utils.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_common.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_env.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_runtime.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker.sh"
+    _docker_dir() { printf '%s\n' "$d58_reb"; }
+    _dk_init() { _dk_env_file="$d58_reb/.env"; _dk_compose_base=(); return 0; }
+    _dk_container_state() { printf 'running\n'; }
+    _dk_inspect_running_workspace() { printf '%s\n' "$tmp58"; }
+    _dk_host_docker() { return 0; }
+    _dk_cmd_create() { return 0; }
+    _dk_refresh_mihomo_chain_configs() { return 0; }
+    _dk_prepare_host_ports() { return 0; }
+    compose_recreated=0
+    _dk_compose() {
+      if [[ "${1:-}" == "up" ]]; then
+        compose_recreated=1
+      fi
+      return 0
+    }
+    _dk_wait_runtime_ready() { return 0; }
+    _dk_cmd_rebuild >/dev/null
+    [[ "$compose_recreated" -eq 1 ]]
+  )
+
+  # 58d (#7): _secure_https_download in utils.sh and install-lan.sh refuses cross-origin asset URLs
+  # before making any network connection when expected_origin_url differs.
+  (
+    # shellcheck disable=SC1091
+    source "$repo_root/src/utils.sh"
+    cross_err=""
+    if cross_err="$(_secure_https_download "https://evil.example/asset.zip" "$tmp58/out.zip" "Authorization: token secret-pat" "" "1" "https://gitea.internal/org/repo" 2>&1)"; then
+      echo "expected utils.sh _secure_https_download to block cross-origin URL" >&2
+      exit 1
+    fi
+    grep -q 'refusing cross-origin HTTPS download' <<<"$cross_err"
+    [[ ! -e "$tmp58/out.zip" ]]
+
+    # Also verify standalone scripts/install-lan.sh fallback _secure_https_download helper.
+    lan_helper_err=""
+    if lan_helper_err="$(python3 - "$repo_root/scripts/install-lan.sh" "$tmp58/out2.zip" <<'PY' 2>&1
+import re, subprocess, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'  _secure_https_download\(\) \{\n(.*?)\n  \}\n', src, re.S)
+assert m, "install-lan.sh _secure_https_download not found"
+fn = "_secure_https_download() {\n" + m.group(1) + "\n}\n"
+cmd = fn + f'_secure_https_download "https://cdn.evil.test/cac.zip" "{sys.argv[2]}" "Authorization: token secret-pat" "" "1" "https://gitea.internal/org/repo"\n'
+res = subprocess.run(["bash", "-euo", "pipefail", "-c", cmd], capture_output=True, text=True)
+sys.stderr.write(res.stderr)
+raise SystemExit(res.returncode)
+PY
+    )"; then
+      echo "expected install-lan.sh _secure_https_download to block cross-origin URL" >&2
+      exit 1
+    fi
+    grep -q 'refusing cross-origin HTTPS download' <<<"$lan_helper_err"
+  )
+
+  # 58e (#12): net-entrypoint.sh install_killswitch emits TPROXY input allow rule when CAC_EBPF_TPROXY=1
+  # and rejects invalid CAC_EBPF_TPROXY_MARK values fail-closed.
+  (
+    nft_captured="$tmp58/nft-killswitch.txt"
+    python3 - "$repo_root/docker/net-entrypoint.sh" "$nft_captured" <<'PY'
+import re, subprocess, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+out_path = sys.argv[2]
+m = re.search(r'(^install_killswitch\(\) \{.*?Gateway forward kill-switch verification failed.*?\n^\})', src, re.M | re.S)
+assert m, "install_killswitch not found"
+fn = m.group(1)
+harness = f"""
+set -euo pipefail
+CAC_GATEWAY_IP=192.168.188.2
+CAC_LAN_SUBNET=192.168.188.0/24
+CAC_ENABLE_SSH=0
+CAC_ENABLE_DIND=0
+CAC_EBPF_TPROXY=1
+CAC_EBPF_TPROXY_MARK=0x2080
+iface_for_ip() {{ echo eth1; }}
+nft() {{
+  if [[ "${{1:-}}" == "-f" ]]; then
+    cat > "{out_path}"
+  fi
+  return 0
+}}
+{fn}
+install_killswitch
+"""
+subprocess.run(["bash", "-c", harness], check=True)
+rules = open(out_path, encoding="utf-8").read()
+assert "meta l4proto tcp meta mark 0x2080 socket transparent 1 accept" in rules, rules
+
+bad_harness = harness.replace("CAC_EBPF_TPROXY_MARK=0x2080", "CAC_EBPF_TPROXY_MARK='0x2080; drop'")
+res = subprocess.run(["bash", "-c", bad_harness], capture_output=True, text=True)
+assert res.returncode != 0 and "Invalid CAC_EBPF_TPROXY_MARK" in res.stderr, (res.returncode, res.stderr)
+PY
   )
 )

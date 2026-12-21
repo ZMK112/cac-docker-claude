@@ -25,12 +25,13 @@ func ParseInterceptMode(raw string) (InterceptMode, error) {
 // ConflictReport summarizes pre-existing nftables / ip rule conflicts detected
 // before installing TPROXY or REDIRECT interception rules (design doc §2.2).
 type ConflictReport struct {
-	HasSingBoxTable bool
-	HasSSHBypass    bool
-	ConflictingMark bool
-	ConflictingTbl  bool
-	ProbeFailed     bool
-	Details         []string
+	HasSingBoxTable    bool
+	HasKillswitchTable bool
+	HasSSHBypass       bool
+	ConflictingMark    bool
+	ConflictingTbl     bool
+	ProbeFailed        bool
+	Details            []string
 }
 
 // HasConflicts reports whether any blocking conflict or preflight probe error was detected.
@@ -73,6 +74,9 @@ func InspectRules(nftRuleset, ipRules string, cfg ConflictCheckConfig) ConflictR
 			if !cfg.AllowCoexist {
 				rep.Details = append(rep.Details, "detected existing 'table inet sing-box' (auto_redirect conflict in standalone mode)")
 			}
+		}
+		if family == "inet" && name == "cac_killswitch" {
+			rep.HasKillswitchTable = true
 		}
 		if name == "cac_ssh_bypass" {
 			rep.HasSSHBypass = true

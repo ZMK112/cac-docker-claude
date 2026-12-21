@@ -7,10 +7,61 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/xproto"
 )
+
+type x11EventConn interface {
+	WaitForEvent() (xgb.Event, xgb.Error)
+	Close()
+}
+
+func runX11EventLoop(ctx context.Context, conn x11EventConn, targetCode xproto.Keycode, onReady, onTrigger func()) error {
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() {
+			conn.Close()
+		})
+	}
+	defer closeConn()
+
+	stopDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			closeConn()
+		case <-stopDone:
+		}
+	}()
+	defer func() {
+		close(stopDone)
+		<-watcherDone
+	}()
+
+	if onReady != nil {
+		onReady()
+	}
+
+	for {
+		ev, xerr := conn.WaitForEvent()
+		if ev == nil && xerr == nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return errors.New("X11 display connection closed")
+		}
+		if ev == nil {
+			continue
+		}
+		if kp, ok := ev.(xproto.KeyPressEvent); ok && kp.Detail == targetCode {
+			onTrigger()
+		}
+	}
+}
 
 var linuxKeysymMap = map[string]xproto.Keysym{
 	"space":    0x0020,
@@ -58,7 +109,18 @@ func ListenHotkey(ctx context.Context, spec HotkeySpec, onReady, onTrigger func(
 	if err != nil {
 		return fmt.Errorf("connect X11 display: %w", err)
 	}
-	defer conn.Close()
+	var setupCloseOnce sync.Once
+	closeBeforeLoop := func() {
+		setupCloseOnce.Do(func() {
+			conn.Close()
+		})
+	}
+	enteredLoop := false
+	defer func() {
+		if !enteredLoop {
+			closeBeforeLoop()
+		}
+	}()
 
 	setup := xproto.Setup(conn)
 	root := setup.DefaultScreen(conn).Root
@@ -126,38 +188,11 @@ func ListenHotkey(ctx context.Context, spec HotkeySpec, onReady, onTrigger func(
 		}
 		grabbed = append(grabbed, m)
 	}
-	defer func() {
-		for _, m := range grabbed {
-			_ = xproto.UngrabKeyChecked(conn, targetCode, root, m).Check()
-		}
-	}()
 
-	stopDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			conn.Close()
-		case <-stopDone:
-		}
-	}()
-	defer close(stopDone)
-	if onReady != nil {
-		onReady()
-	}
-
-	for {
-		ev, xerr := conn.WaitForEvent()
-		if ev == nil && xerr == nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return errors.New("X11 display connection closed")
-		}
-		if ev == nil {
-			continue
-		}
-		if kp, ok := ev.(xproto.KeyPressEvent); ok && kp.Detail == targetCode {
-			onTrigger()
-		}
-	}
+	// Do NOT defer xproto.UngrabKeyChecked here: xgb.Conn.Close() closes conn.reqChan,
+	// so issuing X11 requests after Close() panics with "send on closed channel", and after
+	// an unexpected X server disconnect it deadlocks waiting on a dead sendRequests goroutine.
+	// Closing the X11 client connection automatically releases all passive grabs on the server.
+	enteredLoop = true
+	return runX11EventLoop(ctx, conn, targetCode, onReady, onTrigger)
 }

@@ -692,7 +692,8 @@ proxy-groups:
                 "cipher": "aes-128-gcm", "password": "pw", "plugin": "shadow-tls",
             })
 
-        # Item 7: unified IMDS reject precedes internal-domain direct rule
+        # Item 7 + Finding #3: unified IMDS reject precedes internal-direct CIDR rule,
+        # and internal_domains stay in dns.rules only (never an ip_is_private SNI-bypass route rule).
         mcfg, _ = build_config(
             {"proxies": [{"name": "p1", "type": "ss", "server": "1.2.3.4", "port": 443, "cipher": "aes-128-gcm", "password": "pw"}]},
             policy="p1", dns_server="https://1.1.1.1/dns-query", tun_address="172.19.0.1/30", tun_mtu=1400,
@@ -701,8 +702,11 @@ proxy-groups:
         )
         rules = mcfg["route"]["rules"]
         imds_idx = rules.index({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
-        dom_idx = rules.index({"domain": ["corp.local"], "ip_is_private": True, "outbound": "internal-direct"})
-        self.assertLess(imds_idx, dom_idx)
+        cidr_idx = rules.index({"ip_cidr": ["10.0.0.0/8"], "outbound": "internal-direct"})
+        self.assertLess(imds_idx, cidr_idx)
+        self.assertFalse(any(r.get("outbound") == "internal-direct" and r.get("ip_is_private") is True for r in rules))
+        self.assertIn({"action": "sniff", "sniffer": ["dns"]}, rules)
+        self.assertIn({"domain": ["corp.local"], "server": "direct-dns"}, mcfg["dns"]["rules"])
 
         # Item 22: IPv4-mapped IPv6 metadata CIDR rejected by validate_internal_cidrs
         with self.assertRaises(SystemExit):
@@ -1105,6 +1109,38 @@ rules:
                     direct_domain_keywords=[],
                     direct_dns_server="127.0.0.11",
                 )
+
+
+        # Policy-pinned domains MUST emit remote-dns rules ahead of direct-dns keywords
+        # even when the Mihomo YAML has zero domain REJECT rules (Finding #6).
+        pol_only_data = json.loads(json.dumps(src_data))
+        pol_only_data["rules"] = [
+            "DOMAIN-SUFFIX,secret.corp.example,Chain",
+            "MATCH,Chain",
+        ]
+        cfg_pol, sum_pol = mcs.build_config(
+            pol_only_data,
+            policy="Chain",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=[],
+            internal_domains=["corp.local"],
+            direct_domain_keywords=["corp.example"],
+            direct_dns_server="127.0.0.11",
+        )
+        mcs.verify_no_bypass(cfg_pol, sum_pol)
+        pol_dr = cfg_pol["dns"]["rules"]
+        pol_remote_i = pol_dr.index({"domain_suffix": ["secret.corp.example"], "server": "remote-dns"})
+        pol_direct_i = pol_dr.index({"domain_keyword": ["corp.example"], "server": "direct-dns"})
+        self.assertLess(pol_remote_i, pol_direct_i)
+        # verify_no_bypass must reject any sniff-spoofable ip_is_private -> internal-direct rule.
+        bad_dom_priv = json.loads(json.dumps(cfg_pol))
+        bad_dom_priv["route"]["rules"].insert(
+            0, {"domain": ["corp.local"], "ip_is_private": True, "outbound": "internal-direct"}
+        )
+        with self.assertRaises(SystemExit):
+            mcs.verify_no_bypass(bad_dom_priv, sum_pol)
 
 
 if __name__ == "__main__":

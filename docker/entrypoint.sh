@@ -2188,6 +2188,8 @@ import os
 
 SKIP_EXACT = {"/", "/proc", "/sys", "/dev", "/run", "/etc", "/root", "/tmp", "/var", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"}
 SKIP_PREFIXES = ("/proc/", "/sys/", "/dev/", "/run/", "/etc/", "/var/", "/usr/", "/lib/", "/lib64/")
+DIND_SOCK_EXACT = {"/run/cac-dind"}
+DIND_SOCK_PREFIXES = ("/run/cac-dind/",)
 PRESERVE_VFS_FLAGS = ("ro", "noexec", "nosymfollow", "noatime", "nodiratime", "relatime", "strictatime", "lazytime")
 
 def unescape_mount_path(raw: str) -> str:
@@ -2208,13 +2210,17 @@ except OSError:
 
 targets = {}
 for mp, opts in latest_opts.items():
-    if mp in SKIP_EXACT or any(mp.startswith(p) for p in SKIP_PREFIXES):
+    is_dind_sock = mp in DIND_SOCK_EXACT or any(mp.startswith(p) for p in DIND_SOCK_PREFIXES)
+    if not is_dind_sock and (mp in SKIP_EXACT or any(mp.startswith(p) for p in SKIP_PREFIXES)):
         continue
-    if "nosuid" in opts and "nodev" in opts:
+    required_flags = ("noexec", "nosuid", "nodev") if is_dind_sock else ("nosuid", "nodev")
+    if all(flag in opts for flag in required_flags):
         continue
     if os.path.exists(mp) and not os.path.islink(mp):
         preserved = [f for f in PRESERVE_VFS_FLAGS if f in opts]
-        preserved.extend(["nosuid", "nodev"])
+        for flag in required_flags:
+            if flag not in preserved:
+                preserved.append(flag)
         targets[mp] = (1, ",".join(preserved))
 
 if (

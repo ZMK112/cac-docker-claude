@@ -1101,8 +1101,8 @@ main() {
         red "error: failed to write install transaction journal (${INSTALL_STATE_FILE})"
         exit 1
       fi
-      if ! run_install_steps; then
-        yellow "⚠ Install failed; rolling back previous installation..."
+      if ! run_install_steps || ! verify_preserved_backup "$direct_backup"; then
+        yellow "⚠ Install failed or preserved-state verification failed; rolling back previous installation..."
         write_install_state "rolling_back" "$direct_backup" || true
         if restore_direct_install_backup "$direct_backup" \
           && verify_preserved_backup "$direct_backup" \

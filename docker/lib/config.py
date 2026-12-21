@@ -20,7 +20,7 @@ from .singbox import (
 )
 
 
-DEFAULT_DIRECT_DOMAIN_KEYWORDS = "akamai-access.com,timeresearch,rockbund"
+DEFAULT_DIRECT_DOMAIN_KEYWORDS = ""
 
 
 def split_csv(raw: str) -> list[str]:

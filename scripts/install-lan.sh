@@ -136,18 +136,32 @@ PY
   }
 
   _secure_https_download() {
-    local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-${CAC_HTTPS_CA_BUNDLE:-}}" same_origin_only="${5:-1}"
-    CAC_HTTPS_AUTH_HEADER="${token_header:-${CAC_HTTPS_AUTH_HEADER:-}}" python3 - "$url" "$output" "$ca_bundle" "$same_origin_only" <<'PY'
+    local url="$1" output="$2" token_header="${3:-}" ca_bundle="${4:-${CAC_HTTPS_CA_BUNDLE:-}}" same_origin_only="${5:-1}" expected_origin_url="${6:-}"
+    CAC_HTTPS_AUTH_HEADER="${token_header:-${CAC_HTTPS_AUTH_HEADER:-}}" python3 - "$url" "$output" "$ca_bundle" "$same_origin_only" "$expected_origin_url" <<'PY'
 import os, shutil, ssl, sys, urllib.error, urllib.parse, urllib.request
 
-url, out_path, ca_bundle, same_origin_flag = sys.argv[1:5]
+url, out_path, ca_bundle, same_origin_flag, expected_origin_url = sys.argv[1:6]
 token_header = os.environ.get("CAC_HTTPS_AUTH_HEADER", "")
 same_origin_only = same_origin_flag == "1"
 parsed = urllib.parse.urlsplit(url)
 if parsed.scheme.lower() != "https" or not parsed.netloc:
     sys.stderr.write(f"error: refusing insecure or invalid HTTPS URL: {url}\n")
     raise SystemExit(2)
-authorized_origin = (parsed.scheme.lower(), parsed.netloc.lower())
+request_origin = (parsed.scheme.lower(), parsed.netloc.lower())
+if expected_origin_url:
+    exp = urllib.parse.urlsplit(expected_origin_url)
+    if exp.scheme.lower() != "https" or not exp.netloc:
+        sys.stderr.write(f"error: refusing invalid expected HTTPS origin: {expected_origin_url}\n")
+        raise SystemExit(2)
+    authorized_origin = (exp.scheme.lower(), exp.netloc.lower())
+else:
+    authorized_origin = request_origin
+if request_origin != authorized_origin:
+    if same_origin_only or token_header:
+        sys.stderr.write(
+            f"error: refusing cross-origin HTTPS download from {request_origin[1]} (expected {authorized_origin[1]}): {url}\n"
+        )
+        raise SystemExit(2)
 
 class ConstrainedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -443,7 +457,7 @@ host_clip_artifact_name() {
 }
 
 stage_lan_release_clip_binary() {
-  local rel_json="$1" src_root="$2" auth_header="${3:-}"
+  local rel_json="$1" src_root="$2" auth_header="${3:-}" origin_url="${4:-}"
   local art="" clip_info="${TMP_DIR}/lan-clip-info" clip_dl="${TMP_DIR}/lan-clip-dl"
   local bin_url="" sha_url="" sig_url=""
   [[ -f "$rel_json" && -d "$src_root" ]] || return 0
@@ -483,12 +497,12 @@ PY
 
   rm -rf "$clip_dl"
   mkdir -p "$clip_dl" || return 2
-  _secure_https_download "$sha_url" "${clip_dl}/${art}.sha256" "$auth_header" "$CA_BUNDLE" "1" || return 2
+  _secure_https_download "$sha_url" "${clip_dl}/${art}.sha256" "$auth_header" "$CA_BUNDLE" "1" "$origin_url" || return 2
   log "Downloading LAN release asset: ${art}"
-  _secure_https_download "$bin_url" "${clip_dl}/${art}" "$auth_header" "$CA_BUNDLE" "1" || return 2
+  _secure_https_download "$bin_url" "${clip_dl}/${art}" "$auth_header" "$CA_BUNDLE" "1" "$origin_url" || return 2
   _verify_sha256_file "$clip_dl" "${art}.sha256" "$art" || return 2
   if [[ -n "$VERIFY_PUBKEY" ]]; then
-    _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$CA_BUNDLE" "1" || return 2
+    _secure_https_download "$sig_url" "${clip_dl}/${art}.sig" "$auth_header" "$CA_BUNDLE" "1" "$origin_url" || return 2
     _verify_ssh_signature "${clip_dl}/${art}" "${clip_dl}/${art}.sig" "$VERIFY_PUBKEY" || return 2
   fi
   mkdir -p "${src_root}/dist/clip" || return 2
@@ -508,7 +522,7 @@ fetch_via_https_release_or_archive() {
     [[ -n "$url" ]] || continue
     if [[ "$kind" == "RELEASE_API" ]]; then
       rm -f "$rel_json" "$info_file"
-      if _secure_https_download "$url" "$rel_json" "$auth_header" "$CA_BUNDLE" "1" 2>/dev/null; then
+      if _secure_https_download "$url" "$rel_json" "$auth_header" "$CA_BUNDLE" "1" "$base_url" 2>/dev/null; then
         if python3 - "$rel_json" > "$info_file" 2>/dev/null <<'PY'
 import json, re, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
@@ -542,18 +556,18 @@ PY
           if [[ -n "$z_name" && -n "$z_url" ]]; then
             require_cmd unzip
             z_path="$TMP_DIR/$z_name"
-            _secure_https_download "$z_url" "$z_path" "$auth_header" "$CA_BUNDLE" "1" || return 2
+            _secure_https_download "$z_url" "$z_path" "$auth_header" "$CA_BUNDLE" "1" "$base_url" || return 2
             if [[ -z "$s_name" || -z "$s_url" ]] && [[ -z "$EXPECTED_SHA256" ]]; then
               log "error: release ${REF} is missing required .sha256 checksum asset"
               return 2
             fi
             if [[ -n "$s_name" && -n "$s_url" ]]; then
               s_path="$TMP_DIR/$s_name"
-              _secure_https_download "$s_url" "$s_path" "$auth_header" "$CA_BUNDLE" "1" || return 2
+              _secure_https_download "$s_url" "$s_path" "$auth_header" "$CA_BUNDLE" "1" "$base_url" || return 2
             fi
             if [[ -n "$g_name" && -n "$g_url" ]]; then
               g_path="$TMP_DIR/$g_name"
-              _secure_https_download "$g_url" "$g_path" "$auth_header" "$CA_BUNDLE" "1" || return 2
+              _secure_https_download "$g_url" "$g_path" "$auth_header" "$CA_BUNDLE" "1" "$base_url" || return 2
             fi
             verify_downloaded_archive "$z_path" "$s_path" "$g_path" || return 2
             rm -rf "$unpack_dir"
@@ -563,7 +577,7 @@ PY
             [[ -n "$install_file" ]] || return 2
             local src_root=""
             src_root="$(cd "$(dirname "$install_file")" && pwd -P)"
-            stage_lan_release_clip_binary "$rel_json" "$src_root" "$auth_header" || return 2
+            stage_lan_release_clip_binary "$rel_json" "$src_root" "$auth_header" "$base_url" || return 2
             printf '%s\n' "$src_root"
             return 0
           fi
@@ -574,9 +588,9 @@ PY
 
     local archive_path="$TMP_DIR/source.tar.gz" sig_path="$TMP_DIR/source.tar.gz.sig" install_file
     rm -rf "$unpack_dir" "$archive_path" "$sig_path"
-    if _secure_https_download "$url" "$archive_path" "$auth_header" "$CA_BUNDLE" "1"; then
+    if _secure_https_download "$url" "$archive_path" "$auth_header" "$CA_BUNDLE" "1" "$base_url"; then
       if [[ -n "$VERIFY_PUBKEY" ]]; then
-        if ! _secure_https_download "${url}.sig" "$sig_path" "$auth_header" "$CA_BUNDLE" "1" 2>/dev/null; then
+        if ! _secure_https_download "${url}.sig" "$sig_path" "$auth_header" "$CA_BUNDLE" "1" "$base_url" 2>/dev/null; then
           rm -f "$archive_path" "$sig_path"
           return 1
         fi

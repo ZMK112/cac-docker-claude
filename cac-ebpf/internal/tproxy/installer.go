@@ -149,6 +149,116 @@ func defaultCmdRunner(stdin string, name string, args ...string) ([]byte, error)
 	return cmd.CombinedOutput()
 }
 
+var (
+	reNFTChainHeader = regexp.MustCompile(`^\s*chain\s+([A-Za-z0-9_-]+)\s*\{`)
+	reNFTHandle      = regexp.MustCompile(`#\s*handle\s+(\d+)\s*$`)
+)
+
+type injectedNFTRule struct {
+	family  string
+	table   string
+	chain   string
+	handle  string
+	comment string
+}
+
+// parseNFTPreroutingChains returns all chains in an `nft -a list table ...` output
+// that attach to `hook prerouting` (excluding chains that already bypass markHex).
+func parseNFTPreroutingChains(tableDump, markHex, comment string) (needBypass []string) {
+	var curChain string
+	var isPrerouting bool
+	var alreadyBypassed bool
+	flush := func() {
+		if curChain != "" && isPrerouting && !alreadyBypassed {
+			needBypass = append(needBypass, curChain)
+		}
+		curChain = ""
+		isPrerouting = false
+		alreadyBypassed = false
+	}
+	for _, rawLine := range strings.Split(tableDump, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if m := reNFTChainHeader.FindStringSubmatch(rawLine); len(m) == 2 {
+			flush()
+			curChain = m[1]
+			continue
+		}
+		if line == "}" && curChain != "" {
+			flush()
+			continue
+		}
+		if curChain == "" {
+			continue
+		}
+		if strings.Contains(line, "hook prerouting") {
+			isPrerouting = true
+		}
+		if strings.Contains(line, comment) || (strings.Contains(line, "meta mark "+markHex) && strings.Contains(line, "accept")) {
+			alreadyBypassed = true
+		}
+	}
+	flush()
+	return needBypass
+}
+
+// parseNFTKillswitchInputChain reports whether `table inet cac_killswitch` has an
+// `input` chain (hook input) that lacks an accept rule for TPROXY markHex.
+func parseNFTKillswitchInputChain(tableDump, markHex, comment string) (chainName string, needsRule bool) {
+	var curChain string
+	var isInput bool
+	var hasRule bool
+	flush := func() bool {
+		if curChain != "" && isInput {
+			chainName = curChain
+			needsRule = !hasRule
+			return true
+		}
+		curChain = ""
+		isInput = false
+		hasRule = false
+		return false
+	}
+	for _, rawLine := range strings.Split(tableDump, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if m := reNFTChainHeader.FindStringSubmatch(rawLine); len(m) == 2 {
+			if flush() {
+				return chainName, needsRule
+			}
+			curChain = m[1]
+			continue
+		}
+		if line == "}" && curChain != "" {
+			if flush() {
+				return chainName, needsRule
+			}
+			continue
+		}
+		if curChain == "" {
+			continue
+		}
+		if strings.Contains(line, "hook input") {
+			isInput = true
+		}
+		if strings.Contains(line, comment) || (strings.Contains(line, "meta mark "+markHex) && strings.Contains(line, "socket transparent 1")) {
+			hasRule = true
+		}
+	}
+	flush()
+	return chainName, needsRule
+}
+
+func extractHandleByComment(nftOut, comment string) string {
+	for _, line := range strings.Split(nftOut, "\n") {
+		if !strings.Contains(line, comment) {
+			continue
+		}
+		if m := reNFTHandle.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
 // Installer manages atomic installation and deterministic rollback of nftables TPROXY
 // rules and Linux policy routing objects created for this process.
 type Installer struct {
@@ -157,6 +267,7 @@ type Installer struct {
 	routeCreated  bool
 	ruleCreated   bool
 	nftCreated    bool
+	injectedRules []injectedNFTRule
 }
 
 // NewInstaller validates cfg and prepares an Installer.
@@ -170,10 +281,34 @@ func NewInstaller(cfg InstallConfig) (*Installer, error) {
 	}, nil
 }
 
+func (ins *Installer) insertTaggedRule(family, table, chain, comment string, ruleExpr ...string) error {
+	args := []string{"-a", "-e", "insert", "rule", family, table, chain}
+	args = append(args, ruleExpr...)
+	args = append(args, "comment", fmt.Sprintf("%q", comment))
+	out, err := ins.run("", "nft", args...)
+	if err != nil {
+		return fmt.Errorf("insert rule in %s %s/%s: %v (%s)", family, table, chain, err, strings.TrimSpace(string(out)))
+	}
+	handle := extractHandleByComment(string(out), comment)
+	if handle == "" {
+		if listOut, listErr := ins.run("", "nft", "-a", "list", "chain", family, table, chain); listErr == nil {
+			handle = extractHandleByComment(string(listOut), comment)
+		}
+	}
+	ins.injectedRules = append(ins.injectedRules, injectedNFTRule{
+		family:  family,
+		table:   table,
+		chain:   chain,
+		handle:  handle,
+		comment: comment,
+	})
+	return nil
+}
+
 // Install verifies preflight conflicts and installs policy route, ip rule, and nftables table.
 // Any intermediate failure triggers an immediate atomic rollback of only the objects created in this call.
 func (ins *Installer) Install() error {
-	if ins.routeCreated || ins.ruleCreated || ins.nftCreated {
+	if ins.routeCreated || ins.ruleCreated || ins.nftCreated || len(ins.injectedRules) > 0 {
 		return errors.New("TPROXY rules are already installed by this Installer; call Rollback before reinstalling")
 	}
 	rules, err := RenderNFTablesRules(ins.cfg)
@@ -222,16 +357,70 @@ func (ins *Installer) Install() error {
 		return fmt.Errorf("install nftables table inet %s: %v (%s)", ins.cfg.TableName, err, strings.TrimSpace(string(out)))
 	}
 	ins.nftCreated = true
+
+	// 4. In coexistence mode with `table inet sing-box`, bypass sing-box prerouting chains
+	// (priority dstnat -100) for TPROXY-marked packets so sing-box does not double-DNAT
+	// packets already claimed by `cac_ebpf_tproxy` at priority mangle (-150).
+	if rep.HasSingBoxTable && ins.cfg.AllowCoexist {
+		sbDump, err := ins.run("", "nft", "-a", "list", "table", "inet", "sing-box")
+		if err != nil {
+			_ = ins.Rollback()
+			return fmt.Errorf("inspect table inet sing-box for coexistence bypass: %v (%s)", err, strings.TrimSpace(string(sbDump)))
+		}
+		coexistComment := fmt.Sprintf("cac-ebpf-coexist-%s", markHex)
+		for _, chain := range parseNFTPreroutingChains(string(sbDump), markHex, coexistComment) {
+			if err := ins.insertTaggedRule("inet", "sing-box", chain, coexistComment, "meta", "mark", markHex, "accept"); err != nil {
+				_ = ins.Rollback()
+				return fmt.Errorf("install sing-box coexistence bypass: %w", err)
+			}
+		}
+	}
+
+	// 5. When deployed alongside `table inet cac_killswitch` (net-entrypoint.sh), permit
+	// locally-claimed TPROXY packets (`meta mark <FWMark> socket transparent 1`) in `chain input`
+	// so `iifname <lan_dev> drop` does not drop new TPROXY connections.
+	if rep.HasKillswitchTable {
+		ksDump, err := ins.run("", "nft", "-a", "list", "table", "inet", "cac_killswitch")
+		if err != nil {
+			_ = ins.Rollback()
+			return fmt.Errorf("inspect table inet cac_killswitch for TPROXY input bypass: %v (%s)", err, strings.TrimSpace(string(ksDump)))
+		}
+		ksComment := fmt.Sprintf("cac-ebpf-tproxy-%s", markHex)
+		if chain, needs := parseNFTKillswitchInputChain(string(ksDump), markHex, ksComment); needs {
+			if err := ins.insertTaggedRule("inet", "cac_killswitch", chain, ksComment, "meta", "l4proto", "tcp", "meta", "mark", markHex, "socket", "transparent", "1", "accept"); err != nil {
+				_ = ins.Rollback()
+				return fmt.Errorf("install cac_killswitch TPROXY input rule: %w", err)
+			}
+		}
+	}
+
 	return nil
 }
 
-// Rollback removes only the nftables table, ip rule, and local route created by this Installer
-// in reverse installation order. Safe to call multiple times.
+// Rollback removes only the injected coexistence/killswitch rules, nftables table, ip rule,
+// and local route created by this Installer in reverse installation order. Safe to call multiple times.
 func (ins *Installer) Rollback() error {
 	var errs []string
 	markHex := fmt.Sprintf("0x%x", ins.cfg.FWMark)
 	tblStr := strconv.Itoa(ins.cfg.RouteTable)
 	prefStr := strconv.Itoa(ins.cfg.RulePriority)
+
+	for i := len(ins.injectedRules) - 1; i >= 0; i-- {
+		r := ins.injectedRules[i]
+		handle := r.handle
+		if handle == "" {
+			if listOut, err := ins.run("", "nft", "-a", "list", "chain", r.family, r.table, r.chain); err == nil {
+				handle = extractHandleByComment(string(listOut), r.comment)
+			}
+		}
+		if handle == "" {
+			continue
+		}
+		if out, err := ins.run("", "nft", "delete", "rule", r.family, r.table, r.chain, "handle", handle); err != nil {
+			errs = append(errs, fmt.Sprintf("delete injected nft rule %s %s/%s handle %s: %v (%s)", r.family, r.table, r.chain, handle, err, strings.TrimSpace(string(out))))
+		}
+	}
+	ins.injectedRules = nil
 
 	if ins.nftCreated {
 		if out, err := ins.run("", "nft", "delete", "table", "inet", ins.cfg.TableName); err != nil {

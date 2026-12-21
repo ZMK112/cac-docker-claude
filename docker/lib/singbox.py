@@ -318,8 +318,9 @@ def _route_section(
         rules.append({"inbound": tags[0], "action": "hijack-dns"})
     elif len(tags) > 1:
         rules.append({"inbound": tags, "action": "hijack-dns"})
+    sniff_rule: dict[str, Any] = {"action": "sniff"} if direct_domain_keywords else {"action": "sniff", "sniffer": ["dns"]}
     rules.extend([
-        {"action": "sniff"},
+        sniff_rule,
         {"protocol": "dns", "action": "hijack-dns"},
         # Reject QUIC/HTTP3 (forces clean TCP HTTPS over proxy) and STUN/WebRTC probing ports.
         {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
@@ -991,7 +992,9 @@ def patch_gateway_config(
             r["ip_cidr"] = kept
             existing_direct_cidrs.update(kept)
 
-        if r.get("ip_is_private") is True and is_direct_rule and "domain" not in r and "domain_suffix" not in r:
+        # Never allow ip_is_private direct rules (including legacy sniff-spoofable
+        # domain + ip_is_private -> internal-direct rules) to bypass the IP CIDR allowlist.
+        if r.get("ip_is_private") is True and is_direct_rule:
             continue
 
         filtered_rules.append(r)
@@ -1014,39 +1017,45 @@ def patch_gateway_config(
         reject_idx = first_kw_idx
 
     if explicit_keywords_override and override_keywords:
-        imds_set = set(IMDS_REJECT_CIDRS)
-        last_user_reject_idx = reject_idx
-        for i, r in enumerate(filtered_rules):
-            if r.get("action") == "reject" and not (
-                r.get("ip_is_private") is True
-                or (isinstance(r.get("ip_cidr"), list) and set(r["ip_cidr"]) == imds_set)
-                or r.get("network") == "udp"
-            ):
-                last_user_reject_idx = max(last_user_reject_idx, i)
-        filtered_rules.insert(last_user_reject_idx + 1, {"domain_keyword": override_keywords, "outbound": direct_tag})
+        # Append direct domain_keyword rule at the end so it NEVER shadows Mihomo policy
+        # or user REJECT rules (matching mihomo.py build_config ordering).
+        filtered_rules.append({"domain_keyword": override_keywords, "outbound": direct_tag})
+
+    # Scope route sniffing to DNS-only when no domain-matching route rules remain, or enable full
+    # sniffing when domain rules (including explicit direct domain keywords) are present.
+    domain_rule_keys = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
+    needs_domain_sniff = any(
+        isinstance(r, dict) and any(k in r for k in domain_rule_keys)
+        for r in filtered_rules
+    )
+    for i, r in enumerate(filtered_rules):
+        if isinstance(r, dict) and r.get("action") == "sniff" and set(r.keys()) <= {"action", "sniffer"}:
+            filtered_rules[i] = {"action": "sniff"} if needs_domain_sniff else {"action": "sniff", "sniffer": ["dns"]}
 
     missing_allow = [c for c in allow_cidrs if c not in existing_direct_cidrs]
     if missing_allow:
         filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
 
     # Ensure cloud IMDS & link-local ranges (169.254.0.0/16, fe80::/10, 100.100.100.200/32,
-    # and IPv4-mapped IPv6 forms) are rejected BEFORE the earliest direct rule (ip_cidr,
-    # internal-domain, domain_suffix, or domain_keyword) or unconditional private-IP reject.
+    # and IPv4-mapped IPv6 forms) are rejected immediately after the sniff/hijack-dns/UDP-reject
+    # preamble and BEFORE ALL routing rules (including Mihomo pre_internal_rules, direct CIDRs,
+    # and unconditional private-IP reject).
     imds_rule = {"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"}
     legacy_imds_rule = {"ip_cidr": [ALIBABA_IMDS_CIDR], "action": "reject"}
     filtered_rules = [r for r in filtered_rules if r != imds_rule and r != legacy_imds_rule]
-    first_direct_idx = next(
-        (i for i, r in enumerate(filtered_rules) if r.get("outbound") in direct_tags),
-        None,
-    )
-    if first_direct_idx is not None:
-        filtered_rules.insert(first_direct_idx, imds_rule)
-    else:
-        rej = next(
-            (i for i, r in enumerate(filtered_rules) if _is_unconditional_private_reject(r)),
-            len(filtered_rules),
-        )
-        filtered_rules.insert(rej, imds_rule)
+
+    def _is_preamble_rule(rule: dict[str, Any]) -> bool:
+        action = rule.get("action")
+        if action in {"hijack-dns", "sniff"}:
+            return True
+        if action == "reject" and rule.get("network") == "udp":
+            return True
+        return False
+
+    preamble_end = 0
+    while preamble_end < len(filtered_rules) and _is_preamble_rule(filtered_rules[preamble_end]):
+        preamble_end += 1
+    filtered_rules.insert(preamble_end, imds_rule)
 
     route["rules"] = filtered_rules
 
