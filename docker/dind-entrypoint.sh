@@ -196,6 +196,8 @@ migrate_rootless_data_dir() {
   _from_gid="$3"
   _to_uid="$4"
   _to_gid="$5"
+  _mig_mode="${6:-fresh}"
+  _tx_id="${7:-}"
   _state="${_mig_dir}/.cac-mig.state"
   _state_tmp="${_state}.tmp"
   _modes="${_mig_dir}/.cac-mig-modes.journal"
@@ -219,32 +221,61 @@ migrate_rootless_data_dir() {
   fi
   echo "info: migrating rootless DinD volume ownership (${_from_uid}:${_from_gid} -> ${_to_uid}:${_to_gid})..." >&2
 
-  # 1. Journal special permission modes and file capabilities (base64-encoded paths handle
-  # arbitrary bytes including spaces and embedded/trailing newlines) before changing ownership.
-  if [ ! -f "$_modes" ]; then
-    rm -f "$_modes_tmp"
+  if [ "$_mig_mode" = "resume" ]; then
+    # Resuming a committed PHASE=migrating transaction: journals MUST exist and match TX_ID.
+    if [ ! -f "$_modes" ]; then
+      echo "error: missing modes journal while resuming rootless DinD migration (${_modes})" >&2
+      exit 1
+    fi
+    if [ -n "$_tx_id" ]; then
+      _modes_hdr="$(sed -n '1p' "$_modes" 2>/dev/null || true)"
+      if [ "$_modes_hdr" != "# TX_ID=${_tx_id}" ]; then
+        echo "error: modes journal transaction mismatch while resuming rootless DinD migration" >&2
+        exit 1
+      fi
+    fi
+    if command -v getcap >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
+      if [ ! -f "$_caps" ]; then
+        echo "error: missing capabilities journal while resuming rootless DinD migration (${_caps})" >&2
+        exit 1
+      fi
+      if [ -n "$_tx_id" ]; then
+        _caps_hdr="$(sed -n '1p' "$_caps" 2>/dev/null || true)"
+        if [ "$_caps_hdr" != "# TX_ID=${_tx_id}" ]; then
+          echo "error: capabilities journal transaction mismatch while resuming rootless DinD migration" >&2
+          exit 1
+        fi
+      fi
+    elif [ -f "$_caps" ]; then
+      echo "error: getcap/setcap required to resume existing rootless DinD volume migration without stripping file capabilities" >&2
+      exit 1
+    fi
+  else
+    # Fresh migration: discard any orphan/partial journals left from an interrupted pre-commit scan,
+    # then persist PHASE=scanning with a unique TX_ID BEFORE generating new journals.
+    rm -f "$_state" "$_state_tmp" "$_modes" "$_modes_tmp" "$_caps" "$_caps_tmp" "$_caps_raw"
+    _tx_id="$(date +%s 2>/dev/null || echo 0)-$$"
+    printf 'TX_ID=%s\nPHASE=scanning\nFROM_UID=%s\nFROM_GID=%s\nTO_UID=%s\nTO_GID=%s\n' \
+      "$_tx_id" "$_from_uid" "$_from_gid" "$_to_uid" "$_to_gid" > "$_state_tmp"
+    mv "$_state_tmp" "$_state"
+
+    # 1. Journal special permission modes and file capabilities (base64-encoded paths handle
+    # arbitrary bytes including spaces and embedded/trailing newlines) before changing ownership.
+    printf '# TX_ID=%s\n' "$_tx_id" > "$_modes_tmp"
     find "$_mig_dir" -mindepth 1 -xdev \
       ! -path "${_mig_dir}/.cac-mig*" \
       ! -type l \( -perm -4000 -o -perm -2000 -o -perm -1000 \) \
-      -exec sh -c 'set -eu
-if [ "$(umask 2>/dev/null || true)" = "0000" ] || [ "$(umask 2>/dev/null || true)" = "000" ]; then
-  umask 022
-fi; for p do printf "%s %s\n" "$(stat -c %a "$p")" "$(printf "%s" "$p" | base64 | tr -d "\n")"; done' _ {} + > "$_modes_tmp"
+      -exec sh -c 'set -eu; for p do printf "%s %s\n" "$(stat -c %a "$p")" "$(printf "%s" "$p" | base64 | tr -d "\n")"; done' _ {} + >> "$_modes_tmp"
     mv "$_modes_tmp" "$_modes"
-  fi
-  if command -v getcap >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
-    if [ ! -f "$_caps" ]; then
-      rm -f "$_caps_tmp" "$_caps_raw"
-      : > "$_caps_tmp"
+
+    if command -v getcap >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
+      printf '# TX_ID=%s\n' "$_tx_id" > "$_caps_tmp"
       # Paths with embedded newlines: inspect one-by-one and strip exact path prefix.
       find "$_mig_dir" -mindepth 1 -xdev -type f \
         ! -path "${_mig_dir}/.cac-mig*" \
         -path "*${_nl}*" \
         -exec sh -c '
           set -eu
-if [ "$(umask 2>/dev/null || true)" = "0000" ] || [ "$(umask 2>/dev/null || true)" = "000" ]; then
-  umask 022
-fi
           for p do
             out="$(getcap -n "$p")"
             [ -n "$out" ] || continue
@@ -304,16 +335,14 @@ fi
       done < "$_caps_raw"
       rm -f "$_caps_raw"
       mv "$_caps_tmp" "$_caps"
+    elif [ -n "$(find "$_mig_dir" -mindepth 1 -maxdepth 1 ! -path "${_mig_dir}/.cac-mig*" 2>/dev/null || true)" ]; then
+      echo "error: getcap/setcap required to migrate existing rootless DinD volume without stripping file capabilities" >&2
+      exit 1
     fi
-  elif [ -f "$_caps" ] || [ -n "$(find "$_mig_dir" -mindepth 1 -maxdepth 1 ! -path "${_mig_dir}/.cac-mig*" 2>/dev/null || true)" ]; then
-    echo "error: getcap/setcap required to migrate existing rootless DinD volume without stripping file capabilities" >&2
-    exit 1
-  fi
 
-  # 2. Record source and target identities before changing ownership so an interrupted migration
-  # is always finished consistently before accepting any changed or reverted target UID/GID.
-  if [ ! -f "$_state" ]; then
-    printf 'FROM_UID=%s\nFROM_GID=%s\nTO_UID=%s\nTO_GID=%s\n' "$_from_uid" "$_from_gid" "$_to_uid" "$_to_gid" > "$_state_tmp"
+    # 2. Commit PHASE=migrating only after both journals are durably in place, before changing ownership.
+    printf 'TX_ID=%s\nPHASE=migrating\nFROM_UID=%s\nFROM_GID=%s\nTO_UID=%s\nTO_GID=%s\n' \
+      "$_tx_id" "$_from_uid" "$_from_gid" "$_to_uid" "$_to_gid" > "$_state_tmp"
     mv "$_state_tmp" "$_state"
   fi
 
@@ -332,15 +361,16 @@ fi
   # 4. Restore journaled special modes (before setcap) and file capabilities (remapping v3 rootid).
   if [ -f "$_modes" ]; then
     while IFS=' ' read -r _orig_mode _b64_path; do
-      [ -n "$_orig_mode" ] || continue
+      case "$_orig_mode" in ''|'#'*) continue ;; esac
       _orig_path="$(printf '%s' "$_b64_path" | base64 -d; printf x)"
       _orig_path="${_orig_path%x}"
-      [ -e "$_orig_path" ] && chmod "$_orig_mode" "$_orig_path"
+      [ -e "$_orig_path" ] || continue
+      chmod "$_orig_mode" "$_orig_path"
     done < "$_modes"
   fi
   if [ -f "$_caps" ]; then
     while IFS=' ' read -r _rid _b64_spec _b64_path; do
-      [ -n "$_rid" ] || continue
+      case "$_rid" in ''|'#'*) continue ;; esac
       _spec="$(printf '%s' "$_b64_spec" | base64 -d; printf x)"
       _spec="${_spec%x}"
       _path="$(printf '%s' "$_b64_path" | base64 -d; printf x)"
@@ -405,20 +435,29 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
   dind_data_dir="/home/rootless/.local/share/docker"
   mig_state="${dind_data_dir}/.cac-mig.state"
   if [ -f "$mig_state" ]; then
+    rec_phase="$(awk -F= '$1=="PHASE"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
+    rec_tx_id="$(awk -F= '$1=="TX_ID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
     rec_from_uid="$(awk -F= '$1=="FROM_UID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
     rec_from_gid="$(awk -F= '$1=="FROM_GID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
     rec_to_uid="$(awk -F= '$1=="TO_UID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
     rec_to_gid="$(awk -F= '$1=="TO_GID"{print $2; exit}' "$mig_state" 2>/dev/null || true)"
-    if [ -n "$rec_from_uid" ] && [ -n "$rec_from_gid" ] && [ -n "$rec_to_uid" ] && [ -n "$rec_to_gid" ]; then
-      migrate_rootless_data_dir "$dind_data_dir" "$rec_from_uid" "$rec_from_gid" "$rec_to_uid" "$rec_to_gid"
+    if [ "$rec_phase" = "scanning" ]; then
+      # Interrupted before any ownership mutation; discard partial journals and rescan cleanly below.
+      rm -f "$mig_state" "${mig_state}.tmp" "${dind_data_dir}/.cac-mig-modes.journal"* "${dind_data_dir}/.cac-mig-caps.journal"*
+    elif [ -n "$rec_from_uid" ] && [ -n "$rec_from_gid" ] && [ -n "$rec_to_uid" ] && [ -n "$rec_to_gid" ] \
+      && { [ -z "$rec_phase" ] || [ "$rec_phase" = "migrating" ]; }; then
+      migrate_rootless_data_dir "$dind_data_dir" "$rec_from_uid" "$rec_from_gid" "$rec_to_uid" "$rec_to_gid" "resume" "$rec_tx_id"
     else
       echo "error: corrupted rootless DinD migration state file: ${mig_state}" >&2
       exit 1
     fi
+  else
+    # Guard against orphan journals left behind if a prior scan exited before creating .cac-mig.state.
+    rm -f "${dind_data_dir}/.cac-mig-modes.journal"* "${dind_data_dir}/.cac-mig-caps.journal"* "${mig_state}.tmp"
   fi
   prev_data_uid="$(stat -c %u "$dind_data_dir" 2>/dev/null || true)"
   prev_data_gid="$(stat -c %g "$dind_data_dir" 2>/dev/null || true)"
-  migrate_rootless_data_dir "$dind_data_dir" "$prev_data_uid" "$prev_data_gid" "$CAC_DIND_SOCK_UID" "$CAC_DIND_SOCK_GID"
+  migrate_rootless_data_dir "$dind_data_dir" "$prev_data_uid" "$prev_data_gid" "$CAC_DIND_SOCK_UID" "$CAC_DIND_SOCK_GID" "fresh"
   find /home/rootless -mindepth 1 -maxdepth 1 ! -name '.local' -exec chown -R "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" {} + 2>/dev/null || true
   chown "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" /home/rootless /home/rootless/.local /home/rootless/.local/share "$dind_data_dir"
   chown "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" "$rootless_runtime_dir"

@@ -254,10 +254,10 @@ download_latest_stable() {
     [[ -n "$sig_name" && -n "$sig_url" ]] || die "stable release ${tag} is missing required .sig signature asset"
   fi
 
-  if [[ "${CAC_FORCE_INSTALL:-0}" != "1" && -f "${HOME}/.cac/source/src/utils.sh" && -x "${HOME}/.cac/bin/cac" ]]; then
+  if [[ "${CAC_FORCE_INSTALL:-0}" != "1" && ! -f "${HOME}/.cac/.install-state" && -f "${HOME}/.cac/source/src/utils.sh" && -f "${HOME}/.cac/bin/cac" && -x "${HOME}/.cac/bin/cac" ]]; then
     local installed_ver=""
     installed_ver="$(awk -F'"' '/^CAC_VERSION=/{print $2; exit}' "${HOME}/.cac/source/src/utils.sh" 2>/dev/null || true)"
-    if [[ -n "$installed_ver" && "${tag#v}" == "${installed_ver#v}" && -x "${HOME}/.cac/bin/cac-clip" ]]; then
+    if [[ -n "$installed_ver" && "${tag#v}" == "${installed_ver#v}" && -f "${HOME}/.cac/bin/cac-clip" && -x "${HOME}/.cac/bin/cac-clip" ]]; then
       log "Already up to date (${tag}); set CAC_FORCE_INSTALL=1 to reinstall."
       printf '%s\n' "__CAC_ALREADY_CURRENT__"
       return 0

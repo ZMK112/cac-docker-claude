@@ -15,6 +15,7 @@ from .protocols import parse
 from .singbox import (
     DEFAULT_ALLOW_PRIVATE_CIDRS,
     UNSET_ALLOW_LAN_SENTINEL,
+    UNSET_DIRECT_KEYWORDS_SENTINEL,
     render_json,
 )
 
@@ -86,8 +87,9 @@ def main() -> None:
     dns = os.environ.get("DNS_SERVER", "https://1.1.1.1/dns-query")
     direct_dns = os.environ.get("CAC_DIRECT_DNS_SERVER", "").strip() or "127.0.0.11"
     bootstrap_dns = os.environ.get("CAC_BOOTSTRAP_DNS_SERVER", "").strip() or "127.0.0.11"
-    if "CAC_DIRECT_DOMAIN_KEYWORDS" in os.environ:
-        raw_direct_keywords = os.environ["CAC_DIRECT_DOMAIN_KEYWORDS"]
+    raw_env_direct_keywords = os.environ.get("CAC_DIRECT_DOMAIN_KEYWORDS")
+    if raw_env_direct_keywords is not None and raw_env_direct_keywords != UNSET_DIRECT_KEYWORDS_SENTINEL:
+        raw_direct_keywords = raw_env_direct_keywords
     else:
         raw_direct_keywords = DEFAULT_DIRECT_DOMAIN_KEYWORDS
     direct_keywords = split_csv(raw_direct_keywords)

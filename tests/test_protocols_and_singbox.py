@@ -762,6 +762,191 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             self.assertEqual(lsrv["direct-dns"]["type"], "udp")
             self.assertEqual(lsrv["direct-dns"]["server"], "127.0.0.11")
 
+    def test_v0237_review_fixes_direct_keywords_sync_internal_cidrs_and_doh_query(self) -> None:
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from docker.lib.singbox import (
+            UNSET_DIRECT_KEYWORDS_SENTINEL,
+            dns_server,
+            patch_gateway_config,
+        )
+
+        # L-01: DoH query parameters / fragments must fail closed instead of being silently dropped.
+        with self.assertRaises(ValueError):
+            dns_server("remote-dns", "https://dns.example/query?id=team", "proxy")
+        with self.assertRaises(ValueError):
+            dns_server("remote-dns", "h3://dns.example/dns-query?token=abc", "proxy")
+        with self.assertRaises(ValueError):
+            dns_server("remote-dns", "https://dns.example/dns-query#frag", "proxy")
+        ok_doh = dns_server("remote-dns", "https://dns.example/dns-query/team-id", "proxy")
+        self.assertEqual(ok_doh["path"], "/dns-query/team-id")
+
+        # M-05: URI mode and patch_gateway_config enforce identical internal-only CIDR rules (rejecting e.g. 10.0.0.0/7).
+        proxy = parse("socks5://198.51.100.20:1080")
+        for non_internal in ("10.0.0.0/7", "8.8.8.8/32", "0.0.0.0/8", "203.0.113.0/24"):
+            with self.assertRaises(ValueError, msg=f"URI render must reject non-internal CIDR {non_internal}"):
+                render(
+                    proxy,
+                    dns_server="https://1.1.1.1/dns-query",
+                    direct_dns_server="127.0.0.11",
+                    direct_domain_keywords=[],
+                    tun_address="198.18.0.1/30",
+                    tun_mtu=9000,
+                    allow_private_cidrs=[non_internal],
+                )
+
+        # H-03 + M-05: patch_gateway_config syncs CAC_DIRECT_DOMAIN_KEYWORDS (revoking or replacing baked keywords)
+        # and enforces internal-only CIDRs on explicit override while stripping baked non-internal CIDRs.
+        with tempfile.TemporaryDirectory() as td:
+            p_kw = f"{td}/mihomo-kw.json"
+            baked = {
+                "dns": {
+                    "servers": [{"tag": "direct-dns", "type": "udp", "server": "127.0.0.11"}],
+                    "rules": [
+                        {"domain": ["localhost"], "server": "direct-dns"},
+                        {"domain_keyword": ["old-corp", "stale-kw"], "server": "direct-dns"},
+                    ],
+                },
+                "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                "outbounds": [{"type": "direct", "tag": "internal-direct"}],
+                "route": {
+                    "rules": [
+                        {"ip_cidr": ["10.0.0.0/7", "192.168.1.0/24"], "outbound": "internal-direct"},
+                        {"ip_is_private": True, "action": "reject"},
+                        {"domain_keyword": ["old-corp", "stale-kw"], "outbound": "internal-direct"},
+                    ]
+                },
+            }
+            with open(p_kw, "w", encoding="utf-8") as fh:
+                json.dump(baked, fh)
+
+            # Explicit non-internal CAC_ALLOW_LAN_CIDRS override fails closed.
+            with self.assertRaises(ValueError):
+                patch_gateway_config(
+                    p_kw,
+                    gateway_ip="192.168.188.2",
+                    lan_subnet="192.168.188.0/24",
+                    allow_lan_cidrs_raw="10.0.0.0/7",
+                )
+
+            # Explicit empty direct_domain_keywords_raw revokes all baked keywords from both dns.rules and route.rules
+            # while non-override strips baked non-internal 10.0.0.0/7 and keeps 192.168.1.0/24.
+            patch_gateway_config(
+                p_kw,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_domain_keywords_raw="",
+            )
+            with open(p_kw, "r", encoding="utf-8") as fh:
+                revoked = json.load(fh)
+            self.assertFalse(any("domain_keyword" in r for r in revoked["dns"].get("rules", [])))
+            self.assertTrue(any(r.get("domain") == ["localhost"] for r in revoked["dns"].get("rules", [])))
+            self.assertFalse(any("domain_keyword" in r for r in revoked["route"]["rules"]))
+            direct_cidrs = [
+                c
+                for r in revoked["route"]["rules"]
+                if r.get("outbound") == "internal-direct" and "ip_cidr" in r
+                for c in r["ip_cidr"]
+            ]
+            self.assertNotIn("10.0.0.0/7", direct_cidrs)
+            self.assertIn("192.168.1.0/24", direct_cidrs)
+
+            # Replacing with a new keyword places it strictly AFTER ip_is_private: reject and updates dns.rules.
+            patch_gateway_config(
+                p_kw,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_domain_keywords_raw="new-corp, new-corp ",
+            )
+            with open(p_kw, "r", encoding="utf-8") as fh:
+                replaced = json.load(fh)
+            self.assertTrue(
+                any(r == {"domain_keyword": ["new-corp"], "server": "direct-dns"} for r in replaced["dns"]["rules"])
+            )
+            rrules = replaced["route"]["rules"]
+            rej_i = rrules.index({"ip_is_private": True, "action": "reject"})
+            kw_i = rrules.index({"domain_keyword": ["new-corp"], "outbound": "internal-direct"})
+            self.assertLess(rej_i, kw_i)
+
+            # Sentinel __CAC_UNSET__ preserves baked keywords in patch_gateway_config and resolves to defaults in config.py.
+            patch_gateway_config(
+                p_kw,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_domain_keywords_raw=UNSET_DIRECT_KEYWORDS_SENTINEL,
+            )
+            with open(p_kw, "r", encoding="utf-8") as fh:
+                preserved = json.load(fh)
+            self.assertIn({"domain_keyword": ["new-corp"], "outbound": "internal-direct"}, preserved["route"]["rules"])
+
+            # Subagent audit regressions:
+            # 1) urlsplit preserves `;params` consistently on https:// and h3:// DoH URLs.
+            https_semicolon = dns_server("remote-dns", "https://dns.example/dns-query;v=1", "proxy")
+            h3_semicolon = dns_server("remote-dns", "h3://dns.example/dns-query;v=1", "proxy")
+            self.assertEqual(https_semicolon["path"], "/dns-query;v=1")
+            self.assertEqual(h3_semicolon["path"], "/dns-query;v=1")
+
+            # 2) patch_gateway_config drops domain_keyword-only dns.rules even with non-matcher DNS options
+            #    (e.g. strategy/timeout) and inserts direct keywords AFTER user action:reject rules.
+            p_audit = f"{td}/mihomo-audit.json"
+            with open(p_audit, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "dns": {
+                            "servers": [{"tag": "direct-dns", "type": "udp", "server": "127.0.0.11"}],
+                            "rules": [
+                                {"domain_keyword": ["old-corp"], "server": "direct-dns", "strategy": "ipv4_only"},
+                            ],
+                        },
+                        "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                        "outbounds": [{"type": "direct", "tag": "internal-direct"}],
+                        "route": {
+                            "rules": [
+                                {"ip_is_private": True, "action": "reject"},
+                                {"domain_suffix": ["ads.new-corp.example"], "action": "reject"},
+                            ]
+                        },
+                    },
+                    fh,
+                )
+            patch_gateway_config(
+                p_audit,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_domain_keywords_raw="",
+            )
+            with open(p_audit, "r", encoding="utf-8") as fh:
+                audit_revoked = json.load(fh)
+            self.assertEqual(audit_revoked["dns"].get("rules", []), [])
+            patch_gateway_config(
+                p_audit,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+                direct_domain_keywords_raw="new-corp",
+            )
+            with open(p_audit, "r", encoding="utf-8") as fh:
+                audit_added = json.load(fh)
+            arules = audit_added["route"]["rules"]
+            user_rej_i = arules.index({"domain_suffix": ["ads.new-corp.example"], "action": "reject"})
+            new_kw_i = arules.index({"domain_keyword": ["new-corp"], "outbound": "internal-direct"})
+            self.assertLess(user_rej_i, new_kw_i)
+
+            root = Path(__file__).resolve().parents[1]
+            env = os.environ.copy()
+            env.update({
+                "PYTHONPATH": str(root / "docker"),
+                "PROXY_URI": "socks5://198.51.100.20:1080",
+                "CAC_DIRECT_DOMAIN_KEYWORDS": UNSET_DIRECT_KEYWORDS_SENTINEL,
+            })
+            cli_cfg = json.loads(subprocess.check_output([sys.executable, "-m", "lib"], env=env, text=True))
+            self.assertTrue(
+                any("timeresearch" in (r.get("domain_keyword") or []) for r in cli_cfg["route"]["rules"])
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,281 @@ CAC_ROOT="$(_cac_resolve_root)"
 export CAC_ROOT
 CAC_DIR="${CAC_DIR:-$HOME/.cac}"
 
+_cac_install_pid_is_live() {
+  local pid="${1:-}" cmdline=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "$$" ]] || return 1
+  if command -v ps >/dev/null 2>&1; then
+    cmdline="$(ps -p "$pid" -o args= 2>/dev/null || ps -p "$pid" -o command= 2>/dev/null || true)"
+    [[ -n "$cmdline" ]] || return 1
+    case "$cmdline" in
+      *install.sh*|*install-stable.sh*|*install-lan.sh*|*cmd_self.sh*|*cac*)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
+_cac_safe_rm_path() {
+  local path="$1"
+  [[ -e "$path" || -L "$path" ]] || return 0
+  [[ -L "$path" ]] || chmod -R u+rwX "$path" 2>/dev/null || true
+  rm -rf "$path" 2>/dev/null
+}
+
+_cac_restore_bin_entry() {
+  local src="$1" dst="$2" tmp="" link_target=""
+  if [[ -L "$src" ]]; then
+    link_target="$(readlink "$src" 2>/dev/null || true)"
+    [[ -n "$link_target" ]] || return 1
+    [[ -d "$dst" && ! -L "$dst" ]] && { _cac_safe_rm_path "$dst" || return 1; }
+    ln -sfn "$link_target" "$dst" || return 1
+  elif [[ -f "$src" ]]; then
+    [[ -d "$dst" && ! -L "$dst" ]] && { _cac_safe_rm_path "$dst" || return 1; }
+    tmp="${dst}.restore.$$"
+    if cp "$src" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$dst"; then
+      return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  elif [[ -d "$src" ]]; then
+    _cac_safe_rm_path "$dst" || return 1
+    cp -RPp "$src" "$dst" || return 1
+  else
+    return 1
+  fi
+}
+
+_cac_recover_interrupted_upgrade() {
+  local state_file="${CAC_DIR}/.install-state"
+  local stage="" pid="" backup_dir="" source_dir="" docker_dir="${CAC_DIR}/docker" target=""
+  if [[ ! -f "$state_file" ]]; then
+    echo "No interrupted cac upgrade/install state found (${state_file})." >&2
+    return 0
+  fi
+  stage="$(awk -F= '$1=="STAGE"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+  pid="$(awk -F= '$1=="PID"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+  backup_dir="$(awk -F= '$1=="BACKUP_DIR"{print substr($0, index($0, "=") + 1); exit}' "$state_file" 2>/dev/null || true)"
+  source_dir="$(awk -F= '$1=="SOURCE_DIR"{print substr($0, index($0, "=") + 1); exit}' "$state_file" 2>/dev/null || true)"
+  [[ -n "$source_dir" ]] || source_dir="${CAC_DIR}/source"
+  if _cac_install_pid_is_live "$pid"; then
+    echo "error: cac upgrade/install PID ${pid} (stage=${stage:-unknown}) is still running; wait for it to finish." >&2
+    return 1
+  fi
+  if [[ -z "$backup_dir" || ! -f "${backup_dir}/backup-complete" ]]; then
+    echo "error: cannot auto-recover interrupted install (stage=${stage:-unknown}): valid backup not found (${backup_dir:-none})." >&2
+    echo "hint: re-run install-stable.sh, install-lan.sh, or 'bash install.sh --yes' from a source release." >&2
+    return 1
+  fi
+
+  local is_in_place=0 item="" rc=0
+  if [[ -f "${backup_dir}/docker-in-place" ]]; then
+    is_in_place=1
+  elif [[ ! -f "${backup_dir}/docker-non-in-place" && ! -e "${backup_dir}/docker-dir" && ! -d "${backup_dir}/docker-state" && -d "${backup_dir}/source" ]]; then
+    is_in_place=1
+  fi
+
+  if [[ "$is_in_place" -eq 1 ]]; then
+    [[ -d "${backup_dir}/source" ]] || {
+      echo "error: backup at ${backup_dir} is missing source/ for in-place recovery" >&2
+      return 1
+    }
+    local -a rsync_args=() py_excludes=()
+    if [[ -s "${backup_dir}/rsync-args.txt" ]]; then
+      while IFS= read -r item; do
+        [[ -n "$item" ]] && rsync_args+=("$item")
+      done < "${backup_dir}/rsync-args.txt"
+    fi
+    if [[ -s "${backup_dir}/source-excludes.txt" ]]; then
+      while IFS= read -r item; do
+        [[ -n "$item" ]] && py_excludes+=(--exclude-path "$item")
+        [[ ${#rsync_args[@]} -eq 0 && -n "$item" ]] && rsync_args+=("--exclude=/${item}")
+      done < "${backup_dir}/source-excludes.txt"
+    fi
+    if [[ ${#rsync_args[@]} -eq 0 || ${#py_excludes[@]} -eq 0 ]]; then
+      if [[ -f "${backup_dir}/preserved-manifest.json" ]]; then
+        echo "error: refusing --delete recovery because backup exclude lists are missing or empty (${backup_dir})" >&2
+        return 1
+      fi
+      [[ ${#rsync_args[@]} -eq 0 ]] && rsync_args=(
+        --exclude=/docker/data
+        --exclude=/docker/.env
+        --exclude=/docker/.secrets
+        --exclude=/docker/mounts.json
+        --exclude=/docker/docker-compose.mounts.yml
+      )
+      [[ ${#py_excludes[@]} -eq 0 ]] && py_excludes=(
+        --exclude-path docker/data
+        --exclude-path docker/.env
+        --exclude-path docker/.secrets
+        --exclude-path docker/mounts.json
+        --exclude-path docker/docker-compose.mounts.yml
+      )
+    fi
+    mkdir -p "$source_dir" || return 1
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a --delete \
+        "${rsync_args[@]+"${rsync_args[@]}"}" \
+        --exclude '__pycache__/' --exclude '*.pyc' --exclude '*.pyo' --exclude '.DS_Store' \
+        "${backup_dir}/source/" "${source_dir}/" || return 1
+    elif command -v python3 >/dev/null 2>&1 && [[ -f "${backup_dir}/source/docker/lib/sync_tree.py" ]]; then
+      python3 "${backup_dir}/source/docker/lib/sync_tree.py" --delete \
+        "${py_excludes[@]+"${py_excludes[@]}"}" \
+        --exclude-name '__pycache__' --exclude-name '*.pyc' --exclude-name '*.pyo' --exclude-name '.DS_Store' \
+        "${backup_dir}/source" "$source_dir" || return 1
+    else
+      echo "error: rsync or python3 with sync_tree.py is required to recover backup at ${backup_dir}" >&2
+      return 1
+    fi
+    if [[ -f "${backup_dir}/docker-link-target" ]]; then
+      target="$(cat "${backup_dir}/docker-link-target" 2>/dev/null || true)"
+      if [[ -n "$target" ]]; then
+        if [[ -e "$docker_dir" && ! -L "$docker_dir" ]]; then
+          _cac_safe_rm_path "$docker_dir" || rc=1
+        fi
+        ln -sfn "$target" "$docker_dir" || rc=1
+      fi
+    fi
+  else
+    _cac_safe_rm_path "$source_dir" || rc=1
+    if [[ -e "${backup_dir}/source" ]]; then
+      mkdir -p "$(dirname "$source_dir")" || rc=1
+      cp -RPp "${backup_dir}/source" "$source_dir" || rc=1
+      chmod -R u+rwX "$source_dir" 2>/dev/null || true
+    fi
+    _cac_safe_rm_path "$docker_dir" || rc=1
+    if [[ -f "${backup_dir}/docker-link-target" ]]; then
+      target="$(cat "${backup_dir}/docker-link-target" 2>/dev/null || true)"
+      if [[ -n "$target" ]]; then
+        ln -s "$target" "$docker_dir" || rc=1
+      fi
+      if [[ -e "$docker_dir" && -d "${backup_dir}/docker-state" ]]; then
+        local -a restore_items=()
+        if [[ -f "${backup_dir}/docker-items.txt" ]]; then
+          while IFS= read -r item; do
+            [[ -n "$item" ]] && restore_items+=("$item")
+          done < "${backup_dir}/docker-items.txt"
+        else
+          restore_items=(.env .secrets data mounts.json docker-compose.mounts.yml)
+        fi
+        for item in "${restore_items[@]+"${restore_items[@]}"}"; do
+          if [[ -e "${backup_dir}/docker-state/${item}" || -L "${backup_dir}/docker-state/${item}" ]]; then
+            _cac_safe_rm_path "${docker_dir}/${item}" || rc=1
+            cp -RPp "${backup_dir}/docker-state/${item}" "${docker_dir}/${item}" || rc=1
+          fi
+        done
+      fi
+    elif [[ -e "${backup_dir}/docker-dir" ]]; then
+      mkdir -p "$(dirname "$docker_dir")" || rc=1
+      cp -RPp "${backup_dir}/docker-dir" "$docker_dir" || rc=1
+      chmod -R u+rwX "$docker_dir" 2>/dev/null || true
+    fi
+  fi
+
+  [[ -f "${docker_dir}/.env" && ! -L "${docker_dir}/.env" ]] && chmod 0600 "${docker_dir}/.env" 2>/dev/null || true
+  if [[ -d "${docker_dir}/.secrets" && ! -L "${docker_dir}/.secrets" ]]; then
+    chmod 0700 "${docker_dir}/.secrets" 2>/dev/null || true
+    chmod 0600 "${docker_dir}/.secrets"/* 2>/dev/null || true
+  fi
+
+  mkdir -p "${CAC_DIR}/bin" || rc=1
+  if [[ -f "${backup_dir}/has-cac-entry" && ( -e "${backup_dir}/cac-entry" || -L "${backup_dir}/cac-entry" ) ]]; then
+    _cac_restore_bin_entry "${backup_dir}/cac-entry" "${CAC_DIR}/bin/cac" || rc=1
+  elif [[ -f "${backup_dir}/no-cac-entry" ]]; then
+    _cac_safe_rm_path "${CAC_DIR}/bin/cac" || rc=1
+  fi
+  if [[ -f "${backup_dir}/has-cac-clip" && ( -e "${backup_dir}/cac-clip" || -L "${backup_dir}/cac-clip" ) ]]; then
+    _cac_restore_bin_entry "${backup_dir}/cac-clip" "${CAC_DIR}/bin/cac-clip" || rc=1
+  else
+    _cac_safe_rm_path "${CAC_DIR}/bin/cac-clip" || rc=1
+  fi
+  if [[ -f "${backup_dir}/legacy-bin-target" ]]; then
+    target="$(cat "${backup_dir}/legacy-bin-target" 2>/dev/null || true)"
+    [[ -n "$target" ]] && { ln -sfn "$target" "${HOME}/bin/cac" || rc=1; }
+  fi
+  if [[ -f "${backup_dir}/legacy-dist-target" ]]; then
+    target="$(cat "${backup_dir}/legacy-dist-target" 2>/dev/null || true)"
+    [[ -n "$target" ]] && { ln -sfn "$target" "${HOME}/.cac-dist/cac" || rc=1; }
+  fi
+
+  if [[ "$rc" -ne 0 ]]; then
+    echo "error: recovery encountered errors; keeping backup at ${backup_dir} and ${state_file}" >&2
+    return 1
+  fi
+
+  # Verify preserved Docker state and CLI entrypoint BEFORE clearing .install-state or deleting backup.
+  local ps_tool="" verify_mode="migrated"
+  [[ "$is_in_place" -eq 1 ]] && verify_mode="in-place"
+  if [[ -f "${backup_dir}/preserved-manifest.json" ]] && command -v python3 >/dev/null 2>&1; then
+    for ps_tool in \
+      "${source_dir}/docker/lib/preserved_state.py" \
+      "${backup_dir}/source/docker/lib/preserved_state.py" \
+      "${CAC_ROOT}/docker/lib/preserved_state.py"
+    do
+      [[ -f "$ps_tool" ]] && break
+      ps_tool=""
+    done
+    if [[ -z "$ps_tool" ]]; then
+      echo "error: preserved_state.py not found to verify recovered Docker state; keeping backup at ${backup_dir}" >&2
+      return 1
+    fi
+    if ! python3 "$ps_tool" verify \
+      --manifest "${backup_dir}/preserved-manifest.json" \
+      --source-dir "$source_dir" \
+      --docker-dir "$docker_dir" \
+      --mode "$verify_mode"; then
+      echo "error: recovered Docker state verification failed; keeping backup at ${backup_dir}" >&2
+      return 1
+    fi
+  fi
+  if [[ -x "${CAC_DIR}/bin/cac" && ! -d "${CAC_DIR}/bin/cac" ]]; then
+    if ! CAC_INSTALL_VERIFY=1 "${CAC_DIR}/bin/cac" docker help >/dev/null 2>&1; then
+      echo "error: recovered CLI failed self-check; keeping backup at ${backup_dir}" >&2
+      return 1
+    fi
+  fi
+
+  rm -f "$state_file" "${state_file}.tmp."*
+  _cac_safe_rm_path "$backup_dir" || true
+  echo "Recovered previous cac installation cleanly from ${backup_dir}." >&2
+  return 0
+}
+
+_cac_check_install_state() {
+  local state_file="${CAC_DIR}/.install-state"
+  [[ "${CAC_INSTALL_VERIFY:-0}" == "1" ]] && return 0
+  if [[ "${1:-}" == "--recover-upgrade" ]]; then
+    _cac_recover_interrupted_upgrade
+    exit $?
+  fi
+  [[ -f "$state_file" ]] || return 0
+  local cac_dir_real=""
+  cac_dir_real="$(cd "$CAC_DIR" 2>/dev/null && pwd -P || true)"
+  [[ -n "$cac_dir_real" && "$CAC_ROOT" == "${cac_dir_real}/"* ]] || return 0
+  local stage="" pid="" backup_dir=""
+  stage="$(awk -F= '$1=="STAGE"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+  pid="$(awk -F= '$1=="PID"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+  backup_dir="$(awk -F= '$1=="BACKUP_DIR"{print substr($0, index($0, "=") + 1); exit}' "$state_file" 2>/dev/null || true)"
+  if _cac_install_pid_is_live "$pid"; then
+    echo "error: a cac install/upgrade (PID ${pid}, stage=${stage:-unknown}) is currently in progress." >&2
+    exit 1
+  fi
+  echo "error: detected an interrupted or corrupted cac install/upgrade state (stage=${stage:-unknown}) — refusing to execute a potentially mixed version." >&2
+  if [[ -n "$backup_dir" && -f "${backup_dir}/backup-complete" ]]; then
+    echo "hint: run 'cac --recover-upgrade' to restore the previous working version, or re-run the installer." >&2
+  else
+    echo "hint: re-run install-stable.sh, install-lan.sh, or 'bash install.sh --yes' to complete installation." >&2
+  fi
+  exit 1
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  _cac_check_install_state "${1:-}"
+fi
+
 for _cac_mod in \
   utils.sh \
   cmd_self.sh \

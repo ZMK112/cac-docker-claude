@@ -415,8 +415,9 @@ _dk_migrate_backup_config() {
     if [[ -f "${docker_dir}/${item}" && ! -L "${docker_dir}/${item}" ]]; then
       (
         umask 077
-        cp -p "${docker_dir}/${item}" "${backup_dir}/${item}"
-        chmod 0600 "${backup_dir}/${item}"
+        cp -p "${docker_dir}/${item}" "${backup_dir}/${item}" \
+          && chmod 0600 "${backup_dir}/${item}" \
+          && cmp -s "${docker_dir}/${item}" "${backup_dir}/${item}"
       ) || { rm -rf "$backup_dir"; return 1; }
       backed_up=$((backed_up + 1))
     fi

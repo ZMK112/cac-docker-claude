@@ -450,14 +450,21 @@ _dk_cmd_direct() {
         direct_proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
         if [[ "$direct_proxy_kind" == "mihomo-chain" ]]; then
           direct_chain_source="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
-          direct_rendered="$(_dk_render_mihomo_chain_b64 "$direct_chain_source" "$updated")" || return 1
-          IFS=$'\t' read -r direct_main_b64 direct_chain_policy <<<"$direct_rendered"
-          [[ -n "$direct_main_b64" ]] || return 1
-          direct_env_ops+=(
-            set CAC_SINGBOX_CONFIG_B64 "$direct_main_b64"
-            set CAC_PROXY_CHAIN_POLICY "$direct_chain_policy"
-            set CAC_PROXY_CHAIN_SOURCE "$direct_chain_source"
-          )
+          if [[ -n "$direct_chain_source" && -f "$direct_chain_source" ]]; then
+            direct_rendered="$(_dk_render_mihomo_chain_b64 "$direct_chain_source" "$updated")" || return 1
+            IFS=$'\t' read -r direct_main_b64 direct_chain_policy <<<"$direct_rendered"
+            [[ -n "$direct_main_b64" ]] || return 1
+            direct_env_ops+=(
+              set CAC_SINGBOX_CONFIG_B64 "$direct_main_b64"
+              set CAC_PROXY_CHAIN_POLICY "$direct_chain_policy"
+              set CAC_PROXY_CHAIN_SOURCE "$direct_chain_source"
+            )
+          elif [[ -n "$(_dk_read_env CAC_SINGBOX_CONFIG_B64)" ]]; then
+            _warn "Original Mihomo YAML (${direct_chain_source:-unset}) not found; saving CAC_DIRECT_DOMAIN_KEYWORDS so gateway startup patches cached sing-box config."
+          else
+            _err "Mihomo YAML source (${direct_chain_source:-unset}) not found and no cached CAC_SINGBOX_CONFIG_B64 exists"
+            return 1
+          fi
         fi
         _dk_write_env_batch "${direct_env_ops[@]}" || return 1
         _ok "Direct domain keyword(s) ${verb}"
@@ -1227,6 +1234,9 @@ _dk_cmd_restart() {
 _dk_net_set_proxy() {
   local raw_proxy="${1:-}" proxy="" proxy_chain_yaml="" direct_keywords=""
   local chain_main_b64="" chain_policy="" host_os=""
+  local had_prev_env=0 prev_had_proxy=0 k=""
+  local -a env_ops=() rollback_ops=()
+  local saved_msg=""
   if [[ -z "$raw_proxy" ]]; then
     _err "Usage: cac docker net proxy <proxy_uri|mihomo.yaml>"
     return 1
@@ -1242,13 +1252,14 @@ _dk_net_set_proxy() {
     rendered_chain="$(_dk_render_mihomo_chain_b64 "$proxy_chain_yaml" "$direct_keywords")" || return 1
     IFS=$'\t' read -r chain_main_b64 chain_policy <<<"$rendered_chain"
     [[ -n "$chain_main_b64" ]] || return 1
-    _dk_write_env_batch \
-      set PROXY_URI "mihomo-chain://generated" \
-      set CAC_PROXY_CONFIG_KIND "mihomo-chain" \
-      set CAC_SINGBOX_CONFIG_B64 "$chain_main_b64" \
-      set CAC_PROXY_CHAIN_POLICY "$chain_policy" \
-      set CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml" || return 1
-    _ok "Saved Mihomo chain proxy (policy: ${chain_policy})"
+    env_ops=(
+      set PROXY_URI "mihomo-chain://generated"
+      set CAC_PROXY_CONFIG_KIND "mihomo-chain"
+      set CAC_SINGBOX_CONFIG_B64 "$chain_main_b64"
+      set CAC_PROXY_CHAIN_POLICY "$chain_policy"
+      set CAC_PROXY_CHAIN_SOURCE "$proxy_chain_yaml"
+    )
+    saved_msg="Saved Mihomo chain proxy (policy: ${chain_policy})"
   else
     local allow_unverified_hy2_pin=""
     allow_unverified_hy2_pin="${CAC_ALLOW_UNVERIFIED_HY2_PIN:-$(_dk_read_env CAC_ALLOW_UNVERIFIED_HY2_PIN)}"
@@ -1263,16 +1274,62 @@ _dk_net_set_proxy() {
         fi
         ;;
     esac
-    _dk_write_env_batch \
-      set PROXY_URI "$proxy" \
-      set CAC_PROXY_CONFIG_KIND "uri" \
-      del CAC_SINGBOX_CONFIG_B64 \
-      del CAC_PROXY_CHAIN_SOURCE \
-      del CAC_PROXY_CHAIN_POLICY || return 1
-    _ok "Saved proxy: $(_dk_mask_proxy_display "$proxy")"
+    env_ops=(
+      set PROXY_URI "$proxy"
+      set CAC_PROXY_CONFIG_KIND "uri"
+      del CAC_SINGBOX_CONFIG_B64
+      del CAC_PROXY_CHAIN_SOURCE
+      del CAC_PROXY_CHAIN_POLICY
+    )
+    saved_msg="Saved proxy: $(_dk_mask_proxy_display "$proxy")"
   fi
 
-  _dk_restart_net_only
+  # Capture only the 5 proxy keys in memory for locked, secret-file-free rollback that
+  # never clobbers concurrent updates to unrelated keys in .env.
+  if [[ -f "$_dk_env_file" && ! -L "$_dk_env_file" ]]; then
+    had_prev_env=1
+    if [[ -n "$(_dk_read_env PROXY_URI)" || -n "$(_dk_read_env CAC_SINGBOX_CONFIG_B64)" ]]; then
+      prev_had_proxy=1
+    fi
+  fi
+  for k in PROXY_URI CAC_PROXY_CONFIG_KIND CAC_SINGBOX_CONFIG_B64 CAC_PROXY_CHAIN_SOURCE CAC_PROXY_CHAIN_POLICY; do
+    if [[ "$had_prev_env" -eq 1 ]] && _dk_has_env "$k"; then
+      rollback_ops+=(set "$k" "$(_dk_read_env "$k")")
+    else
+      rollback_ops+=(del "$k")
+    fi
+  done
+
+  _dk_write_env_batch "${env_ops[@]}" || return 1
+  _ok "$saved_msg"
+
+  if _dk_skip_mihomo_refresh=1 _dk_restart_net_only; then
+    return 0
+  fi
+
+  _warn "New proxy gateway failed to become ready; rolling back previous proxy configuration..."
+  if _dk_write_env_batch "${rollback_ops[@]}"; then
+    if [[ "$had_prev_env" -eq 0 && -f "$_dk_env_file" && ! -s "$_dk_env_file" ]]; then
+      rm -f "$_dk_env_file" 2>/dev/null || true
+    fi
+    _dk_env_reset_loaded
+    _dk_load_env || true
+    if declare -F _dk_sync_secret_files >/dev/null 2>&1; then
+      _dk_sync_secret_files >/dev/null 2>&1 || true
+    fi
+    if [[ "$prev_had_proxy" -eq 1 ]]; then
+      if _dk_skip_mihomo_refresh=1 _dk_restart_net_only; then
+        _warn "Rolled back to previous proxy configuration and restored network gateway."
+      else
+        _err "Restored previous ${_dk_env_file}, but automatic rollback restart of network gateway failed; check: cac docker net logs"
+      fi
+    else
+      _warn "Restored previous ${_dk_env_file}."
+    fi
+  else
+    _err "Failed to roll back previous proxy keys in ${_dk_env_file}"
+  fi
+  return 1
 }
 
 _dk_cmd_net_status() {

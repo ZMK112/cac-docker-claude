@@ -25,23 +25,31 @@ if __package__ in (None, ""):
         parse_mbps_value,
     )
     from lib.singbox import (  # type: ignore[no-redef]
+        ALLOWED_INTERNAL_V4_NETS,
+        ALLOWED_INTERNAL_V6_NETS,
         DEFAULT_ALLOW_PRIVATE_CIDRS,
         IMDS_REJECT_CIDRS,
+        TAILSCALE_CGNAT_NET,
         build_outbound,
         dns_inbound,
         dns_section,
         is_forbidden_direct_cidr,
+        is_internal_direct_cidr,
         tun_inbound,
     )
 else:
     from .protocols import ProxyConfig, normalize_hop_interval, normalize_hy2_ports, parse_mbps_value
     from .singbox import (
+        ALLOWED_INTERNAL_V4_NETS,
+        ALLOWED_INTERNAL_V6_NETS,
         DEFAULT_ALLOW_PRIVATE_CIDRS,
         IMDS_REJECT_CIDRS,
+        TAILSCALE_CGNAT_NET,
         build_outbound,
         dns_inbound,
         dns_section,
         is_forbidden_direct_cidr,
+        is_internal_direct_cidr,
         tun_inbound,
     )
 
@@ -83,7 +91,6 @@ else:  # pragma: no cover - optional dependency
 
 
 DEFAULT_POLICY = "Claude-专用链路"
-TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 DEFAULT_LAN_CIDRS = list(DEFAULT_ALLOW_PRIVATE_CIDRS)
 DEFAULT_INTERNAL_CIDRS = [
     "127.0.0.0/8",
@@ -886,41 +893,108 @@ def describe_chain(
     return result
 
 
-def parse_rule_parts(line: str) -> tuple[str, str, str] | None:
+def _parse_rule_details(line: str) -> tuple[str, str, str, bool, list[str]] | None:
     raw = line.strip()
     if not raw or raw.startswith("#"):
         return None
     parts = [part.strip() for part in raw.split(",")]
-    while len(parts) > 2 and parts[-1].lower() in {"no-resolve", "src"}:
-        parts.pop()
+    has_src = False
+    while len(parts) > 3 and parts[-1].lower() in {"no-resolve", "src"}:
+        if parts.pop().lower() == "src":
+            has_src = True
     if len(parts) < 2:
         return None
     kind = parts[0].upper()
+    # Detect malformed/unknown trailing flags after a REJECT/REJECT-DROP target (e.g.
+    # trailing comma `IP-CIDR,203.0.113.0/24,REJECT,` or `...,REJECT,unknown-flag`) so
+    # fail-closed REJECT enforcement cannot be bypassed by misclassifying it as ignored_other.
+    if len(parts) > 3 and parts[-1].upper() not in REJECT_TARGETS and parts[2].upper() in REJECT_TARGETS:
+        return kind, parts[1], parts[2], has_src, parts[3:]
     target = parts[-1]
     value = ",".join(parts[1:-1]).strip() if len(parts) >= 3 else ""
+    return kind, value, target, has_src, []
+
+
+def parse_rule_parts(line: str) -> tuple[str, str, str] | None:
+    details = _parse_rule_details(line)
+    if not details:
+        return None
+    kind, value, target, _, _ = details
     return kind, value, target
 
 
-def convert_rule(line: str, policy: str) -> dict[str, Any] | None:
-    parsed = parse_rule_parts(line)
-    if not parsed:
-        return None
-    kind, value, target = parsed
-    if target != policy or not value:
-        return None
+REJECT_TARGETS: frozenset[str] = frozenset({"REJECT", "REJECT-DROP"})
 
-    rule: dict[str, Any] = {"outbound": policy}
+
+def _apply_rule_matcher(rule: dict[str, Any], kind: str, value: str, *, has_src: bool = False) -> bool:
+    if not value:
+        return False
+    if has_src and kind not in {"IP-CIDR", "IP-CIDR6"}:
+        return False
     if kind == "DOMAIN":
         rule["domain"] = [value]
     elif kind == "DOMAIN-SUFFIX":
-        rule["domain_suffix"] = [value.lstrip(".")]
+        suffix = value.lstrip(".")
+        if not suffix:
+            return False
+        rule["domain_suffix"] = [suffix]
     elif kind == "DOMAIN-KEYWORD":
         rule["domain_keyword"] = [value]
+    elif kind == "DOMAIN-REGEX":
+        rule["domain_regex"] = [value]
     elif kind in {"IP-CIDR", "IP-CIDR6"}:
-        rule["ip_cidr"] = [value]
+        if "/" not in value:
+            return False
+        try:
+            net = ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            return False
+        expected_ver = 4 if kind == "IP-CIDR" else 6
+        if net.version != expected_ver:
+            return False
+        rule["source_ip_cidr" if has_src else "ip_cidr"] = [str(net)]
+    else:
+        return False
+    return True
+
+
+def convert_rule(line: str, policy: str) -> dict[str, Any] | None:
+    parsed = _parse_rule_details(line)
+    if not parsed:
+        return None
+    kind, value, target, has_src, extra_opts = parsed
+    if extra_opts:
+        return None
+    target_upper = target.upper()
+    if target == policy:
+        rule: dict[str, Any] = {"outbound": policy}
+    elif target_upper in REJECT_TARGETS:
+        rule = {"action": "reject"}
+        if target_upper == "REJECT-DROP":
+            rule["method"] = "drop"
     else:
         return None
+    if not _apply_rule_matcher(rule, kind, value, has_src=has_src):
+        return None
     return rule
+
+
+def _rule_precedes_internal_direct(
+    rule: dict[str, Any],
+    internal_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    if "source_ip_cidr" in rule:
+        return True
+    if "ip_cidr" in rule:
+        for cidr in rule["ip_cidr"]:
+            try:
+                net = ipaddress.ip_network(cidr, strict=False)
+            except ValueError:
+                continue
+            allowed_nets = ALLOWED_INTERNAL_V4_NETS if net.version == 4 else ALLOWED_INTERNAL_V6_NETS
+            if any(net.overlaps(an) for an in allowed_nets) or any(net.overlaps(inet) for inet in internal_nets):
+                return True
+    return False
 
 
 def build_config(
@@ -936,6 +1010,7 @@ def build_config(
     direct_dns_server: str,
     gateway_listen_ip: str = "",
     lan_subnet: str = "",
+    allow_drop_reject_rules: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     proxies = by_name(data.get("proxies") or [], "proxy")
     groups = by_name(data.get("proxy-groups") or [], "proxy group")
@@ -955,9 +1030,63 @@ def build_config(
             outbounds.append(proxy_to_outbound(proxies[tag]))
     outbounds.append({"type": "direct", "tag": "internal-direct"})
 
+    rules: list[dict[str, Any]] = []
+    converted_policy = 0
+    converted_reject = 0
+    ignored_direct = 0
+    ignored_reject = 0
+    ignored_other = 0
+    unsupported_reject_rules: list[str] = []
+    for raw_rule in data.get("rules") or []:
+        text = str(raw_rule).strip()
+        parsed_rule = _parse_rule_details(text)
+        if not parsed_rule:
+            continue
+        _, _, target, _, _ = parsed_rule
+        target_upper = target.upper()
+        if target == policy:
+            rule = convert_rule(text, policy)
+            if rule:
+                rules.append(rule)
+                converted_policy += 1
+        elif target_upper in REJECT_TARGETS:
+            rule = convert_rule(text, policy)
+            if rule:
+                rules.append(rule)
+                converted_reject += 1
+            elif allow_drop_reject_rules:
+                ignored_reject += 1
+                unsupported_reject_rules.append(text)
+            else:
+                raise ValueError(
+                    f"Unsupported Mihomo {target_upper} rule cannot be preserved accurately in sing-box: {text!r}. "
+                    "Use valid DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-REGEX/IP-CIDR/IP-CIDR6 rules, "
+                    "or pass --allow-drop-reject-rules to explicitly opt into dropping unsupported reject rules."
+                )
+        elif target_upper == "DIRECT":
+            ignored_direct += 1
+        else:
+            ignored_other += 1
+
+    internal_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for cidr in internal_cidrs:
+        try:
+            internal_nets.append(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            pass
+
+    pre_internal_rules: list[dict[str, Any]] = []
+    post_private_rules: list[dict[str, Any]] = []
+    for rule in rules:
+        if _rule_precedes_internal_direct(rule, internal_nets):
+            pre_internal_rules.append(rule)
+        else:
+            post_private_rules.append(rule)
+
     internal_rules: list[dict[str, Any]] = [
         {"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"},
     ]
+    internal_rules.extend(pre_internal_rules)
     if internal_cidrs:
         internal_rules.append({"ip_cidr": internal_cidrs, "outbound": "internal-direct"})
     route_internal_domains = [
@@ -967,26 +1096,9 @@ def build_config(
     if route_internal_domains:
         internal_rules.append({"domain": route_internal_domains, "ip_is_private": True, "outbound": "internal-direct"})
     internal_rules.append({"ip_is_private": True, "action": "reject"})
+    internal_rules.extend(post_private_rules)
     if direct_domain_keywords:
         internal_rules.append({"domain_keyword": direct_domain_keywords, "outbound": "internal-direct"})
-
-    rules: list[dict[str, Any]] = []
-    ignored_direct = 0
-    ignored_other = 0
-    for raw_rule in data.get("rules") or []:
-        text = str(raw_rule).strip()
-        parsed_rule = parse_rule_parts(text)
-        if not parsed_rule:
-            continue
-        _, _, target = parsed_rule
-        if target == policy:
-            rule = convert_rule(text, policy)
-            if rule:
-                rules.append(rule)
-        elif target == "DIRECT":
-            ignored_direct += 1
-        else:
-            ignored_other += 1
 
     inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet)]
     pre_rules: list[dict[str, Any]] = []
@@ -999,19 +1111,45 @@ def build_config(
         {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
     ])
 
+    dns_cfg = dns_section(
+        dns_server,
+        direct_dns_server,
+        direct_domain_keywords,
+        final_policy=policy,
+        internal_domains=internal_domains,
+    )
+    domain_keys = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
+    has_domain_reject = any(
+        r.get("action") == "reject" and any(k in r for k in domain_keys)
+        for r in rules
+    )
+    if has_domain_reject:
+        mihomo_dns_rules: list[dict[str, Any]] = []
+        for r in rules:
+            dom_match = {k: r[k] for k in domain_keys if k in r}
+            if not dom_match:
+                continue
+            if r.get("action") == "reject":
+                dr: dict[str, Any] = {**dom_match, "action": "reject"}
+                if "method" in r:
+                    dr["method"] = r["method"]
+                mihomo_dns_rules.append(dr)
+            elif r.get("outbound") == policy:
+                mihomo_dns_rules.append({**dom_match, "server": "remote-dns"})
+        existing_dns_rules = list(dns_cfg.get("rules") or [])
+        kw_dns_idx = next(
+            (i for i, dr in enumerate(existing_dns_rules) if dr.get("server") == "direct-dns" and "domain_keyword" in dr),
+            len(existing_dns_rules),
+        )
+        dns_cfg["rules"] = existing_dns_rules[:kw_dns_idx] + mihomo_dns_rules + existing_dns_rules[kw_dns_idx:]
+
     config = {
         "log": {"level": "warn", "timestamp": True},
-        "dns": dns_section(
-            dns_server,
-            direct_dns_server,
-            direct_domain_keywords,
-            final_policy=policy,
-            internal_domains=internal_domains,
-        ),
+        "dns": dns_cfg,
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
-            "rules": pre_rules + internal_rules + rules,
+            "rules": pre_rules + internal_rules,
             "final": policy,
             "auto_detect_interface": True,
             "default_domain_resolver": "direct-dns",
@@ -1025,8 +1163,11 @@ def build_config(
         "dial_first_hop": chain_description["dial_first_hop"],
         "exit_outbound": chain_description["exit_outbound"],
         "logical_path": chain_description["logical_path"],
-        "converted_policy_rules": len(rules),
+        "converted_policy_rules": converted_policy,
+        "converted_reject_rules": converted_reject,
         "ignored_direct_rules": ignored_direct,
+        "ignored_reject_rules": ignored_reject,
+        "unsupported_reject_rules": unsupported_reject_rules,
         "ignored_other_rules": ignored_other,
         "internal_direct_cidrs": internal_cidrs,
         "internal_direct_domains": internal_domains,
@@ -1043,8 +1184,37 @@ def verify_no_bypass(config: dict[str, Any], summary: dict[str, Any]) -> None:
     if config.get("route", {}).get("final") != policy:
         raise SystemExit("route.final is not the chain policy")
 
+    if int(summary.get("ignored_reject_rules") or 0) > 0:
+        raise SystemExit(
+            f"mihomo REJECT policy degraded ({summary['ignored_reject_rules']} reject rule(s) dropped)"
+        )
+
+    expected_reject = int(summary.get("converted_reject_rules") or 0)
+    actual_user_reject = 0
+    imds_set = set(IMDS_REJECT_CIDRS)
+    seen_direct_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    seen_direct_keywords: list[str] = []
     for rule in config.get("route", {}).get("rules", []):
         if rule.get("action") == "reject":
+            is_builtin = (
+                rule.get("ip_is_private") is True
+                or (isinstance(rule.get("ip_cidr"), list) and set(rule["ip_cidr"]) == imds_set)
+                or rule.get("network") == "udp"
+            )
+            if not is_builtin:
+                actual_user_reject += 1
+                if "ip_cidr" in rule and seen_direct_cidrs:
+                    for raw_cidr in rule["ip_cidr"]:
+                        try:
+                            rnet = ipaddress.ip_network(raw_cidr, strict=False)
+                        except ValueError:
+                            continue
+                        if any(rnet.overlaps(dnet) for dnet in seen_direct_cidrs):
+                            raise SystemExit(f"mihomo REJECT ip_cidr rule is shadowed by earlier internal-direct rule: {rule}")
+                if "source_ip_cidr" in rule and seen_direct_cidrs:
+                    raise SystemExit(f"mihomo REJECT source_ip_cidr rule is shadowed by earlier internal-direct rule: {rule}")
+                if any(k in rule for k in ("domain", "domain_suffix", "domain_keyword", "domain_regex")) and seen_direct_keywords:
+                    raise SystemExit(f"mihomo REJECT domain rule is shadowed by earlier direct domain_keyword rule: {rule}")
             continue
         outbound = rule.get("outbound")
         if outbound is None or outbound == policy:
@@ -1052,8 +1222,23 @@ def verify_no_bypass(config: dict[str, Any], summary: dict[str, Any]) -> None:
         if outbound == "internal-direct":
             if not any(key in rule for key in ("ip_cidr", "domain", "domain_keyword")):
                 raise SystemExit(f"internal-direct rule is too broad: {rule}")
+            if "ip_cidr" in rule:
+                raw_list = rule["ip_cidr"] if isinstance(rule["ip_cidr"], list) else [rule["ip_cidr"]]
+                for raw_cidr in raw_list:
+                    try:
+                        seen_direct_cidrs.append(ipaddress.ip_network(raw_cidr, strict=False))
+                    except ValueError:
+                        pass
+            if "domain_keyword" in rule:
+                kw_list = rule["domain_keyword"] if isinstance(rule["domain_keyword"], list) else [rule["domain_keyword"]]
+                seen_direct_keywords.extend(str(k) for k in kw_list if str(k))
             continue
         raise SystemExit(f"route rule bypasses chain policy: {outbound}")
+
+    if actual_user_reject < expected_reject:
+        raise SystemExit(
+            f"missing converted REJECT rules in route.rules (expected {expected_reject}, found {actual_user_reject})"
+        )
 
     outbounds = {item.get("tag"): item for item in config.get("outbounds", [])}
     for tag in summary["reachable_chain"]:
@@ -1086,8 +1271,7 @@ def validate_internal_cidrs(cidrs: list[str]) -> None:
             raise SystemExit(f"invalid internal CIDR: {cidr}") from exc
         if is_forbidden_direct_cidr(network):
             raise SystemExit(f"refusing forbidden link-local/wildcard direct CIDR: {cidr}")
-        is_cgnat = isinstance(network, ipaddress.IPv4Network) and network.subnet_of(TAILSCALE_CGNAT_NET)
-        if not (network.is_private or network.is_loopback or is_cgnat):
+        if not is_internal_direct_cidr(network):
             raise SystemExit(f"refusing non-internal direct CIDR: {cidr}")
 
 
@@ -1146,6 +1330,11 @@ def main() -> None:
         action="store_true",
         help="do not include the default internal allowlist",
     )
+    parser.add_argument(
+        "--allow-drop-reject-rules",
+        action="store_true",
+        help="allow dropping unsupported Mihomo REJECT/REJECT-DROP rules instead of failing closed",
+    )
     parser.add_argument("--summary", action="store_true", help="print a redacted summary to stderr")
     parser.add_argument("--verify-no-bypass", action="store_true")
     args = parser.parse_args()
@@ -1169,19 +1358,23 @@ def main() -> None:
             deduped_cidrs.append(norm)
     internal_cidrs = deduped_cidrs
     validate_internal_domains(internal_domains)
-    config, summary = build_config(
-        data,
-        policy=args.policy,
-        dns_server=args.dns_server,
-        tun_address=args.tun_address,
-        tun_mtu=args.tun_mtu,
-        internal_cidrs=internal_cidrs,
-        internal_domains=internal_domains,
-        direct_domain_keywords=direct_domain_keywords,
-        direct_dns_server=direct_dns_server,
-        gateway_listen_ip=args.gateway_listen_ip.strip(),
-        lan_subnet=args.lan_subnet.strip(),
-    )
+    try:
+        config, summary = build_config(
+            data,
+            policy=args.policy,
+            dns_server=args.dns_server,
+            tun_address=args.tun_address,
+            tun_mtu=args.tun_mtu,
+            internal_cidrs=internal_cidrs,
+            internal_domains=internal_domains,
+            direct_domain_keywords=direct_domain_keywords,
+            direct_dns_server=direct_dns_server,
+            gateway_listen_ip=args.gateway_listen_ip.strip(),
+            lan_subnet=args.lan_subnet.strip(),
+            allow_drop_reject_rules=args.allow_drop_reject_rules,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.verify_no_bypass:
         verify_no_bypass(config, summary)
 
@@ -1193,11 +1386,16 @@ def main() -> None:
 
     if args.summary:
         print(json.dumps(summary, ensure_ascii=False, indent=2), file=sys.stderr)
-    elif summary.get("approximated_groups"):
-        for item in summary["approximated_groups"]:
+    else:
+        for item in summary.get("approximated_groups") or []:
             print(
                 f"Warning: Mihomo group '{item['name']}' (type={item['mihomo_type']}) "
                 f"approximated as sing-box {item['singbox_type']}: {item['note']}",
+                file=sys.stderr,
+            )
+        for dropped in summary.get("unsupported_reject_rules") or []:
+            print(
+                f"Warning: dropped unsupported Mihomo REJECT rule (--allow-drop-reject-rules): {dropped}",
                 file=sys.stderr,
             )
 

@@ -39,6 +39,15 @@ _dk_env_is_loaded() {
   esac
 }
 
+_dk_env_reset_loaded() {
+  local key=""
+  for key in $_dk_loaded_env_keys; do
+    [[ -n "$key" ]] || continue
+    unset "$key" 2>/dev/null || true
+  done
+  _dk_loaded_env_keys=" "
+}
+
 _dk_env_key_allowed() {
   case "${1:-}" in
     CAC_*|PROXY_URI|BUILD_PROXY|DNS_SERVER|TUN_*|SINGBOX_*|DISABLE_IPV6|HEALTHCHECK)

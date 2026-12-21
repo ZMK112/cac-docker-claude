@@ -175,7 +175,7 @@ copy_if_present() {
   parent="$(dirname "$dst")"
   base="$(basename "$dst")"
   tmp="${parent}/.${base}.$$.new"
-  mkdir -p "$parent"
+  mkdir -p "$parent" || return 1
   safe_rm_path "$tmp" || return 1
   if [[ -n "$label" ]]; then
     echo "$label ..."
@@ -190,7 +190,7 @@ copy_if_present() {
   fi
   normalize_copy_permissions "$tmp"
   safe_rm_path "$dst" || return 1
-  mv "$tmp" "$dst"
+  mv "$tmp" "$dst" || return 1
 }
 
 harden_docker_state_perms() {
@@ -256,15 +256,15 @@ docker_state_exists() {
 install_source_tree() {
   local src_real dst_real="" plan_dir="" item="" tool="" in_place_existing=0
   local -a rsync_preserved=() py_preserved=()
-  src_real="$(cd "$SCRIPT_DIR" && pwd -P)"
-  [[ -d "$SOURCE_DIR" ]] && dst_real="$(cd "$SOURCE_DIR" && pwd -P)"
+  src_real="$(cd "$SCRIPT_DIR" && pwd -P)" || return 1
+  [[ -d "$SOURCE_DIR" ]] && { dst_real="$(cd "$SOURCE_DIR" && pwd -P)" || return 1; }
   if [[ "$src_real" == "$dst_real" ]]; then
     cyan "Using existing source tree at ${SOURCE_DIR}"
-    chmod +x "${SOURCE_DIR}/cac"
+    chmod +x "${SOURCE_DIR}/cac" || return 1
     return 0
   fi
 
-  mkdir -p "$CAC_HOME"
+  mkdir -p "$CAC_HOME" || return 1
   plan_dir="$(mktemp -d "${CAC_HOME}/.install-plan.XXXXXX")" || return 1
   if ! plan_preserved_state "$plan_dir"; then
     red "error: refusing to sync source tree because existing CAC_DATA could not be safely preserved"
@@ -274,7 +274,7 @@ install_source_tree() {
 
   if [[ -d "${SOURCE_DIR}/docker" && ( -e "${CAC_HOME}/docker" || -L "${CAC_HOME}/docker" ) ]]; then
     local cur_src_docker="" cur_link_docker=""
-    cur_src_docker="$(cd "${SOURCE_DIR}/docker" && pwd -P)"
+    cur_src_docker="$(cd "${SOURCE_DIR}/docker" && pwd -P)" || return 1
     cur_link_docker="$(cd "${CAC_HOME}/docker" 2>/dev/null && pwd -P || true)"
     [[ -n "$cur_link_docker" && "$cur_link_docker" == "$cur_src_docker" ]] && in_place_existing=1
   fi
@@ -353,19 +353,19 @@ install_source_tree() {
   # Remove any stale prebuilt cac-clip artifacts left behind in excluded dist/ dirs so
   # _dk_clip_ensure_binary never silently downgrades ~/.cac/bin/cac-clip after an upgrade.
   rm -f "${SOURCE_DIR}/dist/clip/cac-clip-"* "${SOURCE_DIR}/cac-clip/dist/cac-clip-"* 2>/dev/null || true
-  chmod +x "${SOURCE_DIR}/cac"
+  chmod +x "${SOURCE_DIR}/cac" || return 1
 }
 
 link_entrypoints() {
-  mkdir -p "$BIN_DIR"
-  ln -sfn "${SOURCE_DIR}/cac" "${BIN_DIR}/cac"
+  mkdir -p "$BIN_DIR" || return 1
+  ln -sfn "${SOURCE_DIR}/cac" "${BIN_DIR}/cac" || return 1
 
   # Keep pre-existing legacy symlinks working during upgrades without creating ~/bin or ~/.cac-dist on fresh installs.
   if [[ -L "$LEGACY_BIN" ]]; then
-    ln -sfn "${SOURCE_DIR}/cac" "$LEGACY_BIN"
+    ln -sfn "${SOURCE_DIR}/cac" "$LEGACY_BIN" || return 1
   fi
   if [[ -d "$LEGACY_DIST_DIR" ]]; then
-    ln -sfn "${SOURCE_DIR}/cac" "${LEGACY_DIST_DIR}/cac"
+    ln -sfn "${SOURCE_DIR}/cac" "${LEGACY_DIST_DIR}/cac" || return 1
   fi
 }
 
@@ -392,16 +392,26 @@ install_prebuilt_clip_binary() {
   art="cac-clip-${host_os}-${host_arch}"
   for candidate in "${SCRIPT_DIR}/dist/clip/${art}" "${SCRIPT_DIR}/cac-clip/dist/${art}"; do
     if [[ -s "$candidate" ]]; then
-      mkdir -p "$BIN_DIR"
       tmp_bin="${BIN_DIR}/.cac-clip.tmp.$$"
-      cp "$candidate" "$tmp_bin"
-      chmod 0755 "$tmp_bin"
+      if ! mkdir -p "$BIN_DIR" \
+        || ! cp "$candidate" "$tmp_bin" \
+        || ! chmod 0755 "$tmp_bin"; then
+        rm -f "$tmp_bin" 2>/dev/null || true
+        red "error: failed to stage prebuilt clipboard binary: ${candidate}"
+        return 1
+      fi
       if ! "$tmp_bin" version --short >/dev/null 2>&1; then
-        rm -f "$tmp_bin"
+        rm -f "$tmp_bin" 2>/dev/null || true
         red "error: prebuilt clipboard binary failed validation: ${candidate}"
         return 1
       fi
-      mv -f "$tmp_bin" "${BIN_DIR}/cac-clip"
+      if [[ -d "${BIN_DIR}/cac-clip" ]] \
+        || ! mv -f "$tmp_bin" "${BIN_DIR}/cac-clip" \
+        || [[ ! -f "${BIN_DIR}/cac-clip" || ! -x "${BIN_DIR}/cac-clip" ]]; then
+        rm -f "$tmp_bin" 2>/dev/null || true
+        red "error: failed to install clipboard binary into ${BIN_DIR}/cac-clip"
+        return 1
+      fi
       green "✓ installed clipboard helper → ${BIN_DIR}/cac-clip"
       return 0
     fi
@@ -412,8 +422,8 @@ link_docker_resources() {
   local source_abs target_dir="${CAC_HOME}/docker" target_abs="" state_dir old_link_target="" old_backup=""
   local tool="" item="" restore_ok=1
   local -a docker_items=()
-  mkdir -p "$CAC_HOME"
-  source_abs="$(cd "${SOURCE_DIR}/docker" && pwd -P)"
+  mkdir -p "$CAC_HOME" || return 1
+  source_abs="$(cd "${SOURCE_DIR}/docker" && pwd -P)" || return 1
   if [[ -e "$target_dir" || -L "$target_dir" ]]; then
     target_abs="$(cd "$target_dir" 2>/dev/null && pwd -P || true)"
   fi
@@ -426,7 +436,7 @@ link_docker_resources() {
     red "error: docker/lib/preserved_state.py is required to migrate Docker resources"
     return 1
   }
-  state_dir="$(mktemp -d "${CAC_HOME}/.docker-state.XXXXXX")"
+  state_dir="$(mktemp -d "${CAC_HOME}/.docker-state.XXXXXX")" || return 1
   if [[ -e "$target_dir" || -L "$target_dir" ]]; then
     if ! python3 "$tool" plan \
       --source-dir "$SOURCE_DIR" \
@@ -458,7 +468,10 @@ link_docker_resources() {
       fi
     done
     old_backup="${target_dir}.old.$$"
-    mv "$target_dir" "$old_backup"
+    if ! mv "$target_dir" "$old_backup"; then
+      yellow "Preserved Docker state backup: ${state_dir}"
+      return 1
+    fi
   fi
 
   if ! ln -s "$source_abs" "$target_dir"; then
@@ -547,7 +560,7 @@ install_shell_path_config() {
   fi
   [[ -f "$rc_file" ]] || touch "$rc_file" || return 1
 
-  python3 - "$rc_file" <<'PY'
+  python3 - "$rc_file" <<'PY' || return 1
 import os
 import stat
 import sys
@@ -706,6 +719,342 @@ check_linux_apparmor_userns() {
   echo "    cac docker dind on --mode privileged --allow-linux-privileged   # or: cac docker dind off"
 }
 
+INSTALL_STATE_FILE="${CAC_HOME}/.install-state"
+
+write_install_state() {
+  local stage="$1" backup_dir="${2:-}" tmp_file=""
+  mkdir -p "$CAC_HOME" || return 1
+  tmp_file="$(umask 077 && mktemp "${INSTALL_STATE_FILE}.tmp.XXXXXX")" || return 1
+  if {
+    printf 'STAGE=%s\n' "$stage"
+    printf 'PID=%s\n' "$$"
+    printf 'BACKUP_DIR=%s\n' "$backup_dir"
+    printf 'SOURCE_DIR=%s\n' "$SOURCE_DIR"
+  } > "$tmp_file" && chmod 0600 "$tmp_file" && mv -f "$tmp_file" "$INSTALL_STATE_FILE"; then
+    return 0
+  fi
+  rm -f "$tmp_file" 2>/dev/null || true
+  return 1
+}
+
+clear_install_state() {
+  rm -f "$INSTALL_STATE_FILE" "${INSTALL_STATE_FILE}.tmp."* 2>/dev/null || true
+}
+
+install_pid_is_live() {
+  local pid="${1:-}" cmdline=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "$$" ]] || return 1
+  if command -v ps >/dev/null 2>&1; then
+    cmdline="$(ps -p "$pid" -o args= 2>/dev/null || ps -p "$pid" -o command= 2>/dev/null || true)"
+    [[ -n "$cmdline" ]] || return 1
+    case "$cmdline" in
+      *install.sh*|*install-stable.sh*|*install-lan.sh*|*cmd_self.sh*|*cac*)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
+restore_bin_entry() {
+  local src="$1" dst="$2" tmp="" link_target=""
+  if [[ -L "$src" ]]; then
+    link_target="$(readlink "$src" 2>/dev/null || true)"
+    [[ -n "$link_target" ]] || return 1
+    [[ -d "$dst" && ! -L "$dst" ]] && { safe_rm_path "$dst" || return 1; }
+    ln -sfn "$link_target" "$dst" || return 1
+  elif [[ -f "$src" ]]; then
+    [[ -d "$dst" && ! -L "$dst" ]] && { safe_rm_path "$dst" || return 1; }
+    tmp="${dst}.restore.$$"
+    if cp "$src" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$dst"; then
+      return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  elif [[ -d "$src" ]]; then
+    safe_rm_path "$dst" || return 1
+    cp -RPp "$src" "$dst" || return 1
+  else
+    return 1
+  fi
+}
+
+sync_backup_tree() {
+  local src="$1" dst="$2" do_delete="${3:-0}" excludes_file="${4:-}" rsync_args_file="${5:-}"
+  local item="" backup_root=""
+  local -a rsync_preserved=() py_preserved=() delete_rsync=() delete_py=()
+  [[ "$do_delete" == "1" ]] && { delete_rsync=(--delete); delete_py=(--delete); }
+  if [[ -n "$rsync_args_file" && -s "$rsync_args_file" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && rsync_preserved+=("$item")
+    done < "$rsync_args_file"
+  fi
+  if [[ -n "$excludes_file" && -s "$excludes_file" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && py_preserved+=(--exclude-path "$item")
+      [[ ${#rsync_preserved[@]} -eq 0 && -n "$item" ]] && rsync_preserved+=("--exclude=/${item}")
+    done < "$excludes_file"
+  fi
+  if [[ "$do_delete" == "1" && ( ${#rsync_preserved[@]} -eq 0 || ${#py_preserved[@]} -eq 0 ) ]]; then
+    backup_root=""
+    [[ -n "$excludes_file" ]] && backup_root="$(dirname "$excludes_file")"
+    if [[ -n "$backup_root" && -f "${backup_root}/preserved-manifest.json" ]]; then
+      red "error: refusing --delete rollback without preserved-state exclude lists"
+      return 1
+    fi
+    [[ ${#rsync_preserved[@]} -eq 0 ]] && rsync_preserved=(
+      --exclude=/docker/data
+      --exclude=/docker/.env
+      --exclude=/docker/.secrets
+      --exclude=/docker/mounts.json
+      --exclude=/docker/docker-compose.mounts.yml
+    )
+    [[ ${#py_preserved[@]} -eq 0 ]] && py_preserved=(
+      --exclude-path docker/data
+      --exclude-path docker/.env
+      --exclude-path docker/.secrets
+      --exclude-path docker/mounts.json
+      --exclude-path docker/docker-compose.mounts.yml
+    )
+  fi
+  local sync_py=""
+  for sync_py in "${src}/docker/lib/sync_tree.py" "${SCRIPT_DIR}/docker/lib/sync_tree.py" "${SOURCE_DIR}/docker/lib/sync_tree.py"; do
+    [[ -f "$sync_py" ]] && break
+    sync_py=""
+  done
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a "${delete_rsync[@]+"${delete_rsync[@]}"}" \
+      --exclude '.git/' \
+      --exclude '.github/' \
+      --exclude '.gitignore' \
+      --exclude 'tests/' \
+      --exclude '.cac/' \
+      --exclude '.cac-dist/' \
+      --exclude 'cac-clip/dist/' \
+      --exclude 'cac-clip/cac-clip' \
+      --exclude 'cac-clip/cac-clip.exe' \
+      --exclude 'cac-ebpf/dist/' \
+      --exclude 'cac-ebpf/cac-ebpf' \
+      --exclude 'dist/' \
+      --exclude 'release/' \
+      "${rsync_preserved[@]+"${rsync_preserved[@]}"}" \
+      --exclude '__pycache__/' \
+      --exclude '*.pyc' \
+      --exclude '*.pyo' \
+      --exclude '.DS_Store' \
+      "${src}/" "${dst}/"
+  elif command -v python3 >/dev/null 2>&1 && [[ -n "$sync_py" ]]; then
+    python3 "$sync_py" "${delete_py[@]+"${delete_py[@]}"}" \
+      --exclude-path '.git' \
+      --exclude-path '.github' \
+      --exclude-path '.gitignore' \
+      --exclude-path 'tests' \
+      --exclude-path '.cac' \
+      --exclude-path '.cac-dist' \
+      --exclude-path 'cac-clip/dist' \
+      --exclude-path 'cac-clip/cac-clip' \
+      --exclude-path 'cac-clip/cac-clip.exe' \
+      --exclude-path 'cac-ebpf/dist' \
+      --exclude-path 'cac-ebpf/cac-ebpf' \
+      --exclude-path 'dist' \
+      --exclude-path 'release' \
+      "${py_preserved[@]+"${py_preserved[@]}"}" \
+      --exclude-name '__pycache__' \
+      --exclude-name '*.pyc' \
+      --exclude-name '*.pyo' \
+      --exclude-name '.DS_Store' \
+      "$src" "$dst"
+  else
+    return 1
+  fi
+}
+
+backup_existing_direct_install() {
+  local backup_dir="$1"
+  local source_docker_abs="" docker_abs="" in_place=0 item=""
+  local -a docker_items=()
+  mkdir -p "$backup_dir" || return 1
+  if ! plan_preserved_state "$backup_dir"; then
+    return 1
+  fi
+  cp "${backup_dir}/manifest.json" "${backup_dir}/preserved-manifest.json" || return 1
+  cp "${backup_dir}/excludes.txt" "${backup_dir}/source-excludes.txt" || return 1
+  while IFS= read -r item; do
+    [[ -n "$item" ]] && docker_items+=("$item")
+  done < "${backup_dir}/docker-items.txt"
+
+  if [[ -e "${BIN_DIR}/cac" || -L "${BIN_DIR}/cac" ]]; then
+    printf '1\n' > "${backup_dir}/has-cac-entry" || return 1
+    cp -RPp "${BIN_DIR}/cac" "${backup_dir}/cac-entry" || return 1
+  else
+    printf '1\n' > "${backup_dir}/no-cac-entry" || return 1
+  fi
+  if [[ -e "${BIN_DIR}/cac-clip" || -L "${BIN_DIR}/cac-clip" ]]; then
+    printf '1\n' > "${backup_dir}/has-cac-clip" || return 1
+    cp -RPp "${BIN_DIR}/cac-clip" "${backup_dir}/cac-clip" || return 1
+  fi
+  if [[ -L "$LEGACY_BIN" ]]; then
+    readlink "$LEGACY_BIN" > "${backup_dir}/legacy-bin-target" || return 1
+  fi
+  if [[ -L "${LEGACY_DIST_DIR}/cac" ]]; then
+    readlink "${LEGACY_DIST_DIR}/cac" > "${backup_dir}/legacy-dist-target" || return 1
+  fi
+  if [[ -d "${SOURCE_DIR}/docker" ]]; then
+    source_docker_abs="$(cd "${SOURCE_DIR}/docker" && pwd -P)" || return 1
+  fi
+  if [[ -e "${CAC_HOME}/docker" ]]; then
+    docker_abs="$(cd "${CAC_HOME}/docker" 2>/dev/null && pwd -P || true)"
+  fi
+  [[ -n "$source_docker_abs" && "$docker_abs" == "$source_docker_abs" ]] && in_place=1
+
+  if [[ -d "$SOURCE_DIR" ]]; then
+    if [[ "$in_place" -eq 1 ]]; then
+      mkdir -p "${backup_dir}/source" || return 1
+      sync_backup_tree "$SOURCE_DIR" "${backup_dir}/source" 0 "${backup_dir}/source-excludes.txt" "${backup_dir}/rsync-args.txt" || return 1
+      printf '1\n' > "${backup_dir}/docker-in-place" || return 1
+    else
+      copy_if_present "$SOURCE_DIR" "${backup_dir}/source" "Backing up source tree" || return 1
+      printf '1\n' > "${backup_dir}/docker-non-in-place" || return 1
+    fi
+  elif [[ "$in_place" -ne 1 ]]; then
+    printf '1\n' > "${backup_dir}/docker-non-in-place" || return 1
+  fi
+
+  if [[ -L "${CAC_HOME}/docker" ]]; then
+    readlink "${CAC_HOME}/docker" > "${backup_dir}/docker-link-target" || return 1
+    if [[ "$in_place" -ne 1 ]]; then
+      mkdir -p "${backup_dir}/docker-state" || return 1
+      for item in "${docker_items[@]+"${docker_items[@]}"}"; do
+        copy_if_present "${CAC_HOME}/docker/${item}" "${backup_dir}/docker-state/${item}" || return 1
+      done
+    fi
+  elif [[ -e "${CAC_HOME}/docker" && "$in_place" -ne 1 ]]; then
+    copy_if_present "${CAC_HOME}/docker" "${backup_dir}/docker-dir" "Backing up Docker resources" || return 1
+  fi
+
+  : > "${backup_dir}/preserved-manifest" || return 1
+  for item in "${docker_items[@]+"${docker_items[@]}"}"; do
+    if [[ -e "${CAC_HOME}/docker/${item}" || -L "${CAC_HOME}/docker/${item}" ]]; then
+      printf '%s\n' "$item" >> "${backup_dir}/preserved-manifest" || return 1
+    fi
+  done
+
+  printf '1\n' > "${backup_dir}/backup-complete" || return 1
+}
+
+verify_preserved_backup() {
+  local backup_dir="$1" tool="" mode="migrated" item=""
+  if [[ -f "${backup_dir}/preserved-manifest.json" ]] && tool="$(preserved_state_tool 2>/dev/null || true)" && [[ -n "$tool" ]]; then
+    [[ -f "${backup_dir}/docker-in-place" ]] && mode="in-place"
+    python3 "$tool" verify \
+      --manifest "${backup_dir}/preserved-manifest.json" \
+      --source-dir "$SOURCE_DIR" \
+      --docker-dir "${CAC_HOME}/docker" \
+      --mode "$mode" || return 1
+    return 0
+  fi
+  if [[ -f "${backup_dir}/preserved-manifest" ]]; then
+    while IFS= read -r item; do
+      [[ -n "$item" ]] || continue
+      [[ -e "${CAC_HOME}/docker/${item}" || -L "${CAC_HOME}/docker/${item}" ]] || return 1
+    done < "${backup_dir}/preserved-manifest"
+    return 0
+  fi
+  return 0
+}
+
+restore_direct_install_backup() {
+  local backup_dir="$1" target="" item="" rc=0 is_in_place=0
+  [[ -f "${backup_dir}/backup-complete" ]] || return 1
+
+  if [[ -f "${backup_dir}/docker-in-place" ]]; then
+    is_in_place=1
+  elif [[ ! -f "${backup_dir}/docker-non-in-place" && ! -e "${backup_dir}/docker-dir" && ! -d "${backup_dir}/docker-state" && -d "${backup_dir}/source" ]]; then
+    is_in_place=1
+  fi
+
+  if [[ "$is_in_place" -eq 1 && -d "${backup_dir}/source" ]]; then
+    mkdir -p "$SOURCE_DIR" || rc=1
+    sync_backup_tree "${backup_dir}/source" "$SOURCE_DIR" 1 "${backup_dir}/source-excludes.txt" "${backup_dir}/rsync-args.txt" || rc=1
+    if [[ -f "${backup_dir}/docker-link-target" ]]; then
+      target="$(cat "${backup_dir}/docker-link-target" 2>/dev/null || true)"
+      if [[ -n "$target" ]]; then
+        if [[ -e "${CAC_HOME}/docker" && ! -L "${CAC_HOME}/docker" ]]; then
+          safe_rm_path "${CAC_HOME}/docker" || rc=1
+        fi
+        ln -sfn "$target" "${CAC_HOME}/docker" || rc=1
+      fi
+    fi
+    harden_docker_state_perms "${CAC_HOME}/docker"
+  else
+    safe_rm_path "$SOURCE_DIR" || rc=1
+    if [[ -e "${backup_dir}/source" ]]; then
+      mkdir -p "$(dirname "$SOURCE_DIR")" || rc=1
+      cp -RPp "${backup_dir}/source" "$SOURCE_DIR" || rc=1
+      normalize_copy_permissions "$SOURCE_DIR"
+    fi
+    safe_rm_path "${CAC_HOME}/docker" || rc=1
+    if [[ -f "${backup_dir}/docker-link-target" ]]; then
+      target="$(cat "${backup_dir}/docker-link-target" 2>/dev/null || true)"
+      if [[ -n "$target" ]]; then
+        ln -s "$target" "${CAC_HOME}/docker" || rc=1
+      fi
+      if [[ -e "${CAC_HOME}/docker" && -d "${backup_dir}/docker-state" ]]; then
+        local -a restore_items=()
+        if [[ -f "${backup_dir}/docker-items.txt" ]]; then
+          while IFS= read -r item; do
+            [[ -n "$item" ]] && restore_items+=("$item")
+          done < "${backup_dir}/docker-items.txt"
+        else
+          restore_items=(.env .secrets data mounts.json docker-compose.mounts.yml)
+        fi
+        for item in "${restore_items[@]+"${restore_items[@]}"}"; do
+          copy_if_present "${backup_dir}/docker-state/${item}" "${CAC_HOME}/docker/${item}" || rc=1
+        done
+      fi
+    elif [[ -e "${backup_dir}/docker-dir" ]]; then
+      mkdir -p "$(dirname "${CAC_HOME}/docker")" || rc=1
+      cp -RPp "${backup_dir}/docker-dir" "${CAC_HOME}/docker" || rc=1
+      normalize_copy_permissions "${CAC_HOME}/docker"
+    fi
+    harden_docker_state_perms "${CAC_HOME}/docker"
+  fi
+
+  mkdir -p "$BIN_DIR" || rc=1
+  if [[ -f "${backup_dir}/has-cac-entry" ]]; then
+    restore_bin_entry "${backup_dir}/cac-entry" "${BIN_DIR}/cac" || rc=1
+  elif [[ -f "${backup_dir}/no-cac-entry" ]]; then
+    safe_rm_path "${BIN_DIR}/cac" || rc=1
+  fi
+  if [[ -f "${backup_dir}/has-cac-clip" ]]; then
+    restore_bin_entry "${backup_dir}/cac-clip" "${BIN_DIR}/cac-clip" || rc=1
+  else
+    safe_rm_path "${BIN_DIR}/cac-clip" || rc=1
+  fi
+  if [[ -f "${backup_dir}/legacy-bin-target" ]]; then
+    target="$(cat "${backup_dir}/legacy-bin-target" 2>/dev/null || true)"
+    [[ -n "$target" ]] && { ln -sfn "$target" "$LEGACY_BIN" || rc=1; }
+  fi
+  if [[ -f "${backup_dir}/legacy-dist-target" ]]; then
+    target="$(cat "${backup_dir}/legacy-dist-target" 2>/dev/null || true)"
+    [[ -n "$target" ]] && { ln -sfn "$target" "${LEGACY_DIST_DIR}/cac" || rc=1; }
+  fi
+  return "$rc"
+}
+
+run_install_steps() {
+  install_source_tree \
+    && link_docker_resources \
+    && install_prebuilt_clip_binary \
+    && link_entrypoints \
+    && install_shell_path_config \
+    && print_docker_data_preserve_notice \
+    && PATH="${BIN_DIR}:$PATH" CAC_INSTALL_VERIFY=1 "${BIN_DIR}/cac" docker help >/dev/null
+}
+
 main() {
   parse_args "$@"
   echo "=== cac-docker-claude installer ==="
@@ -713,15 +1062,79 @@ main() {
 
   verify_source_tree
   detect_host_platform
-  install_source_tree
-  link_docker_resources
-  install_prebuilt_clip_binary
-  link_entrypoints
-  install_shell_path_config
-  print_docker_data_preserve_notice
 
+  local direct_backup="" reused_backup=0 src_real="" dst_real=""
+  src_real="$(cd "$SCRIPT_DIR" && pwd -P)"
+  [[ -d "$SOURCE_DIR" ]] && dst_real="$(cd "$SOURCE_DIR" && pwd -P)"
+
+  if [[ "${CAC_UPGRADE_MANAGED:-0}" != "1" ]]; then
+    if [[ -f "$INSTALL_STATE_FILE" ]]; then
+      local prev_pid="" prev_stage="" prev_backup=""
+      prev_pid="$(awk -F= '$1=="PID"{print $2; exit}' "$INSTALL_STATE_FILE" 2>/dev/null || true)"
+      prev_stage="$(awk -F= '$1=="STAGE"{print $2; exit}' "$INSTALL_STATE_FILE" 2>/dev/null || true)"
+      prev_backup="$(awk -F= '$1=="BACKUP_DIR"{print substr($0, index($0, "=") + 1); exit}' "$INSTALL_STATE_FILE" 2>/dev/null || true)"
+      if install_pid_is_live "$prev_pid"; then
+        red "error: another cac install/upgrade (PID ${prev_pid}, stage=${prev_stage:-unknown}) is currently in progress"
+        exit 1
+      fi
+      if [[ -n "$prev_backup" && -d "$prev_backup" && -f "${prev_backup}/backup-complete" ]]; then
+        yellow "⚠ Detected interrupted prior install/upgrade (stage=${prev_stage:-unknown}); reusing pre-crash backup for rollback protection."
+        direct_backup="$prev_backup"
+        reused_backup=1
+      else
+        clear_install_state
+      fi
+    fi
+
+    if [[ ( -d "$SOURCE_DIR" || -e "${CAC_HOME}/docker" || -L "${CAC_HOME}/docker" || "$reused_backup" -eq 1 ) && "$src_real" != "$dst_real" ]]; then
+      mkdir -p "$CAC_HOME"
+      if [[ "$reused_backup" -eq 0 ]]; then
+        direct_backup="$(mktemp -d "${CAC_HOME}/.upgrade-backup.XXXXXX")"
+        if ! backup_existing_direct_install "$direct_backup"; then
+          cleanup_state_dir "$direct_backup"
+          red "error: failed to back up existing installation before syncing; aborting without modifying ${SOURCE_DIR}"
+          exit 1
+        fi
+      fi
+      if ! write_install_state "syncing" "$direct_backup"; then
+        [[ "$reused_backup" -eq 0 ]] && cleanup_state_dir "$direct_backup"
+        red "error: failed to write install transaction journal (${INSTALL_STATE_FILE})"
+        exit 1
+      fi
+      if ! run_install_steps; then
+        yellow "⚠ Install failed; rolling back previous installation..."
+        write_install_state "rolling_back" "$direct_backup" || true
+        if restore_direct_install_backup "$direct_backup" \
+          && verify_preserved_backup "$direct_backup" \
+          && { [[ ! -f "${direct_backup}/has-cac-entry" ]] || CAC_INSTALL_VERIFY=1 "${BIN_DIR}/cac" docker help >/dev/null 2>&1; }; then
+          clear_install_state
+          cleanup_state_dir "$direct_backup"
+          red "error: install failed and previous installation was restored"
+        else
+          red "error: install failed and automatic rollback failed; backup preserved at: ${direct_backup}"
+          yellow "hint: recover with: cac --recover-upgrade"
+        fi
+        exit 1
+      fi
+      clear_install_state
+      cleanup_state_dir "$direct_backup"
+    else
+      if [[ "$src_real" != "$dst_real" ]]; then
+        write_install_state "installing" ""
+      fi
+      if ! run_install_steps; then
+        # Leave STAGE=installing in .install-state on partial fresh-install failure so
+        # cac refuses executing a half-installed tree and install-stable.sh forces reinstall.
+        exit 1
+      fi
+      if [[ "$src_real" != "$dst_real" ]]; then
+        clear_install_state
+      fi
+    fi
+  else
+    run_install_steps
+  fi
   export PATH="${BIN_DIR}:$PATH"
-  "${BIN_DIR}/cac" docker help >/dev/null
   cyan "Existing containers are left untouched."
 
   local rc_file base_data_dir

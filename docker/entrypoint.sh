@@ -68,11 +68,91 @@ DESKTOP_XAUTHORITY=""
 
 SCRIPT_SELF="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)/$(basename "${BASH_SOURCE[0]:-$0}")"
 
+validate_profile_home_path() {
+  local candidate="${1:-}" base_root="${2:-/home}"
+  local rel="" seg="" cur=""
+  if [[ -z "$candidate" ]]; then
+    echo "Invalid CAC_FAKE_HOME: empty path" >&2
+    return 1
+  fi
+  case "$candidate" in
+    *$'\n'*|*$'\r'*|*$'\t'*|*" "*)
+      echo "Invalid CAC_FAKE_HOME (whitespace/control characters not allowed): ${candidate}" >&2
+      return 1
+      ;;
+  esac
+  base_root="${base_root%/}"
+  [[ -n "$base_root" ]] || base_root="/home"
+  if [[ "$candidate" == "$base_root" || "$candidate" == "${base_root}/" || "$candidate" != "${base_root}/"* ]]; then
+    echo "Invalid CAC_FAKE_HOME (${candidate}): must be a subdirectory under ${base_root}/" >&2
+    return 1
+  fi
+  if [[ "$candidate" == *"//"* || "$candidate" == */ ]]; then
+    echo "Invalid CAC_FAKE_HOME (${candidate}): must be a normalized path without trailing or duplicate slashes" >&2
+    return 1
+  fi
+  rel="${candidate#"${base_root}/"}"
+  if [[ -z "$rel" ]]; then
+    echo "Invalid CAC_FAKE_HOME (${candidate}): missing user directory component" >&2
+    return 1
+  fi
+  cur="$base_root"
+  if [[ -L "$cur" ]]; then
+    echo "Invalid CAC_FAKE_HOME (${candidate}): base directory ${base_root} must not be a symlink" >&2
+    return 1
+  fi
+  local IFS='/'
+  local -a parts=()
+  local base_dev="" base_mnt="" cur_dev="" cur_mnt=""
+  if [[ -d "$base_root" ]]; then
+    base_dev="$(stat -c '%d' "$base_root" 2>/dev/null || true)"
+    base_mnt="$(stat -c '%m' "$base_root" 2>/dev/null || true)"
+  fi
+  read -r -a parts <<<"$rel"
+  for seg in "${parts[@]}"; do
+    if [[ -z "$seg" || "$seg" == "." || "$seg" == ".." || ! "$seg" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      echo "Invalid CAC_FAKE_HOME (${candidate}): disallowed path component '${seg}'" >&2
+      return 1
+    fi
+    cur="${cur}/${seg}"
+    if [[ -L "$cur" ]]; then
+      echo "Invalid CAC_FAKE_HOME (${candidate}): symlink component not allowed at ${cur}" >&2
+      return 1
+    fi
+    if [[ -e "$cur" ]]; then
+      if [[ ! -d "$cur" ]]; then
+        echo "Invalid CAC_FAKE_HOME (${candidate}): non-directory path component at ${cur}" >&2
+        return 1
+      fi
+      if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$cur" 2>/dev/null; then
+        echo "Invalid CAC_FAKE_HOME (${candidate}): refuses separate mountpoint at ${cur}" >&2
+        return 1
+      fi
+      if [[ -n "$base_dev" ]]; then
+        cur_dev="$(stat -c '%d' "$cur" 2>/dev/null || true)"
+        if [[ -n "$cur_dev" && "$base_dev" != "$cur_dev" ]]; then
+          echo "Invalid CAC_FAKE_HOME (${candidate}): refuses separate mountpoint on different device than ${base_root} at ${cur}" >&2
+          return 1
+        fi
+      fi
+      if [[ -n "$base_mnt" ]]; then
+        cur_mnt="$(stat -c '%m' "$cur" 2>/dev/null || true)"
+        if [[ -n "$cur_mnt" && "$base_mnt" != "$cur_mnt" ]]; then
+          echo "Invalid CAC_FAKE_HOME (${candidate}): refuses separate mountpoint than ${base_root} at ${cur}" >&2
+          return 1
+        fi
+      fi
+    fi
+  done
+  return 0
+}
+
 # Keep PID 1 (root) completely isolated from the runtime user's home and PATH.
 if [[ "${1:-}" != "--source-only" ]]; then
   [[ "$CAC_FAKE_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "Invalid CAC_FAKE_USER: ${CAC_FAKE_USER}" >&2; exit 1; }
   [[ "$CAC_FAKE_UID" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid CAC_FAKE_UID: ${CAC_FAKE_UID}" >&2; exit 1; }
   [[ "$CAC_FAKE_GID" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid CAC_FAKE_GID: ${CAC_FAKE_GID}" >&2; exit 1; }
+  validate_profile_home_path "$PROFILE_HOME" "/home" || exit 1
   [[ "$CAC_SSH_CONTAINER_PORT" =~ ^[1-9][0-9]*$ ]] && (( 10#$CAC_SSH_CONTAINER_PORT <= 65535 )) || {
     echo "Invalid CAC_SSH_CONTAINER_PORT: ${CAC_SSH_CONTAINER_PORT}" >&2
     exit 1
@@ -291,8 +371,11 @@ accept_language_for_locale() {
 }
 
 ensure_profile_home_root() {
-  if [[ -L "$PROFILE_HOME" ]]; then
-    rm -f "$PROFILE_HOME"
+  if [[ "$PROFILE_HOME" == /home/* ]]; then
+    validate_profile_home_path "$PROFILE_HOME" "/home" || return 1
+  elif [[ -L "$PROFILE_HOME" ]]; then
+    echo "Invalid PROFILE_HOME (${PROFILE_HOME}): refusing symlink home root" >&2
+    return 1
   fi
   mkdir -p "$PROFILE_HOME"
   chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME" 2>/dev/null || true
@@ -1991,12 +2074,42 @@ prepare_runtime_user() {
   fi
   if [[ "$current_owner" != "$desired_owner" ]]; then
     echo "Preparing runtime home ownership: ${PROFILE_HOME} -> ${desired_owner}"
-    chown -RP "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" "$PROFILE_HOME" 2>/dev/null || true
-    run_as_runtime_user /bin/bash -c '
-      set -euo pipefail
-      rm -f "$1"
-      printf "%s\n" "$2" > "$1"
-    ' _ "$owner_marker" "$desired_owner"
+    local chown_err="" chown_rc=0 verify_err="" verify_rc=0 remaining_bad=""
+    chown_err="$(mktemp /run/cac-secrets/.home-chown.XXXXXX 2>/dev/null || mktemp)"
+    verify_err="$(mktemp /run/cac-secrets/.home-chown-verify.XXXXXX 2>/dev/null || mktemp)"
+    if find "$PROFILE_HOME" -xdev \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) \
+      -exec chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" {} + 2>"$chown_err"; then
+      chown_rc=0
+    else
+      chown_rc=$?
+    fi
+    if [[ "$chown_rc" -eq 0 ]]; then
+      if remaining_bad="$(find "$PROFILE_HOME" -xdev \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) -print -quit 2>"$verify_err")"; then
+        verify_rc=0
+      else
+        verify_rc=$?
+      fi
+    fi
+    if [[ "$chown_rc" -eq 0 && "$verify_rc" -eq 0 && -z "$remaining_bad" ]]; then
+      rm -f "$chown_err" "$verify_err"
+      run_as_runtime_user /bin/bash -c '
+        set -euo pipefail
+        tmp="${1}.tmp.$$"
+        printf "%s\n" "$2" > "$tmp"
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$1"
+      ' _ "$owner_marker" "$desired_owner"
+    else
+      echo "Warning: runtime home ownership migration for ${PROFILE_HOME} -> ${desired_owner} did not fully succeed; keeping previous owner marker so next startup retries." >&2
+      if [[ -s "$chown_err" ]]; then
+        head -n 5 "$chown_err" >&2 || true
+      elif [[ -s "$verify_err" ]]; then
+        head -n 5 "$verify_err" >&2 || true
+      elif [[ -n "$remaining_bad" ]]; then
+        echo "  Remaining mismatched path: ${remaining_bad}" >&2
+      fi
+      rm -f "$chown_err" "$verify_err"
+    fi
   fi
 }
 

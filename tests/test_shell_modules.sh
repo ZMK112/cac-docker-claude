@@ -5737,7 +5737,311 @@ PY
   )
 )
 
+# 57. v0.2.37 Codex review regression suite: H-01, H-04, H-05, M-02, M-03, M-04, M-07.
+(
+  tmp57="$tmp_dir/v0237-codex-fixes"
+  mkdir -p "$tmp57"
 
+  # 57a (H-01 & H-05): validate_profile_home_path rejects /workspace, .., symlinks, non-dir, mountpoints;
+  # home ownership migration does not commit .cac-runtime-owner when find/chown fails.
+  (
+    fn_57a="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'^validate_profile_home_path\(\) \{.*?^\}', src, re.M | re.S)
+assert m, "validate_profile_home_path not found"
+print(m.group(0))
+PY
+)"
+    eval "$fn_57a"
+    base_home="$tmp57/fake-home-root"
+    mkdir -p "$base_home/cherny" "$base_home/mntparent" "$tmp57/outside-ws"
+    ln -s "$tmp57/outside-ws" "$base_home/linkuser"
+    printf 'not a dir\n' > "$base_home/regularfile"
 
+    validate_profile_home_path "$base_home/cherny" "$base_home"
+    for bad_home in \
+      "/workspace" \
+      "/" \
+      "$base_home" \
+      "${base_home}/" \
+      "${base_home}/cherny/" \
+      "${base_home}/../outside-ws" \
+      "${base_home}/a//b" \
+      "${base_home}/linkuser" \
+      "${base_home}/linkuser/sub" \
+      "${base_home}/regularfile" \
+      "${base_home}/regularfile/sub" \
+      "${base_home}/bad space"
+    do
+      if validate_profile_home_path "$bad_home" "$base_home" 2>/dev/null; then
+        echo "expected validate_profile_home_path to reject: $bad_home" >&2
+        exit 1
+      fi
+    done
+    # Non-existent leaf under a mountpoint parent must be rejected too.
+    mountpoint() { [[ "${2:-}" == "$base_home/mntparent" ]]; }
+    if validate_profile_home_path "$base_home/mntparent/newuser" "$base_home" 2>/dev/null; then
+      echo "expected validate_profile_home_path to reject non-existent leaf under mountpoint" >&2
+      exit 1
+    fi
+    unset -f mountpoint
 
+    # H-05 behavioral test: extract ownership-migration block from prepare_runtime_user and run with failing find.
+    chown_block="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'(  if \[\[ "\$current_owner" != "\$desired_owner" \]\]; then.*?^  fi)', src, re.M | re.S)
+assert m, "ownership migration block not found"
+print(m.group(1))
+PY
+)"
+    if grep -q 'if ! find "\$PROFILE_HOME"' "$repo_root/docker/entrypoint.sh"; then
+      echo "unexpected negated find in entrypoint.sh" >&2
+      exit 1
+    fi
+    if grep -q 'chown -RP.*PROFILE_HOME' "$repo_root/docker/entrypoint.sh"; then
+      echo "unexpected chown -RP on PROFILE_HOME in entrypoint.sh" >&2
+      exit 1
+    fi
+    (
+      PROFILE_HOME="$tmp57/fake-home-chown"
+      mkdir -p "$PROFILE_HOME"
+      # shellcheck disable=SC2034
+      CURRENT_RUNTIME_UID="1000"
+      # shellcheck disable=SC2034
+      CURRENT_RUNTIME_GID="1000"
+      owner_marker="$PROFILE_HOME/.cac-runtime-owner"
+      # shellcheck disable=SC2034
+      desired_owner="1000:1000"
+      # shellcheck disable=SC2034
+      current_owner=""
+      run_as_runtime_user() { shift; "$@"; }
+      find() { echo "find: permission denied" >&2; return 1; }
+      _test_chown_fail() {
+        eval "$chown_block"
+      }
+      _test_chown_fail >/dev/null 2>&1
+      [[ ! -e "$owner_marker" ]]
+    )
+  )
 
+  # 57b (H-04): _dk_net_set_proxy rolls back 5 proxy keys in memory (preserving concurrent edits,
+  # leaving zero .env.bak.* files, skipping Mihomo re-render on rollback) and restarts previous gateway.
+  (
+    d57="$tmp57/proxy-rollback/docker"
+    mkdir -p "$d57/lib"
+    cp "$repo_root/docker/lib/dotenv.py" "$d57/lib/dotenv.py"
+    cp "$repo_root/docker/lib/protocols.py" "$d57/lib/protocols.py"
+    cp "$repo_root/docker/lib/singbox.py" "$d57/lib/singbox.py"
+    cp "$repo_root/docker/lib/__init__.py" "$d57/lib/__init__.py"
+    cp "$repo_root/docker/docker-compose.yml" "$d57/docker-compose.yml"
+    cat > "$d57/.env" <<'EOF'
+PROXY_URI='socks5://198.51.100.10:1080'
+CAC_PROXY_CONFIG_KIND='uri'
+UNRELATED_KEY='before'
+EOF
+
+    # shellcheck disable=SC1091
+    source "$repo_root/src/utils.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_common.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_env.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_runtime.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker.sh"
+    _docker_dir() { printf '%s\n' "$d57"; }
+    _dk_init() { _dk_env_file="$d57/.env"; return 0; }
+    sync_calls=0
+    _dk_sync_secret_files() { sync_calls=$((sync_calls + 1)); return 0; }
+    rollback_calls=0
+    seen_proxies=""
+    seen_skip_flags=""
+    _dk_restart_net_only() {
+      rollback_calls=$((rollback_calls + 1))
+      seen_proxies+="$(_dk_read_env PROXY_URI)|"
+      seen_skip_flags+="${_dk_skip_mihomo_refresh:-0}|"
+      if [[ "$rollback_calls" -eq 1 ]]; then
+        # Simulate concurrent edit to an unrelated .env key while gateway is starting.
+        _dk_write_env UNRELATED_KEY "concurrent-edit"
+        return 1
+      fi
+      return 0
+    }
+    if _dk_net_set_proxy "socks5://198.51.100.99:9999" >/dev/null 2>&1; then
+      echo "expected _dk_net_set_proxy to fail when new gateway does not become ready" >&2
+      exit 1
+    fi
+    [[ "$rollback_calls" -eq 2 ]]
+    [[ "$seen_proxies" == "socks5://198.51.100.99:9999|socks5://198.51.100.10:1080|" ]]
+    [[ "$seen_skip_flags" == "1|1|" ]]
+    [[ "$(_dk_read_env PROXY_URI)" == "socks5://198.51.100.10:1080" ]]
+    [[ "$(_dk_read_env UNRELATED_KEY)" == "concurrent-edit" ]]
+    [[ -z "$(find "$d57" -name '.env.bak.*' -print)" ]]
+    [[ "$sync_calls" -ge 1 ]]
+  )
+
+  # 57c (M-02): _dk_migrate_backup_config fails if cp fails after creating a truncated file.
+  (
+    m57="$tmp57/mig-backup"
+    mkdir -p "$m57/docker" "$m57/backups" "$m57/bin"
+    printf 'PROXY_URI=socks5://1.2.3.4:1080\n' > "$m57/docker/.env"
+    cat > "$m57/bin/cp" <<'EOF'
+#!/usr/bin/env bash
+# Simulate truncated copy failure (creates destination file so chmod succeeds, then exits 1).
+printf 'TRUNC' > "${!#}"
+exit 1
+EOF
+    chmod +x "$m57/bin/cp"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/utils.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_migrate.sh"
+    if PATH="$m57/bin:$PATH" CAC_MIGRATE_BACKUP_ROOT="$m57/backups" _dk_migrate_backup_config "$m57/docker" >/dev/null 2>&1; then
+      echo "expected _dk_migrate_backup_config to fail when cp truncates and exits 1" >&2
+      exit 1
+    fi
+    [[ -z "$(ls -A "$m57/backups")" ]]
+  )
+
+  # 57d (M-03): direct install.sh rollback, cac .install-state crash guard (including truncated state
+  # and PID=0/reused PID), and cac --recover-upgrade (both in-place and legacy non-in-place layouts).
+  (
+    h57="$tmp57/home-tx"
+    mkdir -p "$h57"
+    HOME="$h57" bash "$repo_root/install.sh" --yes >/dev/null
+    mkdir -p "$h57/.cac/docker/data/home"
+    printf 'keep-tx-data\n' > "$h57/.cac/docker/data/home/file.txt"
+    ino_tx="$(python3 -c 'import os,sys; print(os.lstat(sys.argv[1]).st_ino)' "$h57/.cac/docker/data")"
+    [[ ! -e "$h57/.cac/.install-state" ]]
+
+    # Empty/corrupted .install-state must fail closed instead of executing a potentially mixed tree.
+    : > "$h57/.cac/.install-state"
+    if HOME="$h57" "$h57/.cac/bin/cac" docker help >/dev/null 2>&1; then
+      echo "expected cac to refuse execution on truncated/empty .install-state" >&2
+      exit 1
+    fi
+    rm -f "$h57/.cac/.install-state"
+
+    # Simulate an interrupted upgrade (PID=0 must NOT be treated as alive!) + corrupted source file.
+    bk57="$h57/.cac/.upgrade-backup.sim"
+    mkdir -p "$bk57/source"
+    python3 "$repo_root/docker/lib/sync_tree.py" --exclude-path docker/data "$h57/.cac/source" "$bk57/source"
+    printf 'docker/data\n' > "$bk57/source-excludes.txt"
+    printf -- '--exclude=/docker/data\n' > "$bk57/rsync-args.txt"
+    printf '1\n' > "$bk57/docker-in-place"
+    printf '1\n' > "$bk57/backup-complete"
+    printf 'STAGE=syncing\nPID=0\nBACKUP_DIR=%s\nSOURCE_DIR=%s\n' "$bk57" "$h57/.cac/source" > "$h57/.cac/.install-state"
+    printf '# corrupted half-synced file\n' > "$h57/.cac/source/src/cmd_help.sh"
+
+    if HOME="$h57" "$h57/.cac/bin/cac" docker help >/dev/null 2>&1; then
+      echo "expected cac to refuse execution when .install-state reports interrupted upgrade" >&2
+      exit 1
+    fi
+
+    # cac --recover-upgrade restores the pre-crash backup cleanly while keeping docker/data inode intact.
+    HOME="$h57" "$h57/.cac/bin/cac" --recover-upgrade >/dev/null 2>&1
+    [[ ! -e "$h57/.cac/.install-state" ]]
+    HOME="$h57" "$h57/.cac/bin/cac" docker help >/dev/null
+    [[ "$(python3 -c 'import os,sys; print(os.lstat(sys.argv[1]).st_ino)' "$h57/.cac/docker/data")" == "$ino_tx" ]]
+    [[ "$(cat "$h57/.cac/docker/data/home/file.txt")" == "keep-tx-data" ]]
+
+    # Non-in-place (legacy real ~/.cac/docker dir) backup & recovery via cac --recover-upgrade preserves docker state.
+    h57_legacy="$tmp57/home-tx-legacy"
+    mkdir -p "$h57_legacy/.cac/docker/data" "$h57_legacy/.cac/source" "$h57_legacy/.cac/bin"
+    printf 'legacy-secret-env\n' > "$h57_legacy/.cac/docker/.env"
+    printf 'legacy-data\n' > "$h57_legacy/.cac/docker/data/item.txt"
+    bk_leg="$h57_legacy/.cac/.upgrade-backup.legacy"
+    mkdir -p "$bk_leg/docker-dir/data"
+    cp -RPp "$h57_legacy/.cac/docker/." "$bk_leg/docker-dir/"
+    cp -RPp "$h57/.cac/source" "$bk_leg/source"
+    printf '1\n' > "$bk_leg/docker-non-in-place"
+    printf '1\n' > "$bk_leg/has-cac-entry"
+    ln -s "$h57_legacy/.cac/source/cac" "$bk_leg/cac-entry"
+    printf '1\n' > "$bk_leg/backup-complete"
+    # Wipe ~/.cac/docker to simulate interrupted migration before calling --recover-upgrade.
+    rm -rf "$h57_legacy/.cac/docker"
+    printf 'STAGE=syncing\nPID=999999\nBACKUP_DIR=%s\nSOURCE_DIR=%s\n' "$bk_leg" "$h57_legacy/.cac/source" > "$h57_legacy/.cac/.install-state"
+    HOME="$h57_legacy" "$repo_root/cac" --recover-upgrade >/dev/null 2>&1
+    [[ ! -e "$h57_legacy/.cac/.install-state" ]]
+    [[ -d "$h57_legacy/.cac/docker" && ! -L "$h57_legacy/.cac/docker" ]]
+    [[ "$(cat "$h57_legacy/.cac/docker/.env")" == "legacy-secret-env" ]]
+    [[ "$(cat "$h57_legacy/.cac/docker/data/item.txt")" == "legacy-data" ]]
+  )
+
+  # 57e (M-04): same-version missing cac-clip install fails loudly when target is a directory or fails validation.
+  (
+    h57_clip="$tmp57/home-clip-fail"
+    mkdir -p "$h57_clip/.cac/source/src" "$h57_clip/.cac/bin" "$tmp57/clip-dl-tmp"
+    printf 'CAC_VERSION="1.2.3"\n' > "$h57_clip/.cac/source/src/utils.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$h57_clip/.cac/bin/cac"
+    chmod 0755 "$h57_clip/.cac/bin/cac"
+    # Block ~/.cac/bin/cac-clip creation by placing a non-empty directory at ~/.cac/bin/cac-clip.
+    mkdir -p "$h57_clip/.cac/bin/cac-clip/blocker"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/utils.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_self.sh"
+    _self_curl_github() { printf '{}\n' > "$2"; }
+    _self_latest_stable_asset_info() {
+      printf 'v1.2.3\nsrc.zip\nhttps://example.test/src.zip\nsrc.zip.sha256\nhttps://example.test/src.zip.sha256\n\n\n'
+    }
+    _self_host_clip_artifact_name() { printf 'cac-clip-linux-amd64\n'; }
+    _self_stage_release_clip_binary() {
+      mkdir -p "$2/staged-clip"
+      printf '#!/bin/sh\nexit 0\n' > "$2/staged-clip/cac-clip-linux-amd64"
+      chmod 0755 "$2/staged-clip/cac-clip-linux-amd64"
+    }
+    clip_err=""
+    if clip_err="$( ( HOME="$h57_clip" _self_download_latest_stable_release "owner/repo" "$tmp57/clip-dl-tmp" 0 "" ) 2>&1 )"; then
+      echo "expected same-version missing cac-clip install failure to exit non-zero" >&2
+      exit 1
+    fi
+    grep -q 'failed to install missing host binary cac-clip-linux-amd64' <<<"$clip_err"
+    [[ -z "$(find "$h57_clip/.cac/bin" -name '.cac-clip.tmp.*' -print)" ]]
+  )
+
+  # 57f (M-07): _dk_restart_net_only refuses BEFORE Mihomo refresh when main container (running/paused) drifted.
+  (
+    unset CAC_GATEWAY_IP CAC_MAIN_IP CAC_LAN_SUBNET CAC_SSH_CONTAINER_PORT CAC_ENABLE_SSH CAC_CONTAINER_NAME
+    d57_drift="$tmp57/net-drift/docker"
+    mkdir -p "$d57_drift/lib"
+    cp "$repo_root/docker/lib/dotenv.py" "$d57_drift/lib/dotenv.py"
+    cp "$repo_root/docker/docker-compose.yml" "$d57_drift/docker-compose.yml"
+    cat > "$d57_drift/.env" <<'EOF'
+CAC_GATEWAY_IP=192.168.188.2
+CAC_MAIN_IP=192.168.188.20
+CAC_SSH_CONTAINER_PORT=2222
+CAC_ENABLE_SSH=1
+EOF
+    # shellcheck disable=SC1091
+    source "$repo_root/src/utils.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_common.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_env.sh"
+    # shellcheck disable=SC1091
+    source "$repo_root/src/cmd_docker_runtime.sh"
+    _docker_dir() { printf '%s\n' "$d57_drift"; }
+    _dk_init() { _dk_env_file="$d57_drift/.env"; _dk_compose_base=(); return 0; }
+    _dk_container_state() { printf 'paused\n'; }
+    mihomo_refreshed=0
+    _dk_refresh_mihomo_chain_configs() { mihomo_refreshed=1; return 0; }
+    _dk_host_docker() {
+      if [[ "${1:-}" == "inspect" ]]; then
+        [[ "${!#}" == "boris-main" ]] || { echo "unexpected inspect target: ${!#}" >&2; return 1; }
+        printf 'ENV:CAC_GATEWAY_IP=192.168.188.2\nENV:CAC_SSH_CONTAINER_PORT=22\nENV:CAC_ENABLE_SSH=1\nIP:192.168.188.10\n'
+      fi
+    }
+    drift_out=""
+    if drift_out="$(_dk_restart_net_only 2>&1)"; then
+      echo "expected _dk_restart_net_only to fail when paused container SSH port / IP differs from .env" >&2
+      exit 1
+    fi
+    grep -q 'CAC_SSH_CONTAINER_PORT: running=22 vs config=2222' <<<"$drift_out"
+    grep -q 'CAC_MAIN_IP: running=192.168.188.10 vs config=192.168.188.20' <<<"$drift_out"
+    [[ "$mihomo_refreshed" -eq 0 ]]
+  )
+)

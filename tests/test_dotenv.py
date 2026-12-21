@@ -206,6 +206,117 @@ class DotenvTests(unittest.TestCase):
             self.assertEqual(parsed["CAC_DIND_MODE"], "")
             self.assertEqual(parsed["LITERAL_HASH"], "#ff0000")
 
+    def test_concurrent_updates_are_locked_and_reads_create_no_lockfile(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "docker/lib/dotenv.py"
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / ".env"
+            env_path.write_text("BASE=1\n", encoding="utf-8")
+            # Read-only commands must never create a lock file.
+            subprocess.run([sys.executable, str(script), str(env_path), "get", "BASE"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(script), str(env_path), "has", "BASE"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(script), str(env_path), "export0"], check=True, capture_output=True)
+            self.assertEqual(sorted(os.listdir(directory)), [".env"])
+
+            # Spawn parallel subprocesses updating distinct keys concurrently; none may be lost.
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, str(script), str(env_path), "set", "--mode", "0600", f"KEY_{i}", f"VAL_{i}"]
+                )
+                for i in range(16)
+            ]
+            for proc in procs:
+                self.assertEqual(proc.wait(), 0)
+            parsed = dict(dotenv.parse(env_path))
+            self.assertEqual(parsed["BASE"], "1")
+            for i in range(16):
+                self.assertEqual(parsed.get(f"KEY_{i}"), f"VAL_{i}")
+
+            # run-locked executes nested dotenv writes (including multi-file A -> B -> A) without deadlocking.
+            env_b = Path(directory) / ".env-b"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    str(env_path),
+                    "run-locked",
+                    "--",
+                    sys.executable,
+                    str(script),
+                    str(env_b),
+                    "run-locked",
+                    "--",
+                    sys.executable,
+                    str(script),
+                    str(env_path),
+                    "set",
+                    "--mode",
+                    "0600",
+                    "LOCKED_NESTED",
+                    "ok",
+                ],
+                check=True,
+                timeout=15,
+            )
+            self.assertEqual(dict(dotenv.parse(env_path))["LOCKED_NESTED"], "ok")
+
+            # In-process multithreaded _replace() calls must be serialized without losing updates.
+            import threading
+
+            errors: list[BaseException] = []
+
+            def worker(idx: int) -> None:
+                try:
+                    dotenv._replace(env_path, {f"THREAD_{idx}": f"TVAL_{idx}"}, set())
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            parsed_mt = dict(dotenv.parse(env_path))
+            for i in range(12):
+                self.assertEqual(parsed_mt.get(f"THREAD_{i}"), f"TVAL_{i}")
+
+            # Signal-killed child exit code maps to 128 + signum, and missing command exits 127 cleanly.
+            sig_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    str(env_path),
+                    "run-locked",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+                ],
+                capture_output=True,
+            )
+            self.assertEqual(sig_proc.returncode, 137)
+            missing_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    str(env_path),
+                    "run-locked",
+                    "--",
+                    "/nonexistent/cac-missing-cmd",
+                ],
+                capture_output=True,
+            )
+            self.assertEqual(missing_proc.returncode, 127)
+
+            # Symlink at .env.lock is refused via O_NOFOLLOW.
+            sym_dir = Path(directory) / "symtest"
+            sym_dir.mkdir()
+            target_file = sym_dir / "victim"
+            target_file.write_text("keep", encoding="utf-8")
+            (sym_dir / ".env.lock").symlink_to(target_file)
+            with self.assertRaises(OSError):
+                dotenv._replace(sym_dir / ".env", {"A": "1"}, set())
+
 
 if __name__ == "__main__":
     unittest.main()

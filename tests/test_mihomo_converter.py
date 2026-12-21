@@ -931,6 +931,181 @@ proxy-groups:
         self.assertIsNone(mcs._normalize_urltest_interval(float("nan")))
         self.assertEqual(mcs._normalize_urltest_interval("1m30s"), "1m30s")
 
+    def test_reject_rules_preserved_in_order_and_unsupported_reject_fails_closed(self) -> None:
+        reject_yaml = """\
+proxies:
+  - name: jump
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: exit
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+    dialer-proxy: jump
+proxy-groups:
+  - name: Chain
+    type: select
+    proxies: [exit]
+rules:
+  - DOMAIN,allow.blocked.example,Chain
+  - DOMAIN-SUFFIX,blocked.example,REJECT
+  - DOMAIN-KEYWORD,tracker,REJECT-DROP
+  - DOMAIN-REGEX,^ads\\..*\\.example$,REJECT
+  - IP-CIDR,203.0.113.0/24,REJECT,no-resolve
+  - MATCH,Chain
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "reject.yaml"
+            p.write_text(reject_yaml, encoding="utf-8")
+            data = mcs.load_mihomo_subset(p)
+
+        cfg, summary = mcs.build_config(
+            data,
+            policy="Chain",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=list(mcs.DEFAULT_INTERNAL_CIDRS),
+            internal_domains=list(mcs.DEFAULT_INTERNAL_DOMAINS),
+            direct_domain_keywords=[],
+            direct_dns_server="127.0.0.11",
+        )
+        mcs.verify_no_bypass(cfg, summary)
+        self.assertEqual(summary["converted_policy_rules"], 1)
+        self.assertEqual(summary["converted_reject_rules"], 4)
+        self.assertEqual(summary["ignored_reject_rules"], 0)
+        rules = cfg["route"]["rules"]
+        allow_idx = rules.index({"outbound": "Chain", "domain": ["allow.blocked.example"]})
+        rej_suffix_idx = rules.index({"action": "reject", "domain_suffix": ["blocked.example"]})
+        rej_drop_idx = rules.index({"action": "reject", "method": "drop", "domain_keyword": ["tracker"]})
+        rej_regex_idx = rules.index({"action": "reject", "domain_regex": [r"^ads\..*\.example$"]})
+        rej_cidr_idx = rules.index({"action": "reject", "ip_cidr": ["203.0.113.0/24"]})
+        self.assertTrue(allow_idx < rej_suffix_idx < rej_drop_idx < rej_regex_idx < rej_cidr_idx)
+
+        # Unsupported REJECT rule fails closed by default; opt-in records drop and verify_no_bypass still flags it.
+        bad_reject_yaml = reject_yaml + "  - RULE-SET,ads-list,REJECT\n"
+        with tempfile.TemporaryDirectory() as td:
+            p_bad = Path(td) / "bad-reject.yaml"
+            p_bad.write_text(bad_reject_yaml, encoding="utf-8")
+            bad_data = mcs.load_mihomo_subset(p_bad)
+            with self.assertRaises(ValueError):
+                mcs.build_config(
+                    bad_data,
+                    policy="Chain",
+                    dns_server="https://1.1.1.1/dns-query",
+                    tun_address="198.18.0.1/30",
+                    tun_mtu=9000,
+                    internal_cidrs=[],
+                    internal_domains=[],
+                    direct_domain_keywords=[],
+                    direct_dns_server="127.0.0.11",
+                )
+            cfg_opt, summary_opt = mcs.build_config(
+                bad_data,
+                policy="Chain",
+                dns_server="https://1.1.1.1/dns-query",
+                tun_address="198.18.0.1/30",
+                tun_mtu=9000,
+                internal_cidrs=[],
+                internal_domains=[],
+                direct_domain_keywords=[],
+                direct_dns_server="127.0.0.11",
+                allow_drop_reject_rules=True,
+            )
+            self.assertEqual(summary_opt["ignored_reject_rules"], 1)
+            with self.assertRaises(SystemExit):
+                mcs.verify_no_bypass(cfg_opt, summary_opt)
+
+        # Subagent audit regressions:
+        # 1) `,src` emits source_ip_cidr (not destination ip_cidr); `DOMAIN,REJECT,src` preserves target='src';
+        #    invalid IP-CIDR, bare IP, dot-only DOMAIN-SUFFIX, trailing comma/unknown flag on REJECT all fail closed.
+        src_and_shadow_yaml = """\
+proxies:
+  - name: jump
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: exit
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+    dialer-proxy: jump
+proxy-groups:
+  - name: Chain
+    type: select
+    proxies: [exit]
+rules:
+  - IP-CIDR,192.168.188.10/32,REJECT,no-resolve,src
+  - IP-CIDR,192.168.1.50/32,REJECT
+  - DOMAIN-SUFFIX,ads.akamai-access.com,REJECT-DROP
+  - DOMAIN,REJECT,src
+  - MATCH,Chain
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p_src = Path(td) / "src-shadow.yaml"
+            p_src.write_text(src_and_shadow_yaml, encoding="utf-8")
+            src_data = mcs.load_mihomo_subset(p_src)
+        cfg_src, sum_src = mcs.build_config(
+            src_data,
+            policy="Chain",
+            dns_server="https://1.1.1.1/dns-query",
+            tun_address="198.18.0.1/30",
+            tun_mtu=9000,
+            internal_cidrs=list(mcs.DEFAULT_INTERNAL_CIDRS),
+            internal_domains=list(mcs.DEFAULT_INTERNAL_DOMAINS),
+            direct_domain_keywords=["akamai-access.com"],
+            direct_dns_server="127.0.0.11",
+        )
+        mcs.verify_no_bypass(cfg_src, sum_src)
+        self.assertEqual(sum_src["converted_reject_rules"], 3)
+        self.assertEqual(sum_src["ignored_other_rules"], 1)  # DOMAIN,REJECT,src -> target='src'
+        rr = cfg_src["route"]["rules"]
+        src_rej_i = rr.index({"action": "reject", "source_ip_cidr": ["192.168.188.10/32"]})
+        lan_rej_i = rr.index({"action": "reject", "ip_cidr": ["192.168.1.50/32"]})
+        lan_dir_i = next(i for i, r in enumerate(rr) if r.get("outbound") == "internal-direct" and "ip_cidr" in r)
+        dom_rej_i = rr.index({"action": "reject", "method": "drop", "domain_suffix": ["ads.akamai-access.com"]})
+        kw_dir_i = rr.index({"domain_keyword": ["akamai-access.com"], "outbound": "internal-direct"})
+        self.assertLess(src_rej_i, lan_dir_i)
+        self.assertLess(lan_rej_i, lan_dir_i)
+        self.assertLess(dom_rej_i, kw_dir_i)
+        # DNS rule rejects ads.akamai-access.com BEFORE domain_keyword -> direct-dns.
+        dr = cfg_src["dns"]["rules"]
+        dns_rej_i = dr.index({"domain_suffix": ["ads.akamai-access.com"], "action": "reject", "method": "drop"})
+        dns_kw_i = dr.index({"domain_keyword": ["akamai-access.com"], "server": "direct-dns"})
+        self.assertLess(dns_rej_i, dns_kw_i)
+
+        # verify_no_bypass must flag a manually shadowed REJECT rule.
+        shadowed_cfg = json.loads(json.dumps(cfg_src))
+        shadowed_cfg["route"]["rules"].append({"action": "reject", "ip_cidr": ["192.168.1.51/32"]})
+        with self.assertRaises(SystemExit):
+            mcs.verify_no_bypass(shadowed_cfg, sum_src)
+
+        for bad_rule in (
+            "IP-CIDR,not-a-cidr,REJECT",
+            "IP-CIDR,203.0.113.1,REJECT",
+            "IP-CIDR6,192.168.1.0/24,REJECT",
+            "IP-CIDR,203.0.113.0/24,extra,REJECT",
+            "IP-CIDR,203.0.113.0/24,REJECT,",
+            "IP-CIDR,203.0.113.0/24,REJECT,unknown-flag",
+            "DOMAIN-SUFFIX,.,REJECT",
+            "DOMAIN,evil.example,REJECT,src",
+        ):
+            bad_d = json.loads(json.dumps(src_data))
+            bad_d["rules"] = [bad_rule, "MATCH,Chain"]
+            with self.assertRaises(ValueError, msg=f"expected fail-closed for {bad_rule}"):
+                mcs.build_config(
+                    bad_d,
+                    policy="Chain",
+                    dns_server="https://1.1.1.1/dns-query",
+                    tun_address="198.18.0.1/30",
+                    tun_mtu=9000,
+                    internal_cidrs=[],
+                    internal_domains=[],
+                    direct_domain_keywords=[],
+                    direct_dns_server="127.0.0.11",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

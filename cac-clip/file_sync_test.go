@@ -95,6 +95,30 @@ func TestParseWindowsHDrop(t *testing.T) {
 		t.Fatalf("parseWindowsHDrop(ansi) = %#v", gotAnsi)
 	}
 
+	// Non-ASCII ANSI CF_HDROP (e.g. GBK / CP936 bytes) must delegate to code page decoder instead of corrupting UTF-8.
+	gbkPathBytes := []byte{'C', ':', '\\', 0xCE, 0xC4, 0xB5, 0xB5, '.', 't', 'x', 't'} // C:\文档.txt in GBK
+	var ansiNonASCII bytes.Buffer
+	ansiNonASCII.Write(hdr)
+	ansiNonASCII.Write(gbkPathBytes)
+	ansiNonASCII.Write([]byte{0, 0})
+	if runtime.GOOS != "windows" {
+		if _, err := parseWindowsHDrop(ansiNonASCII.Bytes()); err == nil {
+			t.Fatalf("expected non-UTF-8 ANSI CF_HDROP without Windows code page decoder to fail")
+		}
+	}
+	gotDecoded, err := parseWindowsHDropWithANSIDecoder(ansiNonASCII.Bytes(), func(raw []byte) (string, error) {
+		if !bytes.Equal(raw, gbkPathBytes) {
+			return "", fmt.Errorf("unexpected raw ANSI bytes: %x", raw)
+		}
+		return `C:\文档.txt`, nil
+	})
+	if err != nil {
+		t.Fatalf("parseWindowsHDropWithANSIDecoder: %v", err)
+	}
+	if !slices.Equal(gotDecoded, []string{`C:\文档.txt`}) {
+		t.Fatalf("parseWindowsHDropWithANSIDecoder = %#v", gotDecoded)
+	}
+
 	if _, err := parseWindowsHDrop([]byte("short")); err == nil {
 		t.Fatalf("expected truncated CF_HDROP error")
 	}

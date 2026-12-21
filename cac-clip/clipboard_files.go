@@ -300,6 +300,19 @@ func parseNullSeparatedPaths(raw []byte) []string {
 
 // parseWindowsHDrop decodes a Win32 CF_HDROP DROPFILES payload into local file paths.
 func parseWindowsHDrop(raw []byte) ([]string, error) {
+	return parseWindowsHDropWithANSIDecoder(raw, decodeWindowsANSI)
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func parseWindowsHDropWithANSIDecoder(raw []byte, decodeANSI func([]byte) (string, error)) ([]string, error) {
 	const dropFilesHeaderSize = 20
 	if len(raw) < dropFilesHeaderSize {
 		return nil, errors.New("truncated CF_HDROP header")
@@ -344,18 +357,39 @@ func parseWindowsHDrop(raw []byte) ([]string, error) {
 		return out, nil
 	}
 
+	decodeSegment := func(seg []byte) (string, error) {
+		if len(seg) == 0 {
+			return "", nil
+		}
+		if isASCIIBytes(seg) {
+			return string(seg), nil
+		}
+		if decodeANSI == nil {
+			return "", errors.New("ANSI CF_HDROP contains non-ASCII bytes without a code page decoder")
+		}
+		return decodeANSI(seg)
+	}
+
 	start := 0
 	for i := 0; i < len(data); i++ {
 		if data[i] == 0 {
 			if i == start {
 				break
 			}
-			addPath(string(data[start:i]))
+			decoded, err := decodeSegment(data[start:i])
+			if err != nil {
+				return nil, fmt.Errorf("decode ANSI CF_HDROP path: %w", err)
+			}
+			addPath(decoded)
 			start = i + 1
 		}
 	}
 	if start < len(data) && data[start] != 0 {
-		addPath(string(data[start:]))
+		decoded, err := decodeSegment(data[start:])
+		if err != nil {
+			return nil, fmt.Errorf("decode ANSI CF_HDROP path: %w", err)
+		}
+		addPath(decoded)
 	}
 	return out, nil
 }

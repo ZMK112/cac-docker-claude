@@ -8,7 +8,7 @@ import os
 import socket
 import sys
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from .protocols import ProxyConfig
 
@@ -16,6 +16,18 @@ LINK_LOCAL_V4_NET = ipaddress.ip_network("169.254.0.0/16")
 LINK_LOCAL_V6_NET = ipaddress.ip_network("fe80::/10")
 V4_MAPPED_LINK_LOCAL_V6_NET = ipaddress.ip_network("::ffff:169.254.0.0/112")
 V4_MAPPED_ALIBABA_IMDS_V6_NET = ipaddress.ip_network("::ffff:100.100.100.200/128")
+TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+ALLOWED_INTERNAL_V4_NETS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    TAILSCALE_CGNAT_NET,
+    ipaddress.ip_network("127.0.0.0/8"),
+)
+ALLOWED_INTERNAL_V6_NETS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("::1/128"),
+)
 ALIBABA_IMDS_CIDR = "100.100.100.200/32"
 IMDS_REJECT_CIDRS: tuple[str, ...] = (
     "169.254.0.0/16",
@@ -32,10 +44,12 @@ DEFAULT_ALLOW_PRIVATE_CIDRS: tuple[str, ...] = (
     "100.64.0.0/10",
 )
 
-# Sentinel passed by docker-compose.yml when CAC_ALLOW_LAN_CIDRS is unset on the host,
-# allowing net-entrypoint/config.py to distinguish "unset (use defaults & keep safe baked-in CIDRs)"
-# from explicit empty CAC_ALLOW_LAN_CIDRS="" (block all private LANs).
-UNSET_ALLOW_LAN_SENTINEL = "__CAC_UNSET__"
+# Sentinel passed by docker-compose.yml when an override var (CAC_ALLOW_LAN_CIDRS /
+# CAC_DIRECT_DOMAIN_KEYWORDS) is unset on the host, allowing net-entrypoint/config.py to
+# distinguish "unset (use defaults & keep safe baked-in rules)" from explicit empty "" (revoke all).
+UNSET_ENV_SENTINEL = "__CAC_UNSET__"
+UNSET_ALLOW_LAN_SENTINEL = UNSET_ENV_SENTINEL
+UNSET_DIRECT_KEYWORDS_SENTINEL = UNSET_ENV_SENTINEL
 
 
 def render(
@@ -121,7 +135,7 @@ def dns_server(
     else:
         raw_url = f"udp://{raw_server}"
 
-    parsed = urlparse(raw_url)
+    parsed = urlsplit(raw_url)
     server_type = parsed.scheme.lower()
     if server_type not in {"udp", "tcp", "tls", "quic", "https", "h3"}:
         raise ValueError(f"Unsupported DNS server scheme: {server_type}")
@@ -144,7 +158,14 @@ def dns_server(
         "server_port": port,
     }
     if server_type in {"https", "h3"}:
+        if parsed.query or parsed.fragment:
+            raise ValueError(
+                f"DoH DNS server URL must not contain query parameters or fragments "
+                f"(sing-box {server_type!r} path encodes '?' literally): {raw_server!r}"
+            )
         item["path"] = parsed.path or "/dns-query"
+    elif parsed.query or parsed.fragment:
+        raise ValueError(f"DNS server URL must not contain query parameters or fragments: {raw_server!r}")
     if host and not is_ip_address(host):
         if domain_resolver:
             item["domain_resolver"] = domain_resolver
@@ -246,7 +267,21 @@ def is_forbidden_direct_cidr(net: ipaddress.IPv4Network | ipaddress.IPv6Network)
     )
 
 
-def _normalize_cidrs(cidrs: list[str] | None, *, strict_forbidden: bool = True) -> list[str]:
+def is_internal_direct_cidr(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """Return True if *net* is strictly within allowed internal direct ranges (RFC1918/CGNAT/loopback/ULA)."""
+    if is_forbidden_direct_cidr(net) or net.is_unspecified:
+        return False
+    if isinstance(net, ipaddress.IPv4Network):
+        return any(net.subnet_of(allowed) for allowed in ALLOWED_INTERNAL_V4_NETS)
+    return any(net.subnet_of(allowed) for allowed in ALLOWED_INTERNAL_V6_NETS)
+
+
+def _normalize_cidrs(
+    cidrs: list[str] | None,
+    *,
+    strict_forbidden: bool = True,
+    require_internal: bool = True,
+) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for raw in cidrs or []:
@@ -257,6 +292,10 @@ def _normalize_cidrs(cidrs: list[str] | None, *, strict_forbidden: bool = True) 
         if is_forbidden_direct_cidr(net):
             if strict_forbidden:
                 raise ValueError(f"Refusing forbidden direct CIDR (link-local/wildcard): {text}")
+            continue
+        if require_internal and not is_internal_direct_cidr(net):
+            if strict_forbidden:
+                raise ValueError(f"Refusing non-internal direct CIDR: {text}")
             continue
         norm = str(net)
         if norm not in seen:
@@ -615,6 +654,7 @@ def patch_gateway_config(
     dind_lan_subnet: str = "",
     dind_ip: str = "",
     allow_lan_cidrs_raw: str | None = None,
+    direct_domain_keywords_raw: str | None = None,
     direct_dns_server: str = "",
     bootstrap_dns_server: str = "",
     tun_address: str = "",
@@ -623,9 +663,11 @@ def patch_gateway_config(
 
     Ensures LAN/DinD DNS inbounds, TUN route exclusions, safe direct-CIDR allowlisting
     (revoking stale baked-in CIDRs when CAC_ALLOW_LAN_CIDRS is explicitly overridden),
-    link-local/cloud metadata stripping, localhost route-bypass removal, /etc/hosts
-    local proxy alias resolution, direct-dns override alignment, and strict placement
-    of ip_is_private: reject BEFORE any domain_keyword rule.
+    direct domain keyword synchronization (revoking stale baked-in keywords when
+    CAC_DIRECT_DOMAIN_KEYWORDS is explicitly overridden), link-local/cloud metadata
+    stripping, localhost route-bypass removal, /etc/hosts local proxy alias resolution,
+    direct-dns override alignment, and strict placement of ip_is_private: reject BEFORE
+    any domain_keyword rule.
     """
     with open(path, "r", encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -826,6 +868,17 @@ def patch_gateway_config(
     if allow_lan_cidrs_raw == UNSET_ALLOW_LAN_SENTINEL:
         allow_lan_cidrs_raw = None
     explicit_override = allow_lan_cidrs_raw is not None
+    if direct_domain_keywords_raw == UNSET_DIRECT_KEYWORDS_SENTINEL:
+        direct_domain_keywords_raw = None
+    explicit_keywords_override = direct_domain_keywords_raw is not None
+    override_keywords: list[str] = []
+    if explicit_keywords_override:
+        seen_kw: set[str] = set()
+        for raw_kw in (direct_domain_keywords_raw or "").split(","):
+            kw = raw_kw.strip()
+            if kw and kw not in seen_kw:
+                seen_kw.add(kw)
+                override_keywords.append(kw)
     # Preserve baked-in private-CIDR policy on configs that already declare an unconditional
     # `ip_is_private: reject` rule (e.g. Mihomo configs built with --no-default-lan or
     # --no-default-internal), rather than fail-open re-enabling all RFC1918 + CGNAT CIDRs.
@@ -837,7 +890,7 @@ def patch_gateway_config(
     else:
         raw_parts = list(DEFAULT_ALLOW_PRIVATE_CIDRS)
 
-    allow_cidrs = _normalize_cidrs(raw_parts, strict_forbidden=False)
+    allow_cidrs = _normalize_cidrs(raw_parts, strict_forbidden=explicit_override, require_internal=True)
     if dind_enabled and dind_ip:
         dind_cidr = str(ipaddress.ip_network(f"{dind_ip.strip()}/32", strict=False))
         if dind_cidr not in allow_cidrs:
@@ -851,6 +904,39 @@ def patch_gateway_config(
             except ValueError:
                 pass
 
+    if explicit_keywords_override and isinstance(dns_cfg, dict):
+        dns_matcher_keys = (
+            "domain",
+            "domain_suffix",
+            "domain_regex",
+            "geosite",
+            "rule_set",
+            "query_type",
+            "ip_cidr",
+            "source_ip_cidr",
+            "inbound",
+            "outbound",
+            "clash_mode",
+            "ip_is_private",
+        )
+        dns_rules = list(dns_cfg.get("rules") or [])
+        cleaned_dns_rules: list[dict[str, Any]] = []
+        for dr in dns_rules:
+            if not isinstance(dr, dict):
+                continue
+            if dr.get("server") == "direct-dns" and "domain_keyword" in dr:
+                dr = dict(dr)
+                dr.pop("domain_keyword", None)
+                if not any(k in dr for k in dns_matcher_keys):
+                    continue
+            cleaned_dns_rules.append(dr)
+        if override_keywords:
+            cleaned_dns_rules.append({"domain_keyword": override_keywords, "server": "direct-dns"})
+        if cleaned_dns_rules:
+            dns_cfg["rules"] = cleaned_dns_rules
+        else:
+            dns_cfg.pop("rules", None)
+
     filtered_rules: list[dict[str, Any]] = []
     existing_direct_cidrs: set[str] = set()
     for r in rules:
@@ -858,6 +944,12 @@ def patch_gateway_config(
             continue
         outbound = r.get("outbound")
         is_direct_rule = outbound in direct_tags
+
+        if explicit_keywords_override and is_direct_rule and "domain_keyword" in r:
+            r = dict(r)
+            r.pop("domain_keyword", None)
+            if not any(k in r for k in ("domain", "domain_suffix", "domain_regex", "ip_cidr")):
+                continue
 
         # Never allow unscoped localhost direct route rules to bypass proxy for arbitrary public IPs.
         if is_direct_rule and not r.get("ip_is_private") and ("domain" in r or "domain_suffix" in r):
@@ -886,7 +978,7 @@ def patch_gateway_config(
                     net = ipaddress.ip_network(str(item).strip(), strict=False)
                 except ValueError:
                     continue
-                if is_forbidden_direct_cidr(net):
+                if not is_internal_direct_cidr(net):
                     continue
                 norm = str(net)
                 if norm in excluded_subnets:
@@ -920,6 +1012,18 @@ def patch_gateway_config(
         reject_rule = filtered_rules.pop(reject_idx)
         filtered_rules.insert(first_kw_idx, reject_rule)
         reject_idx = first_kw_idx
+
+    if explicit_keywords_override and override_keywords:
+        imds_set = set(IMDS_REJECT_CIDRS)
+        last_user_reject_idx = reject_idx
+        for i, r in enumerate(filtered_rules):
+            if r.get("action") == "reject" and not (
+                r.get("ip_is_private") is True
+                or (isinstance(r.get("ip_cidr"), list) and set(r["ip_cidr"]) == imds_set)
+                or r.get("network") == "udp"
+            ):
+                last_user_reject_idx = max(last_user_reject_idx, i)
+        filtered_rules.insert(last_user_reject_idx + 1, {"domain_keyword": override_keywords, "outbound": direct_tag})
 
     missing_allow = [c for c in allow_cidrs if c not in existing_direct_cidrs]
     if missing_allow:

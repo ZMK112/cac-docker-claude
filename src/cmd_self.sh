@@ -220,6 +220,8 @@ _self_backup_current_install() {
   if [[ -e "$bin_entry" || -L "$bin_entry" ]]; then
     printf '1\n' > "${backup_dir}/has-cac-entry" || return 1
     _self_copy_if_present "$bin_entry" "${backup_dir}/cac-entry" || return 1
+  else
+    printf '1\n' > "${backup_dir}/no-cac-entry" || return 1
   fi
 
   if [[ -e "$clip_entry" || -L "$clip_entry" ]]; then
@@ -250,7 +252,10 @@ _self_backup_current_install() {
       printf '1\n' > "${backup_dir}/docker-in-place" || return 1
     else
       _self_copy_if_present_with_progress "$source_dir" "${backup_dir}/source" "Backing up source tree" || return 1
+      printf '1\n' > "${backup_dir}/docker-non-in-place" || return 1
     fi
+  elif [[ "$in_place" -ne 1 ]]; then
+    printf '1\n' > "${backup_dir}/docker-non-in-place" || return 1
   fi
 
   if [[ -L "$docker_dir" ]]; then
@@ -348,10 +353,11 @@ _self_restore_install_backup() {
   fi
 
   if [[ -f "${backup_dir}/has-cac-clip" ]]; then
-    if [[ -L "${backup_dir}/cac-clip" ]]; then
+    if [[ -L "${backup_dir}/cac-clip" || -d "${backup_dir}/cac-clip" ]]; then
       _self_safe_rm_path "$clip_entry" || rc=1
       cp -RPp "${backup_dir}/cac-clip" "$clip_entry" || rc=1
     else
+      [[ -d "$clip_entry" && ! -L "$clip_entry" ]] && { _self_safe_rm_path "$clip_entry" || rc=1; }
       tmp_clip="${clip_entry}.restore.$$"
       if cp "${backup_dir}/cac-clip" "$tmp_clip" && chmod 0755 "$tmp_clip" && mv -f "$tmp_clip" "$clip_entry"; then
         :
@@ -633,18 +639,27 @@ _self_download_latest_stable_release() {
 
   local installed_ver=""
   installed_ver="$(_self_installed_cli_version 2>/dev/null || true)"
-  if [[ "$force" != "1" && -n "$installed_ver" ]] && [[ "$(_normalize_release_version "$tag")" == "$(_normalize_release_version "$installed_ver")" ]]; then
+  if [[ "$force" != "1" && -n "$installed_ver" && ! -f "${HOME}/.cac/.install-state" ]] && [[ "$(_normalize_release_version "$tag")" == "$(_normalize_release_version "$installed_ver")" ]]; then
     # Even if CLI version matches, install missing host cac-clip binary if the release now provides it.
     local host_art=""
     host_art="$(_self_host_clip_artifact_name 2>/dev/null || true)"
-    if [[ -n "$host_art" && ! -x "${HOME}/.cac/bin/cac-clip" ]]; then
-      _self_stage_release_clip_binary "$release_json" "$tmp_dir" "$verify_pubkey"
+    if [[ -n "$host_art" && ( ! -f "${HOME}/.cac/bin/cac-clip" || ! -x "${HOME}/.cac/bin/cac-clip" ) ]]; then
+      if [[ -d "${HOME}/.cac/bin/cac-clip" ]]; then
+        _die "failed to install missing host binary ${host_art} into ${HOME}/.cac/bin/cac-clip (target path is a directory)"
+      fi
+      _self_stage_release_clip_binary "$release_json" "$tmp_dir" "$verify_pubkey" || return 1
       if [[ -x "${tmp_dir}/staged-clip/${host_art}" ]]; then
-        mkdir -p "${HOME}/.cac/bin"
         local tmp_clip_bin="${HOME}/.cac/bin/.cac-clip.tmp.$$"
-        cp "${tmp_dir}/staged-clip/${host_art}" "$tmp_clip_bin"
-        chmod 0755 "$tmp_clip_bin"
-        mv -f "$tmp_clip_bin" "${HOME}/.cac/bin/cac-clip"
+        if ! mkdir -p "${HOME}/.cac/bin" \
+          || ! cp "${tmp_dir}/staged-clip/${host_art}" "$tmp_clip_bin" \
+          || ! chmod 0755 "$tmp_clip_bin" \
+          || ! "$tmp_clip_bin" version --short >/dev/null 2>&1 \
+          || [[ -d "${HOME}/.cac/bin/cac-clip" ]] \
+          || ! mv -f "$tmp_clip_bin" "${HOME}/.cac/bin/cac-clip" \
+          || [[ ! -f "${HOME}/.cac/bin/cac-clip" || ! -x "${HOME}/.cac/bin/cac-clip" ]]; then
+          rm -f "$tmp_clip_bin" 2>/dev/null || true
+          _die "failed to install missing host binary ${host_art} into ${HOME}/.cac/bin/cac-clip"
+        fi
         echo "  Installed missing host binary: $(_green "$host_art")" >&2
       fi
     fi
@@ -680,8 +695,48 @@ _self_download_latest_stable_release() {
   printf '%s\n' "$zip_path"
 }
 
+_self_install_pid_is_live() {
+  local pid="${1:-}" cmdline=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != "$$" ]] || return 1
+  if command -v ps >/dev/null 2>&1; then
+    cmdline="$(ps -p "$pid" -o args= 2>/dev/null || ps -p "$pid" -o command= 2>/dev/null || true)"
+    [[ -n "$cmdline" ]] || return 1
+    case "$cmdline" in
+      *install.sh*|*install-stable.sh*|*install-lan.sh*|*cmd_self.sh*|*cac*)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
+_self_write_install_state() {
+  local state_file="${HOME}/.cac/.install-state" tmp_file=""
+  local stage="$1" backup_dir="${2:-}"
+  mkdir -p "${HOME}/.cac" || return 1
+  tmp_file="$(umask 077 && mktemp "${state_file}.tmp.XXXXXX")" || return 1
+  if {
+    printf 'STAGE=%s\n' "$stage"
+    printf 'PID=%s\n' "$$"
+    printf 'BACKUP_DIR=%s\n' "$backup_dir"
+    printf 'SOURCE_DIR=%s\n' "${HOME}/.cac/source"
+  } > "$tmp_file" && chmod 0600 "$tmp_file" && mv -f "$tmp_file" "$state_file"; then
+    return 0
+  fi
+  rm -f "$tmp_file" 2>/dev/null || true
+  return 1
+}
+
+_self_clear_install_state() {
+  rm -f "${HOME}/.cac/.install-state" "${HOME}/.cac/.install-state.tmp."* 2>/dev/null || true
+}
+
 _self_cmd_upgrade() {
   local source="" tmp_dir="" backup_dir="" install_dir="" elapsed cleanup_package=0
+  local state_file="${HOME}/.cac/.install-state" reused_backup=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --cleanup-package) cleanup_package=1; shift ;;
@@ -728,23 +783,55 @@ PY
     _self_safe_rm_path "$tmp_dir" || true
     return 1
   }
-  backup_dir="$(mktemp -d "${HOME}/.cac/.upgrade-backup.XXXXXX")" || {
-    _self_safe_rm_path "$tmp_dir" || true
-    return 1
-  }
+
+  if [[ -f "$state_file" ]]; then
+    local prev_pid="" prev_stage="" prev_backup=""
+    prev_pid="$(awk -F= '$1=="PID"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+    prev_stage="$(awk -F= '$1=="STAGE"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+    prev_backup="$(awk -F= '$1=="BACKUP_DIR"{print substr($0, index($0, "=") + 1); exit}' "$state_file" 2>/dev/null || true)"
+    if _self_install_pid_is_live "$prev_pid"; then
+      _self_safe_rm_path "$tmp_dir" || true
+      printf '%b\n' "$(_red "error:") another cac install/upgrade (PID ${prev_pid}, stage=${prev_stage:-unknown}) is currently in progress" >&2
+      return 1
+    fi
+    if [[ -n "$prev_backup" && -d "$prev_backup" && -f "${prev_backup}/backup-complete" ]]; then
+      echo "$(_yellow "warning:") detected interrupted prior upgrade (stage=${prev_stage:-unknown}); reusing pre-crash backup: ${prev_backup}" >&2
+      backup_dir="$prev_backup"
+      reused_backup=1
+    else
+      _self_clear_install_state
+    fi
+  fi
+
+  if [[ "$reused_backup" -eq 0 ]]; then
+    backup_dir="$(mktemp -d "${HOME}/.cac/.upgrade-backup.XXXXXX")" || {
+      _self_safe_rm_path "$tmp_dir" || true
+      return 1
+    }
+  fi
 
   echo "Upgrading cac from $(_cyan "$install_dir") ..."
   _timer_start
-  if ! _self_backup_current_install "$backup_dir" "$install_dir"; then
+  if [[ "$reused_backup" -eq 0 ]]; then
+    if ! _self_backup_current_install "$backup_dir" "$install_dir"; then
+      _self_safe_rm_path "$tmp_dir" || true
+      _self_cleanup_state_dir "$backup_dir"
+      printf '%b\n' "$(_red "error:") failed to back up existing ~/.cac installation; aborting upgrade without modifying ~/.cac" >&2
+      return 1
+    fi
+  fi
+
+  if ! _self_write_install_state "syncing" "$backup_dir"; then
     _self_safe_rm_path "$tmp_dir" || true
-    _self_cleanup_state_dir "$backup_dir"
-    printf '%b\n' "$(_red "error:") failed to back up existing ~/.cac installation; aborting upgrade without modifying ~/.cac" >&2
+    [[ "$reused_backup" -eq 0 ]] && _self_cleanup_state_dir "$backup_dir"
+    printf '%b\n' "$(_red "error:") failed to write upgrade transaction journal (${state_file})" >&2
     return 1
   fi
 
-  if (cd "$install_dir" && bash install.sh --yes) \
-    && _self_validate_upgraded_install \
+  if (cd "$install_dir" && CAC_UPGRADE_MANAGED=1 CAC_INSTALL_VERIFY=1 bash install.sh --yes) \
+    && CAC_INSTALL_VERIFY=1 _self_validate_upgraded_install \
     && _self_validate_preserved_state "$backup_dir"; then
+    _self_clear_install_state
     _self_safe_rm_path "$tmp_dir" || true
     _self_cleanup_state_dir "$backup_dir"
     elapsed=$(_timer_elapsed)
@@ -759,9 +846,11 @@ PY
   fi
 
   echo "$(_yellow "warning:") upgrade failed; rolling back previous install" >&2
+  _self_write_install_state "rolling_back" "$backup_dir" || true
   if _self_restore_install_backup "$backup_dir" \
-    && _self_validate_upgraded_install \
+    && CAC_INSTALL_VERIFY=1 _self_validate_upgraded_install \
     && _self_validate_preserved_state "$backup_dir"; then
+    _self_clear_install_state
     _self_safe_rm_path "$tmp_dir" || true
     _self_cleanup_state_dir "$backup_dir"
     printf '%b\n' "$(_red "error:") upgrade failed and previous install was restored" >&2
@@ -770,6 +859,7 @@ PY
 
   _self_safe_rm_path "$tmp_dir" || true
   printf '%b\n' "$(_red "error:") upgrade failed and automatic rollback failed; backup preserved at: $backup_dir" >&2
+  printf '%b\n' "$(_yellow "hint:") recover with: cac --recover-upgrade" >&2
   return 1
 }
 
@@ -1224,7 +1314,7 @@ _self_cmd_update_lan() {
 
   local installed_ver=""
   installed_ver="$(_self_installed_cli_version 2>/dev/null || true)"
-  if [[ "$force" != "1" && -n "$installed_ver" && "$ref" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  if [[ "$force" != "1" && -n "$installed_ver" && ! -f "${HOME}/.cac/.install-state" && "$ref" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
     if [[ "$(_normalize_release_version "$ref")" == "$(_normalize_release_version "$installed_ver")" ]]; then
       echo "  Target ref: $(_green "$ref")" >&2
       echo "  Current version: $(_green "v${installed_ver}")" >&2
@@ -1241,7 +1331,7 @@ _self_cmd_update_lan() {
       first == "" { first = $1 }
       END { print (deref != "" ? deref : first) }
     ' || true)"
-    if [[ "$force" != "1" && -n "$installed_ver" && -n "$remote_sha" && -f "$lan_rev_file" ]]; then
+    if [[ "$force" != "1" && -n "$installed_ver" && ! -f "${HOME}/.cac/.install-state" && -n "$remote_sha" && -f "$lan_rev_file" ]]; then
       saved_sha="$(tr -d ' \t\r\n' < "$lan_rev_file" 2>/dev/null || true)"
       if [[ -n "$saved_sha" && "$remote_sha" == "$saved_sha" ]]; then
         echo "  Target ref: $(_green "$ref") (${remote_sha::10})" >&2

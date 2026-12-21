@@ -739,6 +739,7 @@ except ImportError:
 
 path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip, direct_dns, tun_addr = sys.argv[1:10]
 allow_raw = os.environ["CAC_ALLOW_LAN_CIDRS"] if "CAC_ALLOW_LAN_CIDRS" in os.environ else None
+direct_kw_raw = os.environ["CAC_DIRECT_DOMAIN_KEYWORDS"] if "CAC_DIRECT_DOMAIN_KEYWORDS" in os.environ else None
 bootstrap_dns = os.environ.get("CAC_BOOTSTRAP_DNS_SERVER", "")
 patch_gateway_config(
     path,
@@ -749,6 +750,7 @@ patch_gateway_config(
     dind_lan_subnet=dind_lan_subnet,
     dind_ip=dind_ip,
     allow_lan_cidrs_raw=allow_raw,
+    direct_domain_keywords_raw=direct_kw_raw,
     direct_dns_server=direct_dns,
     bootstrap_dns_server=bootstrap_dns,
     tun_address=tun_addr,

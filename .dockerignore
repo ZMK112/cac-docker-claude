@@ -5,7 +5,8 @@ docs
 node_modules
 dist
 docker/.env
-docker/.env.example
+docker/.env.*
+!docker/.env.example
 docker/.secrets
 docker/data
 tests

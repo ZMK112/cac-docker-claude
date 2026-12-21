@@ -2191,18 +2191,100 @@ _dk_wait_net_ready() {
   return 1
 }
 
+_dk_check_main_net_restart_drift() {
+  local container_name="" target_ref="" raw_inspect="" line="" k="" v="" desired="" drifted=""
+  container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
+  container_name="${container_name:-boris-main}"
+  if [[ ${#_dk_compose_base[@]} -gt 0 ]]; then
+    target_ref="$(_dk_compose ps -aq "$_dk_service" 2>/dev/null | head -n 1 || true)"
+    target_ref="${target_ref%$'\r'}"
+  fi
+  target_ref="${target_ref:-$container_name}"
+  raw_inspect="$(_dk_host_docker inspect -f '{{range .Config.Env}}ENV:{{println .}}{{end}}{{range .NetworkSettings.Networks}}IP:{{println .IPAddress}}{{end}}' "$target_ref" 2>/dev/null || true)"
+  [[ -n "$raw_inspect" ]] || return 0
+
+  local run_gw="" run_main="" run_lan="" run_ssh_port="" run_ssh_en="" run_ips="" ip_matched=0 ip_item=""
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ENV:*)
+        line="${line#ENV:}"
+        [[ "$line" == *=* ]] || continue
+        k="${line%%=*}"
+        v="${line#*=}"
+        case "$k" in
+          CAC_GATEWAY_IP) run_gw="$v" ;;
+          CAC_MAIN_IP) run_main="$v" ;;
+          CAC_LAN_SUBNET) run_lan="$v" ;;
+          CAC_SSH_CONTAINER_PORT) run_ssh_port="$v" ;;
+          CAC_ENABLE_SSH) run_ssh_en="$v" ;;
+        esac
+        ;;
+      IP:*)
+        ip_item="${line#IP:}"
+        [[ -n "$ip_item" ]] && run_ips+="${run_ips:+,}${ip_item}"
+        ;;
+    esac
+  done <<<"$raw_inspect"
+
+  if [[ -n "$run_gw" ]]; then
+    desired="${CAC_GATEWAY_IP:-$(_dk_read_env CAC_GATEWAY_IP)}"
+    desired="${desired:-192.168.188.2}"
+    [[ "$run_gw" != "$desired" ]] && drifted+="  - CAC_GATEWAY_IP: running=${run_gw} vs config=${desired}"$'\n'
+  fi
+  desired="${CAC_MAIN_IP:-$(_dk_read_env CAC_MAIN_IP)}"
+  desired="${desired:-192.168.188.10}"
+  if [[ -n "$run_main" ]]; then
+    [[ "$run_main" != "$desired" ]] && drifted+="  - CAC_MAIN_IP: running=${run_main} vs config=${desired}"$'\n'
+  elif [[ -n "$run_ips" ]]; then
+    ip_matched=0
+    case ",${run_ips}," in
+      *",${desired},"*) ip_matched=1 ;;
+    esac
+    [[ "$ip_matched" -eq 0 ]] && drifted+="  - CAC_MAIN_IP: running=${run_ips} vs config=${desired}"$'\n'
+  fi
+  if [[ -n "$run_lan" ]]; then
+    desired="${CAC_LAN_SUBNET:-$(_dk_read_env CAC_LAN_SUBNET)}"
+    desired="${desired:-192.168.188.0/24}"
+    [[ "$run_lan" != "$desired" ]] && drifted+="  - CAC_LAN_SUBNET: running=${run_lan} vs config=${desired}"$'\n'
+  fi
+  if [[ -n "$run_ssh_port" ]]; then
+    desired="${CAC_SSH_CONTAINER_PORT:-$(_dk_read_env CAC_SSH_CONTAINER_PORT)}"
+    desired="${desired:-22}"
+    [[ "$run_ssh_port" != "$desired" ]] && drifted+="  - CAC_SSH_CONTAINER_PORT: running=${run_ssh_port} vs config=${desired}"$'\n'
+  fi
+  if [[ -n "$run_ssh_en" ]]; then
+    desired="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
+    desired="${desired:-1}"
+    [[ "$run_ssh_en" != "$desired" ]] && drifted+="  - CAC_ENABLE_SSH: running=${run_ssh_en} vs config=${desired}"$'\n'
+  fi
+
+  if [[ -n "$drifted" ]]; then
+    _err "Refusing net-only restart: running workstation container (${container_name}) differs from current gateway config:"
+    printf '%s' "$drifted" >&2
+    _info "Run full stack restart instead so workstation and gateway stay aligned: \033[1mcac docker restart\033[0m"
+    return 1
+  fi
+  return 0
+}
+
 _dk_restart_net_only() {
   local workspace_host="" main_state="" proxy_kind="" proxy_source=""
   _dk_init || return 1
   _dk_load_env
+  main_state="$(_dk_container_state)"
+  case "$main_state" in
+    running|restarting|paused)
+      _dk_check_main_net_restart_drift || return 1
+      ;;
+  esac
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
   proxy_source="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
-  if [[ "$proxy_kind" == "mihomo-chain" && -n "$proxy_source" && -f "$proxy_source" ]]; then
+  if [[ "${_dk_skip_mihomo_refresh:-0}" != "1" && "$proxy_kind" == "mihomo-chain" && -n "$proxy_source" && -f "$proxy_source" ]]; then
     _info "Refreshing sing-box config from Mihomo YAML: \033[1m${proxy_source}\033[0m"
     _dk_refresh_mihomo_chain_configs "$proxy_source" || return 1
     _dk_load_env
   fi
-  main_state="$(_dk_container_state)"
   workspace_host="$(_dk_workspace_host_mounted 2>/dev/null || _dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
   _info "Restarting network gateway only (workstation container stays running)..."
   _dk_net_only_compose=1 _dk_skip_dind_host_preflight=1 CAC_WORKSPACE_HOST="$workspace_host" _dk_compose up -d --no-deps --force-recreate "$_dk_net_service" || return 1
