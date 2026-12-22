@@ -999,22 +999,49 @@ def patch_gateway_config(
 
         filtered_rules.append(r)
 
-    # Ensure unconditional ip_is_private: reject exists AND precedes any domain_keyword direct rule.
+    domain_rule_keys = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
+
+    def _is_pure_domain_direct(rule: dict[str, Any]) -> bool:
+        return (
+            rule.get("outbound") in direct_tags
+            and any(k in rule for k in domain_rule_keys)
+            and "ip_cidr" not in rule
+        )
+
+    # Ensure unconditional ip_is_private: reject exists AND precedes ALL pure domain-matching
+    # direct rules (domain, domain_suffix, domain_keyword, domain_regex) while remaining AFTER
+    # approved direct ip_cidr rules.
     reject_idx = next(
         (i for i, r in enumerate(filtered_rules) if _is_unconditional_private_reject(r)),
         None,
     )
-    first_kw_idx = next(
-        (i for i, r in enumerate(filtered_rules) if "domain_keyword" in r and r.get("outbound") in direct_tags),
-        len(filtered_rules),
-    )
     if reject_idx is None:
-        filtered_rules.insert(first_kw_idx, {"ip_is_private": True, "action": "reject"})
-        reject_idx = first_kw_idx
-    elif reject_idx > first_kw_idx:
-        reject_rule = filtered_rules.pop(reject_idx)
-        filtered_rules.insert(first_kw_idx, reject_rule)
-        reject_idx = first_kw_idx
+        last_direct_cidr_idx = max(
+            (i for i, r in enumerate(filtered_rules) if r.get("outbound") in direct_tags and "ip_cidr" in r),
+            default=-1,
+        )
+        if last_direct_cidr_idx >= 0:
+            reject_idx = last_direct_cidr_idx + 1
+        else:
+            reject_idx = next(
+                (i for i, r in enumerate(filtered_rules) if _is_pure_domain_direct(r)),
+                len(filtered_rules),
+            )
+        filtered_rules.insert(reject_idx, {"ip_is_private": True, "action": "reject"})
+
+    # Relocate any pure domain-matching direct rules that preceded ip_is_private: reject so
+    # sniffed TLS SNI / HTTP Host headers can never bypass private-LAN blocking.
+    pre_reject_domain_direct: list[dict[str, Any]] = []
+    reordered: list[dict[str, Any]] = []
+    for i, r in enumerate(filtered_rules):
+        if i < reject_idx and _is_pure_domain_direct(r):
+            pre_reject_domain_direct.append(r)
+        else:
+            reordered.append(r)
+    reject_idx -= len(pre_reject_domain_direct)
+    if pre_reject_domain_direct:
+        reordered[reject_idx + 1 : reject_idx + 1] = pre_reject_domain_direct
+    filtered_rules = reordered
 
     if explicit_keywords_override and override_keywords:
         # Append direct domain_keyword rule at the end so it NEVER shadows Mihomo policy
@@ -1023,7 +1050,6 @@ def patch_gateway_config(
 
     # Scope route sniffing to DNS-only when no domain-matching route rules remain, or enable full
     # sniffing when domain rules (including explicit direct domain keywords) are present.
-    domain_rule_keys = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
     needs_domain_sniff = any(
         isinstance(r, dict) and any(k in r for k in domain_rule_keys)
         for r in filtered_rules
@@ -1056,6 +1082,20 @@ def patch_gateway_config(
     while preamble_end < len(filtered_rules) and _is_preamble_rule(filtered_rules[preamble_end]):
         preamble_end += 1
     filtered_rules.insert(preamble_end, imds_rule)
+
+    # Post-patch fail-closed security order check: IMDS reject precedes all routing rules, and
+    # no pure domain-matching direct rule may precede unconditional ip_is_private: reject.
+    final_reject_idx = next(
+        (i for i, r in enumerate(filtered_rules) if _is_unconditional_private_reject(r)),
+        None,
+    )
+    if final_reject_idx is None:
+        raise ValueError("patched sing-box config is missing unconditional ip_is_private reject rule")
+    for idx, rule in enumerate(filtered_rules):
+        if idx < preamble_end and ("outbound" in rule or rule.get("ip_is_private") is True):
+            raise ValueError("patched sing-box config has routing rule ahead of IMDS reject")
+        if idx < final_reject_idx and _is_pure_domain_direct(rule):
+            raise ValueError("patched sing-box config has pure domain direct rule ahead of ip_is_private reject")
 
     route["rules"] = filtered_rules
 

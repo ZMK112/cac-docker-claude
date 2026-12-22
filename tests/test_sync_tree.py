@@ -238,6 +238,44 @@ class SyncTreeTests(unittest.TestCase):
             self.assertFalse((dst / "docker" / "stale_dir").exists())
             self.assertEqual((dst / "docker" / "Dockerfile").read_text(encoding="utf-8"), "FROM scratch\n")
 
+    def test_sync_tree_does_not_mutate_external_hardlinks_on_overwrite_or_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            dst = root / "dst"
+            outside = root / "outside"
+            src.mkdir()
+            dst.mkdir()
+            outside.mkdir()
+
+            # 1) Writable hardlink at dst: overwriting via sync_tree must replace atomically without mutating outside file.
+            ext_overwrite = outside / "shared-overwrite.txt"
+            ext_overwrite.write_text("external-original\n", encoding="utf-8")
+            os.link(ext_overwrite, dst / "app.txt")
+            (src / "app.txt").write_text("new-release-content\n", encoding="utf-8")
+
+            # 2) Read-only hardlink at dst marked stale for deletion: deleting must NOT chmod the shared inode.
+            ext_ro = outside / "shared-readonly.txt"
+            ext_ro.write_text("keep-readonly\n", encoding="utf-8")
+            ext_ro.chmod(0o444)
+            os.link(ext_ro, dst / "stale-link.txt")
+
+            try:
+                sync_tree.sync_tree(
+                    str(src),
+                    str(dst),
+                    exclude_paths=set(),
+                    exclude_names=(),
+                    delete=True,
+                )
+                self.assertEqual((dst / "app.txt").read_text(encoding="utf-8"), "new-release-content\n")
+                self.assertEqual(ext_overwrite.read_text(encoding="utf-8"), "external-original\n")
+                self.assertNotEqual((dst / "app.txt").stat().st_ino, ext_overwrite.stat().st_ino)
+                self.assertFalse((dst / "stale-link.txt").exists())
+                self.assertEqual(ext_ro.stat().st_mode & 0o777, 0o444)
+            finally:
+                ext_ro.chmod(0o644)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2001,6 +2001,7 @@ MOCK
     start_ws_seen=""
     net_restart_calls=0
     _dk_cmd_stop() { stop_calls=$((stop_calls + 1)); return 0; }
+    # shellcheck disable=SC2120  # called with workspace arg inside sourced _dk_cmd_restart
     _dk_cmd_start() { start_calls=$((start_calls + 1)); start_ws_seen="${1:-}"; return 0; }
     _dk_restart_net_only() { net_restart_calls=$((net_restart_calls + 1)); return 0; }
 
@@ -2312,6 +2313,7 @@ MOCK_PY
     cp "$repo_root/docker/lib/mounts.py" "$m7_dir/lib/mounts.py"
     _docker_dir() { printf '%s\n' "$m7_dir"; }
     _dk_mounts_compose_file() { printf '%s/docker-compose.mounts.yml\n' "$m7_dir"; }
+    # shellcheck disable=SC2034  # consumed by sourced _dk_mounts_refresh_compose
     CAC_DOCKER_DIR="$m7_dir"
     printf '[]\n' > "$m7_dir/mounts.json"
     printf 'stale: 1\n' > "$m7_dir/docker-compose.mounts.yml"
@@ -3134,9 +3136,9 @@ EOF
             one_missing:cac07_cac_dind_rootless_data) return 0 ;;
             one_in_use:cac07_cac_dind_data) echo 'Error: no such volume' >&2; return 1 ;;
             one_in_use:cac07_cac_dind_rootless_data) return 0 ;;
-            both_ok:*) return 0 ;;
+            both_ok:cac07_cac_dind_data|both_ok:cac07_cac_dind_rootless_data) return 0 ;;
+            *) echo 'Error: no such volume' >&2; return 1 ;;
           esac
-          return 1
         fi
         if [[ \"\${1:-}\" == \"volume\" && \"\${2:-}\" == \"rm\" ]]; then
           if [[ \"$vol_state\" == \"one_in_use\" && \"\${3:-}\" == \"cac07_cac_dind_rootless_data\" ]]; then
@@ -4890,8 +4892,11 @@ PY55D
     (
       export PATH="${nft_bin}:${PATH}"
       export CAC_NFT_LOG="$nft_log"
+      # shellcheck disable=SC2034  # consumed inside dynamically sourced install_ssh_bypass_routes
       CAC_ENABLE_SSH=0
+      # shellcheck disable=SC2034
       CAC_ENABLE_DIND=1
+      # shellcheck disable=SC2034
       CAC_LAN_SUBNET="192.168.188.0/24"
       # shellcheck disable=SC2034  # consumed inside dynamically sourced install_ssh_bypass_routes
       CAC_DIND_LAN_SUBNET="192.168.189.0/24"
@@ -4969,6 +4974,7 @@ PY55G2
       rm -f "$gh_called"
       _dk_clip_download_from_lan_https() { return 2; }
       _self_curl_github() { touch "$gh_called"; return 0; }
+      # shellcheck disable=SC2034  # consumed by sourced _dk_clip_download_release_binary
       CAC_LAN_HTTPS_URL="https://lan.example/repo"
       unset CAC_UPDATE_SOURCE
       ! _dk_clip_download_release_binary "$tmp55/bin-lan" 1
@@ -6267,5 +6273,267 @@ bad_harness = harness.replace("CAC_EBPF_TPROXY_MARK=0x2080", "CAC_EBPF_TPROXY_MA
 res = subprocess.run(["bash", "-c", bad_harness], capture_output=True, text=True)
 assert res.returncode != 0 and "Invalid CAC_EBPF_TPROXY_MARK" in res.stderr, (res.returncode, res.stderr)
 PY
+  )
+)
+
+# 59. Codex v0.2.38 audit regression suite (H2 install lock, H3 package-source whitelist, H4 secrets dir safety, M1 Mihomo refresh fail-closed).
+(
+  set -euo pipefail
+  tmp59="$tmp_dir/codex38"
+  mkdir -p "$tmp59"
+
+  # 59a (H2): Atomic cross-process install/upgrade/recovery lock blocks concurrent install.sh,
+  # cac self upgrade, cac --recover-upgrade, and normal cac execution, while reclaiming stale dead-PID locks.
+  (
+    h2_home="$tmp59/h2-home"
+    mkdir -p "$h2_home"
+    HOME="$h2_home" bash "$repo_root/install.sh" --yes >/dev/null
+
+    # Simulate a live upgrade holder process matching install_pid_is_live (*cac*).
+    bash -c 'exec -a cac-upgrade-holder sleep 30' &
+    holder_pid=$!
+    trap 'kill "$holder_pid" 2>/dev/null || true' EXIT
+
+    mkdir -p "$h2_home/.cac/.install.lock"
+    printf '%s\n' "$holder_pid" > "$h2_home/.cac/.install.lock/pid"
+
+    # 1) Direct install.sh must fail while lock is held.
+    lock_err=""
+    if lock_err="$(HOME="$h2_home" bash "$repo_root/install.sh" --yes 2>&1)"; then
+      echo "expected direct install.sh to fail while install lock is held" >&2
+      exit 1
+    fi
+    grep -q 'currently in progress' <<<"$lock_err"
+
+    # 2) cac --recover-upgrade must also fail while lock is held.
+    rec_err=""
+    if rec_err="$(HOME="$h2_home" "$h2_home/.cac/bin/cac" --recover-upgrade 2>&1)"; then
+      echo "expected cac --recover-upgrade to fail while install lock is held" >&2
+      exit 1
+    fi
+    grep -q 'currently in progress' <<<"$rec_err"
+
+    # 3) Normal cac invocation must fail while lock is held (even before .install-state exists).
+    cli_err=""
+    if cli_err="$(HOME="$h2_home" "$h2_home/.cac/bin/cac" docker help 2>&1)"; then
+      echo "expected normal cac command to fail while install lock is held" >&2
+      exit 1
+    fi
+    grep -q 'currently in progress' <<<"$cli_err"
+
+    # 4) _self_cmd_upgrade must fail while lock is held.
+    self_err=""
+    if self_err="$(HOME="$h2_home" bash -euo pipefail -c "
+      export CAC_ROOT='$repo_root'
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_self.sh'
+      _self_cmd_upgrade '$repo_root'
+    " 2>&1)"; then
+      echo "expected _self_cmd_upgrade to fail while install lock is held" >&2
+      exit 1
+    fi
+    grep -q 'currently in progress' <<<"$self_err"
+
+    # 5) After holder dies, stale lock is atomically reclaimed and direct install succeeds cleanly.
+    kill "$holder_pid" 2>/dev/null || true
+    wait "$holder_pid" 2>/dev/null || true
+    HOME="$h2_home" bash "$repo_root/install.sh" --yes >/dev/null
+    [[ ! -d "$h2_home/.cac/.install.lock" ]]
+  )
+
+  # 59b (H3): scripts/package-source.sh uses Git tracked-file whitelist (and dynamic exclusions in non-git fallback),
+  # never leaking custom CAC_DATA, custom CAC_DOCKER_SECRETS_DIR, or docker/.env.lock.
+  (
+    h3_git="$tmp59/h3-git-repo"
+    h3_nongit="$tmp59/h3-nongit-tree"
+    h3_out1="$tmp59/h3-out-git"
+    h3_out2="$tmp59/h3-out-nongit"
+    mkdir -p "$h3_git/scripts" "$h3_git/docker/lib" "$h3_out1" "$h3_out2"
+    cp "$repo_root/scripts/package-source.sh" "$h3_git/scripts/"
+    cp "$repo_root/docker/lib/dotenv.py" "$repo_root/docker/lib/sync_tree.py" "$h3_git/docker/lib/"
+    printf '#!/usr/bin/env bash\necho ok\n' > "$h3_git/cac"
+    chmod +x "$h3_git/cac"
+    printf 'PROXY_URI=\n' > "$h3_git/docker/.env.example"
+    git -C "$h3_git" init -q
+    git -C "$h3_git" -c user.name=test -c user.email=test@example.com add cac scripts/package-source.sh docker/lib/dotenv.py docker/lib/sync_tree.py docker/.env.example
+    git -C "$h3_git" -c user.name=test -c user.email=test@example.com commit -q -m init
+
+    # Plant untracked custom CAC_DATA, custom CAC_DOCKER_SECRETS_DIR, and docker/.env.lock.
+    mkdir -p "$h3_git/docker/local-state" "$h3_git/docker/private-runtime"
+    printf 'CAC_DATA=./local-state\nCAC_DOCKER_SECRETS_DIR=./private-runtime\nPROXY_URI=socks5://127.0.0.1:1080\n' > "$h3_git/docker/.env"
+    printf 'secret-token\n' > "$h3_git/docker/private-runtime/net.env"
+    printf 'ssh-private-key\n' > "$h3_git/docker/local-state/id_ed25519"
+    : > "$h3_git/docker/.env.lock"
+
+    OUT_DIR="$h3_out1" PKG_VERSION="v0.0.1-h3git" bash "$h3_git/scripts/package-source.sh" >/dev/null
+    python3 - "$h3_out1/cac-docker-claude-source-v0.0.1-h3git.zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    names = zf.namelist()
+assert any(n.endswith("/docker/.env.example") for n in names), names
+for bad in ("local-state", "private-runtime", "docker/.env.lock", "id_ed25519", "net.env"):
+    assert not any(bad in n for n in names), f"leaked {bad} in {names}"
+assert not any(n.endswith("/docker/.env") for n in names), names
+PY
+
+    # Also test non-Git fallback copy (no .git directory): dynamic exclusions must still drop custom dirs and .env.lock.
+    cp -R "$h3_git" "$h3_nongit"
+    rm -rf "$h3_nongit/.git"
+    OUT_DIR="$h3_out2" PKG_VERSION="v0.0.1-h3nogit" bash "$h3_nongit/scripts/package-source.sh" >/dev/null
+    python3 - "$h3_out2/cac-docker-claude-source-v0.0.1-h3nogit.zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    names = zf.namelist()
+assert any(n.endswith("/docker/.env.example") for n in names), names
+for bad in ("local-state", "private-runtime", "docker/.env.lock", "id_ed25519", "net.env"):
+    assert not any(bad in n for n in names), f"leaked {bad} in {names}"
+assert not any(n.endswith("/docker/.env") for n in names), names
+PY
+  )
+
+  # 59c (H4): _dk_sync_secret_files enforces safe path checks, refuses symlinks, refuses non-empty
+  # unowned directories without chmodding them, and never rmtree's a directory named net.env/cac.env.
+  (
+    h4_dir="$tmp59/h4"
+    h4_docker="$h4_dir/docker"
+    mkdir -p "$h4_docker/lib" "$h4_dir/shared-proj" "$h4_dir/real-target"
+    cp "$repo_root/docker/lib/dotenv.py" "$h4_docker/lib/"
+    touch "$h4_docker/docker-compose.yml" "$h4_docker/.env"
+    printf 'user-file\n' > "$h4_dir/shared-proj/important.txt"
+    chmod 0755 "$h4_dir/shared-proj"
+    ln -s "$h4_dir/real-target" "$h4_dir/link-secrets"
+
+    h4_home="$h4_dir/home"
+    mkdir -p "$h4_home"
+
+    # 1) Refuses $HOME without modifying permissions.
+    if HOME="$h4_home" CAC_DOCKER_DIR="$h4_docker" CAC_DOCKER_SECRETS_DIR="$h4_home" bash -euo pipefail -c "
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_docker_common.sh'
+      _dk_env_file='$h4_docker/.env'
+      _dk_sync_secret_files
+    " >/dev/null 2>&1; then
+      echo "expected _dk_sync_secret_files to refuse HOME" >&2
+      exit 1
+    fi
+
+    # 2) Refuses symlink secrets dir without unlinking it.
+    if HOME="$h4_home" CAC_DOCKER_DIR="$h4_docker" CAC_DOCKER_SECRETS_DIR="$h4_dir/link-secrets" bash -euo pipefail -c "
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_docker_common.sh'
+      _dk_env_file='$h4_docker/.env'
+      _dk_sync_secret_files
+    " >/dev/null 2>&1; then
+      echo "expected _dk_sync_secret_files to refuse symlink secrets dir" >&2
+      exit 1
+    fi
+    [[ -L "$h4_dir/link-secrets" ]]
+
+    # 3) Refuses non-empty unowned shared directory without modifying its 0755 mode or deleting contents.
+    if HOME="$h4_home" CAC_DOCKER_DIR="$h4_docker" CAC_DOCKER_SECRETS_DIR="$h4_dir/shared-proj" bash -euo pipefail -c "
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_docker_common.sh'
+      _dk_env_file='$h4_docker/.env'
+      _dk_sync_secret_files
+    " >/dev/null 2>&1; then
+      echo "expected _dk_sync_secret_files to refuse non-empty unowned directory" >&2
+      exit 1
+    fi
+    [[ "$(stat -c %a "$h4_dir/shared-proj" 2>/dev/null || stat -f %Lp "$h4_dir/shared-proj")" == "755" ]]
+    [[ -f "$h4_dir/shared-proj/important.txt" ]]
+
+    # 4) Refuses directory at net.env inside an owned secrets dir instead of rmtree'ing it.
+    mkdir -p "$h4_dir/owned-secrets/net.env"
+    printf 'keep\n' > "$h4_dir/owned-secrets/net.env/precious.txt"
+    printf 'cac-docker-claude secrets directory\n' > "$h4_dir/owned-secrets/.cac-secrets-dir"
+    if HOME="$h4_home" CAC_DOCKER_DIR="$h4_docker" CAC_DOCKER_SECRETS_DIR="$h4_dir/owned-secrets" bash -euo pipefail -c "
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_docker_common.sh'
+      _dk_env_file='$h4_docker/.env'
+      _dk_sync_secret_files
+    " >/dev/null 2>&1; then
+      echo "expected _dk_sync_secret_files to refuse directory at net.env" >&2
+      exit 1
+    fi
+    [[ -f "$h4_dir/owned-secrets/net.env/precious.txt" ]]
+
+    # 5) Clean custom secrets dir succeeds, writes ownership marker and 0600 net.env/cac.env.
+    HOME="$h4_home" CAC_DOCKER_DIR="$h4_docker" CAC_DOCKER_SECRETS_DIR="$h4_dir/clean-secrets" PROXY_URI="socks5://127.0.0.1:1080" bash -euo pipefail -c "
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_docker_common.sh'
+      _dk_env_file='$h4_docker/.env'
+      _dk_sync_secret_files
+    "
+    [[ -f "$h4_dir/clean-secrets/.cac-secrets-dir" ]]
+    [[ -f "$h4_dir/clean-secrets/net.env" ]]
+    [[ -f "$h4_dir/clean-secrets/cac.env" ]]
+  )
+
+  # 59d (M1): Both _dk_cmd_start and _dk_cmd_rebuild fail closed when Mihomo YAML source exists
+  # and _dk_refresh_mihomo_chain_configs fails (never starting/recreating with stale cached config).
+  (
+    m1_dir="$tmp59/m1"
+    mkdir -p "$m1_dir/docker" "$m1_dir/ws"
+    touch "$m1_dir/docker/docker-compose.yml"
+    printf 'bad: [yaml\n' > "$m1_dir/chain.yaml"
+    cat > "$m1_dir/docker/.env" <<EOF
+PROXY_URI=mihomo-chain://generated
+CAC_PROXY_CONFIG_KIND=mihomo-chain
+CAC_PROXY_CHAIN_SOURCE=$m1_dir/chain.yaml
+CAC_SINGBOX_CONFIG_B64=e30=
+CAC_DATA=$m1_dir/data
+EOF
+    mkdir -p "$m1_dir/data"
+
+    # 1) _dk_cmd_start must abort before calling _dk_compose when refresh fails.
+    m1_start_err=""
+    if m1_start_err="$(CAC_DOCKER_DIR="$m1_dir/docker" CAC_WORKSPACE_HOST="$m1_dir/ws" bash -euo pipefail -c "
+      export CAC_ROOT='$repo_root'
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_docker_common.sh'
+      source '$repo_root/src/cmd_docker_env.sh'
+      source '$repo_root/src/cmd_docker_runtime.sh'
+      source '$repo_root/src/cmd_docker_dind.sh'
+      source '$repo_root/src/cmd_docker.sh'
+      _dk_init() { _dk_env_file='$m1_dir/docker/.env'; }
+      _dk_container_state() { echo missing; }
+      _dk_net_state() { echo missing; }
+      _dk_dind_enabled() { return 1; }
+      _dk_refresh_mihomo_chain_configs() { return 1; }
+      _dk_compose() { echo 'BUG:compose-called-on-start'; return 0; }
+      _dk_cmd_start '$m1_dir/ws'
+    " 2>&1)"; then
+      echo "expected _dk_cmd_start to fail closed when Mihomo refresh fails" >&2
+      exit 1
+    fi
+    grep -q 'refusing to start with stale cached config' <<<"$m1_start_err"
+    if grep -q 'BUG:compose-called-on-start' <<<"$m1_start_err"; then exit 1; fi
+
+    # 2) _dk_cmd_rebuild must also abort before recreating container when refresh fails.
+    m1_rebuild_err=""
+    if m1_rebuild_err="$(CAC_DOCKER_DIR="$m1_dir/docker" CAC_WORKSPACE_HOST="$m1_dir/ws" bash -euo pipefail -c "
+      export CAC_ROOT='$repo_root'
+      source '$repo_root/src/utils.sh'
+      source '$repo_root/src/cmd_docker_common.sh'
+      source '$repo_root/src/cmd_docker_env.sh'
+      source '$repo_root/src/cmd_docker_runtime.sh'
+      source '$repo_root/src/cmd_docker_dind.sh'
+      source '$repo_root/src/cmd_docker.sh'
+      _dk_init() { _dk_env_file='$m1_dir/docker/.env'; }
+      _dk_container_state() { echo running; }
+      _dk_workspace_host_mounted() { echo '$m1_dir/ws'; }
+      _dk_workspace_host_abs() { echo '$m1_dir/ws'; }
+      _dk_preserve_existing_compose_project() { _dk_preserved_compose_project=cac; return 0; }
+      _dk_should_build_local() { return 1; }
+      _dk_cmd_create() { return 0; }
+      _dk_refresh_mihomo_chain_configs() { return 1; }
+      _dk_compose() { echo 'BUG:compose-called-on-rebuild'; return 0; }
+      _dk_cmd_rebuild
+    " 2>&1)"; then
+      echo "expected _dk_cmd_rebuild to fail closed when Mihomo refresh fails" >&2
+      exit 1
+    fi
+    grep -q 'refusing to recreate container with stale cached config' <<<"$m1_rebuild_err"
+    if grep -q 'BUG:compose-called-on-rebuild' <<<"$m1_rebuild_err"; then exit 1; fi
   )
 )

@@ -211,20 +211,32 @@ for base, desc in (
 
 secrets_dir = ""
 lib_dir = ""
-if mode == "data" and docker_dir:
+if mode in ("data", "secrets") and docker_dir:
     blocked[norm_cmp(docker_dir)] = f"Docker config root ({docker_dir})"
-    secrets_dir = os.path.realpath(os.path.join(docker_dir, ".secrets"))
     lib_dir = os.path.realpath(os.path.join(docker_dir, "lib"))
-    blocked[norm_cmp(secrets_dir)] = "Docker secrets directory (.secrets)"
     blocked[norm_cmp(lib_dir)] = "Docker runtime library directory (docker/lib)"
+    if mode == "data":
+        secrets_dir = os.path.realpath(os.path.join(docker_dir, ".secrets"))
+        blocked[norm_cmp(secrets_dir)] = "Docker secrets directory (.secrets)"
+    elif mode == "secrets":
+        default_data_dir = os.path.realpath(os.path.join(docker_dir, "data"))
+        blocked[norm_cmp(default_data_dir)] = "Docker persistent data directory (docker/data)"
+        ws_env = os.environ.get("CAC_WORKSPACE_HOST", "").strip()
+        if ws_env:
+            ws_abs = os.path.realpath(ws_env)
+            blocked[norm_cmp(ws_abs)] = f"active workspace root ({ws_abs})"
+        data_env = os.environ.get("CAC_DATA", "").strip()
+        if data_env:
+            data_abs = os.path.realpath(data_env if os.path.isabs(data_env) else os.path.join(docker_dir, data_env))
+            blocked[norm_cmp(data_abs)] = f"CAC_DATA directory ({data_abs})"
 
-sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker") if mode == "data" else (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".cac")
+sensitive_home_subs = (".ssh", ".aws", ".gnupg", ".kube", ".docker") if mode in ("data", "secrets") else (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".cac")
 if home:
     blocked[norm_cmp(home)] = f"host home directory ({home})"
     for sub in sensitive_home_subs:
         sub_abs = os.path.realpath(os.path.join(home, sub))
         blocked[norm_cmp(sub_abs)] = f"host sensitive directory (~/{sub})"
-    if mode == "data":
+    if mode in ("data", "secrets"):
         cac_root = os.path.realpath(os.path.join(home, ".cac"))
         blocked[norm_cmp(cac_root)] = "host ~/.cac root directory"
         for cac_sub in ("bin", "source"):
@@ -235,6 +247,10 @@ if target_cmp in blocked:
     print(blocked[target_cmp])
     raise SystemExit(1)
 
+if mode == "secrets" and os.path.isdir(target) and os.path.lexists(os.path.join(target, ".git")):
+    print("Git repository root directory")
+    raise SystemExit(1)
+
 for sys_dir in ("/root", "/etc", "/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker"):
     for prefix in {sys_dir, os.path.realpath(sys_dir)}:
         if target_cmp.startswith(norm_cmp(prefix).rstrip("/") + "/"):
@@ -242,8 +258,8 @@ for sys_dir in ("/root", "/etc", "/proc", "/sys", "/dev", "/run", "/var/run", "/
             raise SystemExit(1)
 
 is_docker_data_subdir = False
-if mode == "data" and docker_dir:
-    if secrets_dir and target_cmp.startswith(norm_cmp(secrets_dir).rstrip("/") + "/"):
+if mode in ("data", "secrets") and docker_dir:
+    if mode == "data" and secrets_dir and target_cmp.startswith(norm_cmp(secrets_dir).rstrip("/") + "/"):
         print("path inside Docker .secrets directory")
         raise SystemExit(1)
     if lib_dir and target_cmp.startswith(norm_cmp(lib_dir).rstrip("/") + "/"):
@@ -258,7 +274,7 @@ if home:
         if target_cmp.startswith(norm_cmp(sub_abs).rstrip("/") + "/"):
             print(f"path inside sensitive directory (~/{sub})")
             raise SystemExit(1)
-    if mode == "data":
+    if mode in ("data", "secrets"):
         cac_root = os.path.realpath(os.path.join(home, ".cac"))
         bin_abs = os.path.realpath(os.path.join(cac_root, "bin"))
         if target_cmp.startswith(norm_cmp(bin_abs).rstrip("/") + "/"):
@@ -304,6 +320,22 @@ _dk_assert_safe_data_dir_path() {
   fi
   _err "Refusing to use ${reason} as CAC_DATA: ${path}"
   _info "Use a dedicated data subdirectory (such as ./data) or override with CAC_ALLOW_UNSAFE_DATA_DIR=1"
+  return 1
+}
+
+_dk_validate_secrets_dir_path() {
+  local path="$1" allow_env="${2:-CAC_ALLOW_UNSAFE_SECRETS_DIR}" docker_dir=""
+  docker_dir="$(_docker_dir)"
+  _dk_validate_host_path secrets "$path" "$allow_env" "$docker_dir"
+}
+
+_dk_assert_safe_secrets_dir_path() {
+  local path="$1" reason=""
+  if reason="$(_dk_validate_secrets_dir_path "$path" CAC_ALLOW_UNSAFE_SECRETS_DIR)"; then
+    return 0
+  fi
+  _err "Refusing to use ${reason} as CAC_DOCKER_SECRETS_DIR: ${path}"
+  _info "Use a dedicated secrets directory (such as ./.secrets) instead."
   return 1
 }
 
@@ -494,12 +526,13 @@ _dk_sync_secret_files() {
   secrets_dir="$(_dk_secrets_dir)" || return 0
   docker_dir="$(_docker_dir)"
   env_file="${_dk_env_file:-}"
+  _dk_assert_safe_secrets_dir_path "$secrets_dir" || return 1
 
   # Read secret values directly from .env / environment inside Python (never via argv,
   # preventing /proc/<pid>/cmdline exposure and Linux 128 KiB MAX_ARG_STRLEN E2BIG).
   # Skip os.replace when content and 0600 permissions already match to preserve single-file bind mount inodes.
   python3 - "$secrets_dir" "$env_file" "$docker_dir" <<'PY'
-import os, shutil, stat, sys, tempfile
+import os, stat, sys, tempfile
 from pathlib import Path
 
 secrets_dir, env_file, docker_dir = sys.argv[1:4]
@@ -519,10 +552,61 @@ def resolve_secret(key: str) -> str:
         return os.environ[key]
     return env_data.get(key, "")
 
+# Never unlink a symlink or mutate permissions on an unowned non-empty host directory.
 if os.path.islink(secrets_dir):
-    os.unlink(secrets_dir)
-os.makedirs(secrets_dir, mode=0o700, exist_ok=True)
+    print(f"error: refusing to use symlink as CAC_DOCKER_SECRETS_DIR: {secrets_dir}", file=sys.stderr)
+    raise SystemExit(1)
+if os.path.lexists(secrets_dir) and not os.path.isdir(secrets_dir):
+    print(f"error: CAC_DOCKER_SECRETS_DIR exists and is not a directory: {secrets_dir}", file=sys.stderr)
+    raise SystemExit(1)
+
+default_secrets_real = os.path.realpath(os.path.join(docker_dir, ".secrets")) if docker_dir else ""
+marker_name = ".cac-secrets-dir"
+allowed_existing = {"net.env", "cac.env", marker_name}
+if os.path.isdir(secrets_dir):
+    secrets_real = os.path.realpath(secrets_dir)
+    is_default = bool(default_secrets_real and secrets_real == default_secrets_real)
+    marker_path = os.path.join(secrets_dir, marker_name)
+    if not is_default and not (os.path.isfile(marker_path) and not os.path.islink(marker_path)):
+        try:
+            entries = os.listdir(secrets_dir)
+        except OSError as exc:
+            print(f"error: cannot inspect CAC_DOCKER_SECRETS_DIR ({secrets_dir}): {exc}", file=sys.stderr)
+            raise SystemExit(1)
+        unexpected = [
+            e for e in entries
+            if e not in allowed_existing and not (e.startswith((".net.env.", ".cac.env.")) and not os.path.isdir(os.path.join(secrets_dir, e)))
+        ]
+        if unexpected:
+            sample = ", ".join(sorted(unexpected)[:5])
+            print(
+                f"error: refusing to adopt non-empty directory as CAC_DOCKER_SECRETS_DIR ({secrets_dir}); "
+                f"unexpected entries present: {sample}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+else:
+    os.makedirs(secrets_dir, mode=0o700, exist_ok=True)
+
 os.chmod(secrets_dir, 0o700)
+
+marker_path = os.path.join(secrets_dir, marker_name)
+if os.path.islink(marker_path) or os.path.isdir(marker_path):
+    print(f"error: unsafe ownership marker in CAC_DOCKER_SECRETS_DIR: {marker_path}", file=sys.stderr)
+    raise SystemExit(1)
+if not os.path.exists(marker_path):
+    fd_m, tmp_m = tempfile.mkstemp(prefix=".cac-secrets-dir.", dir=secrets_dir)
+    try:
+        os.fchmod(fd_m, 0o600)
+        with os.fdopen(fd_m, "w", encoding="utf-8") as fh:
+            fh.write("cac-docker-claude secrets directory\n")
+        os.replace(tmp_m, marker_path)
+    except Exception:
+        try:
+            os.unlink(tmp_m)
+        except OSError:
+            pass
+        raise
 
 def encode_val(value: str) -> str:
     escaped = (
@@ -538,7 +622,13 @@ def encode_val(value: str) -> str:
 def write_secret_env(filename: str, keys: tuple[str, ...]) -> None:
     target = os.path.join(secrets_dir, filename)
     content = "".join(f"{k}={encode_val(v)}\n" for k in keys if (v := resolve_secret(k)))
-    if os.path.isfile(target) and not os.path.islink(target):
+    if os.path.islink(target):
+        print(f"error: refusing to overwrite symlink in secrets directory: {target}", file=sys.stderr)
+        raise SystemExit(1)
+    if os.path.isdir(target):
+        print(f"error: refusing to remove directory in secrets directory: {target}", file=sys.stderr)
+        raise SystemExit(1)
+    if os.path.isfile(target):
         try:
             st = os.stat(target)
             with open(target, "r", encoding="utf-8") as fh:
@@ -548,10 +638,6 @@ def write_secret_env(filename: str, keys: tuple[str, ...]) -> None:
                     return
         except OSError:
             pass
-    if os.path.isdir(target) and not os.path.islink(target):
-        shutil.rmtree(target)
-    elif os.path.islink(target):
-        os.unlink(target)
     fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", dir=secrets_dir)
     try:
         os.fchmod(fd, 0o600)

@@ -1099,3 +1099,67 @@ func TestPushFileRespectsPerPushMaxFileBytesOverrideAboveStartupCap(t *testing.T
 		t.Fatalf("unexpected syncFilesWithDedup outcome: %+v", out)
 	}
 }
+
+func TestValidateWindowsLocalFilePathBlocksUNCAndDevices(t *testing.T) {
+	// Standard local Windows drive paths are always accepted.
+	for _, okPath := range []string{
+		`C:\Users\alice\photo.png`,
+		`D:\work\notes.txt`,
+		`C:/Users/alice/doc.pdf`,
+	} {
+		if err := validateWindowsLocalFilePath(okPath, false); err != nil {
+			t.Fatalf("expected local path %q allowed, got: %v", okPath, err)
+		}
+	}
+
+	// UNC network paths are blocked by default, and permitted only when explicitly opted in.
+	for _, uncPath := range []string{
+		`\\fileserver\share\report.pdf`,
+		`//fileserver/share/report.pdf`,
+		`\\?\UNC\fileserver\share\report.pdf`,
+		`//?/UNC/fileserver/share/report.pdf`,
+	} {
+		if err := validateWindowsLocalFilePath(uncPath, false); !errors.Is(err, ErrNetworkPathBlocked) {
+			t.Fatalf("expected UNC path %q blocked by default, got: %v", uncPath, err)
+		}
+		if err := validateWindowsLocalFilePath(uncPath, true); err != nil {
+			t.Fatalf("expected UNC path %q allowed with allowNetworkPaths=true, got: %v", uncPath, err)
+		}
+	}
+
+	// Device/namespace paths and reserved DOS device names are ALWAYS blocked (even with allowNetworkPaths=true).
+	for _, devPath := range []string{
+		`\\.\PhysicalDrive0`,
+		`//./pipe/secret`,
+		`\??\C:\Windows\win.ini`,
+		`\\?\Volume{00000000-0000-0000-0000-000000000000}\file`,
+		`C:\tmp\CON`,
+		`C:\tmp\aux.txt`,
+		`C:\tmp\NUL`,
+		`C:\tmp\COM1`,
+		`C:\tmp\LPT9.log`,
+	} {
+		for _, allowNet := range []bool{false, true} {
+			if err := validateWindowsLocalFilePath(devPath, allowNet); !errors.Is(err, ErrNetworkPathBlocked) {
+				t.Fatalf("expected device path %q blocked (allowNet=%v), got: %v", devPath, allowNet, err)
+			}
+		}
+	}
+}
+
+func TestPreparePayloadBoundedEnforcesTimeout(t *testing.T) {
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	start := time.Now()
+	_, err := preparePayloadBounded(context.Background(), 40*time.Millisecond, func() (ClipboardPayload, error) {
+		<-blockCh
+		return ClipboardPayload{}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error from preparePayloadBounded, got: %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("preparePayloadBounded took too long to time out: %s", time.Since(start))
+	}
+}

@@ -22,12 +22,17 @@ func ParseInterceptMode(raw string) (InterceptMode, error) {
 	}
 }
 
-// ConflictReport summarizes pre-existing nftables / ip rule conflicts detected
+// DefaultTableName is the default nftables inet table claimed by cac-ebpf TPROXY.
+const DefaultTableName = "cac_ebpf_tproxy"
+
+// ConflictReport summarizes pre-existing nftables / ip rule / route table conflicts detected
 // before installing TPROXY or REDIRECT interception rules (design doc §2.2).
 type ConflictReport struct {
 	HasSingBoxTable    bool
 	HasKillswitchTable bool
 	HasSSHBypass       bool
+	HasTargetTable     bool
+	HasExistingRoutes  bool
 	ConflictingMark    bool
 	ConflictingTbl     bool
 	ProbeFailed        bool
@@ -39,17 +44,19 @@ func (r ConflictReport) HasConflicts() bool {
 	return r.ProbeFailed || len(r.Details) > 0
 }
 
-// ConflictCheckConfig specifies the mark and routing table that cac-ebpf intends to claim.
+// ConflictCheckConfig specifies the table, mark, and routing table that cac-ebpf intends to claim.
 type ConflictCheckConfig struct {
-	FWMark         uint32 // e.g. 0x2080 (must not collide with SSH 0x1022 or sing-box 0x2023/0x2024)
-	RouteTable     int    // e.g. 2080 (must not collide with SSH table 100+ or sing-box 2022)
-	AllowCoexist   bool   // If false (standalone mode), table inet sing-box is flagged as conflict
+	TableName    string // e.g. cac_ebpf_tproxy (defaults to DefaultTableName when empty)
+	FWMark       uint32 // e.g. 0x2080 (must not collide with SSH 0x1022 or sing-box 0x2023/0x2024)
+	RouteTable   int    // e.g. 2080 (must not collide with SSH table 100+ or sing-box 2022)
+	AllowCoexist bool   // If false (standalone mode), table inet sing-box is flagged as conflict
 }
 
 // DefaultConflictConfig picks marks/tables disjoint from net-entrypoint.sh (0x1022 / table 100+)
 // and sing-box auto_redirect (0x2023 / 0x2024 / table 2022).
 func DefaultConflictConfig() ConflictCheckConfig {
 	return ConflictCheckConfig{
+		TableName:    DefaultTableName,
 		FWMark:       0x2080,
 		RouteTable:   2080,
 		AllowCoexist: false,
@@ -66,6 +73,10 @@ var (
 // Kept pure so unit tests can exhaustively verify real gateway rulesets without CAP_NET_ADMIN.
 func InspectRules(nftRuleset, ipRules string, cfg ConflictCheckConfig) ConflictReport {
 	var rep ConflictReport
+	targetTable := strings.TrimSpace(cfg.TableName)
+	if targetTable == "" {
+		targetTable = DefaultTableName
+	}
 
 	for _, m := range reNFTTable.FindAllStringSubmatch(nftRuleset, -1) {
 		family, name := m[1], m[2]
@@ -80,6 +91,10 @@ func InspectRules(nftRuleset, ipRules string, cfg ConflictCheckConfig) ConflictR
 		}
 		if name == "cac_ssh_bypass" {
 			rep.HasSSHBypass = true
+		}
+		if family == "inet" && name == targetTable {
+			rep.HasTargetTable = true
+			rep.Details = append(rep.Details, fmt.Sprintf("detected existing 'table inet %s' (refusing to overwrite pre-existing nftables table)", targetTable))
 		}
 	}
 
@@ -117,17 +132,38 @@ func InspectRules(nftRuleset, ipRules string, cfg ConflictCheckConfig) ConflictR
 	return rep
 }
 
+func isEmptyRouteTableOutput(out string) bool {
+	low := strings.ToLower(out)
+	return strings.Contains(low, "fib table does not exist") ||
+		strings.Contains(low, "table does not exist") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "no such process")
+}
+
+// InspectRouteTable records a conflict if `ip -4 route show table <tableID>` returned
+// any pre-existing routes that cac-ebpf does not own.
+func InspectRouteTable(routeOut string, table int, rep *ConflictReport) {
+	trimmed := strings.TrimSpace(routeOut)
+	if trimmed == "" {
+		return
+	}
+	rep.HasExistingRoutes = true
+	rep.ConflictingTbl = true
+	firstLine := strings.SplitN(trimmed, "\n", 2)[0]
+	rep.Details = append(rep.Details, fmt.Sprintf("route table %d already contains existing route(s) (refusing to overwrite): %s", table, firstLine))
+}
+
 var runPreflightCmd = func(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).CombinedOutput()
 }
 
-// RunPreflightConflictCheck executes `nft list tables` and `ip -4 rule show` on the local netns.
-// Fails closed (sets ProbeFailed and returns an error) if either probe cannot be executed,
+// RunPreflightConflictCheck executes `nft list tables`, `ip -4 rule show`, and `ip -4 route show table <N>`
+// on the local netns. Fails closed (sets ProbeFailed and returns an error) if any probe cannot be executed,
 // so missing CAP_NET_ADMIN or missing nft/ip binaries never silently bypass conflict detection.
 func RunPreflightConflictCheck(cfg ConflictCheckConfig) (ConflictReport, error) {
 	var (
-		nftOut, ipOut string
-		probeErrs     []string
+		nftOut, ipOut, routeOut string
+		probeErrs               []string
 	)
 	if out, err := runPreflightCmd("nft", "list", "tables"); err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -149,8 +185,26 @@ func RunPreflightConflictCheck(cfg ConflictCheckConfig) (ConflictReport, error) 
 	} else {
 		ipOut = string(out)
 	}
+	if cfg.RouteTable > 0 && !isReservedRouteTable(cfg.RouteTable) {
+		tblStr := strconv.Itoa(cfg.RouteTable)
+		if out, err := runPreflightCmd("ip", "-4", "route", "show", "table", tblStr); err != nil {
+			if !isEmptyRouteTableOutput(string(out)) {
+				msg := strings.TrimSpace(string(out))
+				if msg != "" {
+					probeErrs = append(probeErrs, fmt.Sprintf("ip -4 route show table %s failed (%v: %s)", tblStr, err, msg))
+				} else {
+					probeErrs = append(probeErrs, fmt.Sprintf("ip -4 route show table %s failed (%v)", tblStr, err))
+				}
+			}
+		} else {
+			routeOut = string(out)
+		}
+	}
 
 	rep := InspectRules(nftOut, ipOut, cfg)
+	if cfg.RouteTable > 0 && !isReservedRouteTable(cfg.RouteTable) {
+		InspectRouteTable(routeOut, cfg.RouteTable, &rep)
+	}
 	if len(probeErrs) > 0 {
 		rep.ProbeFailed = true
 		rep.Details = append(rep.Details, probeErrs...)

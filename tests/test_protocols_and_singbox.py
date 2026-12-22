@@ -993,6 +993,49 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             self.assertIn({"action": "sniff", "sniffer": ["dns"]}, sniff_off["route"]["rules"])
             self.assertFalse(any("domain_keyword" in r for r in sniff_off["route"]["rules"]))
 
+            # M2: Cached/custom sing-box configs with domain / domain_suffix / domain_regex direct rules
+            # positioned ahead of ip_is_private: reject must have all pure domain direct rules relocated
+            # AFTER ip_is_private: reject while keeping approved ip_cidr direct rules BEFORE it.
+            p_m2 = f"{td}/m2-domain-order.json"
+            with open(p_m2, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                        "outbounds": [{"type": "direct", "tag": "direct"}],
+                        "route": {
+                            "rules": [
+                                {"action": "sniff"},
+                                {"protocol": "dns", "action": "hijack-dns"},
+                                {"domain": ["exact.corp.example"], "outbound": "direct"},
+                                {"domain_suffix": ["corp.example"], "outbound": "direct"},
+                                {"domain_regex": ["^int\\..*"], "outbound": "direct"},
+                                {"ip_cidr": ["10.20.0.0/24"], "outbound": "direct"},
+                                {"ip_is_private": True, "action": "reject"},
+                            ]
+                        },
+                    },
+                    fh,
+                )
+            patch_gateway_config(
+                p_m2,
+                gateway_ip="192.168.188.2",
+                lan_subnet="192.168.188.0/24",
+            )
+            with open(p_m2, "r", encoding="utf-8") as fh:
+                m2_patched = json.load(fh)
+            m2_rules = m2_patched["route"]["rules"]
+            m2_imds_i = m2_rules.index({"ip_cidr": list(IMDS_REJECT_CIDRS), "action": "reject"})
+            m2_cidr_i = m2_rules.index({"ip_cidr": ["10.20.0.0/24"], "outbound": "direct"})
+            m2_rej_i = m2_rules.index({"ip_is_private": True, "action": "reject"})
+            m2_dom_i = m2_rules.index({"domain": ["exact.corp.example"], "outbound": "direct"})
+            m2_suf_i = m2_rules.index({"domain_suffix": ["corp.example"], "outbound": "direct"})
+            m2_reg_i = m2_rules.index({"domain_regex": ["^int\\..*"], "outbound": "direct"})
+            self.assertLess(m2_imds_i, m2_cidr_i)
+            self.assertLess(m2_cidr_i, m2_rej_i)
+            self.assertLess(m2_rej_i, m2_dom_i)
+            self.assertLess(m2_rej_i, m2_suf_i)
+            self.assertLess(m2_rej_i, m2_reg_i)
+
 
 if __name__ == "__main__":
     unittest.main()

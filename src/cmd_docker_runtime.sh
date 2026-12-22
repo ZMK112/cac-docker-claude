@@ -1702,7 +1702,7 @@ _dk_default_compose_project() {
 _dk_caller_compose_project_owns_dind_volume() {
   local proj="$1" vol_suffix="" vol_out=""
   [[ -n "$proj" && "$proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 1
-  for vol_suffix in cac_dind_data cac_dind_rootless_data; do
+  for vol_suffix in cac_dind_data cac_dind_rootless_data cac_dind_rootless_meta; do
     vol_out="$(_dk_host_docker volume inspect -f '{{.Name}}|{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}' "${proj}_${vol_suffix}" 2>/dev/null || true)"
     vol_out="${vol_out//$'\r'/}"
     vol_out="${vol_out%%$'\n'*}"
@@ -2280,10 +2280,17 @@ _dk_restart_net_only() {
   esac
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
   proxy_source="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
-  if [[ "${_dk_skip_mihomo_refresh:-0}" != "1" && "$proxy_kind" == "mihomo-chain" && -n "$proxy_source" && -f "$proxy_source" ]]; then
-    _info "Refreshing sing-box config from Mihomo YAML: \033[1m${proxy_source}\033[0m"
-    _dk_refresh_mihomo_chain_configs "$proxy_source" || return 1
-    _dk_load_env
+  if [[ "${_dk_skip_mihomo_refresh:-0}" != "1" && "$proxy_kind" == "mihomo-chain" && -n "$proxy_source" ]]; then
+    if [[ -f "$proxy_source" ]]; then
+      _info "Refreshing sing-box config from Mihomo YAML: \033[1m${proxy_source}\033[0m"
+      if ! _dk_refresh_mihomo_chain_configs "$proxy_source"; then
+        _err "Failed to refresh Mihomo proxy chain config from ${proxy_source}; refusing to restart gateway with stale cached config."
+        return 1
+      fi
+      _dk_load_env
+    else
+      _warn "Mihomo proxy chain source file not found (${proxy_source}); using cached sing-box config."
+    fi
   fi
   workspace_host="$(_dk_workspace_host_mounted 2>/dev/null || _dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
   _info "Restarting network gateway only (workstation container stays running)..."

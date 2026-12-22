@@ -65,7 +65,69 @@ _cac_restore_bin_entry() {
   fi
 }
 
+_CAC_INSTALL_LOCK_HELD=0
+
+_cac_acquire_install_lock() {
+  local lock_dir="${CAC_DIR}/.install.lock" attempt=0 wait_i=0 holder_pid="" stale_dir=""
+  mkdir -p "$CAC_DIR" || return 1
+  while (( attempt < 3 )); do
+    if (umask 077 && mkdir "$lock_dir" 2>/dev/null); then
+      if printf '%s\n' "$$" > "${lock_dir}/pid.tmp.$$" \
+        && mv -f "${lock_dir}/pid.tmp.$$" "${lock_dir}/pid"; then
+        _CAC_INSTALL_LOCK_HELD=1
+        return 0
+      fi
+      rm -rf "$lock_dir" 2>/dev/null || true
+      return 1
+    fi
+
+    holder_pid=""
+    wait_i=0
+    while (( wait_i < 20 )); do
+      if [[ -s "${lock_dir}/pid" ]]; then
+        holder_pid="$(tr -d '[:space:]' < "${lock_dir}/pid" 2>/dev/null || true)"
+        [[ -n "$holder_pid" ]] && break
+      fi
+      [[ -d "$lock_dir" ]] || break
+      sleep 0.05
+      wait_i=$((wait_i + 1))
+    done
+
+    if [[ -n "$holder_pid" ]] && _cac_install_pid_is_live "$holder_pid"; then
+      echo "error: another cac install/upgrade/recovery (PID ${holder_pid}) is currently in progress." >&2
+      return 1
+    fi
+    if [[ "$holder_pid" == "$$" ]]; then
+      _CAC_INSTALL_LOCK_HELD=1
+      return 0
+    fi
+
+    stale_dir="${lock_dir}.stale.$$"
+    if [[ -d "$lock_dir" ]] && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+      rm -rf "$stale_dir" 2>/dev/null || true
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  echo "error: failed to acquire cac install lock (${lock_dir}); another install/upgrade may be running." >&2
+  return 1
+}
+
+_cac_release_install_lock() {
+  local lock_dir="${CAC_DIR}/.install.lock" holder_pid=""
+  [[ "${_CAC_INSTALL_LOCK_HELD:-0}" -eq 1 ]] || return 0
+  if [[ -d "$lock_dir" ]]; then
+    holder_pid="$(tr -d '[:space:]' < "${lock_dir}/pid" 2>/dev/null || true)"
+    if [[ -z "$holder_pid" || "$holder_pid" == "$$" ]]; then
+      rm -rf "$lock_dir" 2>/dev/null || true
+    fi
+  fi
+  _CAC_INSTALL_LOCK_HELD=0
+}
+
 _cac_recover_interrupted_upgrade() {
+  _cac_acquire_install_lock || return 1
+  trap _cac_release_install_lock EXIT
   local state_file="${CAC_DIR}/.install-state"
   local stage="" pid="" backup_dir="" source_dir="" docker_dir="${CAC_DIR}/docker" target=""
   if [[ ! -f "$state_file" ]]; then
@@ -267,10 +329,17 @@ _cac_check_install_state() {
     _cac_recover_interrupted_upgrade
     exit $?
   fi
-  [[ -f "$state_file" ]] || return 0
-  local cac_dir_real=""
+  local cac_dir_real="" lock_dir="${CAC_DIR}/.install.lock" lock_pid=""
   cac_dir_real="$(cd "$CAC_DIR" 2>/dev/null && pwd -P || true)"
   [[ -n "$cac_dir_real" && "$CAC_ROOT" == "${cac_dir_real}/"* ]] || return 0
+  if [[ -d "$lock_dir" && -s "${lock_dir}/pid" ]]; then
+    lock_pid="$(tr -d '[:space:]' < "${lock_dir}/pid" 2>/dev/null || true)"
+    if _cac_install_pid_is_live "$lock_pid"; then
+      echo "error: a cac install/upgrade/recovery (PID ${lock_pid}) is currently in progress." >&2
+      exit 1
+    fi
+  fi
+  [[ -f "$state_file" ]] || return 0
   local stage="" pid="" backup_dir=""
   stage="$(awk -F= '$1=="STAGE"{print $2; exit}' "$state_file" 2>/dev/null || true)"
   pid="$(awk -F= '$1=="PID"{print $2; exit}' "$state_file" 2>/dev/null || true)"

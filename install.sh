@@ -720,6 +720,67 @@ check_linux_apparmor_userns() {
 }
 
 INSTALL_STATE_FILE="${CAC_HOME}/.install-state"
+INSTALL_LOCK_DIR="${CAC_HOME}/.install.lock"
+INSTALL_LOCK_HELD=0
+
+acquire_install_lock() {
+  local attempt=0 wait_i=0 holder_pid="" stale_dir=""
+  mkdir -p "$CAC_HOME" || return 1
+  while (( attempt < 3 )); do
+    if (umask 077 && mkdir "$INSTALL_LOCK_DIR" 2>/dev/null); then
+      if printf '%s\n' "$$" > "${INSTALL_LOCK_DIR}/pid.tmp.$$" \
+        && mv -f "${INSTALL_LOCK_DIR}/pid.tmp.$$" "${INSTALL_LOCK_DIR}/pid"; then
+        INSTALL_LOCK_HELD=1
+        return 0
+      fi
+      rm -rf "$INSTALL_LOCK_DIR" 2>/dev/null || true
+      return 1
+    fi
+
+    holder_pid=""
+    wait_i=0
+    while (( wait_i < 20 )); do
+      if [[ -s "${INSTALL_LOCK_DIR}/pid" ]]; then
+        holder_pid="$(tr -d '[:space:]' < "${INSTALL_LOCK_DIR}/pid" 2>/dev/null || true)"
+        [[ -n "$holder_pid" ]] && break
+      fi
+      [[ -d "$INSTALL_LOCK_DIR" ]] || break
+      sleep 0.05
+      wait_i=$((wait_i + 1))
+    done
+
+    if [[ -n "$holder_pid" ]] && install_pid_is_live "$holder_pid"; then
+      red "error: another cac install/upgrade/recovery (PID ${holder_pid}) is currently in progress"
+      return 1
+    fi
+    if [[ "$holder_pid" == "$$" ]]; then
+      INSTALL_LOCK_HELD=1
+      return 0
+    fi
+
+    # Atomically reclaim a stale lock directory so only one contender wins cleanup.
+    stale_dir="${INSTALL_LOCK_DIR}.stale.$$"
+    if [[ -d "$INSTALL_LOCK_DIR" ]] && mv "$INSTALL_LOCK_DIR" "$stale_dir" 2>/dev/null; then
+      rm -rf "$stale_dir" 2>/dev/null || true
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  red "error: failed to acquire cac install lock (${INSTALL_LOCK_DIR}); another install/upgrade may be running"
+  return 1
+}
+
+release_install_lock() {
+  local holder_pid=""
+  [[ "${INSTALL_LOCK_HELD:-0}" -eq 1 ]] || return 0
+  if [[ -d "$INSTALL_LOCK_DIR" ]]; then
+    holder_pid="$(tr -d '[:space:]' < "${INSTALL_LOCK_DIR}/pid" 2>/dev/null || true)"
+    if [[ -z "$holder_pid" || "$holder_pid" == "$$" ]]; then
+      rm -rf "$INSTALL_LOCK_DIR" 2>/dev/null || true
+    fi
+  fi
+  INSTALL_LOCK_HELD=0
+}
 
 write_install_state() {
   local stage="$1" backup_dir="${2:-}" tmp_file=""
@@ -1068,6 +1129,10 @@ main() {
   [[ -d "$SOURCE_DIR" ]] && dst_real="$(cd "$SOURCE_DIR" && pwd -P)"
 
   if [[ "${CAC_UPGRADE_MANAGED:-0}" != "1" ]]; then
+    if ! acquire_install_lock; then
+      exit 1
+    fi
+    trap release_install_lock EXIT
     if [[ -f "$INSTALL_STATE_FILE" ]]; then
       local prev_pid="" prev_stage="" prev_backup=""
       prev_pid="$(awk -F= '$1=="PID"{print $2; exit}' "$INSTALL_STATE_FILE" 2>/dev/null || true)"

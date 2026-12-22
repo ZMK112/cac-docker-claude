@@ -14,14 +14,19 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 
 
-def _make_writable(path: str) -> None:
+def _make_writable(path: str, *, allow_file_chmod: bool = False) -> None:
     try:
         st = os.lstat(path)
-        if not stat.S_ISLNK(st.st_mode):
-            extra = (stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR) if stat.S_ISDIR(st.st_mode) else stat.S_IWUSR
-            os.chmod(path, stat.S_IMODE(st.st_mode) | extra)
+        if stat.S_ISLNK(st.st_mode):
+            return
+        if stat.S_ISDIR(st.st_mode):
+            os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        elif allow_file_chmod and st.st_nlink <= 1:
+            # Never chmod a multi-hardlink file (st_nlink > 1), which would mutate external hardlink permissions.
+            os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IWUSR)
     except OSError:
         pass
 
@@ -45,8 +50,6 @@ def _make_tree_removable(root: str) -> None:
                         if entry.is_dir(follow_symlinks=False):
                             _make_writable(entry.path)
                             stack.append(entry.path)
-                        else:
-                            _make_writable(entry.path)
                     except OSError:
                         pass
         except OSError:
@@ -98,8 +101,12 @@ def _safe_unlink(path: str) -> None:
     parent = os.path.dirname(path)
     if parent:
         _make_writable(parent)
-    _make_writable(path)
-    os.unlink(path)
+    try:
+        os.unlink(path)
+    except PermissionError:
+        # Only fall back to chmod on single-link files; POSIX unlink only needs parent dir write perms.
+        _make_writable(path, allow_file_chmod=True)
+        os.unlink(path)
 
 
 def _replace_symlink(link_target: str, dst: str) -> None:
@@ -119,11 +126,21 @@ def _copy_file_safe(src: str, dst: str) -> None:
             pass
     if os.path.isdir(dst) and not os.path.islink(dst):
         _safe_rmtree(dst)
-    elif os.path.lexists(dst):
-        # Unlink existing symlinks or read-only files so copy2 never fails with EACCES.
-        if os.path.islink(dst) or not os.access(dst, os.W_OK):
-            _safe_unlink(dst)
-    shutil.copy2(src, dst)
+    parent = os.path.dirname(dst) or "."
+    _make_writable(parent)
+    # Copy to a fresh temp file in dst's directory and atomically os.replace() so existing
+    # hardlinks, symlinks, or read-only files at dst are never modified in place.
+    fd, tmp_path = tempfile.mkstemp(prefix=".cac-sync.", dir=parent)
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _walk_onerror(err: OSError) -> None:

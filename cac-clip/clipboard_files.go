@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -39,10 +40,86 @@ const (
 )
 
 var (
-	ErrFileTooLarge    = errors.New("file exceeds maximum allowed size")
-	ErrTooManyFiles    = errors.New("too many files selected for clipboard sync")
-	ErrOnlyDirectories = errors.New("clipboard contains only directories (directories are not supported)")
+	ErrFileTooLarge       = errors.New("file exceeds maximum allowed size")
+	ErrTooManyFiles       = errors.New("too many files selected for clipboard sync")
+	ErrOnlyDirectories    = errors.New("clipboard contains only directories (directories are not supported)")
+	ErrNetworkPathBlocked = errors.New("network or device path is blocked (use --allow-network-files to opt in)")
 )
+
+var allowNetworkFilesGlobal atomic.Bool
+
+func setAllowNetworkFilePaths(allow bool) {
+	allowNetworkFilesGlobal.Store(allow)
+}
+
+func allowNetworkFilePaths() bool {
+	return allowNetworkFilesGlobal.Load()
+}
+
+func isWindowsReservedDeviceName(segment string) bool {
+	name := strings.TrimRight(strings.TrimSpace(segment), ". ")
+	if name == "" {
+		return false
+	}
+	if dot := strings.IndexByte(name, '.'); dot >= 0 {
+		name = name[:dot]
+	}
+	switch strings.ToUpper(name) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateWindowsLocalFilePath rejects Windows device/namespace paths unconditionally and
+// rejects UNC network paths unless allowNetworkPaths is true, BEFORE any os.Stat/os.Open I/O.
+func validateWindowsLocalFilePath(raw string, allowNetworkPaths bool) error {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(p, "/", `\`)
+	low := strings.ToLower(norm)
+
+	// Unconditionally reject NT/Win32 device namespaces (never safe to stat/open).
+	if strings.HasPrefix(low, `\\.\`) || strings.HasPrefix(low, `\??\`) {
+		return fmt.Errorf("%w (device path %q)", ErrNetworkPathBlocked, raw)
+	}
+	if strings.HasPrefix(low, `\\?\`) {
+		if strings.HasPrefix(low, `\\?\unc\`) {
+			if !allowNetworkPaths {
+				return fmt.Errorf("%w (UNC path %q)", ErrNetworkPathBlocked, raw)
+			}
+		} else {
+			return fmt.Errorf("%w (extended/device path %q)", ErrNetworkPathBlocked, raw)
+		}
+	} else if strings.HasPrefix(norm, `\\`) {
+		// Standard UNC network share path (\\server\share\... or //server/share/...).
+		if !allowNetworkPaths {
+			return fmt.Errorf("%w (UNC path %q)", ErrNetworkPathBlocked, raw)
+		}
+	}
+
+	for _, seg := range strings.Split(norm, `\`) {
+		if seg == "" || strings.HasSuffix(seg, ":") {
+			continue
+		}
+		if isWindowsReservedDeviceName(seg) {
+			return fmt.Errorf("%w (reserved device name %q in %q)", ErrNetworkPathBlocked, seg, raw)
+		}
+	}
+	return nil
+}
+
+func validateLocalFilePathForOS(raw string, allowNetworkPaths bool) error {
+	if runtime.GOOS == "windows" {
+		return validateWindowsLocalFilePath(raw, allowNetworkPaths)
+	}
+	return nil
+}
 
 // ClipboardKind identifies the resolved kind of local clipboard content.
 type ClipboardKind int
@@ -462,6 +539,10 @@ func readRegularFileBounded(localPath string, maxFileBytes int64) ([]byte, strin
 //   - If exactly one regular image file remains, it is normalized to PNG (image mode).
 //   - Non-image files or multiple files are prepared for file upload & remote text/uri-list sync.
 func preparePayloadFromPaths(paths []string, maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	return preparePayloadFromPathsWithPolicy(paths, maxImageBytes, maxFileBytes, allowNetworkFilePaths())
+}
+
+func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFileBytes int64, allowNetworkPaths bool) (ClipboardPayload, error) {
 	var (
 		regPaths    []string
 		skippedDirs []string
@@ -476,6 +557,10 @@ func preparePayloadFromPaths(paths []string, maxImageBytes int, maxFileBytes int
 			continue
 		}
 		seenLocal[p] = struct{}{}
+
+		if err := validateLocalFilePathForOS(p, allowNetworkPaths); err != nil {
+			return ClipboardPayload{}, err
+		}
 
 		info, err := os.Stat(p)
 		if err != nil {

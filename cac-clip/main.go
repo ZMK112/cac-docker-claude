@@ -68,6 +68,7 @@ type cliOptions struct {
 	useStdin                  bool
 	shortVersion              bool
 	allowNoImage              bool
+	allowNetworkFiles         bool
 	force                     bool
 }
 
@@ -124,6 +125,8 @@ func run(args []string) int {
 		}
 		return 0
 	}
+
+	setAllowNetworkFilePaths(opts.allowNetworkFiles)
 
 	if subcmd == "validate" {
 		switch {
@@ -334,6 +337,9 @@ func parseFlags(subcmd string, args []string) (cliOptions, error) {
 	fs.StringVar(&opts.maxFileBytesSpec, "max-file-bytes", defaultMaxFileSpec, "Maximum per-file size for file clipboard sync (e.g. 50MB, 10MB, up to 128MiB)")
 	fs.StringVar(&opts.remoteDir, "remote-dir", defaultRemoteDir, "Remote directory for synced clipboard files (default: /tmp/cac-clip/files)")
 	fs.StringVar(&opts.compressThresholdSpec, "compress-threshold", defaultThreshold, "Auto-compress PNG images above size threshold (e.g. 1MB, 512KB, or 0 to disable)")
+	defaultAllowNetFiles := strings.EqualFold(strings.TrimSpace(os.Getenv("CAC_CLIP_ALLOW_NETWORK_FILES")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("CAC_CLIP_ALLOW_NETWORK_FILES")), "true")
+	fs.BoolVar(&opts.allowNetworkFiles, "allow-network-files", defaultAllowNetFiles, "Allow syncing Windows UNC network share file paths (blocked by default)")
 	fs.StringVar(&opts.socketPath, "socket", "", "Optional Unix domain socket path for local triggers (macOS/Linux)")
 
 	var fileFlags stringSliceFlag
@@ -600,17 +606,52 @@ func readPayloadForPush(opts cliOptions) (ClipboardPayload, error) {
 	}
 }
 
+var daemonFilePrepareTimeout = 15 * time.Second
+
+func preparePayloadBounded(ctx context.Context, timeout time.Duration, fn func() (ClipboardPayload, error)) (ClipboardPayload, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	prepCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type result struct {
+		payload ClipboardPayload
+		err     error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		p, err := fn()
+		ch <- result{payload: p, err: err}
+	}()
+	select {
+	case res := <-ch:
+		return res.payload, res.err
+	case <-prepCtx.Done():
+		if errors.Is(prepCtx.Err(), context.DeadlineExceeded) {
+			return ClipboardPayload{}, fmt.Errorf("clipboard file preparation timed out after %s", timeout)
+		}
+		return ClipboardPayload{}, prepCtx.Err()
+	}
+}
+
 func readRawPNGForPush(opts cliOptions) ([]byte, error) {
 	rawLimit := rawInputCapBytes(opts.maxBytes)
 	imgCap := preCompressImageCap(opts)
 	switch {
 	case opts.filePath != "":
+		if err := validateLocalFilePathForOS(opts.filePath, opts.allowNetworkFiles); err != nil {
+			return nil, err
+		}
 		raw, rerr := readFileBounded(opts.filePath, rawLimit)
 		if rerr != nil {
 			return nil, rerr
 		}
 		return NormalizeToPNGWithLimit(raw, imgCap)
 	case len(opts.filePaths) == 1:
+		if err := validateLocalFilePathForOS(opts.filePaths[0], opts.allowNetworkFiles); err != nil {
+			return nil, err
+		}
 		raw, rerr := readFileBounded(opts.filePaths[0], rawLimit)
 		if rerr != nil {
 			return nil, rerr
@@ -820,7 +861,9 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 		if maxFileBytesOverride > 0 {
 			effMaxFile = maxFileBytesOverride
 		}
-		payload, err := ReadClipboardPayload(preCompressImageCap(opts), effMaxFile)
+		payload, err := preparePayloadBounded(daemonCtx, daemonFilePrepareTimeout, func() (ClipboardPayload, error) {
+			return ReadClipboardPayload(preCompressImageCap(opts), effMaxFile)
+		})
 		return handlePayloadNow(payload, err, remoteDirOverride, effMaxFile, force, start)
 	}
 
@@ -833,7 +876,9 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 			return syncClipboardNow(req.RemoteDir, effMaxFile, req.Force)
 		}
 		start := time.Now()
-		payload, err := preparePayloadFromPaths(req.Paths, preCompressImageCap(opts), effMaxFile)
+		payload, err := preparePayloadBounded(daemonCtx, daemonFilePrepareTimeout, func() (ClipboardPayload, error) {
+			return preparePayloadFromPaths(req.Paths, preCompressImageCap(opts), effMaxFile)
+		})
 		return handlePayloadNow(payload, err, req.RemoteDir, effMaxFile, req.Force, start)
 	}
 

@@ -98,4 +98,48 @@ table inet cac_ssh_bypass
 			t.Fatalf("expected reserved/invalid route table %d to conflict, got %+v", tbl, repTbl)
 		}
 	}
+
+	// M3: Pre-existing target nftables table must be rejected so Install() never flushes/overwrites it.
+	repTarget := InspectRules("table inet cac_ebpf_tproxy\n", "0:\tfrom all lookup local\n", DefaultConflictConfig())
+	if !repTarget.HasTargetTable || !repTarget.HasConflicts() {
+		t.Fatalf("expected pre-existing target nftables table conflict, got %+v", repTarget)
+	}
+}
+
+func TestRunPreflightDetectsExistingRoutesAndTreatsMissingFIBTableAsEmpty(t *testing.T) {
+	orig := runPreflightCmd
+	defer func() { runPreflightCmd = orig }()
+
+	// 1. Existing unreferenced route in target table must be flagged as conflict.
+	runPreflightCmd = func(name string, args ...string) ([]byte, error) {
+		if name == "nft" {
+			return []byte(""), nil
+		}
+		if name == "ip" && len(args) >= 3 && args[1] == "rule" {
+			return []byte("0:\tfrom all lookup local\n"), nil
+		}
+		if name == "ip" && len(args) >= 4 && args[1] == "route" && args[2] == "show" {
+			return []byte("default via 10.0.0.1 dev eth0\n"), nil
+		}
+		return nil, nil
+	}
+	rep, err := RunPreflightConflictCheck(DefaultConflictConfig())
+	if err != nil {
+		t.Fatalf("unexpected probe error: %v", err)
+	}
+	if !rep.HasExistingRoutes || !rep.ConflictingTbl || !rep.HasConflicts() {
+		t.Fatalf("expected existing route conflict, got %+v", rep)
+	}
+
+	// 2. "FIB table does not exist" on empty custom table is NOT a conflict or probe failure.
+	runPreflightCmd = func(name string, args ...string) ([]byte, error) {
+		if name == "ip" && len(args) >= 4 && args[1] == "route" && args[2] == "show" {
+			return []byte("Error: ipv4: FIB table does not exist.\n"), errors.New("exit status 2")
+		}
+		return []byte(""), nil
+	}
+	repEmpty, errEmpty := RunPreflightConflictCheck(DefaultConflictConfig())
+	if errEmpty != nil || repEmpty.HasConflicts() {
+		t.Fatalf("expected missing FIB table to be treated as clean/empty, got rep=%+v err=%v", repEmpty, errEmpty)
+	}
 }

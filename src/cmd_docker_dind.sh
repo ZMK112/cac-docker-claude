@@ -364,7 +364,7 @@ _dk_dind_volume_is_not_found() {
 _dk_dind_list_existing_data_volumes() {
   local proj_name="$1" vol="" inspect_err=""
   [[ -n "$proj_name" ]] || return 0
-  for vol in "${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data"; do
+  for vol in "${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data" "${proj_name}_cac_dind_rootless_meta"; do
     if inspect_err="$(_dk_host_docker volume inspect "$vol" 2>&1 >/dev/null)"; then
       printf '%s\n' "$vol"
     elif ! _dk_dind_volume_is_not_found "$inspect_err"; then
@@ -383,7 +383,7 @@ _dk_dind_purge_data_volumes() {
     targets=("$@")
   else
     [[ -n "$proj_name" ]] || return 0
-    targets=("${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data")
+    targets=("${proj_name}_cac_dind_data" "${proj_name}_cac_dind_rootless_data" "${proj_name}_cac_dind_rootless_meta")
   fi
 
   for vol in "${targets[@]}"; do

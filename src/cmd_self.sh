@@ -734,9 +734,143 @@ _self_clear_install_state() {
   rm -f "${HOME}/.cac/.install-state" "${HOME}/.cac/.install-state.tmp."* 2>/dev/null || true
 }
 
-_self_cmd_upgrade() {
-  local source="" tmp_dir="" backup_dir="" install_dir="" elapsed cleanup_package=0
+_SELF_INSTALL_LOCK_HELD=0
+
+_self_acquire_install_lock() {
+  local lock_dir="${HOME}/.cac/.install.lock" attempt=0 wait_i=0 holder_pid="" stale_dir=""
+  mkdir -p "${HOME}/.cac" || return 1
+  while (( attempt < 3 )); do
+    if (umask 077 && mkdir "$lock_dir" 2>/dev/null); then
+      if printf '%s\n' "$$" > "${lock_dir}/pid.tmp.$$" \
+        && mv -f "${lock_dir}/pid.tmp.$$" "${lock_dir}/pid"; then
+        _SELF_INSTALL_LOCK_HELD=1
+        return 0
+      fi
+      rm -rf "$lock_dir" 2>/dev/null || true
+      return 1
+    fi
+
+    holder_pid=""
+    wait_i=0
+    while (( wait_i < 20 )); do
+      if [[ -s "${lock_dir}/pid" ]]; then
+        holder_pid="$(tr -d '[:space:]' < "${lock_dir}/pid" 2>/dev/null || true)"
+        [[ -n "$holder_pid" ]] && break
+      fi
+      [[ -d "$lock_dir" ]] || break
+      sleep 0.05
+      wait_i=$((wait_i + 1))
+    done
+
+    if [[ -n "$holder_pid" ]] && _self_install_pid_is_live "$holder_pid"; then
+      printf '%b\n' "$(_red "error:") another cac install/upgrade/recovery (PID ${holder_pid}) is currently in progress" >&2
+      return 1
+    fi
+    if [[ "$holder_pid" == "$$" ]]; then
+      _SELF_INSTALL_LOCK_HELD=1
+      return 0
+    fi
+
+    stale_dir="${lock_dir}.stale.$$"
+    if [[ -d "$lock_dir" ]] && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+      rm -rf "$stale_dir" 2>/dev/null || true
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  printf '%b\n' "$(_red "error:") failed to acquire cac install lock (${lock_dir}); another install/upgrade may be running" >&2
+  return 1
+}
+
+_self_release_install_lock() {
+  local lock_dir="${HOME}/.cac/.install.lock" holder_pid=""
+  [[ "${_SELF_INSTALL_LOCK_HELD:-0}" -eq 1 ]] || return 0
+  if [[ -d "$lock_dir" ]]; then
+    holder_pid="$(tr -d '[:space:]' < "${lock_dir}/pid" 2>/dev/null || true)"
+    if [[ -z "$holder_pid" || "$holder_pid" == "$$" ]]; then
+      rm -rf "$lock_dir" 2>/dev/null || true
+    fi
+  fi
+  _SELF_INSTALL_LOCK_HELD=0
+}
+
+_self_cmd_upgrade_locked() {
+  local install_dir="$1" source="$2" cleanup_package="$3"
+  local backup_dir="" elapsed=""
   local state_file="${HOME}/.cac/.install-state" reused_backup=0
+
+  if [[ -f "$state_file" ]]; then
+    local prev_pid="" prev_stage="" prev_backup=""
+    prev_pid="$(awk -F= '$1=="PID"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+    prev_stage="$(awk -F= '$1=="STAGE"{print $2; exit}' "$state_file" 2>/dev/null || true)"
+    prev_backup="$(awk -F= '$1=="BACKUP_DIR"{print substr($0, index($0, "=") + 1); exit}' "$state_file" 2>/dev/null || true)"
+    if _self_install_pid_is_live "$prev_pid"; then
+      printf '%b\n' "$(_red "error:") another cac install/upgrade (PID ${prev_pid}, stage=${prev_stage:-unknown}) is currently in progress" >&2
+      return 1
+    fi
+    if [[ -n "$prev_backup" && -d "$prev_backup" && -f "${prev_backup}/backup-complete" ]]; then
+      echo "$(_yellow "warning:") detected interrupted prior upgrade (stage=${prev_stage:-unknown}); reusing pre-crash backup: ${prev_backup}" >&2
+      backup_dir="$prev_backup"
+      reused_backup=1
+    else
+      _self_clear_install_state
+    fi
+  fi
+
+  if [[ "$reused_backup" -eq 0 ]]; then
+    backup_dir="$(mktemp -d "${HOME}/.cac/.upgrade-backup.XXXXXX")" || return 1
+  fi
+
+  echo "Upgrading cac from $(_cyan "$install_dir") ..."
+  _timer_start
+  if [[ "$reused_backup" -eq 0 ]]; then
+    if ! _self_backup_current_install "$backup_dir" "$install_dir"; then
+      _self_cleanup_state_dir "$backup_dir"
+      printf '%b\n' "$(_red "error:") failed to back up existing ~/.cac installation; aborting upgrade without modifying ~/.cac" >&2
+      return 1
+    fi
+  fi
+
+  if ! _self_write_install_state "syncing" "$backup_dir"; then
+    [[ "$reused_backup" -eq 0 ]] && _self_cleanup_state_dir "$backup_dir"
+    printf '%b\n' "$(_red "error:") failed to write upgrade transaction journal (${state_file})" >&2
+    return 1
+  fi
+
+  if (cd "$install_dir" && CAC_UPGRADE_MANAGED=1 CAC_INSTALL_VERIFY=1 bash install.sh --yes) \
+    && CAC_INSTALL_VERIFY=1 _self_validate_upgraded_install \
+    && _self_validate_preserved_state "$backup_dir"; then
+    _self_clear_install_state
+    _self_cleanup_state_dir "$backup_dir"
+    elapsed=$(_timer_elapsed)
+    echo "$(_green_bold "Upgraded") cac $(_dim "in $elapsed")"
+    if [[ "$cleanup_package" -eq 1 && -f "$source" ]]; then
+      rm -f "$source"
+      echo "$(_dim "Removed installer package: $source")"
+    fi
+    echo "$(_dim "Source is installed under ~/.cac/source and Docker resources are available via ~/.cac/docker.")"
+    echo "$(_yellow "Next:") run $(_cyan "cac migrate") to migrate config & recreate containers (or $(_cyan "cac docker restart") from your workspace directory)."
+    return 0
+  fi
+
+  echo "$(_yellow "warning:") upgrade failed; rolling back previous install" >&2
+  _self_write_install_state "rolling_back" "$backup_dir" || true
+  if _self_restore_install_backup "$backup_dir" \
+    && CAC_INSTALL_VERIFY=1 _self_validate_upgraded_install \
+    && _self_validate_preserved_state "$backup_dir"; then
+    _self_clear_install_state
+    _self_cleanup_state_dir "$backup_dir"
+    printf '%b\n' "$(_red "error:") upgrade failed and previous install was restored" >&2
+    return 1
+  fi
+
+  printf '%b\n' "$(_red "error:") upgrade failed and automatic rollback failed; backup preserved at: $backup_dir" >&2
+  printf '%b\n' "$(_yellow "hint:") recover with: cac --recover-upgrade" >&2
+  return 1
+}
+
+_self_cmd_upgrade() {
+  local source="" tmp_dir="" install_dir="" cleanup_package=0 rc=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --cleanup-package) cleanup_package=1; shift ;;
@@ -784,83 +918,19 @@ PY
     return 1
   }
 
-  if [[ -f "$state_file" ]]; then
-    local prev_pid="" prev_stage="" prev_backup=""
-    prev_pid="$(awk -F= '$1=="PID"{print $2; exit}' "$state_file" 2>/dev/null || true)"
-    prev_stage="$(awk -F= '$1=="STAGE"{print $2; exit}' "$state_file" 2>/dev/null || true)"
-    prev_backup="$(awk -F= '$1=="BACKUP_DIR"{print substr($0, index($0, "=") + 1); exit}' "$state_file" 2>/dev/null || true)"
-    if _self_install_pid_is_live "$prev_pid"; then
-      _self_safe_rm_path "$tmp_dir" || true
-      printf '%b\n' "$(_red "error:") another cac install/upgrade (PID ${prev_pid}, stage=${prev_stage:-unknown}) is currently in progress" >&2
-      return 1
-    fi
-    if [[ -n "$prev_backup" && -d "$prev_backup" && -f "${prev_backup}/backup-complete" ]]; then
-      echo "$(_yellow "warning:") detected interrupted prior upgrade (stage=${prev_stage:-unknown}); reusing pre-crash backup: ${prev_backup}" >&2
-      backup_dir="$prev_backup"
-      reused_backup=1
-    else
-      _self_clear_install_state
-    fi
-  fi
-
-  if [[ "$reused_backup" -eq 0 ]]; then
-    backup_dir="$(mktemp -d "${HOME}/.cac/.upgrade-backup.XXXXXX")" || {
-      _self_safe_rm_path "$tmp_dir" || true
-      return 1
-    }
-  fi
-
-  echo "Upgrading cac from $(_cyan "$install_dir") ..."
-  _timer_start
-  if [[ "$reused_backup" -eq 0 ]]; then
-    if ! _self_backup_current_install "$backup_dir" "$install_dir"; then
-      _self_safe_rm_path "$tmp_dir" || true
-      _self_cleanup_state_dir "$backup_dir"
-      printf '%b\n' "$(_red "error:") failed to back up existing ~/.cac installation; aborting upgrade without modifying ~/.cac" >&2
-      return 1
-    fi
-  fi
-
-  if ! _self_write_install_state "syncing" "$backup_dir"; then
+  if ! _self_acquire_install_lock; then
     _self_safe_rm_path "$tmp_dir" || true
-    [[ "$reused_backup" -eq 0 ]] && _self_cleanup_state_dir "$backup_dir"
-    printf '%b\n' "$(_red "error:") failed to write upgrade transaction journal (${state_file})" >&2
     return 1
   fi
 
-  if (cd "$install_dir" && CAC_UPGRADE_MANAGED=1 CAC_INSTALL_VERIFY=1 bash install.sh --yes) \
-    && CAC_INSTALL_VERIFY=1 _self_validate_upgraded_install \
-    && _self_validate_preserved_state "$backup_dir"; then
-    _self_clear_install_state
-    _self_safe_rm_path "$tmp_dir" || true
-    _self_cleanup_state_dir "$backup_dir"
-    elapsed=$(_timer_elapsed)
-    echo "$(_green_bold "Upgraded") cac $(_dim "in $elapsed")"
-    if [[ "$cleanup_package" -eq 1 && -f "$source" ]]; then
-      rm -f "$source"
-      echo "$(_dim "Removed installer package: $source")"
-    fi
-    echo "$(_dim "Source is installed under ~/.cac/source and Docker resources are available via ~/.cac/docker.")"
-    echo "$(_yellow "Next:") run $(_cyan "cac migrate") to migrate config & recreate containers (or $(_cyan "cac docker restart") from your workspace directory)."
-    return 0
+  if _self_cmd_upgrade_locked "$install_dir" "$source" "$cleanup_package"; then
+    rc=0
+  else
+    rc=$?
   fi
-
-  echo "$(_yellow "warning:") upgrade failed; rolling back previous install" >&2
-  _self_write_install_state "rolling_back" "$backup_dir" || true
-  if _self_restore_install_backup "$backup_dir" \
-    && CAC_INSTALL_VERIFY=1 _self_validate_upgraded_install \
-    && _self_validate_preserved_state "$backup_dir"; then
-    _self_clear_install_state
-    _self_safe_rm_path "$tmp_dir" || true
-    _self_cleanup_state_dir "$backup_dir"
-    printf '%b\n' "$(_red "error:") upgrade failed and previous install was restored" >&2
-    return 1
-  fi
-
+  _self_release_install_lock
   _self_safe_rm_path "$tmp_dir" || true
-  printf '%b\n' "$(_red "error:") upgrade failed and automatic rollback failed; backup preserved at: $backup_dir" >&2
-  printf '%b\n' "$(_yellow "hint:") recover with: cac --recover-upgrade" >&2
-  return 1
+  return "$rc"
 }
 
 _self_cmd_update_stable() {

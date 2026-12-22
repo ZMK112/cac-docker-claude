@@ -403,20 +403,111 @@ func requestX11Selection(conn *xgb.Conn, win xproto.Window, selection, target, p
 			return nil, 0, ErrNoImage
 		}
 		atomIncr, _ := internAtom(conn, "INCR")
-		rep, err := xproto.GetProperty(conn, false, win, prop, xproto.GetPropertyTypeAny, 0, 1<<24).Reply()
+		val, propType, rerr := readX11PropertyBounded(conn, win, prop, atomIncr, maxRawBytes, true)
+		if rerr != nil {
+			return nil, 0, rerr
+		}
+		if propType == atomIncr {
+			return readX11IncrProperty(conn, win, prop, maxRawBytes)
+		}
+		return val, propType, nil
+	}
+	return nil, 0, errors.New("X11 selection timeout")
+}
+
+// x11PropertyChunkUnits requests 4 MiB (1<<20 32-bit units) per GetProperty round-trip
+// and loops over BytesAfter so large properties up to MaxHardRawInputBytes (128 MiB)
+// are never silently truncated.
+const x11PropertyChunkUnits uint32 = 1 << 20
+
+type x11PropertyChunk struct {
+	Type       xproto.Atom
+	Value      []byte
+	BytesAfter uint32
+}
+
+func readX11PropertyLoop(
+	getChunk func(offsetUnits, lengthUnits uint32) (x11PropertyChunk, error),
+	deleteProp func(),
+	stopType xproto.Atom,
+	maxRawBytes int64,
+	deleteAfter bool,
+) ([]byte, xproto.Atom, error) {
+	var (
+		buf         bytes.Buffer
+		propType    xproto.Atom
+		offsetUnits uint32
+	)
+	for {
+		rep, err := getChunk(offsetUnits, x11PropertyChunkUnits)
 		if err != nil {
 			return nil, 0, err
 		}
-		if rep.Type == atomIncr {
-			return readX11IncrProperty(conn, win, prop, maxRawBytes)
+		if offsetUnits == 0 {
+			propType = rep.Type
+			if stopType != 0 && propType == stopType {
+				return nil, propType, nil
+			}
 		}
-		xproto.DeleteProperty(conn, win, prop)
-		if maxRawBytes > 0 && int64(len(rep.Value)) > maxRawBytes {
+		totalExpected := int64(buf.Len()) + int64(len(rep.Value)) + int64(rep.BytesAfter)
+		if maxRawBytes > 0 && totalExpected > maxRawBytes {
+			if deleteAfter && deleteProp != nil {
+				deleteProp()
+			}
 			return nil, 0, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxRawBytes)
 		}
-		return rep.Value, rep.Type, nil
+		if len(rep.Value) > 0 {
+			buf.Write(rep.Value)
+		}
+		if rep.BytesAfter == 0 {
+			if deleteAfter && deleteProp != nil {
+				deleteProp()
+			}
+			return buf.Bytes(), propType, nil
+		}
+		if len(rep.Value) == 0 {
+			if deleteAfter && deleteProp != nil {
+				deleteProp()
+			}
+			return nil, 0, fmt.Errorf("X11 property read stalled with %d bytes remaining", rep.BytesAfter)
+		}
+		if len(rep.Value)%4 != 0 {
+			if deleteAfter && deleteProp != nil {
+				deleteProp()
+			}
+			return nil, 0, fmt.Errorf("X11 property chunk length %d is not 4-byte aligned with %d bytes remaining", len(rep.Value), rep.BytesAfter)
+		}
+		stepUnits := uint32(len(rep.Value) / 4)
+		if stepUnits > ^uint32(0)-offsetUnits {
+			if deleteAfter && deleteProp != nil {
+				deleteProp()
+			}
+			return nil, 0, errors.New("X11 property offset overflow")
+		}
+		offsetUnits += stepUnits
 	}
-	return nil, 0, errors.New("X11 selection timeout")
+}
+
+func readX11PropertyBounded(conn *xgb.Conn, win xproto.Window, prop xproto.Atom, stopType xproto.Atom, maxRawBytes int64, deleteAfter bool) ([]byte, xproto.Atom, error) {
+	return readX11PropertyLoop(
+		func(offsetUnits, lengthUnits uint32) (x11PropertyChunk, error) {
+			rep, err := xproto.GetProperty(conn, false, win, prop, xproto.GetPropertyTypeAny, offsetUnits, lengthUnits).Reply()
+			if err != nil {
+				return x11PropertyChunk{}, err
+			}
+			return x11PropertyChunk{
+				Type:       rep.Type,
+				Value:      rep.Value,
+				BytesAfter: rep.BytesAfter,
+			}, nil
+		},
+		func() {
+			xproto.DeleteProperty(conn, win, prop)
+		},
+		stopType,
+		maxRawBytes,
+		deleteAfter,
+	)
 }
 
 func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom, maxRawBytes int64) ([]byte, xproto.Atom, error) {
@@ -444,18 +535,22 @@ func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom, ma
 		if !ok || pe.Atom != prop || pe.State != xproto.PropertyNewValue {
 			continue
 		}
-		rep, err := xproto.GetProperty(conn, true, win, prop, xproto.GetPropertyTypeAny, 0, 1<<24).Reply()
+		remaining := maxRawBytes - int64(buf.Len())
+		if remaining < 0 {
+			remaining = 0
+		}
+		chunk, chunkType, err := readX11PropertyBounded(conn, win, prop, 0, remaining, true)
 		if err != nil {
 			return nil, 0, err
 		}
-		if len(rep.Value) == 0 {
+		if len(chunk) == 0 {
 			return buf.Bytes(), propType, nil
 		}
-		propType = rep.Type
-		if int64(buf.Len())+int64(len(rep.Value)) > maxRawBytes {
+		propType = chunkType
+		if int64(buf.Len())+int64(len(chunk)) > maxRawBytes {
 			return nil, 0, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxRawBytes)
 		}
-		buf.Write(rep.Value)
+		buf.Write(chunk)
 	}
 	return nil, 0, errors.New("X11 INCR clipboard timeout")
 }

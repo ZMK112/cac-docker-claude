@@ -373,6 +373,7 @@ fi
         self.assertIn("systempaths=unconfined", rootless_compose)
         self.assertIn("/dev/net/tun:/dev/net/tun", rootless_compose)
         self.assertIn("cac_dind_rootless_data:/home/rootless/.local/share/docker", rootless_compose)
+        self.assertIn("cac_dind_rootless_meta:/var/lib/cac-dind-mig", rootless_compose)
         self.assertIn("CAC_DIND_MODE: rootless", rootless_compose)
         self.assertIn('net.ipv4.ip_unprivileged_port_start: "0"', rootless_compose)
         self.assertIn("id -u rootless", rootless_compose)
@@ -647,7 +648,8 @@ grep -q '^kernel.apparmor_restrict_unprivileged_userns = 0$' '{conf_file}'
         self.assertIn("# TX_ID=", dind_ep)
         self.assertIn("modes journal transaction mismatch", dind_ep)
 
-        # Extract migrate_rootless_data_dir and simulate orphan journal & PHASE=scanning interruption.
+        # Extract migrate_rootless_data_dir and verify trusted state boundary, relative-path confinement,
+        # orphan/scanning journal cleanup, and fail-closed rejection of symlink/traversal/invalid journals.
         m = re.search(r"migrate_rootless_data_dir\(\) \{.*?\n\}", dind_ep, re.DOTALL)
         self.assertIsNotNone(m)
         fn_src = m.group(0)
@@ -655,68 +657,133 @@ grep -q '^kernel.apparmor_restrict_unprivileged_userns = 0$' '{conf_file}'
             td_path = Path(td)
             mig_dir = td_path / "data"
             mig_dir.mkdir()
+            state_dir = td_path / "mig-state"
+            state_dir.mkdir()
+            state_dir.chmod(0o700)
+            outside_file = td_path / "outside-target"
+            outside_file.write_text("do-not-chmod\n", encoding="utf-8")
+            outside_file.chmod(0o600)
             special = mig_dir / "sticky-dir"
             special.mkdir()
             special.chmod(0o1755)
-            # Pre-seed an orphan stale modes journal pointing to a bogus path (no .cac-mig.state).
-            (mig_dir / ".cac-mig-modes.journal").write_text("# TX_ID=orphan-old\n4755 L2JvZ3Vz\n", encoding="utf-8")
+            # Pre-seed an orphan stale modes journal inside state_dir pointing to a bogus path (no .cac-mig.state).
+            (state_dir / ".cac-mig-modes.journal").write_text("# TX_ID=orphan-old\n4755 L2JvZ3Vz\n", encoding="utf-8")
+            # Also plant a forged .cac-mig.state inside rootless-writable mig_dir; it MUST be ignored.
+            (mig_dir / ".cac-mig.state").write_text(
+                "PHASE=migrating\nTX_ID=forged\nFROM_UID=1000\nFROM_GID=1000\nTO_UID=1001\nTO_GID=1001\n",
+                encoding="utf-8",
+            )
             stub_bin = td_path / "bin"
             stub_bin.mkdir()
             for tool_name in ("chown", "chgrp"):
                 stub = stub_bin / tool_name
                 stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 stub.chmod(0o755)
-            # Stub getcap/setcap absent? Keep minimal empty dir check bypassed by providing no-op getcap/setcap.
             (stub_bin / "getcap").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             (stub_bin / "getcap").chmod(0o755)
             (stub_bin / "setcap").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             (stub_bin / "setcap").chmod(0o755)
 
-            # 1) Fresh run ignores/wipes orphan journal, scans real sticky-dir, completes & cleans all .cac-mig* files.
+            # 1) Fresh run ignores/wipes orphan journal, scans real sticky-dir, completes & cleans state_dir files.
             sh_script = f"""
 set -eu
 export PATH="{stub_bin}:$PATH"
+export CAC_DIND_MIG_STATE_DIR="{state_dir}"
 {fn_src}
 migrate_rootless_data_dir "{mig_dir}" 1000 1000 1001 1001 "fresh"
 """
             res = subprocess.run(["sh", "-c", sh_script], text=True, capture_output=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertFalse((mig_dir / ".cac-mig.state").exists())
-            self.assertFalse((mig_dir / ".cac-mig-modes.journal").exists())
+            self.assertFalse((state_dir / ".cac-mig.state").exists())
+            self.assertFalse((state_dir / ".cac-mig-modes.journal").exists())
             self.assertEqual(special.stat().st_mode & 0o7777, 0o1755)
 
-            # 2) Resume with mismatched TX_ID in modes journal must fail closed instead of using stale journal.
-            (mig_dir / ".cac-mig-modes.journal").write_text("# TX_ID=wrong-tx\n", encoding="utf-8")
-            (mig_dir / ".cac-mig-caps.journal").write_text("# TX_ID=expected-tx\n", encoding="utf-8")
-            bad_resume = f"""
+            # 2) State dir placed inside mig_dir (rootless-writable data volume) must fail closed.
+            bad_state_loc = f"""
 set -eu
 export PATH="{stub_bin}:$PATH"
+export CAC_DIND_MIG_STATE_DIR="{mig_dir}/nested-state"
 {fn_src}
-migrate_rootless_data_dir "{mig_dir}" 1000 1000 1001 1001 "resume" "expected-tx"
+migrate_rootless_data_dir "{mig_dir}" 1000 1000 1001 1001 "fresh"
 """
-            res_bad = subprocess.run(["sh", "-c", bad_resume], text=True, capture_output=True)
-            self.assertNotEqual(res_bad.returncode, 0)
-            self.assertIn("transaction mismatch", res_bad.stderr)
+            res_loc = subprocess.run(["sh", "-c", bad_state_loc], text=True, capture_output=True)
+            self.assertNotEqual(res_loc.returncode, 0)
+            self.assertIn("outside rootless data volume", res_loc.stderr)
 
-            # 3) Resume with a vanished path on the LAST line of modes journal must NOT abort under set -eu.
+            # 3) Resume with missing TX_ID or mismatched TX_ID in modes journal must fail closed.
+            (state_dir / ".cac-mig-modes.journal").write_text("# TX_ID=wrong-tx\n", encoding="utf-8")
+            (state_dir / ".cac-mig-caps.journal").write_text("# TX_ID=expected-tx\n", encoding="utf-8")
+            for tx_arg, want_msg in (("", "missing or invalid TX_ID"), ("expected-tx", "transaction mismatch")):
+                bad_resume = f"""
+set -eu
+export PATH="{stub_bin}:$PATH"
+export CAC_DIND_MIG_STATE_DIR="{state_dir}"
+{fn_src}
+migrate_rootless_data_dir "{mig_dir}" 1000 1000 1001 1001 "resume" "{tx_arg}"
+"""
+                res_bad = subprocess.run(["sh", "-c", bad_resume], text=True, capture_output=True)
+                self.assertNotEqual(res_bad.returncode, 0)
+                self.assertIn(want_msg, res_bad.stderr)
+
             import base64
 
-            missing_b64 = base64.b64encode(str(mig_dir / "vanished-file").encode("utf-8")).decode("ascii")
-            (mig_dir / ".cac-mig-modes.journal").write_text(f"# TX_ID=vanish-tx\n4755 {missing_b64}\n", encoding="utf-8")
-            (mig_dir / ".cac-mig-caps.journal").write_text("# TX_ID=vanish-tx\n", encoding="utf-8")
-            (mig_dir / ".cac-mig.state").write_text(
+            # 4) Resume with absolute path, traversal (..), symlink escape, invalid mode, or unsafe cap spec must fail closed.
+            symlink_escape = mig_dir / "esc-link"
+            symlink_escape.symlink_to(outside_file)
+            for label, mode_str, rel_target in (
+                ("abs-path", "4755", str(outside_file)),
+                ("dotdot", "4755", "../outside-target"),
+                ("symlink", "4755", "esc-link"),
+                ("bad-mode", "0777", "sticky-dir"),
+            ):
+                b64_target = base64.b64encode(rel_target.encode("utf-8")).decode("ascii")
+                (state_dir / ".cac-mig-modes.journal").write_text(
+                    f"# TX_ID=sec-tx\n{mode_str} {b64_target}\n", encoding="utf-8"
+                )
+                (state_dir / ".cac-mig-caps.journal").write_text("# TX_ID=sec-tx\n", encoding="utf-8")
+                sec_cmd = f"""
+set -eu
+export PATH="{stub_bin}:$PATH"
+export CAC_DIND_MIG_STATE_DIR="{state_dir}"
+{fn_src}
+migrate_rootless_data_dir "{mig_dir}" 1000 1000 1001 1001 "resume" "sec-tx"
+"""
+                sec_res = subprocess.run(["sh", "-c", sec_cmd], text=True, capture_output=True)
+                self.assertNotEqual(sec_res.returncode, 0, f"{label} unexpectedly succeeded")
+                self.assertEqual(outside_file.stat().st_mode & 0o7777, 0o600)
+
+            bad_cap_spec = base64.b64encode(b"-r cap_sys_admin+ep").decode("ascii")
+            good_rel = base64.b64encode(b"sticky-dir").decode("ascii")
+            (state_dir / ".cac-mig-modes.journal").write_text("# TX_ID=cap-tx\n", encoding="utf-8")
+            (state_dir / ".cac-mig-caps.journal").write_text(
+                f"# TX_ID=cap-tx\n0 {bad_cap_spec} {good_rel}\n", encoding="utf-8"
+            )
+            cap_res = subprocess.run(
+                ["sh", "-c", f'set -eu\nexport PATH="{stub_bin}:$PATH"\nexport CAC_DIND_MIG_STATE_DIR="{state_dir}"\n{fn_src}\nmigrate_rootless_data_dir "{mig_dir}" 1000 1000 1001 1001 "resume" "cap-tx"\n'],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(cap_res.returncode, 0)
+            self.assertIn("invalid capability spec", cap_res.stderr)
+
+            # 5) Resume with a vanished RELATIVE path on the LAST line of modes journal must NOT abort under set -eu.
+            missing_b64 = base64.b64encode(b"vanished-file").decode("ascii")
+            (state_dir / ".cac-mig-modes.journal").write_text(f"# TX_ID=vanish-tx\n4755 {missing_b64}\n", encoding="utf-8")
+            (state_dir / ".cac-mig-caps.journal").write_text("# TX_ID=vanish-tx\n", encoding="utf-8")
+            (state_dir / ".cac-mig.state").write_text(
                 "PHASE=migrating\nTX_ID=vanish-tx\nFROM_UID=1000\nFROM_GID=1000\nTO_UID=1001\nTO_GID=1001\n",
                 encoding="utf-8",
             )
             ok_vanish = f"""
 set -eu
 export PATH="{stub_bin}:$PATH"
+export CAC_DIND_MIG_STATE_DIR="{state_dir}"
 {fn_src}
 migrate_rootless_data_dir "{mig_dir}" 1000 1000 1001 1001 "resume" "vanish-tx"
 """
             res_vanish = subprocess.run(["sh", "-c", ok_vanish], text=True, capture_output=True)
             self.assertEqual(res_vanish.returncode, 0, res_vanish.stdout + res_vanish.stderr)
-            self.assertFalse((mig_dir / ".cac-mig.state").exists())
+            self.assertFalse((state_dir / ".cac-mig.state").exists())
 
 
 if __name__ == "__main__":

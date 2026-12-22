@@ -5,13 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
-var validNFTIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
+var (
+	validNFTIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
+	installTxSeq       uint64
+)
 
 // InstallConfig defines coexistence-safe nftables TPROXY + policy routing parameters
 // matching docs/design/SOCKS5_GATEWAY_PERFORMANCE.md §2.2.
@@ -90,9 +95,8 @@ func RenderNFTablesRules(cfg InstallConfig) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
-	// Declare + flush atomically so re-loading the ruleset never duplicates chains or rules.
-	fmt.Fprintf(&b, "table inet %s\n", cfg.TableName)
-	fmt.Fprintf(&b, "flush table inet %s\n", cfg.TableName)
+	// Exclusively create the table so a pre-existing nftables table is never flushed or overwritten.
+	fmt.Fprintf(&b, "create table inet %s\n", cfg.TableName)
 	fmt.Fprintf(&b, "table inet %s {\n", cfg.TableName)
 	b.WriteString("  chain prerouting {\n")
 	// Priority mangle (-150) runs before filter (0) and dstnat (-100), keeping TPROXY cleanly layered.
@@ -305,6 +309,23 @@ func (ins *Installer) insertTaggedRule(family, table, chain, comment string, rul
 	return nil
 }
 
+func isNFTResourceMissing(out string) bool {
+	low := strings.ToLower(out)
+	return strings.Contains(low, "no such file or directory") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "not found")
+}
+
+func isIPResourceMissing(out string) bool {
+	low := strings.ToLower(out)
+	return strings.Contains(low, "no such file or directory") ||
+		strings.Contains(low, "no such process") ||
+		strings.Contains(low, "cannot find") ||
+		strings.Contains(low, "fib table does not exist") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "not found")
+}
+
 // Install verifies preflight conflicts and installs policy route, ip rule, and nftables table.
 // Any intermediate failure triggers an immediate atomic rollback of only the objects created in this call.
 func (ins *Installer) Install() error {
@@ -316,7 +337,11 @@ func (ins *Installer) Install() error {
 		return err
 	}
 
-	// 0. Mandatory fail-closed preflight conflict check (honoring AllowCoexist).
+	markHex := fmt.Sprintf("0x%x", ins.cfg.FWMark)
+	tblStr := strconv.Itoa(ins.cfg.RouteTable)
+	prefStr := strconv.Itoa(ins.cfg.RulePriority)
+
+	// 0. Mandatory fail-closed preflight conflict check (including table & route-table ownership).
 	nftOut, err := ins.run("", "nft", "list", "tables")
 	if err != nil {
 		return fmt.Errorf("preflight nft list tables failed: %v (%s)", err, strings.TrimSpace(string(nftOut)))
@@ -325,21 +350,27 @@ func (ins *Installer) Install() error {
 	if err != nil {
 		return fmt.Errorf("preflight ip -4 rule show failed: %v (%s)", err, strings.TrimSpace(string(ipOut)))
 	}
+	routeOut, routeErr := ins.run("", "ip", "-4", "route", "show", "table", tblStr)
+	if routeErr != nil && !isEmptyRouteTableOutput(string(routeOut)) {
+		return fmt.Errorf("preflight ip -4 route show table %s failed: %v (%s)", tblStr, routeErr, strings.TrimSpace(string(routeOut)))
+	}
 	rep := InspectRules(string(nftOut), string(ipOut), ConflictCheckConfig{
+		TableName:    ins.cfg.TableName,
 		FWMark:       ins.cfg.FWMark,
 		RouteTable:   ins.cfg.RouteTable,
 		AllowCoexist: ins.cfg.AllowCoexist,
 	})
+	if routeErr == nil {
+		InspectRouteTable(string(routeOut), ins.cfg.RouteTable, &rep)
+	}
 	if rep.HasConflicts() {
 		return fmt.Errorf("TPROXY preflight conflict: %s", strings.Join(rep.Details, "; "))
 	}
 
-	markHex := fmt.Sprintf("0x%x", ins.cfg.FWMark)
-	tblStr := strconv.Itoa(ins.cfg.RouteTable)
-	prefStr := strconv.Itoa(ins.cfg.RulePriority)
+	txID := fmt.Sprintf("%d-%d", os.Getpid(), atomic.AddUint64(&installTxSeq, 1))
 
-	// 1. Add local delivery route for TPROXY table.
-	if out, err := ins.run("", "ip", "-4", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", tblStr); err != nil {
+	// 1. Exclusively add local delivery route for TPROXY table (never overwrite existing routes).
+	if out, err := ins.run("", "ip", "-4", "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", tblStr); err != nil {
 		return fmt.Errorf("install TPROXY local route (table %s): %v (%s)", tblStr, err, strings.TrimSpace(string(out)))
 	}
 	ins.routeCreated = true
@@ -351,7 +382,7 @@ func (ins *Installer) Install() error {
 	}
 	ins.ruleCreated = true
 
-	// 3. Load nftables TPROXY table atomically via `nft -f -`.
+	// 3. Exclusively create and load nftables TPROXY table atomically via `nft -f -`.
 	if out, err := ins.run(rules, "nft", "-f", "-"); err != nil {
 		_ = ins.Rollback()
 		return fmt.Errorf("install nftables table inet %s: %v (%s)", ins.cfg.TableName, err, strings.TrimSpace(string(out)))
@@ -367,8 +398,9 @@ func (ins *Installer) Install() error {
 			_ = ins.Rollback()
 			return fmt.Errorf("inspect table inet sing-box for coexistence bypass: %v (%s)", err, strings.TrimSpace(string(sbDump)))
 		}
-		coexistComment := fmt.Sprintf("cac-ebpf-coexist-%s", markHex)
-		for _, chain := range parseNFTPreroutingChains(string(sbDump), markHex, coexistComment) {
+		coexistPrefix := fmt.Sprintf("cac-ebpf-coexist-%s", markHex)
+		coexistComment := fmt.Sprintf("%s-tx-%s", coexistPrefix, txID)
+		for _, chain := range parseNFTPreroutingChains(string(sbDump), markHex, coexistPrefix) {
 			if err := ins.insertTaggedRule("inet", "sing-box", chain, coexistComment, "meta", "mark", markHex, "accept"); err != nil {
 				_ = ins.Rollback()
 				return fmt.Errorf("install sing-box coexistence bypass: %w", err)
@@ -385,8 +417,9 @@ func (ins *Installer) Install() error {
 			_ = ins.Rollback()
 			return fmt.Errorf("inspect table inet cac_killswitch for TPROXY input bypass: %v (%s)", err, strings.TrimSpace(string(ksDump)))
 		}
-		ksComment := fmt.Sprintf("cac-ebpf-tproxy-%s", markHex)
-		if chain, needs := parseNFTKillswitchInputChain(string(ksDump), markHex, ksComment); needs {
+		ksPrefix := fmt.Sprintf("cac-ebpf-tproxy-%s", markHex)
+		ksComment := fmt.Sprintf("%s-tx-%s", ksPrefix, txID)
+		if chain, needs := parseNFTKillswitchInputChain(string(ksDump), markHex, ksPrefix); needs {
 			if err := ins.insertTaggedRule("inet", "cac_killswitch", chain, ksComment, "meta", "l4proto", "tcp", "meta", "mark", markHex, "socket", "transparent", "1", "accept"); err != nil {
 				_ = ins.Rollback()
 				return fmt.Errorf("install cac_killswitch TPROXY input rule: %w", err)
@@ -398,47 +431,92 @@ func (ins *Installer) Install() error {
 }
 
 // Rollback removes only the injected coexistence/killswitch rules, nftables table, ip rule,
-// and local route created by this Installer in reverse installation order. Safe to call multiple times.
+// and local route created by this Installer in reverse installation order.
+// Failed deletions retain their tracking state so callers can safely retry Rollback().
 func (ins *Installer) Rollback() error {
 	var errs []string
 	markHex := fmt.Sprintf("0x%x", ins.cfg.FWMark)
 	tblStr := strconv.Itoa(ins.cfg.RouteTable)
 	prefStr := strconv.Itoa(ins.cfg.RulePriority)
 
+	var remainingRev []injectedNFTRule
 	for i := len(ins.injectedRules) - 1; i >= 0; i-- {
 		r := ins.injectedRules[i]
 		handle := r.handle
 		if handle == "" {
-			if listOut, err := ins.run("", "nft", "-a", "list", "chain", r.family, r.table, r.chain); err == nil {
-				handle = extractHandleByComment(string(listOut), r.comment)
+			listOut, listErr := ins.run("", "nft", "-a", "list", "chain", r.family, r.table, r.chain)
+			if listErr != nil {
+				if isNFTResourceMissing(string(listOut)) {
+					continue
+				}
+				errs = append(errs, fmt.Sprintf("list chain %s %s/%s to locate injected rule %q: %v (%s)", r.family, r.table, r.chain, r.comment, listErr, strings.TrimSpace(string(listOut))))
+				remainingRev = append(remainingRev, r)
+				continue
+			}
+			listText := string(listOut)
+			handle = extractHandleByComment(listText, r.comment)
+			if handle == "" {
+				// Confirm rule absence only if we got a valid chain dump without our unique transaction comment.
+				if reNFTChainHeader.MatchString(listText) && !strings.Contains(listText, r.comment) {
+					continue
+				}
+				errs = append(errs, fmt.Sprintf("unable to locate handle for injected nft rule %s %s/%s (%q)", r.family, r.table, r.chain, r.comment))
+				remainingRev = append(remainingRev, r)
+				continue
 			}
 		}
-		if handle == "" {
-			continue
-		}
 		if out, err := ins.run("", "nft", "delete", "rule", r.family, r.table, r.chain, "handle", handle); err != nil {
+			if isNFTResourceMissing(string(out)) {
+				continue
+			}
 			errs = append(errs, fmt.Sprintf("delete injected nft rule %s %s/%s handle %s: %v (%s)", r.family, r.table, r.chain, handle, err, strings.TrimSpace(string(out))))
+			// Clear cached handle so a subsequent Rollback() re-resolves by unique transaction comment.
+			r.handle = ""
+			remainingRev = append(remainingRev, r)
 		}
 	}
-	ins.injectedRules = nil
+	if len(remainingRev) == 0 {
+		ins.injectedRules = nil
+	} else {
+		// Restore original insertion order so the next Rollback() still executes LIFO.
+		ins.injectedRules = make([]injectedNFTRule, len(remainingRev))
+		for i := range remainingRev {
+			ins.injectedRules[len(remainingRev)-1-i] = remainingRev[i]
+		}
+	}
 
 	if ins.nftCreated {
 		if out, err := ins.run("", "nft", "delete", "table", "inet", ins.cfg.TableName); err != nil {
-			errs = append(errs, fmt.Sprintf("delete nft table %s: %v (%s)", ins.cfg.TableName, err, strings.TrimSpace(string(out))))
+			if isNFTResourceMissing(string(out)) {
+				ins.nftCreated = false
+			} else {
+				errs = append(errs, fmt.Sprintf("delete nft table %s: %v (%s)", ins.cfg.TableName, err, strings.TrimSpace(string(out))))
+			}
+		} else {
+			ins.nftCreated = false
 		}
-		ins.nftCreated = false
 	}
 	if ins.ruleCreated {
 		if out, err := ins.run("", "ip", "-4", "rule", "del", "pref", prefStr, "fwmark", markHex, "lookup", tblStr); err != nil {
-			errs = append(errs, fmt.Sprintf("delete ip rule: %v (%s)", err, strings.TrimSpace(string(out))))
+			if isIPResourceMissing(string(out)) {
+				ins.ruleCreated = false
+			} else {
+				errs = append(errs, fmt.Sprintf("delete ip rule: %v (%s)", err, strings.TrimSpace(string(out))))
+			}
+		} else {
+			ins.ruleCreated = false
 		}
-		ins.ruleCreated = false
 	}
 	if ins.routeCreated {
 		if out, err := ins.run("", "ip", "-4", "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", tblStr); err != nil {
-			errs = append(errs, fmt.Sprintf("delete local route: %v (%s)", err, strings.TrimSpace(string(out))))
+			if isIPResourceMissing(string(out)) {
+				ins.routeCreated = false
+			} else {
+				errs = append(errs, fmt.Sprintf("delete local route: %v (%s)", err, strings.TrimSpace(string(out))))
+			}
+		} else {
+			ins.routeCreated = false
 		}
-		ins.routeCreated = false
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))

@@ -1098,12 +1098,16 @@ _dk_cmd_start() {
     local start_chain_src=""
     start_chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
     if [[ -n "$start_chain_src" && -f "$start_chain_src" ]]; then
-      if _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
-        _dk_load_env
-        if [[ -n "$override_workspace" ]]; then
-          CAC_WORKSPACE_HOST="$override_workspace"
-        fi
+      if ! _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
+        _err "Failed to refresh Mihomo proxy chain config from ${start_chain_src}; refusing to start with stale cached config."
+        return 1
       fi
+      _dk_load_env
+      if [[ -n "$override_workspace" ]]; then
+        CAC_WORKSPACE_HOST="$override_workspace"
+      fi
+    elif [[ -n "$start_chain_src" ]]; then
+      _warn "Mihomo proxy chain source file not found (${start_chain_src}); using cached sing-box config."
     fi
   fi
   _dk_prepare_host_ports || return 1
@@ -1668,9 +1672,13 @@ EOF
       local start_chain_src=""
       start_chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
       if [[ -n "$start_chain_src" && -f "$start_chain_src" ]]; then
-        if _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
-          _dk_load_env
+        if ! _dk_refresh_mihomo_chain_configs "$start_chain_src"; then
+          _err "Failed to refresh Mihomo proxy chain config from ${start_chain_src}; refusing to recreate container with stale cached config."
+          return 1
         fi
+        _dk_load_env
+      elif [[ -n "$start_chain_src" ]]; then
+        _warn "Mihomo proxy chain source file not found (${start_chain_src}); using cached sing-box config."
       fi
     fi
     _dk_prepare_host_ports || return 1

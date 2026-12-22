@@ -21,8 +21,8 @@ func TestRenderNFTablesRulesCoexistenceAndAntiLoop(t *testing.T) {
 		t.Fatalf("RenderNFTablesRules: %v", err)
 	}
 	for _, must := range []string{
-		"table inet cac_ebpf_tproxy\n",
-		"flush table inet cac_ebpf_tproxy\n",
+		"create table inet cac_ebpf_tproxy\n",
+		"table inet cac_ebpf_tproxy {\n",
 		"meta nfproto != ipv4 return",
 		"meta mark 0x1022 return",
 		"meta mark 0x2023 return",
@@ -97,7 +97,8 @@ func TestInstallerAtomicRollbackOnPartialFailure(t *testing.T) {
 	want := []string{
 		"nft list tables",
 		"ip -4 rule show",
-		"ip -4 route replace local 0.0.0.0/0 dev lo table 2080",
+		"ip -4 route show table 2080",
+		"ip -4 route add local 0.0.0.0/0 dev lo table 2080",
 		"ip -4 rule add pref 90 fwmark 0x2080 lookup 2080",
 		"nft -f -",
 		"ip -4 rule del pref 90 fwmark 0x2080 lookup 2080",
@@ -131,6 +132,9 @@ func TestInstallerPreflightConflictCoexistAndDoubleInstallGuard(t *testing.T) {
 		}
 		if name == "ip" && len(args) >= 3 && args[1] == "rule" && args[2] == "show" {
 			return []byte("0:\tfrom all lookup local\n"), nil
+		}
+		if name == "ip" && len(args) >= 3 && args[1] == "route" && args[2] == "show" {
+			return nil, nil
 		}
 		mutated = true
 		return nil, nil
@@ -217,10 +221,10 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 			return []byte(killswitchDump), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet sing-box prerouting ") {
-			return []byte(`insert rule inet sing-box prerouting meta mark 0x2080 accept comment "cac-ebpf-coexist-0x2080" # handle 41`), nil
+			return []byte(line + " # handle 41"), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet cac_killswitch input ") {
-			return []byte(`insert rule inet cac_killswitch input meta l4proto tcp meta mark 0x2080 socket transparent 1 accept comment "cac-ebpf-tproxy-0x2080" # handle 42`), nil
+			return []byte(line + " # handle 42"), nil
 		}
 		return nil, nil
 	}
@@ -234,8 +238,8 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 
 	joined := strings.Join(cmds, "\n")
 	for _, must := range []string{
-		`nft -a -e insert rule inet sing-box prerouting meta mark 0x2080 accept comment "cac-ebpf-coexist-0x2080"`,
-		`nft -a -e insert rule inet cac_killswitch input meta l4proto tcp meta mark 0x2080 socket transparent 1 accept comment "cac-ebpf-tproxy-0x2080"`,
+		`nft -a -e insert rule inet sing-box prerouting meta mark 0x2080 accept comment "cac-ebpf-coexist-0x2080-tx-`,
+		`nft -a -e insert rule inet cac_killswitch input meta l4proto tcp meta mark 0x2080 socket transparent 1 accept comment "cac-ebpf-tproxy-0x2080-tx-`,
 		"nft delete rule inet cac_killswitch input handle 42",
 		"nft delete rule inet sing-box prerouting handle 41",
 		"nft delete table inet cac_ebpf_tproxy",
@@ -268,7 +272,7 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 			return []byte(killswitchDump), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet sing-box prerouting ") {
-			return []byte(`insert rule inet sing-box prerouting meta mark 0x2080 accept comment "cac-ebpf-coexist-0x2080" # handle 77`), nil
+			return []byte(line + " # handle 77"), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet cac_killswitch input ") {
 			return []byte("permission denied"), errors.New("exit status 1")
@@ -288,5 +292,167 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 		if !strings.Contains(failJoined, must) {
 			t.Fatalf("expected rollback command %q after partial failure:\n%s", must, failJoined)
 		}
+	}
+}
+
+func TestInstallerRejectsExistingTableOrRoutesBeforeMutating(t *testing.T) {
+	cfg := InstallConfig{
+		ListenPort: 12345,
+		LANSubnets: []netip.Prefix{netip.MustParsePrefix("192.168.188.0/24")},
+	}
+	// Case 1: Pre-existing target nftables table.
+	ins1, err := NewInstaller(cfg)
+	if err != nil {
+		t.Fatalf("NewInstaller: %v", err)
+	}
+	mutated := false
+	ins1.run = func(_ string, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		switch line {
+		case "nft list tables":
+			return []byte("table inet cac_ebpf_tproxy\n"), nil
+		case "ip -4 rule show":
+			return []byte("0:\tfrom all lookup local\n"), nil
+		case "ip -4 route show table 2080":
+			return []byte(""), nil
+		}
+		mutated = true
+		return nil, nil
+	}
+	if err := ins1.Install(); err == nil || !strings.Contains(err.Error(), "cac_ebpf_tproxy") {
+		t.Fatalf("expected conflict on pre-existing target table, got %v", err)
+	}
+	if mutated {
+		t.Fatal("mutated state despite pre-existing target nftables table")
+	}
+
+	// Case 2: Pre-existing unreferenced route in RouteTable.
+	ins2, err := NewInstaller(cfg)
+	if err != nil {
+		t.Fatalf("NewInstaller: %v", err)
+	}
+	ins2.run = func(_ string, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		switch line {
+		case "nft list tables":
+			return []byte(""), nil
+		case "ip -4 rule show":
+			return []byte("0:\tfrom all lookup local\n"), nil
+		case "ip -4 route show table 2080":
+			return []byte("10.9.0.0/24 via 10.0.0.1 dev eth0\n"), nil
+		}
+		mutated = true
+		return nil, nil
+	}
+	if err := ins2.Install(); err == nil || !strings.Contains(err.Error(), "already contains existing route") {
+		t.Fatalf("expected conflict on pre-existing route table entries, got %v", err)
+	}
+	if mutated {
+		t.Fatal("mutated state despite pre-existing routes in route table")
+	}
+}
+
+func TestInstallerRollbackRetainsFailedStateForRetryAndErrorsOnUnresolvedHandle(t *testing.T) {
+	cfg := InstallConfig{
+		ListenPort:   12345,
+		LANSubnets:   []netip.Prefix{netip.MustParsePrefix("192.168.188.0/24")},
+		AllowCoexist: true,
+	}
+	ins, err := NewInstaller(cfg)
+	if err != nil {
+		t.Fatalf("NewInstaller: %v", err)
+	}
+
+	const sbDump = `table inet sing-box {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		meta l4proto tcp redirect to :7892 # handle 11
+	}
+}`
+
+	var injectedComment string
+	failOnce := true
+	var cmds []string
+	ins.run = func(_ string, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, line)
+		switch line {
+		case "nft list tables":
+			return []byte("table inet sing-box\n"), nil
+		case "ip -4 rule show":
+			return []byte("0:\tfrom all lookup local\n"), nil
+		case "ip -4 route show table 2080":
+			return []byte(""), nil
+		case "nft -a list table inet sing-box":
+			return []byte(sbDump), nil
+		}
+		if strings.HasPrefix(line, "nft -a -e insert rule inet sing-box prerouting ") {
+			idx := strings.Index(line, `"cac-ebpf-coexist-`)
+			if idx >= 0 {
+				injectedComment = strings.Trim(line[idx:], `"`)
+			}
+			// Simulate initial insert returning handle 51.
+			return []byte(line + " # handle 51"), nil
+		}
+		if failOnce && (strings.HasPrefix(line, "nft delete rule inet sing-box prerouting handle 51") ||
+			line == "nft delete table inet cac_ebpf_tproxy") {
+			return []byte("transient busy"), errors.New("exit status 1")
+		}
+		if line == "nft -a list chain inet sing-box prerouting" {
+			// After reload, handle changed from 51 -> 88, found via unique transaction comment!
+			return []byte("chain prerouting {\n\tmeta mark 0x2080 accept comment \"" + injectedComment + "\" # handle 88\n}\n"), nil
+		}
+		return nil, nil
+	}
+
+	if err := ins.Install(); err != nil {
+		t.Fatalf("Install() failed: %v", err)
+	}
+	// First Rollback encounters transient errors on injected rule & nft table; ip rule & route succeed.
+	if err := ins.Rollback(); err == nil || !strings.Contains(err.Error(), "transient busy") {
+		t.Fatalf("expected transient rollback failure, got %v", err)
+	}
+	if !ins.nftCreated || len(ins.injectedRules) != 1 || ins.ruleCreated || ins.routeCreated {
+		t.Fatalf("expected failed items retained and succeeded items cleared: nft=%v rule=%v route=%v injected=%+v",
+			ins.nftCreated, ins.ruleCreated, ins.routeCreated, ins.injectedRules)
+	}
+	// Install must still be blocked while rollback is incomplete.
+	if err := ins.Install(); err == nil || !strings.Contains(err.Error(), "already installed") {
+		t.Fatalf("expected Install() blocked while partial rollback state remains, got %v", err)
+	}
+
+	// Second Rollback succeeds by re-resolving new handle 88 via unique comment and deleting remaining table.
+	failOnce = false
+	if err := ins.Rollback(); err != nil {
+		t.Fatalf("retry Rollback() failed: %v", err)
+	}
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "nft delete rule inet sing-box prerouting handle 88") {
+		t.Fatalf("expected retry rollback to resolve updated handle 88 via unique comment:\n%s", joined)
+	}
+	if ins.nftCreated || len(ins.injectedRules) != 0 {
+		t.Fatalf("expected clean state after retry Rollback, got nft=%v injected=%+v", ins.nftCreated, ins.injectedRules)
+	}
+
+	// Unresolved handle with empty/unrecognized list output must return an explicit error (never silently skip).
+	insUnresolved, err := NewInstaller(cfg)
+	if err != nil {
+		t.Fatalf("NewInstaller: %v", err)
+	}
+	insUnresolved.injectedRules = []injectedNFTRule{{
+		family:  "inet",
+		table:   "sing-box",
+		chain:   "prerouting",
+		handle:  "",
+		comment: "cac-ebpf-coexist-0x2080-tx-missing",
+	}}
+	insUnresolved.run = func(_ string, name string, args ...string) ([]byte, error) {
+		return []byte(""), nil
+	}
+	if err := insUnresolved.Rollback(); err == nil || !strings.Contains(err.Error(), "unable to locate handle") {
+		t.Fatalf("expected explicit error when handle cannot be resolved, got %v", err)
+	}
+	if len(insUnresolved.injectedRules) != 1 {
+		t.Fatalf("expected unresolved injected rule retained for retry, got %+v", insUnresolved.injectedRules)
 	}
 }
