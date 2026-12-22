@@ -8,9 +8,10 @@ import (
 	"image/color"
 	"image/png"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/image/draw"
 )
@@ -162,7 +163,7 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 		switch st.bitMask {
 		case 0xff:
 			if !hasAlpha {
-				candidateImg = nrgbaToOpaqueRGBA(base)
+				candidateImg = nrgbaAsOpaqueRGBAInPlace(base)
 			} else {
 				candidateImg = base
 			}
@@ -215,16 +216,77 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 	return best, len(best) < len(pngBytes), nil
 }
 
+type pngEncoderBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *pngEncoderBufferPool) Get() *png.EncoderBuffer {
+	if v := p.pool.Get(); v != nil {
+		return v.(*png.EncoderBuffer)
+	}
+	return nil
+}
+
+func (p *pngEncoderBufferPool) Put(b *png.EncoderBuffer) {
+	if b != nil {
+		p.pool.Put(b)
+	}
+}
+
+var sharedPNGEncoderPool pngEncoderBufferPool
+
+// boundedBytesWriter is a single-goroutine bounded io.Writer for PNG encoding
+// that returns its backing slice directly without a mutex or duplicate copy.
+type boundedBytesWriter struct {
+	buf        []byte
+	limit      int
+	overflowed bool
+}
+
+func (w *boundedBytesWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.overflowed || len(w.buf)+len(p) > w.limit {
+		w.overflowed = true
+		return 0, ErrOutputOverflow
+	}
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
 func encodePNGBounded(img image.Image, level png.CompressionLevel, maxBytes int) ([]byte, error) {
-	encBuf := newLimitedBuffer(maxBytes, nil)
-	enc := png.Encoder{CompressionLevel: level}
+	if maxBytes <= 0 {
+		maxBytes = MaxImageBytes
+	}
+	initCap := 64 * 1024
+	if b := img.Bounds(); b.Dx() > 0 && b.Dy() > 0 {
+		est := b.Dx() * b.Dy() / 2
+		if est > initCap {
+			initCap = est
+		}
+	}
+	if initCap > maxBytes {
+		initCap = maxBytes
+	}
+	if initCap > 4*1024*1024 {
+		initCap = 4 * 1024 * 1024
+	}
+	encBuf := &boundedBytesWriter{
+		buf:   make([]byte, 0, initCap),
+		limit: maxBytes,
+	}
+	enc := png.Encoder{
+		CompressionLevel: level,
+		BufferPool:       &sharedPNGEncoderPool,
+	}
 	if err := enc.Encode(encBuf, img); err != nil {
-		if encBuf.Overflowed() || errors.Is(err, ErrOutputOverflow) {
+		if encBuf.overflowed || errors.Is(err, ErrOutputOverflow) {
 			return nil, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxBytes)
 		}
 		return nil, err
 	}
-	out := encBuf.Bytes()
+	out := encBuf.buf
 	if len(out) > maxBytes {
 		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(out), maxBytes)
 	}
@@ -276,25 +338,23 @@ func imageHasTransparency(img image.Image) bool {
 	return false
 }
 
-// nrgbaToOpaqueRGBA forces A=255 in an *image.RGBA so Go's image/png writer
-// emits 24-bit RGB (cbTC8, 3 bytes/pixel) instead of 32-bit RGBA (4 bytes/pixel).
-func nrgbaToOpaqueRGBA(src *image.NRGBA) *image.RGBA {
+// nrgbaAsOpaqueRGBAInPlace forces A=255 in-place and aliases src.Pix as an
+// *image.RGBA so Go's image/png writer emits 24-bit RGB (cbTC8) without
+// allocating a second multi-megapixel pixel buffer.
+func nrgbaAsOpaqueRGBAInPlace(src *image.NRGBA) *image.RGBA {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
-		sOff := y * src.Stride
-		dOff := y * dst.Stride
-		sRow := src.Pix[sOff : sOff+w*4]
-		dRow := dst.Pix[dOff : dOff+w*4]
-		for i := 0; i < w*4; i += 4 {
-			dRow[i+0] = sRow[i+0]
-			dRow[i+1] = sRow[i+1]
-			dRow[i+2] = sRow[i+2]
-			dRow[i+3] = 0xff
+		row := src.Pix[y*src.Stride : y*src.Stride+w*4]
+		for i := 3; i < len(row); i += 4 {
+			row[i] = 0xff
 		}
 	}
-	return dst
+	return &image.RGBA{
+		Pix:    src.Pix,
+		Stride: src.Stride,
+		Rect:   src.Rect,
+	}
 }
 
 func maskNRGBABits(src *image.NRGBA, mask uint8, preserveAlpha bool) image.Image {
@@ -348,11 +408,12 @@ type histEntry struct {
 }
 
 type colorBox struct {
-	entries              []histEntry
-	rMin, rMax           uint8
-	gMin, gMax           uint8
-	bMin, bMax           uint8
-	totalPixels          uint64
+	entries     []histEntry
+	rMin, rMax  uint8
+	gMin, gMax  uint8
+	bMin, bMax  uint8
+	totalPixels uint64
+	cachedScore uint64
 }
 
 func newColorBox(entries []histEntry) colorBox {
@@ -381,6 +442,19 @@ func newColorBox(entries []histEntry) colorBox {
 		}
 		box.totalPixels += uint64(e.count)
 	}
+	if box.canSplit() {
+		dr := uint64(box.rMax - box.rMin)
+		dg := uint64(box.gMax - box.gMin)
+		db := uint64(box.bMax - box.bMin)
+		span := dr
+		if dg > span {
+			span = dg
+		}
+		if db > span {
+			span = db
+		}
+		box.cachedScore = span * (1 + uint64(math.Sqrt(float64(box.totalPixels))))
+	}
 	return box
 }
 
@@ -389,17 +463,7 @@ func (b colorBox) canSplit() bool {
 }
 
 func (b colorBox) score() uint64 {
-	dr := uint64(b.rMax - b.rMin)
-	dg := uint64(b.gMax - b.gMin)
-	db := uint64(b.bMax - b.bMin)
-	span := dr
-	if dg > span {
-		span = dg
-	}
-	if db > span {
-		span = db
-	}
-	return span * (1 + uint64(math.Sqrt(float64(b.totalPixels))))
+	return b.cachedScore
 }
 
 // quantizeNRGBAToPaletted converts an *image.NRGBA into an 8-bit *image.Paletted (PNG8)
@@ -480,11 +544,11 @@ func quantizeNRGBAToPaletted(src *image.NRGBA, hasAlpha bool) *image.Paletted {
 		// Weight green slightly higher for perceptual luma sensitivity when ranges tie.
 		switch {
 		case dg >= dr && dg >= db:
-			sort.Slice(target.entries, func(i, j int) bool { return target.entries[i].g5 < target.entries[j].g5 })
+			slices.SortFunc(target.entries, func(a, b histEntry) int { return int(a.g5) - int(b.g5) })
 		case dr >= dg && dr >= db:
-			sort.Slice(target.entries, func(i, j int) bool { return target.entries[i].r5 < target.entries[j].r5 })
+			slices.SortFunc(target.entries, func(a, b histEntry) int { return int(a.r5) - int(b.r5) })
 		default:
-			sort.Slice(target.entries, func(i, j int) bool { return target.entries[i].b5 < target.entries[j].b5 })
+			slices.SortFunc(target.entries, func(a, b histEntry) int { return int(a.b5) - int(b.b5) })
 		}
 
 		halfPixels := target.totalPixels / 2

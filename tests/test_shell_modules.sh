@@ -3065,7 +3065,10 @@ EOF
         case \"\${1:-}\" in
           ps) echo running; return 0 ;;
           exec)
-            if [[ \"\$*\" == *\"cac-cpp-check\"* && \"$cpp_tool_ok\" != \"1\" ]]; then return 1; fi
+            if [[ \"\$*\" == *\"cac-cpp-check\"* ]]; then
+              if [[ \"$cpp_tool_ok\" == \"1\" ]]; then echo EMBEDDED; else echo MISSING; fi
+              return 0
+            fi
             if [[ \"\$*\" == *\"curl\"* ]]; then echo 203.0.113.10; return 0; fi
             return 0
             ;;
@@ -3124,11 +3127,14 @@ EOF
       _dk_workspace_host_current() { echo \"$tmp_dir\"; }
       _dk_host_docker() {
         if [[ \"\${1:-}\" == \"inspect\" ]]; then
-          if [[ \"\${@: -1}\" == \"boris-net\" ]]; then
-            echo \"cac07|net|${d07_home}/.cac/docker|${d07_home}/.cac/docker/docker-compose.yml\"
-            return 0
-          fi
-          return 1
+          local _arg=\"\" _rc=1
+          for _arg in \"\$@\"; do
+            if [[ \"\$_arg\" == \"boris-net\" ]]; then
+              echo \"cac07|net|${d07_home}/.cac/docker|${d07_home}/.cac/docker/docker-compose.yml\"
+              _rc=0
+            fi
+          done
+          return \$_rc
         fi
         if [[ \"\${1:-}\" == \"volume\" && \"\${2:-}\" == \"inspect\" ]]; then
           case \"$vol_state:\${3:-}\" in
@@ -3420,6 +3426,23 @@ EOF
   run_cpp_dedup_case() {
     local has_cpp_bin="$1" has_builtin_cpp_check="$2" cpp_exec_ok="$3" log_file="$4"
     : > "$log_file"
+    local fake_bin="$tmp_dir/test46-bin-${has_cpp_bin}-${has_builtin_cpp_check}-${cpp_exec_ok}"
+    rm -rf "$fake_bin"
+    mkdir -p "$fake_bin"
+    if [[ "$has_cpp_bin" == "1" ]]; then
+      cat > "$fake_bin/cac-cpp-check" <<EOF
+#!/usr/bin/env bash
+printf 'ran-cpp-check\n' >> "$log_file"
+[[ "$cpp_exec_ok" == "1" ]]
+EOF
+      chmod +x "$fake_bin/cac-cpp-check"
+    fi
+    if [[ "$has_builtin_cpp_check" == "1" ]]; then
+      printf '#!/usr/bin/env bash\ncheck_cpp_toolchain\n' > "$fake_bin/cac-check"
+    else
+      printf '#!/usr/bin/env bash\necho legacy\n' > "$fake_bin/cac-check"
+    fi
+    chmod +x "$fake_bin/cac-check"
     HOME="$c46_home" CAC_DOCKER_DIR="$c46_home/.cac/docker" bash -euo pipefail -c "
       export CAC_ROOT=\"$c46_home/.cac/source\"
       source \"\$CAC_ROOT/src/utils.sh\"
@@ -3446,15 +3469,11 @@ EOF
         case \"\${1:-}\" in
           ps) echo running; return 0 ;;
           exec)
-            if [[ \"\$*\" == *\"test -x /usr/local/bin/cac-cpp-check\"* ]]; then
-              [[ \"$has_cpp_bin\" == \"1\" ]] && return 0 || return 1
-            fi
-            if [[ \"\$*\" == *\"grep -q check_cpp_toolchain /usr/local/bin/cac-check\"* ]]; then
-              [[ \"$has_builtin_cpp_check\" == \"1\" ]] && return 0 || return 1
-            fi
-            if [[ \"\$*\" == *\"/usr/local/bin/cac-cpp-check\"* ]]; then
-              printf 'ran-cpp-check\n' >> \"$log_file\"
-              [[ \"$cpp_exec_ok\" == \"1\" ]] && return 0 || return 1
+            if [[ \"\$*\" == *\"cac-cpp-check\"* ]]; then
+              local _probe_script=\"\${*: -1}\"
+              _probe_script=\"\${_probe_script//\\/usr\\/local\\/bin/$fake_bin}\"
+              sh -c \"\$_probe_script\"
+              return \$?
             fi
             if [[ \"\$*\" == *\"curl\"* ]]; then echo 203.0.113.10; return 0; fi
             return 0
@@ -5146,19 +5165,31 @@ FAKEGO
     cat > "$d56c/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "inspect" ]]; then
-  target="${@: -1}"
-  case "$target" in
-    boris-net)
-      [[ -n "${MOCK_INSPECT_NET:-}" ]] && { printf '%s\n' "$MOCK_INSPECT_NET"; exit 0; }
-      ;;
-    boris-main)
-      [[ -n "${MOCK_INSPECT_MAIN:-}" ]] && { printf '%s\n' "$MOCK_INSPECT_MAIN"; exit 0; }
-      ;;
-    boris-dind)
-      [[ -n "${MOCK_INSPECT_DIND:-}" ]] && { printf '%s\n' "$MOCK_INSPECT_DIND"; exit 0; }
-      ;;
-  esac
-  exit 1
+  shift
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+      -f|--format) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  rc=0
+  for target in "$@"; do
+    case "$target" in
+      boris-net)
+        if [[ -n "${MOCK_INSPECT_NET:-}" ]]; then printf '%s\n' "$MOCK_INSPECT_NET"; else rc=1; fi
+        ;;
+      boris-main)
+        if [[ -n "${MOCK_INSPECT_MAIN:-}" ]]; then printf '%s\n' "$MOCK_INSPECT_MAIN"; else rc=1; fi
+        ;;
+      boris-dind)
+        if [[ -n "${MOCK_INSPECT_DIND:-}" ]]; then printf '%s\n' "$MOCK_INSPECT_DIND"; else rc=1; fi
+        ;;
+      *)
+        rc=1
+        ;;
+    esac
+  done
+  exit "$rc"
 fi
 if [[ "${1:-}" == "volume" && "${2:-}" == "inspect" ]]; then
   target="${@: -1}"

@@ -206,6 +206,7 @@ def dns_section(
         "servers": servers,
         "final": "remote-dns",
         "strategy": "ipv4_only",
+        "cache_capacity": 4096,
     }
     rules: list[dict[str, Any]] = []
     if internal_domains:
@@ -234,6 +235,7 @@ def tun_inbound(
         "strict_route": True,
         "stack": "system",
         "auto_redirect": True,
+        "udp_timeout": "60s",
     }
     excludes: list[str] = []
     for raw in ([lan_subnet] if lan_subnet else []) + list(extra_exclude_cidrs or []):
@@ -251,6 +253,7 @@ def dns_inbound(listen_ip: str, port: int = 53, *, tag: str = "dns-in") -> dict[
         "tag": tag,
         "listen": listen_ip,
         "listen_port": port,
+        "udp_timeout": "30s",
     }
 
 
@@ -304,6 +307,23 @@ def _normalize_cidrs(
     return result
 
 
+UDP_QUIC_STUN_REJECT_RULE: dict[str, Any] = {
+    "network": "udp",
+    "port": [443, 3478, 3479, 5349, 19302],
+    "action": "reject",
+}
+DNS_SNIFF_RULES: tuple[dict[str, Any], ...] = (
+    {"network": "udp", "action": "sniff", "sniffer": ["dns"], "timeout": "50ms"},
+    {"network": "tcp", "port": 53, "action": "sniff", "sniffer": ["dns"], "timeout": "50ms"},
+)
+DOMAIN_SNIFF_RULE: dict[str, Any] = {
+    "network": "tcp",
+    "action": "sniff",
+    "sniffer": ["http", "tls"],
+    "timeout": "100ms",
+}
+
+
 def _route_section(
     direct_domain_keywords: list[str],
     *,
@@ -318,12 +338,12 @@ def _route_section(
         rules.append({"inbound": tags[0], "action": "hijack-dns"})
     elif len(tags) > 1:
         rules.append({"inbound": tags, "action": "hijack-dns"})
-    sniff_rule: dict[str, Any] = {"action": "sniff"} if direct_domain_keywords else {"action": "sniff", "sniffer": ["dns"]}
     rules.extend([
-        sniff_rule,
+        # Reject QUIC/HTTP3 (forces clean TCP HTTPS over proxy) and STUN/WebRTC probing ports
+        # BEFORE sniffing so rejected UDP traffic incurs zero sniff overhead.
+        dict(UDP_QUIC_STUN_REJECT_RULE),
+        *[dict(r) for r in DNS_SNIFF_RULES],
         {"protocol": "dns", "action": "hijack-dns"},
-        # Reject QUIC/HTTP3 (forces clean TCP HTTPS over proxy) and STUN/WebRTC probing ports.
-        {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
     ])
     if allow_private_cidrs is None:
         allowed_cidrs = _normalize_cidrs(list(DEFAULT_ALLOW_PRIVATE_CIDRS))
@@ -341,6 +361,9 @@ def _route_section(
     # Reject unapproved private/link-local (e.g. 169.254.0.0/16 metadata) targets by default.
     rules.append({"ip_is_private": True, "action": "reject"})
     if direct_domain_keywords:
+        # Sniff HTTP/TLS strictly after ip_is_private: reject so LAN/private/SSH traffic never pays
+        # sniff buffering or server-first timeout stalls.
+        rules.append(dict(DOMAIN_SNIFF_RULE))
         rules.append({"domain_keyword": direct_domain_keywords, "outbound": "direct"})
     return {
         "rules": rules,
@@ -412,6 +435,17 @@ def apply_transport(out: dict[str, Any], p: ProxyConfig) -> None:
     elif transport == "ws":
         if path:
             outbound_transport["path"] = path
+        max_early_data = p.extra.get("max_early_data")
+        if max_early_data is not None:
+            try:
+                ed_int = int(max_early_data)
+            except (TypeError, ValueError):
+                ed_int = 0
+            if ed_int > 0:
+                outbound_transport["max_early_data"] = ed_int
+                ed_hdr = str(p.extra.get("early_data_header_name") or "Sec-WebSocket-Protocol").strip()
+                if ed_hdr:
+                    outbound_transport["early_data_header_name"] = ed_hdr
         if isinstance(headers, dict) and headers:
             norm_headers: dict[str, Any] = {}
             for k, v in headers.items():
@@ -465,6 +499,12 @@ def build_outbound(
     if not builder:
         raise ValueError(f"Unsupported proxy type for sing-box: {proxy.type}")
     out = builder(proxy, tag)
+    if "connect_timeout" not in out:
+        out["connect_timeout"] = os.environ.get("CAC_OUTBOUND_CONNECT_TIMEOUT", "").strip() or "5s"
+    if proxy.type != "hysteria2" and (
+        bool(proxy.extra.get("tfo")) or os.environ.get("CAC_OUTBOUND_TFO", "").strip() == "1"
+    ):
+        out["tcp_fast_open"] = True
     if detour:
         out["detour"] = detour
     elif proxy.server and not is_ip_address(proxy.server):
@@ -1048,19 +1088,47 @@ def patch_gateway_config(
         # or user REJECT rules (matching mihomo.py build_config ordering).
         filtered_rules.append({"domain_keyword": override_keywords, "outbound": direct_tag})
 
-    # Scope route sniffing to DNS-only when no domain-matching route rules remain, or enable full
-    # sniffing when domain rules (including explicit direct domain keywords) are present.
+    # Scope route sniffing cleanly:
+    # 1) Preamble: UDP QUIC/STUN reject -> scoped DNS sniff (UDP + TCP/53, 50ms) -> hijack-dns.
+    # 2) Post-private: when domain rules exist, emit TCP HTTP/TLS sniff (100ms) right after
+    #    ip_is_private: reject so non-domain traffic and LAN/private targets pay zero sniff overhead.
     needs_domain_sniff = any(
         isinstance(r, dict) and any(k in r for k in domain_rule_keys)
         for r in filtered_rules
     )
-    for i, r in enumerate(filtered_rules):
-        if isinstance(r, dict) and r.get("action") == "sniff" and set(r.keys()) <= {"action", "sniffer"}:
-            filtered_rules[i] = {"action": "sniff"} if needs_domain_sniff else {"action": "sniff", "sniffer": ["dns"]}
+    filtered_rules = [
+        r for r in filtered_rules
+        if not (
+            isinstance(r, dict)
+            and r.get("action") == "sniff"
+            and set(r.keys()) <= {"action", "sniffer", "network", "port", "timeout"}
+        )
+    ]
+    dns_hijack_idx = next(
+        (i for i, r in enumerate(filtered_rules) if isinstance(r, dict) and r.get("protocol") == "dns" and r.get("action") == "hijack-dns"),
+        None,
+    )
+    udp_reject_idx = next(
+        (i for i, r in enumerate(filtered_rules) if isinstance(r, dict) and r.get("action") == "reject" and r.get("network") == "udp"),
+        None,
+    )
+    if dns_hijack_idx is not None and udp_reject_idx is not None and udp_reject_idx > dns_hijack_idx:
+        udp_rule = filtered_rules.pop(udp_reject_idx)
+        filtered_rules.insert(dns_hijack_idx, udp_rule)
+        dns_hijack_idx += 1
+    if dns_hijack_idx is not None:
+        filtered_rules[dns_hijack_idx:dns_hijack_idx] = [dict(r) for r in DNS_SNIFF_RULES]
 
+    reject_idx = next(
+        (i for i, r in enumerate(filtered_rules) if _is_unconditional_private_reject(r)),
+        len(filtered_rules),
+    )
     missing_allow = [c for c in allow_cidrs if c not in existing_direct_cidrs]
     if missing_allow:
         filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
+        reject_idx += 1
+    if needs_domain_sniff and reject_idx < len(filtered_rules):
+        filtered_rules.insert(reject_idx + 1, dict(DOMAIN_SNIFF_RULE))
 
     # Ensure cloud IMDS & link-local ranges (169.254.0.0/16, fe80::/10, 100.100.100.200/32,
     # and IPv4-mapped IPv6 forms) are rejected immediately after the sniff/hijack-dns/UDP-reject

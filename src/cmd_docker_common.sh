@@ -5,8 +5,16 @@ _ok()    { printf '\033[32m✓\033[0m %b\n' "$*"; }
 _warn()  { printf '\033[33m!\033[0m %b\n' "$*"; }
 _err()   { printf '\033[31m✗\033[0m %b\n' "$*" >&2; }
 
+_dk_script_dir_cache=""
+_dk_docker_dir_cache_key=""
+_dk_docker_dir_cache_val=""
+
 _dk_script_dir() {
-  local ref target
+  if [[ -n "$_dk_script_dir_cache" && -d "$_dk_script_dir_cache" ]]; then
+    printf '%s\n' "$_dk_script_dir_cache"
+    return 0
+  fi
+  local ref target resolved=""
   ref="${BASH_SOURCE[0]:-$0}"
   [[ "$ref" == /* ]] || ref="$(pwd)/$ref"
   while [[ -L "$ref" ]]; do
@@ -14,12 +22,22 @@ _dk_script_dir() {
     [[ "$target" == /* ]] || target="$(cd "$(dirname "$ref")" && pwd -P)/$target"
     ref="$target"
   done
-  (cd "$(dirname "$ref")" && pwd -P)
+  resolved="$(cd "$(dirname "$ref")" && pwd -P)"
+  _dk_script_dir_cache="$resolved"
+  printf '%s\n' "$resolved"
 }
 
 _docker_dir() {
+  local cache_key="${CAC_DOCKER_DIR:-}|${CAC_ROOT:-}|${HOME:-}" resolved=""
+  if [[ -n "$_dk_docker_dir_cache_val" && "$cache_key" == "$_dk_docker_dir_cache_key" && -f "${_dk_docker_dir_cache_val}/docker-compose.yml" ]]; then
+    printf '%s\n' "$_dk_docker_dir_cache_val"
+    return 0
+  fi
   if [[ -n "${CAC_DOCKER_DIR:-}" && -d "$CAC_DOCKER_DIR" && -f "$CAC_DOCKER_DIR/docker-compose.yml" ]]; then
-    (cd "$CAC_DOCKER_DIR" && pwd -P)
+    resolved="$(cd "$CAC_DOCKER_DIR" && pwd -P)"
+    _dk_docker_dir_cache_key="$cache_key"
+    _dk_docker_dir_cache_val="$resolved"
+    printf '%s\n' "$resolved"
     return 0
   fi
 
@@ -29,7 +47,7 @@ _docker_dir() {
   local -a candidates=()
   [[ -n "${CAC_ROOT:-}" ]] && candidates+=("${CAC_ROOT}/docker")
   candidates+=("$script_dir/docker")
-  if [[ "$(basename "$script_dir")" == "src" ]]; then
+  if [[ "${script_dir##*/}" == "src" ]]; then
     candidates+=("$script_dir/../docker")
   fi
   candidates+=("$HOME/.cac/docker")
@@ -37,7 +55,10 @@ _docker_dir() {
   local d
   for d in "${candidates[@]}"; do
     if [[ -d "$d" && -f "$d/docker-compose.yml" ]]; then
-      (cd "$d" && pwd -P)
+      resolved="$(cd "$d" && pwd -P)"
+      _dk_docker_dir_cache_key="$cache_key"
+      _dk_docker_dir_cache_val="$resolved"
+      printf '%s\n' "$resolved"
       return 0
     fi
   done
@@ -79,7 +100,7 @@ _DK_LEGACY_ENV_KEYS=(
   CAC_DIND_CLIENT_IMAGE CAC_CPP_DIND_CLIENT_IMAGE
 )
 
-_dk_host_port_available() {
+_dk_host_port_available_impl() {
   local bind_addr="$1" port="$2"
   python3 - "$bind_addr" "$port" <<'PY'
 import ipaddress, socket, sys
@@ -108,17 +129,68 @@ print("1")
 PY
 }
 
+_dk_host_port_available() {
+  _dk_host_port_available_impl "$1" "$2"
+}
+
 _dk_next_free_host_port() {
   local bind_addr="$1" start_port="$2"
-  local port="$start_port" limit=$((start_port + 100))
+  local limit=$((start_port + 100)) found="" candidate=""
   (( limit > 65535 )) && limit=65535
-  while [[ "$port" -le "$limit" ]]; do
-    if [[ "$(_dk_host_port_available "$bind_addr" "$port")" == "1" ]]; then
-      printf '%s\n' "$port"
-      return 0
-    fi
-    port=$((port + 1))
-  done
+  # Respect test overrides of _dk_host_port_available; otherwise scan in a single Python process.
+  if [[ "$(declare -f _dk_host_port_available 2>/dev/null || true)" != *"_dk_host_port_available_impl"* ]]; then
+    candidate="$start_port"
+    while (( candidate <= limit )); do
+      if [[ "$(_dk_host_port_available "$bind_addr" "$candidate")" == "1" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+      candidate=$((candidate + 1))
+    done
+    return 1
+  fi
+  found="$(python3 - "$bind_addr" "$start_port" "$limit" <<'PY' 2>/dev/null || true
+import ipaddress, socket, sys
+
+host = sys.argv[1] or "0.0.0.0"
+start_port = int(sys.argv[2])
+limit = int(sys.argv[3])
+probes = [host]
+if host in ("0.0.0.0", ""):
+    probes.append("127.0.0.1")
+
+probe_fams = []
+for probe_host in probes:
+    fam = socket.AF_INET
+    try:
+        if probe_host != "localhost" and ipaddress.ip_address(probe_host).version == 6:
+            fam = socket.AF_INET6
+    except ValueError:
+        pass
+    probe_fams.append((probe_host, fam))
+
+for port in range(start_port, limit + 1):
+    ok = True
+    for probe_host, fam in probe_fams:
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((probe_host, port))
+        except OSError:
+            ok = False
+            break
+        finally:
+            s.close()
+    if ok:
+        print(port)
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+)"
+  if [[ -n "$found" ]]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
   return 1
 }
 
@@ -375,6 +447,7 @@ _dk_mount_target_reserved() {
 _dk_mounts_list_tsv() {
   local state_file
   state_file="$(_dk_mounts_state_file)"
+  [[ -f "$state_file" ]] || return 0
   python3 - "$state_file" <<'PY'
 import json, os, sys
 path = sys.argv[1]
@@ -392,6 +465,7 @@ PY
 _dk_mounts_get_host_for_target() {
   local target="$1" state_file
   state_file="$(_dk_mounts_state_file)"
+  [[ -f "$state_file" ]] || return 0
   python3 - "$state_file" "$target" <<'PY'
 import json, os, sys
 path, target = sys.argv[1:3]

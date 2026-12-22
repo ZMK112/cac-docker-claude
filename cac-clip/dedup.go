@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -284,20 +288,43 @@ func (c *dedupCache) RecordFiles(target string, display string, uriListSHA256 st
 	if c == nil || target == "" || len(specs) == 0 || !validSHA256Re.MatchString(uriListSHA256) {
 		return
 	}
+	normURI := strings.ToLower(strings.TrimSpace(uriListSHA256))
 	now := time.Now().Unix()
 	c.mu.Lock()
-	merged := cloneDedupRecord(c.records[target])
-	merged.Target = target
-	merged.UpdatedAtUnix = now
-	if merged.Files == nil {
-		merged.Files = make(map[string]fileDedupRecord, len(specs))
-	}
+	existing := c.records[target]
 	remotePaths := make([]string, 0, len(specs))
+	changed := existing.LastFileClip == nil ||
+		existing.LastFileClip.URIListSHA256 != normURI ||
+		existing.LastFileClip.Display != display ||
+		existing.LastFileClip.TotalBytes != totalBytes
 	for _, s := range specs {
 		if s.RemotePath == "" || !validSHA256Re.MatchString(s.SHA256) || s.Size < 0 {
 			continue
 		}
 		remotePaths = append(remotePaths, s.RemotePath)
+		normSHA := strings.ToLower(strings.TrimSpace(s.SHA256))
+		if cur, ok := existing.Files[s.RemotePath]; !ok || cur.SHA256 != normSHA || cur.Bytes != s.Size {
+			changed = true
+		}
+	}
+	if !changed && !slices.Equal(existing.LastFileClip.RemotePaths, remotePaths) {
+		changed = true
+	}
+	if !changed {
+		c.mu.Unlock()
+		return
+	}
+
+	merged := cloneDedupRecord(existing)
+	merged.Target = target
+	merged.UpdatedAtUnix = now
+	if merged.Files == nil {
+		merged.Files = make(map[string]fileDedupRecord, len(specs))
+	}
+	for _, s := range specs {
+		if s.RemotePath == "" || !validSHA256Re.MatchString(s.SHA256) || s.Size < 0 {
+			continue
+		}
 		merged.Files[s.RemotePath] = fileDedupRecord{
 			RemotePath:    s.RemotePath,
 			SHA256:        strings.ToLower(strings.TrimSpace(s.SHA256)),
@@ -307,7 +334,7 @@ func (c *dedupCache) RecordFiles(target string, display string, uriListSHA256 st
 	}
 	pruneTargetFiles(merged.Files)
 	merged.LastFileClip = &fileClipRecord{
-		URIListSHA256: strings.ToLower(strings.TrimSpace(uriListSHA256)),
+		URIListSHA256: normURI,
 		RemotePaths:   remotePaths,
 		TotalBytes:    totalBytes,
 		Display:       display,
@@ -469,7 +496,7 @@ func syncPNGWithDedup(
 
 	// Post-compression dedup check: handles cases where an image was previously pushed
 	// as pre-compressed bytes (e.g. push-png-exact) and later synced from raw source.
-	if !force && cache != nil {
+	if didCompress && !force && cache != nil {
 		compSHA := sha256Hex(compressed)
 		if compSHA != rawSHA && compSHA != probedSentSHA {
 			if rec, ok := cache.LookupSent(sender.Name(), compSHA); ok {
@@ -653,6 +680,7 @@ func syncFilesWithDedup(
 		uploadedBytes int64
 		reusedFiles   int
 		changedPath   bool
+		uploadIndices []int
 	)
 	totalBytes = 0
 	for i, f := range workFiles {
@@ -661,40 +689,167 @@ func syncFilesWithDedup(
 			totalBytes += f.Size
 			continue
 		}
+		uploadIndices = append(uploadIndices, i)
+	}
 
-		data, actualSHA, rerr := readRegularFileBounded(f.LocalPath, effMaxFile)
-		if rerr != nil {
-			return fileSyncOutcome{}, rerr
+	openForStream := func(idx int) (*os.File, PreparedFile, error) {
+		f := workFiles[idx]
+		fh, err := os.Open(f.LocalPath)
+		if err != nil {
+			return nil, f, err
 		}
-		actualSize := int64(len(data))
-		totalBytes += actualSize
-		if totalBytes > MaxTotalFileSyncBytes {
-			return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+		info, serr := fh.Stat()
+		if serr != nil {
+			_ = fh.Close()
+			return nil, f, serr
 		}
-
-		if actualSHA != specs[i].SHA256 || actualSize != specs[i].Size {
-			f.SHA256 = actualSHA
-			f.Size = actualSize
-			newRP := remoteFilePathFor(cleanDir, actualSHA, f.Name)
-			specs[i] = RemoteFileSpec{
-				RemotePath: newRP,
-				Size:       actualSize,
-				SHA256:     actualSHA,
+		if !info.Mode().IsRegular() {
+			_ = fh.Close()
+			return nil, f, fmt.Errorf("unsupported non-regular file %q", f.LocalPath)
+		}
+		if info.Size() > effMaxFile {
+			_ = fh.Close()
+			return nil, f, fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(f.LocalPath), info.Size(), effMaxFile)
+		}
+		// If file size changed after preparePayloadFromPaths, re-hash in streaming mode and rewind.
+		if info.Size() != f.Size || !validSHA256Re.MatchString(f.SHA256) {
+			h := sha256.New()
+			n, cerr := io.Copy(h, io.LimitReader(fh, effMaxFile+1))
+			if cerr != nil {
+				_ = fh.Close()
+				return nil, f, cerr
 			}
-			remotePaths[i] = newRP
+			if n > effMaxFile {
+				_ = fh.Close()
+				return nil, f, fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(f.LocalPath), effMaxFile)
+			}
+			if _, skerr := fh.Seek(0, io.SeekStart); skerr != nil {
+				_ = fh.Close()
+				return nil, f, skerr
+			}
+			f.Size = n
+			f.SHA256 = hex.EncodeToString(h.Sum(nil))
+			newRP := remoteFilePathFor(cleanDir, f.SHA256, f.Name)
+			workFiles[idx] = f
+			specs[idx] = RemoteFileSpec{
+				RemotePath: newRP,
+				Size:       f.Size,
+				SHA256:     f.SHA256,
+			}
+			remotePaths[idx] = newRP
 			changedPath = true
 		}
+		return fh, f, nil
+	}
 
-		res, perr := fileSender.PushFile(ctx, cleanDir, effMaxFile, f, data)
-		if perr != nil {
-			return fileSyncOutcome{}, perr
+	batchSender, canBatch := sender.(BatchFileSender)
+	streamSender, canStream := sender.(StreamingFileSender)
+
+	switch {
+	case len(uploadIndices) >= 2 && canBatch:
+		uploads := make([]BatchFileUpload, 0, len(uploadIndices))
+		openHandles := make([]*os.File, 0, len(uploadIndices))
+		closeHandles := func() {
+			for _, fh := range openHandles {
+				_ = fh.Close()
+			}
 		}
-		uploadedFiles++
-		uploadedBytes += res.Bytes
-		remotePaths[i] = res.RemotePath
-		specs[i].RemotePath = res.RemotePath
-		specs[i].Size = res.Bytes
-		specs[i].SHA256 = res.SHA256
+		for _, idx := range uploadIndices {
+			fh, f, oerr := openForStream(idx)
+			if oerr != nil {
+				closeHandles()
+				return fileSyncOutcome{}, oerr
+			}
+			openHandles = append(openHandles, fh)
+			totalBytes += f.Size
+			if totalBytes > MaxTotalFileSyncBytes {
+				closeHandles()
+				return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+			}
+			uploads = append(uploads, BatchFileUpload{File: f, Reader: fh})
+		}
+		results, berr := batchSender.PushFilesBatch(ctx, cleanDir, effMaxFile, uploads)
+		closeHandles()
+		if berr != nil {
+			return fileSyncOutcome{}, berr
+		}
+		for k, idx := range uploadIndices {
+			res := results[k]
+			uploadedFiles++
+			uploadedBytes += res.Bytes
+			if res.RemotePath != remotePaths[idx] {
+				changedPath = true
+			}
+			remotePaths[idx] = res.RemotePath
+			specs[idx].RemotePath = res.RemotePath
+			specs[idx].Size = res.Bytes
+			specs[idx].SHA256 = res.SHA256
+		}
+
+	case len(uploadIndices) >= 1 && canStream:
+		for _, idx := range uploadIndices {
+			fh, f, oerr := openForStream(idx)
+			if oerr != nil {
+				return fileSyncOutcome{}, oerr
+			}
+			totalBytes += f.Size
+			if totalBytes > MaxTotalFileSyncBytes {
+				_ = fh.Close()
+				return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+			}
+			res, perr := streamSender.PushFileReader(ctx, cleanDir, effMaxFile, f, fh)
+			_ = fh.Close()
+			if perr != nil {
+				return fileSyncOutcome{}, perr
+			}
+			uploadedFiles++
+			uploadedBytes += res.Bytes
+			if res.RemotePath != remotePaths[idx] {
+				changedPath = true
+			}
+			remotePaths[idx] = res.RemotePath
+			specs[idx].RemotePath = res.RemotePath
+			specs[idx].Size = res.Bytes
+			specs[idx].SHA256 = res.SHA256
+		}
+
+	default:
+		for _, idx := range uploadIndices {
+			f := workFiles[idx]
+			data, actualSHA, rerr := readRegularFileBounded(f.LocalPath, effMaxFile)
+			if rerr != nil {
+				return fileSyncOutcome{}, rerr
+			}
+			actualSize := int64(len(data))
+			totalBytes += actualSize
+			if totalBytes > MaxTotalFileSyncBytes {
+				return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+			}
+
+			if actualSHA != specs[idx].SHA256 || actualSize != specs[idx].Size {
+				f.SHA256 = actualSHA
+				f.Size = actualSize
+				newRP := remoteFilePathFor(cleanDir, actualSHA, f.Name)
+				specs[idx] = RemoteFileSpec{
+					RemotePath: newRP,
+					Size:       actualSize,
+					SHA256:     actualSHA,
+				}
+				remotePaths[idx] = newRP
+				changedPath = true
+			}
+
+			res, perr := fileSender.PushFile(ctx, cleanDir, effMaxFile, f, data)
+			if perr != nil {
+				return fileSyncOutcome{}, perr
+			}
+			uploadedFiles++
+			uploadedBytes += res.Bytes
+			remotePaths[idx] = res.RemotePath
+			specs[idx].RemotePath = res.RemotePath
+			specs[idx].Size = res.Bytes
+			specs[idx].SHA256 = res.SHA256
+		}
 	}
 
 	if changedPath {

@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -162,6 +163,22 @@ func openClipboardWithRetry() error {
 	return fmt.Errorf("OpenClipboard failed: %w", lastErr)
 }
 
+var (
+	winPNGFormatOnce sync.Once
+	winPNGFormatIDs  []uint32
+)
+
+func getWindowsPNGFormatIDs() []uint32 {
+	winPNGFormatOnce.Do(func() {
+		for _, fmtName := range []string{"PNG", "image/png"} {
+			if id := registerClipboardFormat(fmtName); id != 0 {
+				winPNGFormatIDs = append(winPNGFormatIDs, id)
+			}
+		}
+	})
+	return winPNGFormatIDs
+}
+
 func registerClipboardFormat(name string) uint32 {
 	p, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
@@ -232,11 +249,7 @@ func readWindowsClipboardSnapshot(rawLimit int, includeFiles bool) (hdropPaths [
 		}
 	}
 
-	for _, fmtName := range []string{"PNG", "image/png"} {
-		fmtID := registerClipboardFormat(fmtName)
-		if fmtID == 0 {
-			continue
-		}
+	for _, fmtID := range getWindowsPNGFormatIDs() {
 		raw, rerr := readClipboardFormatBytes(fmtID, rawLimit)
 		if rerr == nil {
 			return nil, nil, raw, nil, nil
@@ -261,11 +274,7 @@ func decodeWindowsClipboardImage(rawPNG, rawDIB []byte, effMax int) ([]byte, err
 		return NormalizeToPNGWithLimit(rawPNG, effMax)
 	}
 	if rawDIB != nil {
-		decoded, err := DecodeDIBToPNGWithLimit(rawDIB, effMax)
-		if err != nil {
-			return nil, err
-		}
-		return NormalizeToPNGWithLimit(decoded, effMax)
+		return DecodeDIBToPNGWithLimit(rawDIB, effMax)
 	}
 	return nil, ErrNoImage
 }

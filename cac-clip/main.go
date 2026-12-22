@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,11 +18,6 @@ import (
 
 // Version is set at build time via -ldflags "-X main.Version=...".
 var Version = "dev"
-
-func init() {
-	// Keep goroutine 0 pinned to OS thread 0 so macOS Carbon RunApplicationEventLoop works reliably.
-	runtime.LockOSThread()
-}
 
 type stringSliceFlag []string
 
@@ -145,7 +141,51 @@ func run(args []string) int {
 		preloadedIsCompressed bool
 	)
 	if subcmd == "push" && opts.socketPath != "" {
-		if len(opts.filePaths) > 0 || opts.useStdin || opts.compressThresholdExplicit {
+		// Fast path for --socket --file without an explicit client-side --compress-threshold:
+		// forward absolute paths straight to the running daemon so large files are read/hashed
+		// once in the daemon instead of twice (CLI + daemon).
+		if len(opts.filePaths) > 0 && !opts.useStdin && !opts.compressThresholdExplicit {
+			absPaths := make([]string, 0, len(opts.filePaths))
+			for _, raw := range opts.filePaths {
+				p := strings.Trim(raw, "\r\n")
+				if strings.TrimSpace(p) == "" {
+					continue
+				}
+				abs, aerr := filepath.Abs(p)
+				if aerr != nil {
+					abs = p
+				}
+				absPaths = append(absPaths, abs)
+			}
+			if len(absPaths) > 0 {
+				ipcReq := ipcPushFilesRequest{
+					Paths: absPaths,
+					Force: opts.force,
+				}
+				if opts.remoteDirExplicit {
+					ipcReq.RemoteDir = opts.remoteDir
+				}
+				if opts.maxFileBytesExplicit {
+					ipcReq.MaxFileBytes = opts.maxFileBytes
+				}
+				reply, used, sockErr := tryPushFilesViaSocket(opts.socketPath, ipcReq)
+				if used {
+					if sockErr != nil {
+						fmt.Fprintf(os.Stderr, "error: %v\n", sockErr)
+						return 1
+					}
+					if strings.HasPrefix(reply, "SKIP ") {
+						return reportSocketSkipReply(reply, opts.allowNoImage)
+					}
+					fmt.Println(reply)
+					return 0
+				}
+				if opts.sshTarget == "" && opts.dockerContainer == "" {
+					fmt.Fprintf(os.Stderr, "error: trigger socket %s is not active\n", opts.socketPath)
+					return 1
+				}
+			}
+		} else if len(opts.filePaths) > 0 || opts.useStdin || opts.compressThresholdExplicit {
 			payload, readErr := readPayloadForPush(opts)
 			if len(payload.SkippedDirs) > 0 && readErr == nil {
 				fmt.Fprintf(os.Stderr, "warning: %s\n", formatSkippedDirsHint(payload.SkippedDirs))
@@ -900,6 +940,10 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 				}
 				if req.replyCh != nil {
 					req.replyCh <- res
+				}
+				// Release large transient image/compression heap pages when idle.
+				if len(triggerCh) == 0 && (len(req.pngData) >= 4*1024*1024 || req.fileReq != nil || (len(req.pngData) == 0 && strings.HasPrefix(res, "OK ") && !strings.Contains(res, "cached=true"))) {
+					debug.FreeOSMemory()
 				}
 			}
 		}

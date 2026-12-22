@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image/color"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -1161,5 +1162,79 @@ func TestPreparePayloadBoundedEnforcesTimeout(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("preparePayloadBounded took too long to time out: %s", time.Since(start))
+	}
+}
+
+func TestBuildRemotePushFilesBatchScript_EndToEndAndDedupCacheNoOpWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh batch test runs on Unix hosts")
+	}
+	shBin, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found")
+	}
+	tmp := t.TempDir()
+	remoteDir := filepath.Join(tmp, "batch-files")
+
+	p1 := bytes.Repeat([]byte{0x00, 0xff, 'A', 'B'}, 20000) // 80 KiB (> 64 KiB block + remainder + NULs)
+	p2 := []byte{}                                          // 0-byte file in middle
+	p3 := []byte("third file with $USER & spaces\n")
+	sha1, sha2, sha3 := sha256Hex(p1), sha256Hex(p2), sha256Hex(p3)
+
+	uploads := []BatchFileUpload{
+		{File: PreparedFile{Name: "bin-80k.dat", Size: int64(len(p1)), SHA256: sha1}, Reader: bytes.NewReader(p1)},
+		{File: PreparedFile{Name: "empty.txt", Size: 0, SHA256: sha2}, Reader: bytes.NewReader(p2)},
+		{File: PreparedFile{Name: "doc $USER (3).txt", Size: int64(len(p3)), SHA256: sha3}, Reader: bytes.NewReader(p3)},
+	}
+	runSh := func(ctx context.Context, script string, stdin io.Reader) (string, error) {
+		cmd := exec.CommandContext(ctx, shBin, "-c", script)
+		cmd.Stdin = stdin
+		out, cerr := cmd.CombinedOutput()
+		return string(out), cerr
+	}
+
+	results, err := pushFilesBatchWithRunner(context.Background(), remoteDir, DefaultMaxFileBytes, uploads, runSh)
+	if err != nil {
+		t.Fatalf("pushFilesBatchWithRunner failed: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("expected 3 results, got %d", len(results))
+	}
+	for i, want := range [][]byte{p1, p2, p3} {
+		got, rerr := os.ReadFile(results[i].RemotePath)
+		if rerr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("batch file %d content mismatch: got %d bytes err=%v, want %d bytes", i, len(got), rerr, len(want))
+		}
+	}
+
+	// Trailing unexpected bytes after framed batch must fail closed.
+	specs := []RemoteBatchFileSpec{
+		{SHAPrefix: sha3[:16], SafeName: "only.txt", Size: int64(len(p3)), SHA256: sha3},
+	}
+	script, err := BuildRemotePushFilesBatchScript(remoteDir, specs, DefaultMaxFileBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runSh(context.Background(), script, bytes.NewReader(append(append([]byte{}, p3...), 'X'))); err == nil {
+		t.Fatalf("expected trailing bytes after batch upload to fail")
+	}
+
+	// RecordFiles unchanged dedup hit must skip disk rewrite (mtime unchanged).
+	cachePath := filepath.Join(tmp, "last-sync.json")
+	cache := loadDedupCache(cachePath)
+	fileSpecs := []RemoteFileSpec{{RemotePath: results[2].RemotePath, Size: int64(len(p3)), SHA256: sha3}}
+	uriSHA := sha256Hex(buildURIList([]string{results[2].RemotePath}))
+	cache.RecordFiles("ssh:test@127.0.0.1:22", ":99", uriSHA, fileSpecs, int64(len(p3)))
+	oldTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cachePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	cache.RecordFiles("ssh:test@127.0.0.1:22", ":99", uriSHA, fileSpecs, int64(len(p3)))
+	st, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(oldTime) {
+		t.Fatalf("expected unchanged RecordFiles call to skip rewriting cache file (mtime changed %v -> %v)", oldTime, st.ModTime())
 	}
 }

@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var validDockerContainerRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -26,7 +28,37 @@ type DockerConfig struct {
 
 // DockerSender runs xclip inside a local Docker container using `docker exec -i`.
 type DockerSender struct {
-	cfg DockerConfig
+	cfg             DockerConfig
+	mu              sync.Mutex
+	detectedDisplay string
+}
+
+func (d *DockerSender) effectiveDisplay() string {
+	if d.cfg.Display != "" {
+		return d.cfg.Display
+	}
+	d.mu.Lock()
+	disp := d.detectedDisplay
+	d.mu.Unlock()
+	return disp
+}
+
+func (d *DockerSender) cacheDisplay(disp string) {
+	if d.cfg.Display != "" || disp == "" {
+		return
+	}
+	d.mu.Lock()
+	d.detectedDisplay = disp
+	d.mu.Unlock()
+}
+
+func (d *DockerSender) clearCachedDisplay() {
+	if d.cfg.Display != "" {
+		return
+	}
+	d.mu.Lock()
+	d.detectedDisplay = ""
+	d.mu.Unlock()
 }
 
 func NewDockerSender(cfg DockerConfig) (*DockerSender, error) {
@@ -52,6 +84,14 @@ func (d *DockerSender) Name() string {
 }
 
 func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData []byte) (string, error) {
+	var stdin io.Reader
+	if stdinData != nil {
+		stdin = bytes.NewReader(stdinData)
+	}
+	return d.execCommandReader(ctx, script, stdin)
+}
+
+func (d *DockerSender) execCommandReader(ctx context.Context, script string, stdin io.Reader) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -59,7 +99,7 @@ func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData
 	defer cancelRun()
 
 	args := []string{"exec"}
-	if stdinData != nil {
+	if stdin != nil {
 		args = append(args, "-i")
 	}
 	if d.cfg.User != "" {
@@ -78,8 +118,8 @@ func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData
 		}
 		cmd.Env = env
 	}
-	if stdinData != nil {
-		cmd.Stdin = bytes.NewReader(stdinData)
+	if stdin != nil {
+		cmd.Stdin = stdin
 	}
 	stdout := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
 	stderr := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
@@ -104,19 +144,43 @@ func (d *DockerSender) execCommand(ctx context.Context, script string, stdinData
 }
 
 func (d *DockerSender) Check(ctx context.Context) (string, error) {
-	return checkWithRunner(ctx, d.cfg.Display, d.execCommand)
+	disp, err := checkWithRunner(ctx, d.effectiveDisplay(), d.execCommand)
+	if err != nil {
+		d.clearCachedDisplay()
+		return "", err
+	}
+	d.cacheDisplay(disp)
+	return disp, nil
 }
 
 func (d *DockerSender) HasPNG(ctx context.Context, expectedSHA256 string) (string, bool, error) {
-	return hasPNGWithRunner(ctx, d.cfg.Display, expectedSHA256, d.execCommand)
+	disp, hit, err := hasPNGWithRunner(ctx, d.effectiveDisplay(), expectedSHA256, d.execCommand)
+	if err != nil {
+		d.clearCachedDisplay()
+		return "", false, err
+	}
+	d.cacheDisplay(disp)
+	return disp, hit, nil
 }
 
 func (d *DockerSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	return pushPNGWithRunner(ctx, d.cfg.Display, d.cfg.MaxBytes, pngData, d.execCommand)
+	res, err := pushPNGWithRunner(ctx, d.effectiveDisplay(), d.cfg.MaxBytes, pngData, d.execCommand)
+	if err != nil {
+		d.clearCachedDisplay()
+		return PushResult{}, err
+	}
+	d.cacheDisplay(res.Display)
+	return res, nil
 }
 
 func (d *DockerSender) CheckFiles(ctx context.Context, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
-	return checkFilesWithRunner(ctx, d.cfg.Display, files, expectedURIListSHA256, d.execCommand)
+	st, err := checkFilesWithRunner(ctx, d.effectiveDisplay(), files, expectedURIListSHA256, d.execCommand)
+	if err != nil {
+		d.clearCachedDisplay()
+		return RemoteFilesStatus{}, err
+	}
+	d.cacheDisplay(st.Display)
+	return st, nil
 }
 
 func (d *DockerSender) PushFile(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error) {
@@ -127,8 +191,30 @@ func (d *DockerSender) PushFile(ctx context.Context, remoteDir string, maxFileBy
 	return pushFileWithRunner(ctx, remoteDir, effMax, file, data, d.execCommand)
 }
 
+func (d *DockerSender) PushFileReader(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, r io.Reader) (FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = d.cfg.MaxFileBytes
+	}
+	return pushFileReaderWithRunner(ctx, remoteDir, effMax, file, r, d.execCommandReader)
+}
+
+func (d *DockerSender) PushFilesBatch(ctx context.Context, remoteDir string, maxFileBytes int64, uploads []BatchFileUpload) ([]FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = d.cfg.MaxFileBytes
+	}
+	return pushFilesBatchWithRunner(ctx, remoteDir, effMax, uploads, d.execCommandReader)
+}
+
 func (d *DockerSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {
-	return setFilesClipboardWithRunner(ctx, d.cfg.Display, remotePaths, uriList, d.execCommand)
+	res, err := setFilesClipboardWithRunner(ctx, d.effectiveDisplay(), remotePaths, uriList, d.execCommand)
+	if err != nil {
+		d.clearCachedDisplay()
+		return FilesClipboardResult{}, err
+	}
+	d.cacheDisplay(res.Display)
+	return res, nil
 }
 
 func (d *DockerSender) Close() error {

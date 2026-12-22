@@ -134,11 +134,19 @@ func (c *Collector) WriteStatusFile(path string) error {
 	if path == "" {
 		return nil
 	}
+	return c.WriteSnapshotFile(path, c.Snapshot())
+}
+
+// WriteSnapshotFile atomically writes a pre-captured Snapshot as compact JSON to path.
+func (c *Collector) WriteSnapshotFile(path string, snap Snapshot) error {
+	if path == "" {
+		return nil
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(c.Snapshot(), "", "  ")
+	data, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}

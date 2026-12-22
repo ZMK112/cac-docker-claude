@@ -45,32 +45,66 @@ func validateRemoteFilePath(raw string) (string, error) {
 const remoteSHA256FileFn = `
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum < "$1" | awk '{print tolower($1)}'
+    _s="$(sha256sum < "$1")"
+    _s="${_s%% *}"
+    _s="${_s%%	*}"
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 < "$1" | awk '{print tolower($1)}'
+    _s="$(shasum -a 256 < "$1")"
+    _s="${_s%% *}"
+    _s="${_s%%	*}"
   elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 < "$1" | awk '{print tolower($NF)}'
+    _s="$(openssl dgst -sha256 < "$1")"
+    _s="${_s##* }"
   else
-    printf ''
+    _s=""
   fi
+  case "$_s" in
+    *[A-F]*) printf '%s\n' "$_s" | tr 'A-F' 'a-f' ;;
+    *) printf '%s\n' "$_s" ;;
+  esac
 }
 `
 
 const remoteSHA256StdinFn = `
 sha256_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print tolower($1)}'
+    _s="$(sha256sum)"
+    _s="${_s%% *}"
+    _s="${_s%%	*}"
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 | awk '{print tolower($1)}'
+    _s="$(shasum -a 256)"
+    _s="${_s%% *}"
+    _s="${_s%%	*}"
   elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 | awk '{print tolower($NF)}'
+    _s="$(openssl dgst -sha256)"
+    _s="${_s##* }"
   else
-    printf ''
+    _s=""
   fi
+  case "$_s" in
+    *[A-F]*) printf '%s\n' "$_s" | tr 'A-F' 'a-f' ;;
+    *) printf '%s\n' "$_s" ;;
+  esac
+}
+`
+
+const remoteFileSizeFn = `
+file_size_bytes() {
+  _fsz=""
+  if command -v stat >/dev/null 2>&1; then
+    _fsz="$(stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1" 2>/dev/null || true)"
+  fi
+  if [ -z "$_fsz" ]; then
+    _fsz="$(wc -c < "$1" 2>/dev/null || true)"
+    _fsz="${_fsz#"${_fsz%%[! 	]*}"}"
+    _fsz="${_fsz%%[ 	]*}"
+  fi
+  printf '%s' "$_fsz"
 }
 `
 
 const remoteEnsureSafeDirFn = `
+_cur_uid="${_cur_uid:-$(id -u 2>/dev/null || true)}"
 ensure_safe_dir() {
   _d="$1"
   if [ -L "$_d" ]; then
@@ -89,10 +123,9 @@ ensure_safe_dir() {
     echo "remote error: remote directory is not a writable directory: $_d" >&2
     exit 1
   fi
-  if command -v stat >/dev/null 2>&1; then
-    _uid="$(id -u 2>/dev/null || true)"
+  if command -v stat >/dev/null 2>&1 && [ -n "$_cur_uid" ]; then
     _owner="$(stat -c '%u' "$_d" 2>/dev/null || stat -f '%u' "$_d" 2>/dev/null || true)"
-    if [ -n "$_uid" ] && [ -n "$_owner" ] && [ "$_owner" != "$_uid" ]; then
+    if [ -n "$_owner" ] && [ "$_owner" != "$_cur_uid" ]; then
       echo "remote error: refusing directory not owned by current user: $_d" >&2
       exit 1
     fi
@@ -118,16 +151,34 @@ func shellSingleQuote(s string) string {
 func resolveRemoteDisplaySnippet(displayOverride string) string {
 	override := shellSingleQuote(displayOverride)
 	return fmt.Sprintf(`
+_read_env_val() {
+  _f="$1"
+  _pfx="$2"
+  [ -r "$_f" ] || return 1
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      "${_pfx}"*)
+        _v="${_line#"$_pfx"}"
+        _v="${_v%%$(printf '\r')}"
+        case "$_v" in
+          \"*\") _v="${_v#\"}"; _v="${_v%%\"}" ;;
+          \'*\') _v="${_v#\'}"; _v="${_v%%\'}" ;;
+        esac
+        _v="${_v#"${_v%%[! ]*}"}"
+        _v="${_v%%"${_v##*[! ]}"}"
+        printf '%%s' "$_v"
+        return 0
+        ;;
+    esac
+  done < "$_f"
+  return 1
+}
 disp=%s
 [ -n "$disp" ] || disp="${DISPLAY:-}"
-if [ -z "$disp" ] && [ -r /etc/cac/runtime.env ]; then
-  disp="$(grep '^export DISPLAY=' /etc/cac/runtime.env 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"'\'' \r')"
-fi
-if [ -z "$disp" ] && [ -r /etc/environment ]; then
-  disp="$(grep '^DISPLAY=' /etc/environment 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"'\'' \r')"
-fi
-if [ -z "$disp" ] && [ -n "${HOME:-}" ] && [ -r "$HOME/.cac-env" ]; then
-  disp="$(grep '^export DISPLAY=' "$HOME/.cac-env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"'\'' \r')"
+[ -n "$disp" ] || disp="$(_read_env_val /etc/cac/runtime.env 'export DISPLAY=' || true)"
+[ -n "$disp" ] || disp="$(_read_env_val /etc/environment 'DISPLAY=' || true)"
+if [ -z "$disp" ] && [ -n "${HOME:-}" ]; then
+  disp="$(_read_env_val "$HOME/.cac-env" 'export DISPLAY=' || true)"
 fi
 if [ -z "$disp" ] && [ -S /tmp/.X11-unix/X99 ]; then
   disp=":99"
@@ -142,19 +193,16 @@ fi
 [ -n "$disp" ] || disp=":99"
 
 if [ -z "${XAUTHORITY:-}" ] || [ ! -r "${XAUTHORITY:-}" ]; then
-  _uid="$(id -u 2>/dev/null || true)"
-  if [ -n "$_uid" ] && [ -r "/run/user/${_uid}/Xauthority" ]; then
-    XAUTHORITY="/run/user/${_uid}/Xauthority"
+  _cur_uid="$(id -u 2>/dev/null || true)"
+  if [ -n "$_cur_uid" ] && [ -r "/run/user/${_cur_uid}/Xauthority" ]; then
+    XAUTHORITY="/run/user/${_cur_uid}/Xauthority"
     export XAUTHORITY
   elif [ -n "${HOME:-}" ] && [ -r "$HOME/.Xauthority" ]; then
     XAUTHORITY="$HOME/.Xauthority"
     export XAUTHORITY
-  elif [ -r /etc/cac/runtime.env ]; then
-    _xa="$(grep '^export XAUTHORITY=' /etc/cac/runtime.env 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"'\'' \r')"
-    if [ -n "$_xa" ] && [ -r "$_xa" ]; then
-      XAUTHORITY="$_xa"
-      export XAUTHORITY
-    fi
+  elif _xa="$(_read_env_val /etc/cac/runtime.env 'export XAUTHORITY=')" && [ -n "$_xa" ] && [ -r "$_xa" ]; then
+    XAUTHORITY="$_xa"
+    export XAUTHORITY
   fi
 fi
 `, override)
@@ -183,35 +231,22 @@ func BuildRemotePushScript(displayOverride string, expectedBytes int, expectedSH
 	}
 	readCap := maxBytes + 1
 
-	return resolveRemoteDisplaySnippet(d) + fmt.Sprintf(`
+	return resolveRemoteDisplaySnippet(d) + remoteSHA256FileFn + remoteSHA256StdinFn + remoteFileSizeFn + fmt.Sprintf(`
 command -v xclip >/dev/null 2>&1 || { echo "remote error: xclip is not installed on target" >&2; exit 127; }
 max_bytes=%d
 read_cap=%d
 exp_bytes=%d
 exp_sha=%s
 
-sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print tolower($1)}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print tolower($1)}'
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
-  else
-    printf ''
-  fi
-}
-
 tmp_dir="${XDG_RUNTIME_DIR:-/tmp}"
 [ -d "$tmp_dir" ] && [ -w "$tmp_dir" ] || tmp_dir="/tmp"
 umask 077
 tmp_work="$(mktemp -d "${tmp_dir%%/}/cac-clip.XXXXXX")" || exit 1
 tmp="${tmp_work}/in.png"
-sel_tmp="${tmp_work}/read.png"
 trap 'rm -rf "$tmp_work"' EXIT INT TERM
 
 head -c "$read_cap" > "$tmp" || exit 1
-size="$(wc -c < "$tmp" | tr -d ' \t\r\n')"
+size="$(file_size_bytes "$tmp")"
 if [ -z "$size" ] || [ "$size" -le 0 ]; then
   echo "remote error: clipboard payload is empty" >&2
   exit 1
@@ -237,8 +272,9 @@ case "$hdr" in
     exit 1
     ;;
 esac
-w_hex="$(printf '%%s' "$hdr" | cut -c 33-40)"
-h_hex="$(printf '%%s' "$hdr" | cut -c 41-48)"
+_wh="${hdr#????????????????????????????????}"
+w_hex="${_wh%%????????}"
+h_hex="${_wh#????????}"
 img_w=$((0x$w_hex))
 img_h=$((0x$h_hex))
 if [ "$img_w" -le 0 ] || [ "$img_h" -le 0 ] || [ "$img_w" -gt %d ] || [ "$img_h" -gt %d ] || [ $((img_w * img_h)) -gt %d ]; then
@@ -271,16 +307,11 @@ fi
 
 read_ok=0
 for _try in 1 2 3; do
-  if xclip -display "$disp" -selection clipboard -t image/png -o > "$sel_tmp" 2>/dev/null; then
-    sel_size="$(wc -c < "$sel_tmp" | tr -d ' \t\r\n')"
-    sel_sha="$(sha256_file "$sel_tmp")"
-    rm -f "$sel_tmp"
-    if [ "$sel_size" = "$size" ] && [ "$sel_sha" = "$got_sha" ]; then
-      read_ok=1
-      break
-    fi
+  sel_sha="$(xclip -display "$disp" -selection clipboard -t image/png -o 2>/dev/null | sha256_stdin)"
+  if [ -n "$sel_sha" ] && [ "$sel_sha" = "$got_sha" ]; then
+    read_ok=1
+    break
   fi
-  rm -f "$sel_tmp"
 done
 if [ "$read_ok" != "1" ]; then
   echo "remote error: X11 selection readback verification failed on DISPLAY=$disp" >&2
@@ -325,21 +356,9 @@ func BuildRemoteHasPNGScript(displayOverride string, expectedSHA256 string) (str
 	if !validSHA256Re.MatchString(shaLower) {
 		return "", fmt.Errorf("invalid expected SHA-256 digest %q", expectedSHA256)
 	}
-	return resolveRemoteDisplaySnippet(d) + fmt.Sprintf(`
+	return resolveRemoteDisplaySnippet(d) + remoteSHA256StdinFn + fmt.Sprintf(`
 command -v xclip >/dev/null 2>&1 || { echo "remote error: xclip is not installed on target" >&2; exit 127; }
 exp_sha=%s
-
-sha256_stdin() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print tolower($1)}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 | awk '{print tolower($1)}'
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 | awk '{print tolower($NF)}'
-  else
-    printf ''
-  fi
-}
 
 if xclip -display "$disp" -selection clipboard -t TARGETS -o 2>/dev/null | grep -Fxq "image/png"; then
   got_sha="$(xclip -display "$disp" -selection clipboard -t image/png -o 2>/dev/null | sha256_stdin)"
@@ -376,8 +395,11 @@ command -v xclip >/dev/null 2>&1 || { echo "remote error: xclip is not installed
 `)
 	b.WriteString(remoteSHA256FileFn)
 	b.WriteString(remoteSHA256StdinFn)
+	b.WriteString(remoteFileSizeFn)
 	b.WriteString(`
-_cur_uid="$(id -u 2>/dev/null || true)"
+_cur_uid="${_cur_uid:-$(id -u 2>/dev/null || true)}"
+_has_stat=0
+command -v stat >/dev/null 2>&1 && _has_stat=1
 check_remote_file() {
   _idx="$1"
   _p="$2"
@@ -385,14 +407,19 @@ check_remote_file() {
   _exp_sha="$4"
   if [ ! -L "$_p" ] && [ -f "$_p" ]; then
     _owner_ok=1
-    if command -v stat >/dev/null 2>&1 && [ -n "$_cur_uid" ]; then
-      _owner="$(stat -c '%u' "$_p" 2>/dev/null || stat -f '%u' "$_p" 2>/dev/null || true)"
-      if [ -n "$_owner" ] && [ "$_owner" != "$_cur_uid" ]; then
-        _owner_ok=0
+    _sz=""
+    if [ "$_has_stat" = "1" ]; then
+      _meta="$(stat -c '%u %s' "$_p" 2>/dev/null || stat -f '%u %z' "$_p" 2>/dev/null || true)"
+      if [ -n "$_meta" ]; then
+        _owner="${_meta%% *}"
+        _sz="${_meta#* }"
+        if [ -n "$_cur_uid" ] && [ -n "$_owner" ] && [ "$_owner" != "$_cur_uid" ]; then
+          _owner_ok=0
+        fi
       fi
     fi
     if [ "$_owner_ok" = "1" ]; then
-      _sz="$(wc -c < "$_p" 2>/dev/null | tr -d ' \t\r\n')"
+      [ -n "$_sz" ] || _sz="$(file_size_bytes "$_p")"
       if [ "$_sz" = "$_exp_sz" ]; then
         _got="$(sha256_file "$_p")"
         if [ -n "$_got" ] && [ "$_got" = "$_exp_sha" ]; then
@@ -484,7 +511,7 @@ func BuildRemotePushFileScript(remoteDir string, shaPrefix string, safeName stri
 	}
 	parentCheck := parentChecks.String()
 
-	return remoteSHA256FileFn + remoteEnsureSafeDirFn + fmt.Sprintf(`
+	return remoteSHA256FileFn + remoteFileSizeFn + remoteEnsureSafeDirFn + fmt.Sprintf(`
 umask 077
 remote_dir=%s
 sha_prefix=%s
@@ -508,7 +535,7 @@ else
   head -c "$read_cap" > "$tmp_file" || exit 1
 fi
 
-size="$(wc -c < "$tmp_file" | tr -d ' \t\r\n')"
+size="$(file_size_bytes "$tmp_file")"
 if [ -z "$size" ]; then
   echo "remote error: could not determine uploaded file size" >&2
   exit 1
@@ -545,6 +572,156 @@ printf 'OK_FILE %%s %%s\n' "$size" "$got_sha"
 		effMax, readCap, expectedBytes, shellSingleQuote(shaLower), parentCheck), nil
 }
 
+// RemoteBatchFileSpec describes one file entry in a multi-file framed upload batch.
+type RemoteBatchFileSpec struct {
+	SHAPrefix string
+	SafeName  string
+	Size      int64
+	SHA256    string
+}
+
+// BuildRemotePushFilesBatchScript returns a POSIX sh script that reads N concatenated
+// length-framed files from a single stdin stream into <remoteDir>/<shaPrefix>/<safeName>,
+// verifying per-file byte bounds, symlink/ownership guards, and SHA-256 digests atomically.
+func BuildRemotePushFilesBatchScript(remoteDir string, files []RemoteBatchFileSpec, maxFileBytes int64) (string, error) {
+	cleanDir, err := validateRemoteDir(remoteDir)
+	if err != nil {
+		return "", err
+	}
+	if len(files) == 0 || len(files) > MaxFilesPerSync {
+		return "", fmt.Errorf("invalid batch file count %d", len(files))
+	}
+	effMax := effectiveMaxFileBytes(maxFileBytes)
+
+	var parentChecks strings.Builder
+	for _, rootPrefix := range []string{"/tmp/", "/var/tmp/"} {
+		if strings.HasPrefix(cleanDir, rootPrefix) {
+			rel := strings.TrimPrefix(cleanDir, rootPrefix)
+			parts := strings.Split(rel, "/")
+			cur := strings.TrimSuffix(rootPrefix, "/")
+			for i := 0; i < len(parts)-1; i++ {
+				if parts[i] == "" {
+					continue
+				}
+				cur = cur + "/" + parts[i]
+				fmt.Fprintf(&parentChecks, "ensure_safe_dir %s\n", shellSingleQuote(cur))
+			}
+			break
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(remoteSHA256FileFn)
+	b.WriteString(remoteFileSizeFn)
+	b.WriteString(remoteEnsureSafeDirFn)
+	fmt.Fprintf(&b, `
+umask 077
+remote_dir=%s
+max_bytes=%d
+tmp_file=""
+trap '[ -n "$tmp_file" ] && rm -f "$tmp_file"' EXIT INT TERM
+
+%sensure_safe_dir "$remote_dir"
+
+_dd_fullblock=0
+if dd if=/dev/zero of=/dev/null bs=1 count=1 iflag=fullblock 2>/dev/null; then
+  _dd_fullblock=1
+fi
+
+copy_exact() {
+  _want="$1"
+  _out="$2"
+  if [ "$_want" -eq 0 ]; then
+    : > "$_out"
+    return 0
+  fi
+  if [ "$_dd_fullblock" = "1" ]; then
+    _blk=$((_want / 65536))
+    _rem=$((_want %% 65536))
+    {
+      if [ "$_blk" -gt 0 ]; then
+        dd bs=65536 count="$_blk" iflag=fullblock 2>/dev/null || return 1
+      fi
+      if [ "$_rem" -gt 0 ]; then
+        dd bs="$_rem" count=1 iflag=fullblock 2>/dev/null || return 1
+      fi
+    } > "$_out"
+  else
+    dd bs=1 count="$_want" > "$_out" 2>/dev/null || return 1
+  fi
+}
+
+recv_one_file() {
+  _idx="$1"
+  _sha_prefix="$2"
+  _safe_name="$3"
+  _exp_bytes="$4"
+  _exp_sha="$5"
+  dst_dir="${remote_dir}/${_sha_prefix}"
+  ensure_safe_dir "$dst_dir"
+  dst_file="${dst_dir}/${_safe_name}"
+  tmp_file="$(mktemp "${dst_dir}/.cac-clip-part.XXXXXX")" || exit 1
+  copy_exact "$_exp_bytes" "$tmp_file" || exit 1
+  size="$(file_size_bytes "$tmp_file")"
+  if [ -z "$size" ] || [ "$size" -gt "$max_bytes" ] || [ "$size" -ne "$_exp_bytes" ]; then
+    echo "remote error: batch file ${_idx} truncated or size mismatch (got ${size}, expected ${_exp_bytes})" >&2
+    exit 1
+  fi
+  got_sha="$(sha256_file "$tmp_file")"
+  if [ -z "$got_sha" ]; then
+    echo "remote error: no SHA-256 tool (sha256sum/shasum/openssl) available on target" >&2
+    exit 1
+  fi
+  if [ "$got_sha" != "$_exp_sha" ]; then
+    echo "remote error: batch file ${_idx} SHA-256 mismatch (got ${got_sha}, expected ${_exp_sha})" >&2
+    exit 1
+  fi
+  chmod 0600 "$tmp_file" 2>/dev/null || true
+  if [ -L "$dst_file" ] || [ -d "$dst_file" ]; then
+    echo "remote error: refusing to overwrite symlink or directory destination: $dst_file" >&2
+    exit 1
+  fi
+  mv -f "$tmp_file" "$dst_file" || exit 1
+  tmp_file=""
+  printf 'OK_FILE %%s %%s %%s\n' "$_idx" "$size" "$got_sha"
+}
+`, shellSingleQuote(cleanDir), effMax, parentChecks.String())
+
+	for i, f := range files {
+		if f.Size < 0 {
+			return "", fmt.Errorf("invalid expected file size %d", f.Size)
+		}
+		if f.Size > effMax {
+			return "", fmt.Errorf("%w (%d > %d bytes)", ErrFileTooLarge, f.Size, effMax)
+		}
+		shaLower := strings.ToLower(strings.TrimSpace(f.SHA256))
+		if !validSHA256Re.MatchString(shaLower) {
+			return "", fmt.Errorf("invalid expected file SHA-256 digest %q", f.SHA256)
+		}
+		prefixLower := strings.ToLower(strings.TrimSpace(f.SHAPrefix))
+		if !validSHAPrefixRe.MatchString(prefixLower) || prefixLower != shaLower[:16] {
+			return "", fmt.Errorf("invalid SHA prefix %q for digest %s", f.SHAPrefix, shaLower)
+		}
+		if f.SafeName == "" || f.SafeName == "." || f.SafeName == ".." || strings.ContainsAny(f.SafeName, `/\`) || sanitizeRemoteFilename(f.SafeName) != f.SafeName {
+			return "", fmt.Errorf("invalid remote filename %q", f.SafeName)
+		}
+		fmt.Fprintf(&b, "recv_one_file %d %s %s %d %s\n",
+			i, shellSingleQuote(prefixLower), shellSingleQuote(f.SafeName), f.Size, shellSingleQuote(shaLower))
+	}
+
+	b.WriteString(`
+_extra="$(head -c 1 | wc -c)"
+_extra="${_extra#"${_extra%%[! 	]*}"}"
+_extra="${_extra%%[ 	]*}"
+if [ "${_extra:-0}" -ne 0 ]; then
+  echo "remote error: unexpected trailing bytes after batch file upload" >&2
+  exit 1
+fi
+trap - EXIT INT TERM
+`)
+	return b.String(), nil
+}
+
 // BuildRemoteSetFilesClipboardScript returns a POSIX sh script that verifies all
 // remotePaths exist as regular non-symlink files, validates the RFC 2483 text/uri-list
 // payload read from stdin against expectedURIListBytes and expectedURIListSHA256,
@@ -575,7 +752,7 @@ func BuildRemoteSetFilesClipboardScript(displayOverride string, remotePaths []st
 
 	return resolveRemoteDisplaySnippet(d) + `
 command -v xclip >/dev/null 2>&1 || { echo "remote error: xclip is not installed on target" >&2; exit 127; }
-` + remoteSHA256FileFn + fmt.Sprintf(`
+` + remoteSHA256FileFn + remoteSHA256StdinFn + remoteFileSizeFn + fmt.Sprintf(`
 max_bytes=%d
 read_cap=%d
 exp_bytes=%d
@@ -587,11 +764,10 @@ umask 077
 tmp_work="$(mktemp -d "${tmp_dir%%/}/cac-clip.XXXXXX")" || exit 1
 tmp="${tmp_work}/uris.txt"
 paths_file="${tmp_work}/paths.txt"
-sel_tmp="${tmp_work}/read.txt"
 trap 'rm -rf "$tmp_work"' EXIT INT TERM
 
 head -c "$read_cap" > "$tmp" || exit 1
-size="$(wc -c < "$tmp" | tr -d ' \t\r\n')"
+size="$(file_size_bytes "$tmp")"
 if [ -z "$size" ] || [ "$size" -le 0 ]; then
   echo "remote error: URI-list clipboard payload is empty" >&2
   exit 1
@@ -664,16 +840,11 @@ fi
 
 read_ok=0
 for _try in 1 2 3; do
-  if xclip -display "$disp" -selection clipboard -t text/uri-list -o > "$sel_tmp" 2>/dev/null; then
-    sel_size="$(wc -c < "$sel_tmp" | tr -d ' \t\r\n')"
-    sel_sha="$(sha256_file "$sel_tmp")"
-    rm -f "$sel_tmp"
-    if [ "$sel_size" = "$size" ] && [ "$sel_sha" = "$got_sha" ]; then
-      read_ok=1
-      break
-    fi
+  sel_sha="$(xclip -display "$disp" -selection clipboard -t text/uri-list -o 2>/dev/null | sha256_stdin)"
+  if [ -n "$sel_sha" ] && [ "$sel_sha" = "$got_sha" ]; then
+    read_ok=1
+    break
   fi
-  rm -f "$sel_tmp"
 done
 if [ "$read_ok" != "1" ]; then
   echo "remote error: X11 text/uri-list selection readback verification failed on DISPLAY=$disp" >&2

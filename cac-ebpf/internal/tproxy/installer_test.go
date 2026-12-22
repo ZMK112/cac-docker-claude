@@ -24,6 +24,7 @@ func TestRenderNFTablesRulesCoexistenceAndAntiLoop(t *testing.T) {
 		"create table inet cac_ebpf_tproxy\n",
 		"table inet cac_ebpf_tproxy {\n",
 		"meta nfproto != ipv4 return",
+		"meta l4proto != tcp return",
 		"meta mark 0x1022 return",
 		"meta mark 0x2023 return",
 		"meta mark 0x2024 return",

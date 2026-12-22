@@ -173,6 +173,20 @@ func ParseCIDRList(csv string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
+// IsGatewayIP reports whether ip matches one of the pre-discovered gateway NIC IPv4 addresses.
+func (g *Guard) IsGatewayIP(ip netip.Addr) bool {
+	if g == nil || !ip.IsValid() {
+		return false
+	}
+	_, ok := g.gatewayIPs[ip.Unmap()]
+	return ok
+}
+
+// HasGatewayIPs reports whether the guard was populated with gateway NIC IPv4 addresses.
+func (g *Guard) HasGatewayIPs() bool {
+	return g != nil && len(g.gatewayIPs) > 0
+}
+
 // Check returns ("", true) if dst is allowed, or (reason, false) if denied.
 func (g *Guard) Check(dst netip.AddrPort) (RejectReason, bool) {
 	if !dst.IsValid() || dst.Port() == 0 {

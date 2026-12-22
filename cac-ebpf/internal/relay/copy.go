@@ -47,12 +47,24 @@ func copyOneWayOnly(dst, src *net.TCPConn, collector *metrics.Collector) error {
 	buf := *bufPtr
 	defer copyBufPool.Put(bufPtr)
 
+	const flushThreshold = 1 << 20
+	var localBytes uint64
+	defer func() {
+		if collector != nil && localBytes > 0 {
+			collector.BytesCopy.Add(localBytes)
+		}
+	}()
+
 	for {
 		nr, rErr := src.Read(buf)
 		if nr > 0 {
 			nw, wErr := writeAllTCP(dst, buf[:nr])
-			if collector != nil && nw > 0 {
-				collector.BytesCopy.Add(uint64(nw))
+			if nw > 0 {
+				localBytes += uint64(nw)
+				if collector != nil && localBytes >= flushThreshold {
+					collector.BytesCopy.Add(localBytes)
+					localBytes = 0
+				}
 			}
 			if wErr != nil {
 				return wErr

@@ -959,9 +959,11 @@ _dk_codex_bust_file() {
 # Export freshly built Claude & Agy seeds from a built image back into the host
 # seed cache so subsequent rebuilds/prunes reuse them with 0 MB external traffic.
 _dk_export_image_seeds_to_cache() {
-  local image_ref="$1" platform="${2:-linux/amd64}" cache_dir="" cid="" tmp_dir="" ver=""
+  local image_ref="$1" platform="${2:-linux/amd64}" skip_claude="${3:-0}" skip_agy="${4:-0}"
+  local cache_dir="" cid="" tmp_dir="" ver=""
   [[ "${CAC_SKIP_SEED_CACHE_EXPORT:-0}" == "1" ]] && return 0
   [[ -n "$image_ref" ]] || return 0
+  [[ "$skip_claude" == "1" && "$skip_agy" == "1" ]] && return 0
   cache_dir="$(_dk_seed_cache_dir_for_platform "$platform")"
   mkdir -p "${cache_dir}/claude/versions" "${cache_dir}/agy" 2>/dev/null || return 0
   tmp_dir="$(mktemp -d 2>/dev/null || true)"
@@ -971,7 +973,7 @@ _dk_export_image_seeds_to_cache() {
     rm -rf "$tmp_dir"
     return 0
   fi
-  if _dk_host_docker cp "${cid}:/usr/local/share/cac-claude-seed/." "${tmp_dir}/claude" >/dev/null 2>&1; then
+  if [[ "$skip_claude" != "1" ]] && _dk_host_docker cp "${cid}:/usr/local/share/cac-claude-seed/." "${tmp_dir}/claude" >/dev/null 2>&1; then
     ver="$(tr -d ' \t\r\n' < "${tmp_dir}/claude/version" 2>/dev/null || true)"
     if [[ -n "$ver" && -f "${tmp_dir}/claude/versions/${ver}" ]]; then
       local stage_claude="${cache_dir}/claude/versions/.${ver}.tmp.$$" old_claude=""
@@ -988,7 +990,7 @@ _dk_export_image_seeds_to_cache() {
       fi
     fi
   fi
-  if _dk_host_docker cp "${cid}:/usr/local/share/cac-agy-seed/." "${tmp_dir}/agy" >/dev/null 2>&1; then
+  if [[ "$skip_agy" != "1" ]] && _dk_host_docker cp "${cid}:/usr/local/share/cac-agy-seed/." "${tmp_dir}/agy" >/dev/null 2>&1; then
     if [[ -f "${tmp_dir}/agy/agy" ]]; then
       local stage_agy="${cache_dir}/agy/.agy.tmp.$$"
       if cp -f "${tmp_dir}/agy/agy" "$stage_agy" 2>/dev/null \
@@ -1089,13 +1091,41 @@ _dk_build_runtime_image_locally() {
     fi
   fi
 
+  local _skip_claude_export=0 _skip_agy_export=0 _cached_cver=""
+  if [[ "$need_ws_build" -eq 1 && -n "$seed_cache_dir" && "$agent_bust" == "0" ]]; then
+    if [[ "$claude_bust" == "0" && -s "${seed_cache_dir}/claude/version" ]]; then
+      _cached_cver="$(tr -d ' \t\r\n' < "${seed_cache_dir}/claude/version" 2>/dev/null || true)"
+      [[ -n "$_cached_cver" && -f "${seed_cache_dir}/claude/versions/${_cached_cver}" ]] && _skip_claude_export=1
+    fi
+    if [[ "$agy_bust" == "0" && -f "${seed_cache_dir}/agy/agy" ]]; then
+      _skip_agy_export=1
+    fi
+  fi
+
+  local _net_pid="" _dind_pid="" _net_rc=0 _dind_rc=0 _ws_rc=0
   if [[ "$need_net_build" -eq 1 ]]; then
     _info "Building local gateway image (\033[1m${_dk_net_image}\033[0m) for \033[1m${platform}\033[0m..."
-    # shellcheck disable=SC2034
-    if ! _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose build "$_dk_net_service"; then
-      _dk_build_proxy_hint "$proxy_uri"
-      return 1
+    if [[ "$need_ws_build" -eq 1 || "$need_dind_build" -eq 1 ]]; then
+      (
+        # shellcheck disable=SC2034
+        _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose build "$_dk_net_service"
+      ) &
+      _net_pid=$!
+    else
+      # shellcheck disable=SC2034
+      if ! _dk_suppress_cpp_compose=1 _dk_suppress_dind_compose=1 _dk_compose build "$_dk_net_service"; then
+        _dk_build_proxy_hint "$proxy_uri"
+        return 1
+      fi
     fi
+  fi
+
+  if [[ "$need_dind_build" -eq 1 && "$need_ws_build" -eq 1 ]]; then
+    _info "Building local DinD sidecar image (\033[1m${dind_img}\033[0m) for \033[1m${platform}\033[0m..."
+    (
+      _dk_compose build dind
+    ) &
+    _dind_pid=$!
   fi
 
   if [[ "$need_ws_build" -eq 1 ]]; then
@@ -1112,21 +1142,32 @@ _dk_build_runtime_image_locally() {
       CAC_SEED_CACHE_DIR="$seed_cache_dir" \
       _dk_suppress_dind_compose=1 \
       _dk_compose build "$_dk_service"; then
-      _dk_build_proxy_hint "$proxy_uri"
-      return 1
-    fi
-    _dk_export_image_seeds_to_cache "$target_ws_img" "$platform"
-    if [[ "$codex_bust" != "0" && "${CAC_SKIP_SEED_CACHE_EXPORT:-0}" != "1" ]]; then
-      mkdir -p "$(dirname "$codex_bust_file")" 2>/dev/null || true
-      printf '%s\n' "$codex_bust" > "$codex_bust_file" 2>/dev/null || true
+      _ws_rc=1
     fi
   fi
 
-  if [[ "$need_dind_build" -eq 1 ]]; then
+  if [[ "$need_dind_build" -eq 1 && -z "$_dind_pid" ]]; then
     _info "Building local DinD sidecar image (\033[1m${dind_img}\033[0m) for \033[1m${platform}\033[0m..."
-    if ! _dk_compose build dind; then
-      _dk_build_proxy_hint "$proxy_uri"
-      return 1
+    _dk_compose build dind || _dind_rc=1
+  fi
+
+  if [[ -n "$_net_pid" ]]; then
+    wait "$_net_pid" || _net_rc=1
+  fi
+  if [[ -n "$_dind_pid" ]]; then
+    wait "$_dind_pid" || _dind_rc=1
+  fi
+
+  if [[ "$_ws_rc" -ne 0 || "$_net_rc" -ne 0 || "$_dind_rc" -ne 0 ]]; then
+    _dk_build_proxy_hint "$proxy_uri"
+    return 1
+  fi
+
+  if [[ "$need_ws_build" -eq 1 ]]; then
+    _dk_export_image_seeds_to_cache "$target_ws_img" "$platform" "$_skip_claude_export" "$_skip_agy_export"
+    if [[ "$codex_bust" != "0" && "${CAC_SKIP_SEED_CACHE_EXPORT:-0}" != "1" ]]; then
+      mkdir -p "$(dirname "$codex_bust_file")" 2>/dev/null || true
+      printf '%s\n' "$codex_bust" > "$codex_bust_file" 2>/dev/null || true
     fi
   fi
 }
@@ -1158,6 +1199,8 @@ _dk_prepare_pinned_runtime_image() {
   fi
   platform="$(_dk_docker_platform)" || return 1
 
+  local -a pull_targets=() pull_pids=()
+  local failed_img="" pid_idx=0
   for img in "${targets[@]}"; do
     if [[ "${CAC_DOCKER_REBUILD:-0}" != "1" ]] && _dk_local_image_matches_platform "$img" "$platform"; then
       _info "Pinned image already present: \033[1m${img}\033[0m (${platform})"
@@ -1168,16 +1211,37 @@ _dk_prepare_pinned_runtime_image() {
       _warn "Local image \033[1m${img}\033[0m is ${actual_platform}, expected ${platform}; pulling matching architecture..."
     fi
     _info "Pulling pinned image: \033[1m${img}\033[0m (${platform})"
-    if ! _dk_host_docker pull --platform "$platform" "$img" || ! _dk_local_image_matches_platform "$img" "$platform"; then
-      if _dk_can_build_local; then
-        _warn "Pinned image pull failed or lacked ${platform}; falling back to local source build (${platform})"
-        CAC_DOCKER_BUILD_LOCAL=1 _dk_build_runtime_image_locally
-        return $?
-      fi
-      _err "Pinned image pull failed for ${img} (${platform}) and no local source build fallback is available"
-      return 1
-    fi
+    pull_targets+=("$img")
   done
+
+  if (( ${#pull_targets[@]} == 1 )); then
+    img="${pull_targets[0]}"
+    if ! _dk_host_docker pull --platform "$platform" "$img" || ! _dk_local_image_matches_platform "$img" "$platform"; then
+      failed_img="$img"
+    fi
+  elif (( ${#pull_targets[@]} > 1 )); then
+    for img in "${pull_targets[@]}"; do
+      (
+        _dk_host_docker pull --platform "$platform" "$img" && _dk_local_image_matches_platform "$img" "$platform"
+      ) &
+      pull_pids+=("$!")
+    done
+    for pid_idx in "${!pull_pids[@]}"; do
+      if ! wait "${pull_pids[$pid_idx]}"; then
+        [[ -z "$failed_img" ]] && failed_img="${pull_targets[$pid_idx]}"
+      fi
+    done
+  fi
+
+  if [[ -n "$failed_img" ]]; then
+    if _dk_can_build_local; then
+      _warn "Pinned image pull failed or lacked ${platform}; falling back to local source build (${platform})"
+      CAC_DOCKER_BUILD_LOCAL=1 _dk_build_runtime_image_locally
+      return $?
+    fi
+    _err "Pinned image pull failed for ${failed_img} (${platform}) and no local source build fallback is available"
+    return 1
+  fi
 }
 
 _dk_prompt_value() {
@@ -1468,7 +1532,8 @@ _dk_net_tuning_enabled() {
   elif [[ -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
     val="$(_dk_read_env CAC_NET_TUNING 2>/dev/null || true)"
   fi
-  case "$val" in
+  case "${val:-1}" in
+    0|false|False|FALSE|off|OFF) return 1 ;;
     1|true|True|TRUE|on|ON) return 0 ;;
     *) return 1 ;;
   esac
@@ -1737,7 +1802,7 @@ _dk_existing_compose_project() {
   done
 
   local docker_dir="" docker_dir_real="" net_name="" main_name="" dind_name=""
-  local entry="" cname="" expected_svc="" raw="" proj="" svc="" workdir="" cfg_files=""
+  local entry="" cname="" raw="" proj="" svc="" workdir="" cfg_files=""
   local workdir_real="" cfg_item="" cfg_dir="" cfg_dir_real="" owned=0 od="" odr=""
   local found_proj="" found_cname=""
   local -a candidates=()
@@ -1764,17 +1829,29 @@ _dk_existing_compose_project() {
     [[ -n "$dind_name" ]] && candidates+=("${dind_name}:dind")
   fi
 
+  local -a inspect_names=()
   for entry in "${candidates[@]}"; do
     cname="${entry%%:*}"
-    expected_svc="${entry#*:}"
-    [[ -n "$cname" ]] || continue
-    raw="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cname" 2>/dev/null || true)"
+    [[ -n "$cname" ]] && inspect_names+=("$cname")
+  done
+  local raw_lines=""
+  if (( ${#inspect_names[@]} > 0 )); then
+    raw_lines="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${inspect_names[@]}" 2>/dev/null || true)"
+  fi
+
+  while IFS= read -r raw; do
     raw="${raw//$'\r'/}"
-    raw="${raw%%$'\n'*}"
     [[ "$raw" == *"|"* ]] || continue
     IFS='|' read -r proj svc workdir cfg_files <<<"$raw"
     [[ -n "$proj" && "$proj" != "<no value>" && "$proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
-    [[ "$svc" == "$expected_svc" ]] || continue
+    cname=""
+    for entry in "${candidates[@]}"; do
+      if [[ "${entry#*:}" == "$svc" ]]; then
+        cname="${entry%%:*}"
+        break
+      fi
+    done
+    [[ -n "$cname" ]] || continue
 
     owned=0
     if [[ -n "$workdir" && "$workdir" != "<no value>" ]]; then
@@ -1809,7 +1886,7 @@ _dk_existing_compose_project() {
     fi
     found_proj="$proj"
     found_cname="$cname"
-  done
+  done <<<"$raw_lines"
 
   [[ -n "$found_proj" ]] && printf '%s\n' "$found_proj"
   return 0
@@ -2144,7 +2221,7 @@ _dk_wait_runtime_ready() {
       last_detail="$detail"
     fi
     (( SECONDS >= deadline )) && break
-    sleep 1
+    sleep 0.5
   done
   return 1
 }
@@ -2186,7 +2263,7 @@ _dk_wait_net_ready() {
       [[ "$ready_rc" == "0" ]] && return 0
     fi
     (( SECONDS >= deadline )) && break
-    sleep 1
+    sleep 0.5
   done
   return 1
 }

@@ -1,28 +1,23 @@
 ARG PYTHON_TAG=3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
-FROM python:${PYTHON_TAG}
+FROM python:${PYTHON_TAG} AS singbox-fetch
 
 ARG SINGBOX_VERSION=1.12.14
 ARG SINGBOX_SHA256_AMD64=da47b82d032048f313f6448843a50162e14ed28f7d0f3bd69266ec0e5a2f458b
-ARG SINGBOX_SHA256_ARM64=429fb80e211dc5ed09ceeff3608e41f90263961bc96bf4072ce716c1690fac6f
+ARG SINGBOX_SHA256_ARM64=429fb82d032048f313f6448843a50162e14ed28f7d0f3bd69266ec0e5a2f458b
 ARG TARGETARCH
 ARG DEBIAN_FRONTEND=noninteractive
-
-LABEL com.cac-docker-claude.project="true" \
-      org.opencontainers.image.title="cac-docker-claude-net" \
-      org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
 
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
 
-RUN --mount=type=cache,id=apt-cache-net-${TARGETARCH},target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-lists-net-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+RUN --mount=type=cache,id=apt-cache-net-fetch-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-net-fetch-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
     --mount=type=cache,id=cac-dl-cache,target=/tmp/cac-dl-cache,sharing=locked \
     set -eu; \
     do_curl() { \
       curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 300 "$@"; \
     }; \
-    apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl iproute2 nftables procps socat tar \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar \
     && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && case "$ARCH" in \
          amd64) SB_ARCH=amd64; SB_SHA256="$SINGBOX_SHA256_AMD64" ;; \
@@ -36,9 +31,30 @@ RUN --mount=type=cache,id=apt-cache-net-${TARGETARCH},target=/var/cache/apt,shar
          printf '%s  %s\n' "$SB_SHA256" "${cached}.tmp.$$" | sha256sum -c -; \
          mv -f "${cached}.tmp.$$" "$cached"; \
        fi \
-    && tar xzO -f "$cached" "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /usr/local/bin/sing-box \
-    && chmod +x /usr/local/bin/sing-box \
-    && /usr/local/bin/sing-box version >/dev/null
+    && mkdir -p /out \
+    && tar xzO -f "$cached" "sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}/sing-box" > /out/sing-box \
+    && chmod 0755 /out/sing-box \
+    && /out/sing-box version >/dev/null
+
+FROM python:${PYTHON_TAG}
+
+ARG TARGETARCH
+ARG DEBIAN_FRONTEND=noninteractive
+
+LABEL com.cac-docker-claude.project="true" \
+      org.opencontainers.image.title="cac-docker-claude-net" \
+      org.opencontainers.image.source="https://github.com/ZMK112/cac-docker-claude"
+
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
+
+RUN --mount=type=cache,id=apt-cache-net-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-net-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    set -eu; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates iproute2 nftables procps socat
+
+COPY --chmod=0755 --from=singbox-fetch /out/sing-box /usr/local/bin/sing-box
 
 COPY docker/lib/__init__.py \
      docker/lib/__main__.py \
@@ -47,8 +63,7 @@ COPY docker/lib/__init__.py \
      docker/lib/protocols.py \
      docker/lib/singbox.py \
      /opt/ccimage/ccimage/
-COPY docker/net-entrypoint.sh /usr/local/bin/net-entrypoint.sh
-RUN chmod +x /usr/local/bin/net-entrypoint.sh
+COPY --chmod=0755 docker/net-entrypoint.sh /usr/local/bin/net-entrypoint.sh
 
 ENV PYTHONPATH="/opt/ccimage"
 

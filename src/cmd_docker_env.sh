@@ -2,19 +2,102 @@
 # shellcheck disable=SC2154  # _dk_env_file is initialized by cmd_docker_common/runtime setup
 
 _dk_loaded_env_keys=" "
+_dk_env_tool_cache_key=""
+_dk_env_tool_cache_val=""
+_dk_env_stat_flavor=""
+_dk_env_cache_file=""
+_dk_env_cache_sig=""
+_dk_env_cache_keys=""
+
+_dk_env_file_sig() {
+  local target="$1" sig=""
+  [[ -f "$target" ]] || return 1
+  if [[ -z "$_dk_env_stat_flavor" ]]; then
+    if stat -c '%i:%s:%Y:%y' "$target" >/dev/null 2>&1; then
+      _dk_env_stat_flavor="gnu"
+    elif stat -f '%i:%z:%m:%c' "$target" >/dev/null 2>&1; then
+      _dk_env_stat_flavor="bsd"
+    else
+      _dk_env_stat_flavor="none"
+    fi
+  fi
+  case "$_dk_env_stat_flavor" in
+    gnu) sig="$(stat -c '%i:%s:%Y:%y' "$target" 2>/dev/null || true)" ;;
+    bsd) sig="$(stat -f '%i:%z:%m:%c' "$target" 2>/dev/null || true)" ;;
+    *) sig="" ;;
+  esac
+  [[ -n "$sig" ]] || return 1
+  printf '%s\n' "$sig"
+}
+
+_dk_env_cache_clear() {
+  local k=""
+  for k in $_dk_env_cache_keys; do
+    [[ -n "$k" ]] || continue
+    unset "_DK_ENV_CACHE_HAS_${k}" "_DK_ENV_CACHE_VAL_${k}" 2>/dev/null || true
+  done
+  _dk_env_cache_file=""
+  _dk_env_cache_sig=""
+  _dk_env_cache_keys=""
+}
+
+_dk_env_cache_ensure() {
+  local file="${1:-$_dk_env_file}" sig="" tool="" parsed="" key="" value=""
+  [[ -n "$file" && -f "$file" ]] || {
+    _dk_env_cache_clear
+    return 1
+  }
+  sig="$(_dk_env_file_sig "$file" 2>/dev/null || true)"
+  if [[ -n "$sig" && "$file" == "$_dk_env_cache_file" && "$sig" == "$_dk_env_cache_sig" ]]; then
+    return 0
+  fi
+  tool="$(_dk_env_tool)" || return 1
+  parsed="$(umask 077 && mktemp)" || return 1
+  if ! python3 "$tool" "$file" export0 > "$parsed"; then
+    rm -f "$parsed"
+    return 1
+  fi
+  _dk_env_cache_clear
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    printf -v "_DK_ENV_CACHE_HAS_${key}" '%s' "1"
+    printf -v "_DK_ENV_CACHE_VAL_${key}" '%s' "$value"
+    _dk_env_cache_keys="${_dk_env_cache_keys}${key} "
+  done < "$parsed"
+  rm -f "$parsed"
+  _dk_env_cache_file="$file"
+  _dk_env_cache_sig="$sig"
+  return 0
+}
 
 _dk_env_tool() {
-  local candidate=""
-  for candidate in \
-    "${_dk_env_file%/*}/lib/dotenv.py" \
-    "$(declare -F _docker_dir >/dev/null 2>&1 && printf '%s/lib/dotenv.py' "$(_docker_dir)" || true)" \
-    "${CAC_ROOT:+${CAC_ROOT}/docker/lib/dotenv.py}"
-  do
-    if [[ -n "$candidate" && -f "$candidate" ]]; then
-      printf '%s\n' "$candidate"
+  local cache_key="${_dk_env_file:-}|${CAC_DOCKER_DIR:-}|${CAC_ROOT:-}" candidate="" docker_dir=""
+  if [[ -n "$_dk_env_tool_cache_val" && "$cache_key" == "$_dk_env_tool_cache_key" && -f "$_dk_env_tool_cache_val" ]]; then
+    printf '%s\n' "$_dk_env_tool_cache_val"
+    return 0
+  fi
+  candidate="${_dk_env_file%/*}/lib/dotenv.py"
+  if [[ -n "$_dk_env_file" && -f "$candidate" ]]; then
+    _dk_env_tool_cache_key="$cache_key"
+    _dk_env_tool_cache_val="$candidate"
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  if [[ -n "${CAC_ROOT:-}" && -f "${CAC_ROOT}/docker/lib/dotenv.py" ]]; then
+    _dk_env_tool_cache_key="$cache_key"
+    _dk_env_tool_cache_val="${CAC_ROOT}/docker/lib/dotenv.py"
+    printf '%s\n' "$_dk_env_tool_cache_val"
+    return 0
+  fi
+  if declare -F _docker_dir >/dev/null 2>&1; then
+    docker_dir="$(_docker_dir 2>/dev/null || true)"
+    if [[ -n "$docker_dir" && -f "${docker_dir}/lib/dotenv.py" ]]; then
+      _dk_env_tool_cache_key="$cache_key"
+      _dk_env_tool_cache_val="${docker_dir}/lib/dotenv.py"
+      printf '%s\n' "$_dk_env_tool_cache_val"
       return 0
     fi
-  done
+  fi
   _err "Cannot find Docker environment parser: ${_dk_env_file%/*}/lib/dotenv.py"
   return 1
 }
@@ -85,47 +168,50 @@ _dk_env_assign_shell_var() {
 }
 
 _dk_load_env() {
-  local tool parsed key value
+  local key="" val_var="" value=""
   [[ -f "$_dk_env_file" ]] || {
+    _dk_env_cache_clear
     unset DOCKER_HOST DOCKER_CONTEXT 2>/dev/null || true
     return 0
   }
-  tool="$(_dk_env_tool)" || return 1
-  parsed="$(umask 077 && mktemp)" || return 1
-  if ! python3 "$tool" "$_dk_env_file" export0 > "$parsed"; then
-    rm -f "$parsed"
-    return 1
-  fi
-  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+  _dk_env_cache_ensure "$_dk_env_file" || return 1
+  for key in $_dk_env_cache_keys; do
+    [[ -n "$key" ]] || continue
     _dk_env_key_allowed "$key" || continue
     # Preserve explicit caller-supplied CLI environment overrides.
     if [[ -n "${!key+x}" ]] && ! _dk_env_is_loaded "$key"; then
       continue
     fi
+    val_var="_DK_ENV_CACHE_VAL_${key}"
+    value="${!val_var-}"
     _dk_env_assign_shell_var "$key" "$value"
-  done < "$parsed"
-  rm -f "$parsed"
+  done
   unset DOCKER_HOST DOCKER_CONTEXT 2>/dev/null || true
 }
 
 _dk_has_env() {
-  local tool
-  [[ -f "$_dk_env_file" ]] || return 1
-  tool="$(_dk_env_tool)" || return 1
-  python3 "$tool" "$_dk_env_file" has "$1"
+  local key="${1:-}" has_var=""
+  [[ -f "$_dk_env_file" && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  _dk_env_cache_ensure "$_dk_env_file" || return 1
+  has_var="_DK_ENV_CACHE_HAS_${key}"
+  [[ "${!has_var:-}" == "1" ]]
 }
 
 _dk_read_env() {
-  local tool
-  [[ -f "$_dk_env_file" ]] || return 0
-  tool="$(_dk_env_tool)" || return 1
-  python3 "$tool" "$_dk_env_file" get "$1"
+  local key="${1:-}" has_var="" val_var=""
+  [[ -f "$_dk_env_file" && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
+  _dk_env_cache_ensure "$_dk_env_file" || return 0
+  has_var="_DK_ENV_CACHE_HAS_${key}"
+  [[ "${!has_var:-}" == "1" ]] || return 0
+  val_var="_DK_ENV_CACHE_VAL_${key}"
+  printf '%s\n' "${!val_var-}"
 }
 
 _dk_write_env() {
   local key="$1" value="$2" tool
   tool="$(_dk_env_tool)" || return 1
   printf '%s' "$value" | python3 "$tool" "$_dk_env_file" set --value-stdin --mode 0600 -- "$key" || return 1
+  _dk_env_cache_clear
   _dk_env_assign_shell_var "$key" "$value"
 }
 
@@ -175,6 +261,7 @@ _dk_write_env_batch() {
       fi
     done
   } | python3 "$tool" "$_dk_env_file" set-batch --mode 0600 --nul || return 1
+  _dk_env_cache_clear
 
   # Commit in-shell variable updates only after the atomic file replacement succeeded.
   while (( k < n )); do
@@ -200,6 +287,7 @@ _dk_delete_env_keys() {
     tool="$(_dk_env_tool)" || return 1
     python3 "$tool" "$_dk_env_file" delete --mode 0600 -- "$@" || return 1
   fi
+  _dk_env_cache_clear
   for key in "$@"; do
     unset "$key" 2>/dev/null || true
     _dk_env_unmark_loaded "$key"

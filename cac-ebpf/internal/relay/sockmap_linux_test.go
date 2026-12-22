@@ -7,11 +7,13 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf/asm"
+	"golang.org/x/sys/unix"
 )
 
 func TestSnapshotTCPOutBaselineRetriesConcurrentACK(t *testing.T) {
@@ -269,5 +271,64 @@ func TestEmbeddedBPFBytecodeAtomicAndStickySKPassLatch(t *testing.T) {
 	}
 	if !hasAtomicRedirectedBytes {
 		t.Fatal("embedded bpf_bpfel.o is stale: missing 64-bit BPF_ATOMIC update on meta->redirected_bytes (+8)")
+	}
+}
+
+func TestSharedSockmapReactorMultiSessionRDHUPAndShutdown(t *testing.T) {
+	// Exercise the real shared epoll reactor across 16 concurrent loopback TCP pairs
+	// without requiring CAP_BPF: verify EPOLLRDHUP + EPOLLONESHOT delivery and clean shutdown.
+	reactor, err := newSockmapReactor(&SockmapEngine{})
+	if err != nil {
+		t.Fatalf("newSockmapReactor: %v", err)
+	}
+	defer reactor.close()
+
+	const sessions = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, sessions)
+	for i := 0; i < sessions; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cApp, pCli, pUp, sApp := tcpPair(t)
+			// Use cookie 0 so hasSKPassOrRedirectErr is never called on nil BPF maps unless swept;
+			// set EOF flags before closing peers only after receiving RDHUP.
+			sess, cID, uID, rerr := reactor.registerSession(pCli, pUp, 0, 0)
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+			// Mark both notifiedErr so periodic sweep does not touch nil objs.MetaMap in this unit test.
+			sess.notifiedErr.Store(true)
+			defer reactor.unregisterSession(sess, cID, uID, pCli, pUp)
+
+			_ = cApp.CloseWrite()
+			_ = sApp.CloseWrite()
+
+			gotClient, gotUpstream := false, false
+			deadline := time.After(2 * time.Second)
+			for !gotClient || !gotUpstream {
+				select {
+				case ev := <-sess.ch:
+					if ev.events&unix.EPOLLRDHUP == 0 {
+						errCh <- errors.New("expected EPOLLRDHUP on peer CloseWrite")
+						return
+					}
+					if ev.side == reactorSideClient {
+						gotClient = true
+					} else if ev.side == reactorSideUpstream {
+						gotUpstream = true
+					}
+				case <-deadline:
+					errCh <- errors.New("timed out waiting for shared reactor EPOLLRDHUP")
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("shared reactor test failed: %v", e)
 	}
 }

@@ -240,9 +240,67 @@ PY
 }
 
 if [[ "${1:-}" != "--source-only" ]]; then
-  [[ -z "$_SECRET_SSH_PW" ]] && _SECRET_SSH_PW="$(read_auth_secret_key CAC_SSH_PASSWORD)"
-  [[ -z "$_SECRET_ROOT_PW" ]] && _SECRET_ROOT_PW="$(read_auth_secret_key CAC_ROOT_PASSWORD)"
-  [[ -z "$_SECRET_ROOT_HASH" ]] && _SECRET_ROOT_HASH="$(read_auth_secret_key CAC_ROOT_PASSWORD_HASH)"
+  if [[ ( -z "$_SECRET_SSH_PW" || -z "$_SECRET_ROOT_PW" || -z "$_SECRET_ROOT_HASH" ) && -r "$CAC_AUTH_SECRET_FILE" && -f "$CAC_AUTH_SECRET_FILE" ]]; then
+    while IFS= read -r -d '' _sk && IFS= read -r -d '' _sv; do
+      case "$_sk" in
+        CAC_SSH_PASSWORD)       [[ -z "$_SECRET_SSH_PW" ]] && _SECRET_SSH_PW="$_sv" ;;
+        CAC_ROOT_PASSWORD)      [[ -z "$_SECRET_ROOT_PW" ]] && _SECRET_ROOT_PW="$_sv" ;;
+        CAC_ROOT_PASSWORD_HASH) [[ -z "$_SECRET_ROOT_HASH" ]] && _SECRET_ROOT_HASH="$_sv" ;;
+      esac
+    done < <(
+      python3 - "$CAC_AUTH_SECRET_FILE" <<'PY' 2>/dev/null || true
+import sys
+
+path = sys.argv[1]
+ESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+
+def unquote(raw_val: str) -> str:
+    val = raw_val.lstrip()
+    if not val:
+        return ""
+    if val.startswith("#") and raw_val[:1].isspace():
+        return ""
+    if val[0] == "'":
+        end = val.find("'", 1)
+        return val[1:end] if end != -1 else val
+    if val[0] == '"':
+        out, i = [], 1
+        while i < len(val):
+            ch = val[i]
+            if ch == '"':
+                return "".join(out)
+            if ch == "\\" and i + 1 < len(val):
+                nxt = val[i + 1]
+                out.append(ESCAPE_MAP.get(nxt, nxt))
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    for idx, ch in enumerate(val):
+        if ch == "#" and idx > 0 and val[idx - 1].isspace():
+            return val[:idx].rstrip()
+    return val.rstrip()
+
+result = {}
+with open(path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export ") and "=" in s[7:]:
+            s = s[7:].lstrip()
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        result[k.strip()] = unquote(v)
+
+for key in ("CAC_SSH_PASSWORD", "CAC_ROOT_PASSWORD", "CAC_ROOT_PASSWORD_HASH"):
+    if key in result:
+        sys.stdout.write(f"{key}\0{result[key]}\0")
+PY
+    )
+  fi
 fi
 
 shell_quote() {
@@ -277,14 +335,22 @@ configure_lan_gateway() {
     exit 1
   fi
   # Block direct L2 probing of the Docker internal bridge's host-side IP (typically .1) (N3).
-  if [[ -n "$lan_cidr" ]]; then
-    bridge_ip="$(python3 - "$lan_cidr" <<'PY' 2>/dev/null || true
-import ipaddress, sys
-net = ipaddress.ip_interface(sys.argv[1]).network
-if net.prefixlen <= 30:
-    print(str(net.network_address + 1))
-PY
-)"
+  if [[ -n "$lan_cidr" && "$lan_cidr" == */* ]]; then
+    local _ip_part="${lan_cidr%/*}" _pfx="${lan_cidr#*/}" _o1 _o2 _o3 _o4 _ip_int _mask _net_int _gw_int
+    if [[ "$_pfx" =~ ^[0-9]+$ && "$_pfx" -le 30 ]]; then
+      IFS='.' read -r _o1 _o2 _o3 _o4 <<<"$_ip_part"
+      if [[ "$_o1" =~ ^[0-9]+$ && "$_o2" =~ ^[0-9]+$ && "$_o3" =~ ^[0-9]+$ && "$_o4" =~ ^[0-9]+$ ]]; then
+        _ip_int=$(( ((10#$_o1 << 24) | (10#$_o2 << 16) | (10#$_o3 << 8) | 10#$_o4) ))
+        if (( _pfx == 0 )); then
+          _mask=0
+        else
+          _mask=$(( (0xFFFFFFFF << (32 - _pfx)) & 0xFFFFFFFF ))
+        fi
+        _net_int=$(( _ip_int & _mask ))
+        _gw_int=$(( _net_int + 1 ))
+        bridge_ip="$(( (_gw_int >> 24) & 255 )).$(( (_gw_int >> 16) & 255 )).$(( (_gw_int >> 8) & 255 )).$(( _gw_int & 255 ))"
+      fi
+    fi
     if [[ -n "$bridge_ip" && "$bridge_ip" != "$gw" && "$bridge_ip" != "${lan_cidr%/*}" ]]; then
       ip -4 route replace unreachable "${bridge_ip}/32" 2>/dev/null || true
     fi
@@ -295,6 +361,7 @@ PY
 detect_exit_geo() {
   setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --bounding-set=-all -- \
     env -i PATH="/usr/local/bin:/usr/bin:/bin" python3 - <<'PY' 2>/dev/null || true
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json, os, re, urllib.request
 
 MAX_GEO_BYTES = 65536
@@ -322,34 +389,45 @@ def sanitize_tz(raw: str, cc: str) -> str | None:
         return fallback
     return None
 
-def fetch(url: str):
+def probe(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
     with urllib.request.urlopen(req, timeout=4) as resp:
         body = resp.read(MAX_GEO_BYTES + 1)
         if len(body) > MAX_GEO_BYTES:
             raise ValueError("geolocation response exceeded 64KiB")
-        return json.loads(body.decode("utf-8"))
+        data = json.loads(body.decode("utf-8"))
+    if not isinstance(data, dict):
+        return None
+    if "success" in data and not data.get("success"):
+        return None
+    tz_field = data.get("timezone")
+    tz = tz_field.get("id") if isinstance(tz_field, dict) else tz_field
+    raw_country = data.get("country")
+    fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
+    cc = str(data.get("country_code") or fallback_cc).strip().upper()
+    if cc:
+        clean_tz = sanitize_tz(str(tz or ""), cc)
+        if clean_tz:
+            return (clean_tz, CC_LANG.get(cc, "en_US.UTF-8"))
+    return None
 
+urls = ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json")
 info = None
-for url in ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json"):
-    try:
-        data = fetch(url)
-        if not isinstance(data, dict):
+pool = ThreadPoolExecutor(max_workers=len(urls))
+try:
+    futs = [pool.submit(probe, u) for u in urls]
+    for fut in as_completed(futs, timeout=4.5):
+        try:
+            res = fut.result()
+        except Exception:
             continue
-        if "success" in data and not data.get("success"):
-            continue
-        tz_field = data.get("timezone")
-        tz = tz_field.get("id") if isinstance(tz_field, dict) else tz_field
-        raw_country = data.get("country")
-        fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
-        cc = str(data.get("country_code") or fallback_cc).strip().upper()
-        if cc:
-            clean_tz = sanitize_tz(str(tz or ""), cc)
-            if clean_tz:
-                info = (clean_tz, CC_LANG.get(cc, "en_US.UTF-8"))
-                break
-    except Exception:
-        continue
+        if res:
+            info = res
+            break
+except Exception:
+    pass
+finally:
+    pool.shutdown(wait=False, cancel_futures=True)
 
 if info:
     tz, lang = info
@@ -423,14 +501,29 @@ ensure_profile_home() {
 }
 
 version_gt() {
-  python3 - "$1" "$2" <<'PY'
-import re, sys
-def parse_ver(raw: str):
-    parts = re.findall(r"\d+", raw)
-    return tuple(int(p) for p in parts) if parts else ()
-a, b = parse_ver(sys.argv[1]), parse_ver(sys.argv[2])
-raise SystemExit(0 if (a and b and a > b) else 1)
-PY
+  local raw_a="${1:-}" raw_b="${2:-}" tok=""
+  local -a pa=() pb=()
+  while [[ "$raw_a" =~ ([0-9]+)(.*) ]]; do
+    tok="${BASH_REMATCH[1]}"
+    raw_a="${BASH_REMATCH[2]}"
+    pa+=("$((10#$tok))")
+  done
+  while [[ "$raw_b" =~ ([0-9]+)(.*) ]]; do
+    tok="${BASH_REMATCH[1]}"
+    raw_b="${BASH_REMATCH[2]}"
+    pb+=("$((10#$tok))")
+  done
+  (( ${#pa[@]} > 0 && ${#pb[@]} > 0 )) || return 1
+  local i=0 min_len=${#pa[@]}
+  (( ${#pb[@]} < min_len )) && min_len=${#pb[@]}
+  for (( i = 0; i < min_len; i++ )); do
+    if (( pa[i] > pb[i] )); then
+      return 0
+    elif (( pa[i] < pb[i] )); then
+      return 1
+    fi
+  done
+  (( ${#pa[@]} > ${#pb[@]} ))
 }
 
 ensure_claude_binary() {
@@ -561,21 +654,41 @@ ensure_agy_binary() {
   [[ -L "$PROFILE_HOME/.local/bin" ]] && rm -f "$PROFILE_HOME/.local/bin"
   mkdir -p "$PROFILE_HOME/.local/bin"
 
+  local ver_cache="${PROFILE_HOME}/.local/share/cac-agy-ver.cache"
+  local cur_sig="" cached_sig="" cached_ver=""
   if [[ -L "$target_bin" ]]; then
     rm -f "$target_bin"
     need_seed=1
   elif [[ ! -x "$target_bin" ]]; then
     need_seed=1
   else
-    local ver_out="" ver_rc=0
-    ver_out="$(timeout 5 "$target_bin" --version 2>/dev/null)" || ver_rc=$?
-    cur_ver="$(printf '%s\n' "$ver_out" | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
-    if [[ "$ver_rc" -ne 0 || -z "$cur_ver" ]]; then
-      if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+    cur_sig="$(stat -c '%i:%s:%Y:%y' "$target_bin" 2>/dev/null || true)"
+    if [[ -n "$cur_sig" && -f "$ver_cache" && ! -L "$ver_cache" ]]; then
+      IFS='|' read -r cached_sig cached_ver < "$ver_cache" 2>/dev/null || true
+    fi
+    if [[ -n "$cur_sig" && "$cur_sig" == "$cached_sig" && -n "$cached_ver" ]]; then
+      cur_ver="$cached_ver"
+      if [[ -n "$seed_ver" ]] && version_gt "$seed_ver" "$cur_ver"; then
         need_seed=1
       fi
-    elif [[ -n "$seed_ver" ]] && version_gt "$seed_ver" "$cur_ver"; then
-      need_seed=1
+    else
+      local ver_out="" ver_rc=0
+      ver_out="$(timeout 5 "$target_bin" --version 2>/dev/null)" || ver_rc=$?
+      cur_ver="$(printf '%s\n' "$ver_out" | head -n1 | tr -cd '0-9A-Za-z._-' || true)"
+      if [[ "$ver_rc" -ne 0 || -z "$cur_ver" ]]; then
+        if timeout 5 "$seed_bin" --version >/dev/null 2>&1; then
+          need_seed=1
+        fi
+      else
+        if [[ -n "$cur_sig" ]]; then
+          mkdir -p "${PROFILE_HOME}/.local/share" 2>/dev/null || true
+          printf '%s|%s\n' "$cur_sig" "$cur_ver" > "${ver_cache}.tmp.$$" 2>/dev/null \
+            && mv -f "${ver_cache}.tmp.$$" "$ver_cache" 2>/dev/null || rm -f "${ver_cache}.tmp.$$" 2>/dev/null || true
+        fi
+        if [[ -n "$seed_ver" ]] && version_gt "$seed_ver" "$cur_ver"; then
+          need_seed=1
+        fi
+      fi
     fi
   fi
 
@@ -584,6 +697,12 @@ ensure_agy_binary() {
     cp "$seed_bin" "${target_bin}.tmp.$$"
     chmod 0755 "${target_bin}.tmp.$$"
     mv -f "${target_bin}.tmp.$$" "$target_bin"
+    cur_sig="$(stat -c '%i:%s:%Y:%y' "$target_bin" 2>/dev/null || true)"
+    if [[ -n "$cur_sig" && -n "$seed_ver" ]]; then
+      mkdir -p "${PROFILE_HOME}/.local/share" 2>/dev/null || true
+      printf '%s|%s\n' "$cur_sig" "$seed_ver" > "${ver_cache}.tmp.$$" 2>/dev/null \
+        && mv -f "${ver_cache}.tmp.$$" "$ver_cache" 2>/dev/null || rm -f "${ver_cache}.tmp.$$" 2>/dev/null || true
+    fi
   fi
 }
 
@@ -676,7 +795,8 @@ sync_shell_rc() {
   run_as_runtime_user /bin/bash -c '
     set -euo pipefail
     old_hook='\''[ "$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
-    top_hook='\''[ -z "${CAC_RUNTIME_USER:-}" ] && [ "$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
+    old_top_hook='\''[ -z "${CAC_RUNTIME_USER:-}" ] && [ "$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
+    top_hook='\''[ -z "${CAC_RUNTIME_USER:-}" ] && [ "${EUID:-$(/usr/bin/id -u 2>/dev/null)}" != "0" ] && [ -r /etc/cac/runtime.env ] && . /etc/cac/runtime.env'\''
     for top_rc in "$1" "$2"; do
       if [[ -L "$top_rc" && ! -e "$top_rc" ]]; then
         rm -f "$top_rc"
@@ -686,7 +806,7 @@ sync_shell_rc() {
         tmp_rc="${top_rc}.tmp.$$"
         {
           printf "%s\n" "$top_hook"
-          grep -Fv "$top_hook" "$top_rc" 2>/dev/null | grep -Fv "$old_hook" || true
+          grep -Fv "$top_hook" "$top_rc" 2>/dev/null | grep -Fv "$old_top_hook" | grep -Fv "$old_hook" || true
         } > "$tmp_rc"
         mv -f "$tmp_rc" "$top_rc"
       fi
@@ -716,7 +836,7 @@ sync_shell_rc() {
       "$PROFILE_PROFILE" "$PROFILE_BASH_PROFILE" "$PROFILE_ZSHRC" "$PROFILE_ZPROFILE"
 
   cat > /etc/profile.d/cac-env.sh <<EOF
-if [ "\$(/usr/bin/id -u 2>/dev/null)" = "0" ]; then
+if [ "\${EUID:-\$(/usr/bin/id -u 2>/dev/null)}" = "0" ]; then
   [ -r "${CAC_ROOT_ENV_FILE}" ] && . "${CAC_ROOT_ENV_FILE}"
 elif [ -z "\${CAC_RUNTIME_USER:-}" ]; then
   [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ] && . "${CAC_SYSTEM_RUNTIME_ENV_FILE}"
@@ -730,12 +850,12 @@ EOF
   # and never clobbering per-command overrides in already-initialized child scripts.
   cat > "${CAC_SYSTEM_ENV_DIR}/bash-env.sh" <<EOF
 case "\${0##*/}" in
-  cac-check|cac-cpp-check) ;;
+  cac-check|cac-cpp-check|cat|uname|id|hostname|whoami) ;;
   *)
-    if [ "\$(umask 2>/dev/null || true)" = "0000" ] || [ "\$(umask 2>/dev/null || true)" = "000" ]; then
-      umask 022
-    fi
-    if [ -z "\${CAC_RUNTIME_USER:-}" ] && [ "\$(/usr/bin/id -u 2>/dev/null)" != "0" ] && [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ]; then
+    case "\$(umask 2>/dev/null || true)" in
+      0000|000) umask 022 ;;
+    esac
+    if [ -z "\${CAC_RUNTIME_USER:-}" ] && [ "\${EUID:-\$(/usr/bin/id -u 2>/dev/null)}" != "0" ] && [ -r "${CAC_SYSTEM_RUNTIME_ENV_FILE}" ]; then
       . "${CAC_SYSTEM_RUNTIME_ENV_FILE}"
     fi
     ;;
@@ -775,7 +895,7 @@ write_default_tmux_conf() {
 
 set -g default-shell ${default_shell}
 set -g mouse on
-set -g history-limit 100000
+set -g history-limit ${CAC_TMUX_HISTORY_LIMIT:-20000}
 set -s set-clipboard on
 EOF
   cat >> "$target" <<'EOF'
@@ -1360,6 +1480,13 @@ _emit_virtual_file() {
 
 # Fast path: single plain path argument without flags.
 if [[ "$#" -eq 1 && "$1" != -* ]]; then
+  # Proven 0-fork bypass for regular non-symlink files whose basename cannot be a virtual/hidden path.
+  if [[ "$1" != *".."* && "$1" != */ && "$1" != *".dockerenv"* && "$1" != *".containerenv"* && ! -L "$1" && -f "$1" ]]; then
+    case "${1##*/}" in
+      os-release|lsb-release|issue|issue.net|debian_version|version|osrelease|ostype|hostname|cmdline|machine-id|cgroup|mountinfo|mounts|mtab|mountstats|comm|stat|status|sched|address|.dockerenv|.containerenv) ;;
+      *) exec "$real_cat" "$@" ;;
+    esac
+  fi
   _c="$(_canon_path "$1" 2>/dev/null || true)"
   if [[ -n "$_c" ]]; then
     _emit_virtual_file "$_c" "$1"
@@ -1649,10 +1776,10 @@ write_sshd_config() {
   local sshd_main_cfg="${CAC_SSHD_MAIN_CONFIG:-/etc/ssh/sshd_config}"
   local sshd_conf_dir="${CAC_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}"
   local pam_sshd_cfg="${CAC_PAM_SSHD_CONFIG:-/etc/pam.d/sshd}"
-  if [[ -f "$sshd_main_cfg" && -w "$sshd_main_cfg" ]]; then
+  if [[ -f "$sshd_main_cfg" && -w "$sshd_main_cfg" ]] && grep -Eq '^[[:space:]]*AcceptEnv[[:space:]]+' "$sshd_main_cfg" 2>/dev/null; then
     sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+/# AcceptEnv /' "$sshd_main_cfg"
   fi
-  if [[ -f "$pam_sshd_cfg" && -w "$pam_sshd_cfg" ]]; then
+  if [[ -f "$pam_sshd_cfg" && -w "$pam_sshd_cfg" ]] && grep -Eq '^[[:space:]]*session[[:space:]]+.*pam_motd\.so|pam_env\.so[^#]*user_readenv=1' "$pam_sshd_cfg" 2>/dev/null; then
     sed -i -E 's/^[[:space:]]*(session[[:space:]]+.*pam_motd\.so)/# \1/' "$pam_sshd_cfg"
     sed -i -E 's/(pam_env\.so[^#]*)user_readenv=1/\1user_readenv=0/' "$pam_sshd_cfg"
   fi
@@ -1769,7 +1896,14 @@ start_sshd() {
       -o "HostKey=${runtime_key_dir}/ssh_host_ecdsa_key" \
       -o "HostKey=${runtime_key_dir}/ssh_host_ed25519_key" &
     _SSHD_PID=$!
-    sleep 0.2
+    local _si
+    for _si in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$_SSHD_PID" 2>/dev/null || { echo "SSH service failed to start" >&2; exit 1; }
+      if [[ -s /run/sshd.pid ]] || timeout 1 bash --noprofile --norc -c 'echo >/dev/tcp/127.0.0.1/"$1"' _ "$CAC_SSH_CONTAINER_PORT" 2>/dev/null; then
+        break
+      fi
+      sleep 0.02
+    done
     kill -0 "$_SSHD_PID" 2>/dev/null || { echo "SSH service failed to start" >&2; exit 1; }
     printf '%s\n' "$_SSHD_PID" > /run/sshd.pid
   fi
@@ -1875,13 +2009,13 @@ start_desktop_xvfb() {
       -auth "$DESKTOP_XAUTHORITY" +extension GLX +render -noreset -nolisten tcp
   _XVFB_PID=$!
 
-  local _i
-  for _i in $(seq 1 50); do
+  local _i _x11_sock="/tmp/.X11-unix/X${disp_num}"
+  for _i in $(seq 1 80); do
     kill -0 "$_XVFB_PID" 2>/dev/null || { echo "Xvfb exited unexpectedly" >&2; _XVFB_PID=""; return 1; }
-    if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xdpyinfo -display "$CAC_DISPLAY" >/dev/null 2>&1; then
+    if [[ -S "$_x11_sock" ]] && run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xdpyinfo -display "$CAC_DISPLAY" >/dev/null 2>&1; then
       return 0
     fi
-    sleep 0.1
+    if (( _i <= 15 )); then sleep 0.02; else sleep 0.08; fi
   done
   kill -TERM "$_XVFB_PID" 2>/dev/null || true
   wait "$_XVFB_PID" 2>/dev/null || true
@@ -1900,12 +2034,12 @@ start_desktop_dbus() {
   _DBUS_PID=$!
 
   local _i
-  for _i in $(seq 1 30); do
+  for _i in $(seq 1 50); do
     kill -0 "$_DBUS_PID" 2>/dev/null || { echo "D-Bus session daemon exited unexpectedly" >&2; _DBUS_PID=""; return 1; }
     if [[ -S "$DESKTOP_DBUS_SOCKET" ]]; then
       return 0
     fi
-    sleep 0.1
+    if (( _i <= 15 )); then sleep 0.02; else sleep 0.08; fi
   done
   kill -TERM "$_DBUS_PID" 2>/dev/null || true
   wait "$_DBUS_PID" 2>/dev/null || true
@@ -1947,12 +2081,12 @@ start_desktop_openbox() {
   _OPENBOX_PID=$!
 
   local _i
-  for _i in $(seq 1 30); do
+  for _i in $(seq 1 50); do
     kill -0 "$_OPENBOX_PID" 2>/dev/null || { echo "Openbox exited unexpectedly" >&2; _OPENBOX_PID=""; return 1; }
     if run_as_runtime_user env DISPLAY="$CAC_DISPLAY" XAUTHORITY="$DESKTOP_XAUTHORITY" xprop -display "$CAC_DISPLAY" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #'; then
       return 0
     fi
-    sleep 0.1
+    if (( _i <= 15 )); then sleep 0.02; else sleep 0.08; fi
   done
   kill -TERM "$_OPENBOX_PID" 2>/dev/null || true
   wait "$_OPENBOX_PID" 2>/dev/null || true
@@ -2135,13 +2269,17 @@ repair_runtime_home_permissions() {
     # Only repair missing owner permissions (never broaden group bits like g+rwX onto 0600 credentials,
     # and avoid unconditionally chmod-ing thousands of unchanged files on virtiofs every boot).
     # Also strip any world-writable (o+w) bits left behind if a prior container runtime started with umask 0000.
+    _perm_roots=()
     for sub in .local .npm-global .cache .config .claude .codex .gemini .cac; do
-      [[ -L "$home/$sub" ]] && continue
+      [[ -L "$home/$sub" || ! -d "$home/$sub" ]] && continue
       chmod u+rwx,o-w "$home/$sub" 2>/dev/null || true
-      find "$home/$sub" -maxdepth 3 -xdev ! -type l \
+      _perm_roots+=("$home/$sub")
+    done
+    if (( ${#_perm_roots[@]} > 0 )); then
+      find "${_perm_roots[@]}" -maxdepth 3 -xdev ! -type l \
         \( \( -type d ! -perm -u=rwx \) -o \( -type f ! -perm -u=rw \) -o -perm -o=w \) \
         -exec chmod u+rwX,o-w {} + 2>/dev/null || true
-    done
+    fi
     for rc_item in "$home/.bashrc" "$home/.bash_profile" "$home/.profile" "$home/.zshrc" "$home/.zprofile" "$home/.zshenv" "$home/.tmux.conf"; do
       [[ -f "$rc_item" && ! -L "$rc_item" ]] && chmod go-w "$rc_item" 2>/dev/null || true
     done
@@ -2257,6 +2395,16 @@ fi
 
 configure_lan_gateway
 
+# Start external exit geolocation in the background right after routing is configured so its
+# HTTPS RTT overlaps completely with user/home/seed initialization.
+_GEO_TMP=""
+_GEO_PID=""
+if [[ -n "$CAC_GATEWAY_IP" && "$CAC_AUTO_GEO" == "1" ]]; then
+  _GEO_TMP="$(mktemp /run/cac-secrets/.geo.XXXXXX 2>/dev/null || mktemp)"
+  ( detect_exit_geo > "$_GEO_TMP" 2>/dev/null || true ) &
+  _GEO_PID=$!
+fi
+
 if [[ "$CAC_ENABLE_SSH" == "1" && ( -z "$_SECRET_SSH_PW" || "$_SECRET_SSH_PW" == "cherny" ) ]]; then
   echo "CAC_SSH_PASSWORD is missing or still uses the legacy default; run cac docker setup or start to persist a generated password" >&2
   exit 1
@@ -2274,7 +2422,11 @@ migrate_root_state
 ensure_profile_home
 configure_root_password
 rm -f /usr/local/bin/claude /usr/local/bin/agy 2>/dev/null || true
-chmod -R a+rX /usr/local/share/cac-claude-seed /usr/local/share/cac-agy-seed 2>/dev/null || true
+for _seed_root in /usr/local/share/cac-claude-seed /usr/local/share/cac-agy-seed; do
+  if [[ -d "$_seed_root" ]]; then
+    find "$_seed_root" -xdev \( \( -type d ! -perm -0005 \) -o \( -type f ! -perm -0004 \) \) -exec chmod a+rX {} + 2>/dev/null || true
+  fi
+done
 run_as_runtime_user /bin/bash -c '
   set -euo pipefail
   # shellcheck disable=SC1090
@@ -2282,14 +2434,22 @@ run_as_runtime_user /bin/bash -c '
   PROFILE_HOME="$2"
   CURRENT_RUNTIME_UID="$3"
   CURRENT_RUNTIME_GID="$4"
-  ensure_claude_binary
-  ensure_agy_binary
+  ensure_claude_binary &
+  _p_claude=$!
+  ensure_agy_binary &
+  _p_agy=$!
+  _rc=0
+  wait "$_p_claude" || _rc=1
+  wait "$_p_agy" || _rc=1
+  exit "$_rc"
 ' _ "$SCRIPT_SELF" "$PROFILE_HOME" "$CURRENT_RUNTIME_UID" "$CURRENT_RUNTIME_GID"
 
 _GEO_TZ="" _GEO_LANG=""
-if [[ -n "$CAC_GATEWAY_IP" && "$CAC_AUTO_GEO" == "1" ]]; then
+if [[ -n "$_GEO_PID" ]]; then
   echo "Detecting exit geolocation..."
-  _geo_line="$(detect_exit_geo)"
+  wait "$_GEO_PID" 2>/dev/null || true
+  _geo_line="$(head -n1 "$_GEO_TMP" 2>/dev/null | tr -d '\r' || true)"
+  rm -f "$_GEO_TMP" 2>/dev/null || true
   if [[ -n "$_geo_line" && "$_geo_line" == *"|"* ]]; then
     IFS='|' read -r _GEO_TZ _GEO_LANG <<<"$_geo_line"
     [[ -n "$_GEO_TZ" ]] && echo "Geo: ${_GEO_TZ} / ${_GEO_LANG}"
@@ -2457,15 +2617,7 @@ apply_lan_mac() {
   # immediately updates its ARP cache to the new MAC without waiting for stale timeout.
   ip neigh flush dev "$lan_dev" 2>/dev/null || true
   if [[ -n "${CAC_GATEWAY_IP:-}" ]]; then
-    python3 - "$CAC_GATEWAY_IP" <<'PY' 2>/dev/null || true
-import socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-try:
-    s.settimeout(0.2)
-    s.sendto(b"", (sys.argv[1], 53))
-finally:
-    s.close()
-PY
+    ( exec 3<>"/dev/udp/${CAC_GATEWAY_IP}/53" && printf '' >&3 ) 2>/dev/null || true
   fi
 }
 apply_lan_mac
@@ -2521,6 +2673,7 @@ append_runtime_export PLAYWRIGHT_BROWSERS_PATH "${PLAYWRIGHT_BROWSERS_PATH:-/ms-
 append_runtime_export NODE_PATH "${NODE_PATH:-/usr/local/lib/node_modules}"
 append_runtime_export CHROME_DEVEL_SANDBOX "${CHROME_DEVEL_SANDBOX:-/usr/local/libexec/chrome-sandbox}"
 printf '%s\n' 'export BASH_ENV="${BASH_ENV:-/etc/cac/bash-env.sh}"' >> "$CAC_RUNTIME_ENV_TMP"
+printf '%s\n' 'export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${XDG_CACHE_HOME:-${HOME}/.cache}/node-compile-cache}"' >> "$CAC_RUNTIME_ENV_TMP"
 printf '%s\n' 'export CLAUDE_CODE_SHELL="${CLAUDE_CODE_SHELL:-/usr/bin/bash}"' >> "$CAC_RUNTIME_ENV_TMP"
 printf '%s\n' 'export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_CLI_AUTO_COMPACT_OVERRIDE:-500K}"' >> "$CAC_RUNTIME_ENV_TMP"
 printf '%s\n' 'export COREPACK_ENABLE_DOWNLOAD_PROMPT="${COREPACK_ENABLE_DOWNLOAD_PROMPT:-0}"' >> "$CAC_RUNTIME_ENV_TMP"
@@ -2589,9 +2742,22 @@ _cac_pnpm_home="${_cac_pnpm_home%/}"
 _cac_pnpm_bin="${_cac_pnpm_home}/bin"
 _cac_yarn_bin="${HOME:-${_cac_home}}/.yarn/bin"
 _cac_cargo_bin="${HOME:-${_cac_home}}/.cargo/bin"
-_cac_user_path="$(printf '%s' "${PATH:-}" | tr ':' '\n' | awk -v lb="$_cac_local_bin" -v sb="$_cac_shim_bin" -v nb="$_cac_npm_bin" -v pb="$_cac_pnpm_bin" -v ph="$_cac_pnpm_home" -v yb="$_cac_yarn_bin" -v cb="$_cac_cargo_bin" '$0 != "" && $0 != "/root/.local/bin" && $0 != lb && $0 != sb && $0 != nb && $0 != pb && $0 != ph && $0 != yb && $0 != cb && $0 != "/usr/ucb" && $0 != "/usr/local/sbin" && $0 != "/usr/local/bin" && $0 != "/usr/sbin" && $0 != "/usr/bin" && $0 != "/sbin" && $0 != "/bin" && !seen[$0]++' | paste -sd ':' -)"
+_cac_user_path=""
+_cac_path_rem="${PATH:-}:"
+while [ -n "$_cac_path_rem" ]; do
+  _cac_seg="${_cac_path_rem%%:*}"
+  _cac_path_rem="${_cac_path_rem#*:}"
+  case "$_cac_seg" in
+    ""|"/root/.local/bin"|"$_cac_local_bin"|"$_cac_shim_bin"|"$_cac_npm_bin"|"$_cac_pnpm_bin"|"$_cac_pnpm_home"|"$_cac_yarn_bin"|"$_cac_cargo_bin"|"/usr/ucb"|"/usr/local/sbin"|"/usr/local/bin"|"/usr/sbin"|"/usr/bin"|"/sbin"|"/bin")
+      continue ;;
+  esac
+  case ":${_cac_user_path}:" in
+    *":${_cac_seg}:"*) continue ;;
+  esac
+  _cac_user_path="${_cac_user_path:+${_cac_user_path}:}${_cac_seg}"
+done
 export PATH="${_cac_shim_bin}:${_cac_local_bin}${_cac_user_path:+:${_cac_user_path}}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${_cac_npm_bin}:${_cac_pnpm_bin}:${_cac_pnpm_home}:${_cac_yarn_bin}:${_cac_cargo_bin}"
-unset _cac_home _cac_user_path _cac_local_bin _cac_shim_bin _cac_npm_bin _cac_pnpm_home _cac_pnpm_bin _cac_yarn_bin _cac_cargo_bin
+unset _cac_home _cac_user_path _cac_local_bin _cac_shim_bin _cac_path_rem _cac_seg _cac_npm_bin _cac_pnpm_home _cac_pnpm_bin _cac_yarn_bin _cac_cargo_bin
 EOF
 } >> "$CAC_RUNTIME_ENV_TMP"
 
@@ -2727,7 +2893,25 @@ while true; do
       start_desktop_dbus || true
     fi
   fi
-  sleep 2 &
-  _KEEPALIVE_PID=$!
-  wait "$_KEEPALIVE_PID" || true
+  # Block zero-fork on direct managed children (instant crash detection, 0 idle forks/min).
+  _managed_pids=()
+  [[ -n "$_SSHD_PID" ]] && _managed_pids+=("$_SSHD_PID")
+  [[ -n "$_XVFB_PID" ]] && _managed_pids+=("$_XVFB_PID")
+  [[ -n "$_DBUS_PID" ]] && _managed_pids+=("$_DBUS_PID")
+  [[ -n "$_OPENBOX_PID" ]] && _managed_pids+=("$_OPENBOX_PID")
+  if (( ${#_managed_pids[@]} > 0 )); then
+    wait -n "${_managed_pids[@]}" 2>/dev/null || {
+      _wrc=$?
+      # wait -n returns 127 if none of the PIDs are direct children (e.g. inherited sshd).
+      if (( _wrc == 127 )); then
+        sleep 2 &
+        _KEEPALIVE_PID=$!
+        wait "$_KEEPALIVE_PID" || true
+      fi
+    }
+  else
+    sleep 60 &
+    _KEEPALIVE_PID=$!
+    wait "$_KEEPALIVE_PID" || true
+  fi
 done

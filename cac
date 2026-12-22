@@ -330,6 +330,7 @@ _cac_check_install_state() {
     exit $?
   fi
   local cac_dir_real="" lock_dir="${CAC_DIR}/.install.lock" lock_pid=""
+  [[ -f "$state_file" || -d "$lock_dir" ]] || return 0
   cac_dir_real="$(cd "$CAC_DIR" 2>/dev/null && pwd -P || true)"
   [[ -n "$cac_dir_real" && "$CAC_ROOT" == "${cac_dir_real}/"* ]] || return 0
   if [[ -d "$lock_dir" && -s "${lock_dir}/pid" ]]; then
@@ -359,6 +360,31 @@ _cac_check_install_state() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   _cac_check_install_state "${1:-}"
+fi
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    -v|--version)
+      # shellcheck disable=SC1090
+      source "${CAC_ROOT}/src/utils.sh"
+      # shellcheck disable=SC1090
+      source "${CAC_ROOT}/src/cmd_version.sh"
+      # shellcheck disable=SC1090
+      source "${CAC_ROOT}/src/main.sh"
+      cac_main "$@"
+      exit $?
+      ;;
+    ""|help|--help|-h)
+      # shellcheck disable=SC1090
+      source "${CAC_ROOT}/src/utils.sh"
+      # shellcheck disable=SC1090
+      source "${CAC_ROOT}/src/cmd_help.sh"
+      # shellcheck disable=SC1090
+      source "${CAC_ROOT}/src/main.sh"
+      cac_main "$@"
+      exit $?
+      ;;
+  esac
 fi
 
 for _cac_mod in \

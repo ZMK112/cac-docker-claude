@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jezek/xgb"
@@ -50,9 +51,39 @@ func parseLinuxClipboardFilePaths(mime string, raw []byte) []string {
 	return parseURIListFilePaths(raw)
 }
 
+var (
+	lookPathCacheMu   sync.Mutex
+	lookPathCachePATH string
+	lookPathCache     = make(map[string]bool)
+)
+
+func hasClipboardTool(name string) bool {
+	curPath := os.Getenv("PATH")
+	lookPathCacheMu.Lock()
+	if lookPathCachePATH != curPath {
+		lookPathCachePATH = curPath
+		clear(lookPathCache)
+	}
+	if ok, found := lookPathCache[name]; found {
+		lookPathCacheMu.Unlock()
+		return ok
+	}
+	lookPathCacheMu.Unlock()
+
+	_, err := exec.LookPath(name)
+	ok := err == nil
+
+	lookPathCacheMu.Lock()
+	if lookPathCachePATH == curPath {
+		lookPathCache[name] = ok
+	}
+	lookPathCacheMu.Unlock()
+	return ok
+}
+
 func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if _, err := exec.LookPath("wl-paste"); err == nil {
+		if hasClipboardTool("wl-paste") {
 			payload, err := readWaylandClipboardPayload(maxImageBytes, maxFileBytes)
 			if err == nil || !errors.Is(err, ErrNoImage) {
 				return payload, err
@@ -70,7 +101,7 @@ func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPaylo
 		return ClipboardPayload{}, errors.New("no graphical clipboard display found (DISPLAY / WAYLAND_DISPLAY unset)")
 	}
 
-	if _, err := exec.LookPath("xclip"); err == nil {
+	if hasClipboardTool("xclip") {
 		return readXclipClipboardPayload(maxImageBytes, maxFileBytes)
 	}
 	return readX11ClipboardPayloadPureGo(maxImageBytes, maxFileBytes)
@@ -78,7 +109,7 @@ func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPaylo
 
 func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if _, err := exec.LookPath("wl-paste"); err == nil {
+		if hasClipboardTool("wl-paste") {
 			pngBytes, err := readWaylandClipboardImagePNG(maxBytes)
 			if err == nil || !errors.Is(err, ErrNoImage) {
 				return pngBytes, err
@@ -96,7 +127,7 @@ func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 		return nil, errors.New("no graphical clipboard display found (DISPLAY / WAYLAND_DISPLAY unset)")
 	}
 
-	if _, err := exec.LookPath("xclip"); err == nil {
+	if hasClipboardTool("xclip") {
 		return readXclipImagePNG(maxBytes)
 	}
 	return readX11ClipboardImagePNGPureGo(maxBytes)
@@ -118,7 +149,7 @@ func runBoundedClipboardCmd(parentCtx context.Context, timeout time.Duration, li
 	if err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	return out.TakeBytes(), nil
 }
 
 func readWaylandClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
@@ -284,32 +315,51 @@ func readX11ClipboardRawPureGo(maxImageBytes int, includeFiles bool) (filePaths 
 	}
 	defer xproto.DestroyWindow(conn, win)
 
-	atomClipboard, err := internAtom(conn, "CLIPBOARD")
-	if err != nil {
-		return nil, nil, err
-	}
-	atomTargets, err := internAtom(conn, "TARGETS")
-	if err != nil {
-		return nil, nil, err
-	}
-	atomProp, err := internAtom(conn, "CAC_CLIP_DATA")
-	if err != nil {
-		return nil, nil, err
-	}
+	evCh := startX11EventPump(conn)
 
-	targetsRaw, _, err := requestX11Selection(conn, win, atomClipboard, atomTargets, atomProp, MaxRemoteOutputBytes)
+	// Pipeline InternAtom requests for CLIPBOARD, TARGETS, CAC_CLIP_DATA, and INCR into one RTT.
+	cClipboard := xproto.InternAtom(conn, false, uint16(len("CLIPBOARD")), "CLIPBOARD")
+	cTargets := xproto.InternAtom(conn, false, uint16(len("TARGETS")), "TARGETS")
+	cProp := xproto.InternAtom(conn, false, uint16(len("CAC_CLIP_DATA")), "CAC_CLIP_DATA")
+	cIncr := xproto.InternAtom(conn, false, uint16(len("INCR")), "INCR")
+
+	repClipboard, err := cClipboard.Reply()
+	if err != nil {
+		return nil, nil, err
+	}
+	repTargets, err := cTargets.Reply()
+	if err != nil {
+		return nil, nil, err
+	}
+	repProp, err := cProp.Reply()
+	if err != nil {
+		return nil, nil, err
+	}
+	var atomIncr xproto.Atom
+	if repIncr, ierr := cIncr.Reply(); ierr == nil {
+		atomIncr = repIncr.Atom
+	}
+	atomClipboard := repClipboard.Atom
+	atomTargets := repTargets.Atom
+	atomProp := repProp.Atom
+
+	targetsRaw, _, err := requestX11Selection(conn, evCh, win, atomClipboard, atomTargets, atomProp, atomIncr, MaxRemoteOutputBytes)
 	if err != nil || len(targetsRaw) < 4 {
 		return nil, nil, ErrNoImage
 	}
 
-	var availNames []string
+	// Pipeline GetAtomName cookies so N target atoms resolve in a single X11 round-trip.
+	cookies := make([]xproto.GetAtomNameCookie, 0, len(targetsRaw)/4)
 	for i := 0; i+4 <= len(targetsRaw); i += 4 {
 		atomID := xproto.Atom(uint32(targetsRaw[i]) | uint32(targetsRaw[i+1])<<8 | uint32(targetsRaw[i+2])<<16 | uint32(targetsRaw[i+3])<<24)
 		if atomID == 0 {
 			continue
 		}
-		rep, err := xproto.GetAtomName(conn, atomID).Reply()
-		if err == nil {
+		cookies = append(cookies, xproto.GetAtomName(conn, atomID))
+	}
+	availNames := make([]string, 0, len(cookies))
+	for _, c := range cookies {
+		if rep, rerr := c.Reply(); rerr == nil {
 			availNames = append(availNames, rep.Name)
 		}
 	}
@@ -320,7 +370,7 @@ func readX11ClipboardRawPureGo(maxImageBytes int, includeFiles bool) (filePaths 
 			if aerr != nil {
 				continue
 			}
-			raw, _, rerr := requestX11Selection(conn, win, atomClipboard, atomFileMime, atomProp, MaxFileListClipboardBytes)
+			raw, _, rerr := requestX11Selection(conn, evCh, win, atomClipboard, atomFileMime, atomProp, atomIncr, MaxFileListClipboardBytes)
 			if rerr != nil {
 				if errors.Is(rerr, ErrImageTooLarge) {
 					return nil, nil, fmt.Errorf("%w (%s)", ErrFileTooLarge, fmime)
@@ -341,7 +391,7 @@ func readX11ClipboardRawPureGo(maxImageBytes int, includeFiles bool) (filePaths 
 	if err != nil {
 		return nil, nil, err
 	}
-	raw, _, err := requestX11Selection(conn, win, atomClipboard, atomMime, atomProp, rawInputCapBytes(maxImageBytes))
+	raw, _, err := requestX11Selection(conn, evCh, win, atomClipboard, atomMime, atomProp, atomIncr, rawInputCapBytes(maxImageBytes))
 	if err != nil {
 		if errors.Is(err, ErrImageTooLarge) {
 			return nil, nil, err
@@ -379,40 +429,62 @@ func internAtom(conn *xgb.Conn, name string) (xproto.Atom, error) {
 	return rep.Atom, nil
 }
 
-func requestX11Selection(conn *xgb.Conn, win xproto.Window, selection, target, prop xproto.Atom, maxRawBytes int64) ([]byte, xproto.Atom, error) {
+type x11EventMsg struct {
+	ev  xgb.Event
+	err xgb.Error
+}
+
+func startX11EventPump(conn *xgb.Conn) <-chan x11EventMsg {
+	ch := make(chan x11EventMsg, 16)
+	go func() {
+		defer close(ch)
+		for {
+			ev, xerr := conn.WaitForEvent()
+			if ev == nil && xerr == nil {
+				return
+			}
+			ch <- x11EventMsg{ev: ev, err: xerr}
+		}
+	}()
+	return ch
+}
+
+func requestX11Selection(conn *xgb.Conn, evCh <-chan x11EventMsg, win xproto.Window, selection, target, prop, atomIncr xproto.Atom, maxRawBytes int64) ([]byte, xproto.Atom, error) {
 	xproto.DeleteProperty(conn, win, prop)
 	if err := xproto.ConvertSelectionChecked(conn, win, selection, target, prop, xproto.TimeCurrentTime).Check(); err != nil {
 		return nil, 0, err
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		ev, xerr := conn.PollForEvent()
-		if xerr != nil {
-			return nil, 0, xerr
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return nil, 0, errors.New("X11 selection timeout")
+		case msg, ok := <-evCh:
+			if !ok {
+				return nil, 0, errors.New("X11 connection closed while waiting for selection")
+			}
+			if msg.err != nil {
+				return nil, 0, msg.err
+			}
+			sn, ok := msg.ev.(xproto.SelectionNotifyEvent)
+			if !ok {
+				continue
+			}
+			if sn.Property == xproto.AtomNone {
+				return nil, 0, ErrNoImage
+			}
+			val, propType, rerr := readX11PropertyBounded(conn, win, prop, atomIncr, maxRawBytes, true)
+			if rerr != nil {
+				return nil, 0, rerr
+			}
+			if atomIncr != 0 && propType == atomIncr {
+				return readX11IncrProperty(conn, evCh, win, prop, maxRawBytes)
+			}
+			return val, propType, nil
 		}
-		if ev == nil {
-			time.Sleep(5 * time.Millisecond)
-			continue
-		}
-		sn, ok := ev.(xproto.SelectionNotifyEvent)
-		if !ok {
-			continue
-		}
-		if sn.Property == xproto.AtomNone {
-			return nil, 0, ErrNoImage
-		}
-		atomIncr, _ := internAtom(conn, "INCR")
-		val, propType, rerr := readX11PropertyBounded(conn, win, prop, atomIncr, maxRawBytes, true)
-		if rerr != nil {
-			return nil, 0, rerr
-		}
-		if propType == atomIncr {
-			return readX11IncrProperty(conn, win, prop, maxRawBytes)
-		}
-		return val, propType, nil
 	}
-	return nil, 0, errors.New("X11 selection timeout")
 }
 
 // x11PropertyChunkUnits requests 4 MiB (1<<20 32-bit units) per GetProperty round-trip
@@ -510,7 +582,7 @@ func readX11PropertyBounded(conn *xgb.Conn, win xproto.Window, prop xproto.Atom,
 	)
 }
 
-func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom, maxRawBytes int64) ([]byte, xproto.Atom, error) {
+func readX11IncrProperty(conn *xgb.Conn, evCh <-chan x11EventMsg, win xproto.Window, prop xproto.Atom, maxRawBytes int64) ([]byte, xproto.Atom, error) {
 	if err := xproto.ChangeWindowAttributesChecked(conn, win, xproto.CwEventMask, []uint32{xproto.EventMaskPropertyChange}).Check(); err != nil {
 		return nil, 0, err
 	}
@@ -521,36 +593,39 @@ func readX11IncrProperty(conn *xgb.Conn, win xproto.Window, prop xproto.Atom, ma
 	}
 	var buf bytes.Buffer
 	var propType xproto.Atom
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		ev, xerr := conn.PollForEvent()
-		if xerr != nil {
-			return nil, 0, xerr
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return nil, 0, errors.New("X11 INCR clipboard timeout")
+		case msg, ok := <-evCh:
+			if !ok {
+				return nil, 0, errors.New("X11 connection closed during INCR transfer")
+			}
+			if msg.err != nil {
+				return nil, 0, msg.err
+			}
+			pe, ok := msg.ev.(xproto.PropertyNotifyEvent)
+			if !ok || pe.Atom != prop || pe.State != xproto.PropertyNewValue {
+				continue
+			}
+			remaining := maxRawBytes - int64(buf.Len())
+			if remaining < 0 {
+				remaining = 0
+			}
+			chunk, chunkType, err := readX11PropertyBounded(conn, win, prop, 0, remaining, true)
+			if err != nil {
+				return nil, 0, err
+			}
+			if len(chunk) == 0 {
+				return buf.Bytes(), propType, nil
+			}
+			propType = chunkType
+			if int64(buf.Len())+int64(len(chunk)) > maxRawBytes {
+				return nil, 0, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxRawBytes)
+			}
+			buf.Write(chunk)
 		}
-		if ev == nil {
-			time.Sleep(5 * time.Millisecond)
-			continue
-		}
-		pe, ok := ev.(xproto.PropertyNotifyEvent)
-		if !ok || pe.Atom != prop || pe.State != xproto.PropertyNewValue {
-			continue
-		}
-		remaining := maxRawBytes - int64(buf.Len())
-		if remaining < 0 {
-			remaining = 0
-		}
-		chunk, chunkType, err := readX11PropertyBounded(conn, win, prop, 0, remaining, true)
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(chunk) == 0 {
-			return buf.Bytes(), propType, nil
-		}
-		propType = chunkType
-		if int64(buf.Len())+int64(len(chunk)) > maxRawBytes {
-			return nil, 0, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, maxRawBytes)
-		}
-		buf.Write(chunk)
 	}
-	return nil, 0, errors.New("X11 INCR clipboard timeout")
 }

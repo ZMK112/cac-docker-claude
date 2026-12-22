@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +73,47 @@ type FileSender interface {
 // remote file/clipboard probe timeout (matching SplitTimeoutClipboardChecker).
 type SplitTimeoutFileChecker interface {
 	CheckFilesWithTimeout(connectCtx context.Context, probeTimeout time.Duration, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error)
+}
+
+// StreamingFileSender is an optional FileSender capability that streams file bytes
+// directly from an io.Reader (e.g., *os.File) without loading the file into RAM.
+type StreamingFileSender interface {
+	PushFileReader(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, r io.Reader) (FilePushResult, error)
+}
+
+// BatchFileUpload binds a PreparedFile to its open streaming reader for batched upload.
+type BatchFileUpload struct {
+	File   PreparedFile
+	Reader io.Reader
+}
+
+// BatchFileSender is an optional FileSender capability that uploads multiple files
+// over a single length-framed remote stream.
+type BatchFileSender interface {
+	PushFilesBatch(ctx context.Context, remoteDir string, maxFileBytes int64, uploads []BatchFileUpload) ([]FilePushResult, error)
+}
+
+// strictExactReader yields exactly want bytes from r; if r hits EOF early it returns
+// io.ErrUnexpectedEOF so concatenated batch streams never shift into adjacent files.
+type strictExactReader struct {
+	r    io.Reader
+	rem  int64
+	name string
+}
+
+func (s *strictExactReader) Read(p []byte) (int, error) {
+	if s.rem <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > s.rem {
+		p = p[:s.rem]
+	}
+	n, err := s.r.Read(p)
+	s.rem -= int64(n)
+	if err == io.EOF && s.rem > 0 {
+		return n, fmt.Errorf("%w: local file %q shrank during upload (%d bytes missing)", io.ErrUnexpectedEOF, s.name, s.rem)
+	}
+	return n, err
 }
 
 func fileTransferTimeout(totalBytes int64) time.Duration {
@@ -173,6 +216,8 @@ func parseRemoteReadyLine(out string) (string, error) {
 }
 
 type remoteScriptRunner func(ctx context.Context, script string, stdinData []byte) (string, error)
+
+type remoteScriptReaderRunner func(ctx context.Context, script string, stdin io.Reader) (string, error)
 
 func checkWithRunner(ctx context.Context, display string, run remoteScriptRunner) (string, error) {
 	script, err := BuildRemotePingScript(display)
@@ -458,6 +503,130 @@ func pushFileWithRunner(ctx context.Context, remoteDir string, maxFileBytes int6
 		return FilePushResult{}, err
 	}
 	return parseRemoteOKFileLine(out, remoteFilePathFor(cleanDir, actualSHA, safeName), int64(len(data)), actualSHA)
+}
+
+func parseRemoteOKFileBatchLines(out string, cleanDir string, uploads []BatchFileUpload) ([]FilePushResult, error) {
+	count := len(uploads)
+	if count == 0 {
+		return nil, nil
+	}
+	results := make([]FilePushResult, count)
+	seen := make([]bool, count)
+	for _, rawLine := range strings.Split(strings.TrimSpace(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "OK_FILE" {
+			continue
+		}
+		if len(fields) != 4 {
+			return nil, fmt.Errorf("malformed batch OK_FILE receipt %q", line)
+		}
+		idx, err := strconv.Atoi(fields[1])
+		if err != nil || idx < 0 || idx >= count {
+			return nil, fmt.Errorf("out-of-range batch OK_FILE index %q", line)
+		}
+		if seen[idx] {
+			return nil, fmt.Errorf("duplicate batch OK_FILE receipt for index %d", idx)
+		}
+		gotBytes, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || gotBytes != uploads[idx].File.Size {
+			return nil, fmt.Errorf("batch file %d byte count mismatch: got %q, expected %d", idx, fields[2], uploads[idx].File.Size)
+		}
+		expSHA := strings.ToLower(strings.TrimSpace(uploads[idx].File.SHA256))
+		gotSHA := strings.ToLower(fields[3])
+		if !validSHA256Re.MatchString(gotSHA) || gotSHA != expSHA {
+			return nil, fmt.Errorf("batch file %d SHA-256 mismatch: got %s, expected %s", idx, gotSHA, expSHA)
+		}
+		safeName := sanitizeRemoteFilename(uploads[idx].File.Name)
+		seen[idx] = true
+		results[idx] = FilePushResult{
+			RemotePath: remoteFilePathFor(cleanDir, gotSHA, safeName),
+			Bytes:      gotBytes,
+			SHA256:     gotSHA,
+		}
+	}
+	for i, ok := range seen {
+		if !ok {
+			return nil, fmt.Errorf("missing batch OK_FILE receipt for index %d in output: %q", i, strings.TrimSpace(out))
+		}
+	}
+	return results, nil
+}
+
+func pushFileReaderWithRunner(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, r io.Reader, run remoteScriptReaderRunner) (FilePushResult, error) {
+	cleanDir, err := validateRemoteDir(remoteDir)
+	if err != nil {
+		return FilePushResult{}, err
+	}
+	shaLower := strings.ToLower(strings.TrimSpace(file.SHA256))
+	if !validSHA256Re.MatchString(shaLower) {
+		return FilePushResult{}, fmt.Errorf("invalid expected file SHA-256 digest %q", file.SHA256)
+	}
+	safeName := sanitizeRemoteFilename(file.Name)
+	script, err := BuildRemotePushFileScript(cleanDir, shaLower[:16], safeName, file.Size, shaLower, maxFileBytes)
+	if err != nil {
+		return FilePushResult{}, err
+	}
+	var stdin io.Reader
+	if file.Size == 0 || r == nil {
+		stdin = bytes.NewReader(nil)
+	} else {
+		stdin = &strictExactReader{r: r, rem: file.Size, name: safeName}
+	}
+	out, err := run(ctx, script, stdin)
+	if err != nil {
+		return FilePushResult{}, err
+	}
+	return parseRemoteOKFileLine(out, remoteFilePathFor(cleanDir, shaLower, safeName), file.Size, shaLower)
+}
+
+func pushFilesBatchWithRunner(ctx context.Context, remoteDir string, maxFileBytes int64, uploads []BatchFileUpload, run remoteScriptReaderRunner) ([]FilePushResult, error) {
+	cleanDir, err := validateRemoteDir(remoteDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(uploads) == 0 {
+		return nil, nil
+	}
+	specs := make([]RemoteBatchFileSpec, len(uploads))
+	readers := make([]io.Reader, 0, len(uploads))
+	for i, u := range uploads {
+		shaLower := strings.ToLower(strings.TrimSpace(u.File.SHA256))
+		if !validSHA256Re.MatchString(shaLower) {
+			return nil, fmt.Errorf("invalid batch file %d SHA-256 %q", i, u.File.SHA256)
+		}
+		safeName := sanitizeRemoteFilename(u.File.Name)
+		specs[i] = RemoteBatchFileSpec{
+			SHAPrefix: shaLower[:16],
+			SafeName:  safeName,
+			Size:      u.File.Size,
+			SHA256:    shaLower,
+		}
+		if u.File.Size > 0 {
+			if u.Reader == nil {
+				return nil, fmt.Errorf("missing reader for non-empty batch file %d (%s)", i, safeName)
+			}
+			readers = append(readers, &strictExactReader{r: u.Reader, rem: u.File.Size, name: safeName})
+		}
+	}
+	script, err := BuildRemotePushFilesBatchScript(cleanDir, specs, maxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	var stdin io.Reader
+	if len(readers) == 0 {
+		stdin = bytes.NewReader(nil)
+	} else {
+		stdin = io.MultiReader(readers...)
+	}
+	out, err := run(ctx, script, stdin)
+	if err != nil {
+		return nil, err
+	}
+	return parseRemoteOKFileBatchLines(out, cleanDir, uploads)
 }
 
 func setFilesClipboardWithRunner(ctx context.Context, display string, remotePaths []string, uriList []byte, run remoteScriptRunner) (FilesClipboardResult, error) {

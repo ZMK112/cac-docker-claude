@@ -33,18 +33,47 @@ _dk_clip_target_file() {
   printf '%s/clip.target\n' "$(_dk_clip_base_dir)"
 }
 
+_dk_clip_dotenv_tool_cache_key=""
+_dk_clip_dotenv_tool_cache_val=""
+_dk_clip_conf_cache_file=""
+_dk_clip_conf_cache_sig=""
+_dk_clip_conf_cache_keys=""
+
+_dk_clip_conf_cache_clear() {
+  local k=""
+  for k in $_dk_clip_conf_cache_keys; do
+    [[ -n "$k" ]] || continue
+    unset "_DK_CLIP_CONF_HAS_${k}" "_DK_CLIP_CONF_VAL_${k}" 2>/dev/null || true
+  done
+  _dk_clip_conf_cache_file=""
+  _dk_clip_conf_cache_sig=""
+  _dk_clip_conf_cache_keys=""
+}
+
 _dk_clip_dotenv_tool() {
-  local base candidate script_dir
+  local base candidate script_dir cache_key
   base="$(_dk_clip_base_dir)"
+  cache_key="${CAC_ROOT:-}|${base}"
+  if [[ -n "$_dk_clip_dotenv_tool_cache_val" && "$cache_key" == "$_dk_clip_dotenv_tool_cache_key" && -f "$_dk_clip_dotenv_tool_cache_val" ]]; then
+    printf '%s\n' "$_dk_clip_dotenv_tool_cache_val"
+    return 0
+  fi
+  if [[ -n "${CAC_ROOT:-}" && -f "${CAC_ROOT}/docker/lib/dotenv.py" ]]; then
+    _dk_clip_dotenv_tool_cache_key="$cache_key"
+    _dk_clip_dotenv_tool_cache_val="${CAC_ROOT}/docker/lib/dotenv.py"
+    printf '%s\n' "$_dk_clip_dotenv_tool_cache_val"
+    return 0
+  fi
   script_dir="$(_dk_script_dir 2>/dev/null || true)"
   for candidate in \
-    "${CAC_ROOT:-}/docker/lib/dotenv.py" \
     "${script_dir:+${script_dir}/docker/lib/dotenv.py}" \
     "${script_dir:+${script_dir}/../docker/lib/dotenv.py}" \
     "${base}/source/docker/lib/dotenv.py" \
     "${base}/docker/lib/dotenv.py"
   do
     if [[ -n "$candidate" && -f "$candidate" ]]; then
+      _dk_clip_dotenv_tool_cache_key="$cache_key"
+      _dk_clip_dotenv_tool_cache_val="$candidate"
       printf '%s\n' "$candidate"
       return 0
     fi
@@ -52,12 +81,47 @@ _dk_clip_dotenv_tool() {
   return 1
 }
 
+_dk_clip_conf_cache_ensure() {
+  local conf="$1" sig="" tool="" parsed="" key="" value=""
+  [[ -f "$conf" ]] || {
+    _dk_clip_conf_cache_clear
+    return 1
+  }
+  if declare -F _dk_env_file_sig >/dev/null 2>&1; then
+    sig="$(_dk_env_file_sig "$conf" 2>/dev/null || true)"
+  fi
+  if [[ -n "$sig" && "$conf" == "$_dk_clip_conf_cache_file" && "$sig" == "$_dk_clip_conf_cache_sig" ]]; then
+    return 0
+  fi
+  tool="$(_dk_clip_dotenv_tool)" || return 1
+  parsed="$(umask 077 && mktemp)" || return 1
+  if ! python3 "$tool" "$conf" export0 > "$parsed" 2>/dev/null; then
+    rm -f "$parsed"
+    return 1
+  fi
+  _dk_clip_conf_cache_clear
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    printf -v "_DK_CLIP_CONF_HAS_${key}" '%s' "1"
+    printf -v "_DK_CLIP_CONF_VAL_${key}" '%s' "$value"
+    _dk_clip_conf_cache_keys="${_dk_clip_conf_cache_keys}${key} "
+  done < "$parsed"
+  rm -f "$parsed"
+  _dk_clip_conf_cache_file="$conf"
+  _dk_clip_conf_cache_sig="$sig"
+  return 0
+}
+
 _dk_clip_conf_get() {
-  local key="$1" conf="" tool=""
+  local key="$1" conf="" has_var="" val_var=""
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
   conf="$(_dk_clip_conf_file)"
   [[ -f "$conf" ]] || return 0
-  tool="$(_dk_clip_dotenv_tool)" || return 0
-  python3 "$tool" "$conf" get "$key" 2>/dev/null || true
+  _dk_clip_conf_cache_ensure "$conf" || return 0
+  has_var="_DK_CLIP_CONF_HAS_${key}"
+  [[ "${!has_var:-}" == "1" ]] || return 0
+  val_var="_DK_CLIP_CONF_VAL_${key}"
+  printf '%s\n' "${!val_var-}"
 }
 
 _dk_clip_conf_set() {
@@ -70,6 +134,34 @@ _dk_clip_conf_set() {
   }
   mkdir -p "$base"
   printf '%s' "$val" | python3 "$tool" "$conf" set --value-stdin --mode 0600 -- "$key" || return 1
+  _dk_clip_conf_cache_clear
+}
+
+_dk_clip_conf_batch() {
+  local base="" conf="" tool="" op="" j=0 n=$#
+  local -a arg_list=("$@")
+  (( n > 0 )) || return 0
+  base="$(_dk_clip_base_dir)"
+  conf="$(_dk_clip_conf_file)"
+  tool="$(_dk_clip_dotenv_tool)" || {
+    _err "Cannot find dotenv helper to save ${conf}"
+    return 1
+  }
+  mkdir -p "$base"
+  {
+    while (( j < n )); do
+      op="${arg_list[j]}"
+      j=$((j + 1))
+      if [[ "$op" == "set" ]]; then
+        printf 'S\0%s\0%s\0' "${arg_list[j]}" "${arg_list[j + 1]}"
+        j=$((j + 2))
+      else
+        printf 'D\0%s\0' "${arg_list[j]}"
+        j=$((j + 1))
+      fi
+    done
+  } | python3 "$tool" "$conf" set-batch --mode 0600 --nul || return 1
+  _dk_clip_conf_cache_clear
 }
 
 _dk_clip_conf_delete() {
@@ -78,6 +170,7 @@ _dk_clip_conf_delete() {
   [[ -f "$conf" ]] || return 0
   tool="$(_dk_clip_dotenv_tool)" || return 1
   python3 "$tool" "$conf" delete --mode 0600 -- "$@" || return 1
+  _dk_clip_conf_cache_clear
 }
 
 _dk_clip_running_hotkey() {
@@ -1405,10 +1498,11 @@ _dk_clip_build_target_args() {
 }
 
 _dk_clip_persist_ssh_config() {
-  _dk_clip_conf_set CAC_CLIP_MODE "ssh" || return 1
-  _dk_clip_conf_set CAC_CLIP_SSH "$_clip_eff_ssh" || return 1
-
-  local pair key val
+  local -a batch_ops=(
+    set CAC_CLIP_MODE "ssh"
+    set CAC_CLIP_SSH "$_clip_eff_ssh"
+  )
+  local pair key val default_rd=""
   for pair in \
     "CAC_CLIP_SSH_USER:${_clip_eff_user}" \
     "CAC_CLIP_SSH_PORT:${_clip_eff_port}" \
@@ -1421,51 +1515,53 @@ _dk_clip_persist_ssh_config() {
     key="${pair%%:*}"
     val="${pair#*:}"
     if [[ -n "$val" ]]; then
-      _dk_clip_conf_set "$key" "$val" || return 1
+      batch_ops+=(set "$key" "$val")
     else
-      _dk_clip_conf_delete "$key" || return 1
+      batch_ops+=(del "$key")
     fi
   done
 
   if [[ "$_clip_eff_ssh_cmd" == "1" ]]; then
-    _dk_clip_conf_set CAC_CLIP_SSH_CMD "1" || return 1
+    batch_ops+=(set CAC_CLIP_SSH_CMD "1")
   else
-    _dk_clip_conf_delete CAC_CLIP_SSH_CMD || return 1
+    batch_ops+=(del CAC_CLIP_SSH_CMD)
   fi
 
   if [[ -n "$_clip_opt_hotkey" ]]; then
-    _dk_clip_conf_set CAC_CLIP_HOTKEY "$_clip_opt_hotkey" || return 1
+    batch_ops+=(set CAC_CLIP_HOTKEY "$_clip_opt_hotkey")
   fi
   if [[ -n "$_clip_opt_no_hotkey" ]]; then
     if [[ "$_clip_opt_no_hotkey" == "1" ]]; then
-      _dk_clip_conf_set CAC_CLIP_NO_HOTKEY "1" || return 1
+      batch_ops+=(set CAC_CLIP_NO_HOTKEY "1")
     else
-      _dk_clip_conf_delete CAC_CLIP_NO_HOTKEY || return 1
+      batch_ops+=(del CAC_CLIP_NO_HOTKEY)
     fi
   fi
   if [[ "$_clip_opt_allow_paste" == "1" ]]; then
-    _dk_clip_conf_set CAC_CLIP_ALLOW_PASTE_OVERRIDE "1" || return 1
+    batch_ops+=(set CAC_CLIP_ALLOW_PASTE_OVERRIDE "1")
   fi
   if [[ -n "$_clip_opt_compress_threshold" ]]; then
-    _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || return 1
+    batch_ops+=(set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold")
   fi
   if [[ -n "$_clip_opt_remote_dir" ]]; then
-    if [[ "$_clip_opt_remote_dir" != "$(_dk_clip_default_remote_dir)" ]]; then
-      _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir" || return 1
+    default_rd="$(_dk_clip_default_remote_dir)"
+    if [[ "$_clip_opt_remote_dir" != "$default_rd" ]]; then
+      batch_ops+=(set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir")
     else
-      _dk_clip_conf_delete CAC_CLIP_REMOTE_DIR || return 1
+      batch_ops+=(del CAC_CLIP_REMOTE_DIR)
     fi
   elif [[ "${_clip_eff_switching_ssh_target:-0}" == "1" ]]; then
-    if [[ -n "${CAC_CLIP_REMOTE_DIR:-}" && "$CAC_CLIP_REMOTE_DIR" != "$(_dk_clip_default_remote_dir)" ]]; then
-      _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$CAC_CLIP_REMOTE_DIR" || return 1
+    default_rd="$(_dk_clip_default_remote_dir)"
+    if [[ -n "${CAC_CLIP_REMOTE_DIR:-}" && "$CAC_CLIP_REMOTE_DIR" != "$default_rd" ]]; then
+      batch_ops+=(set CAC_CLIP_REMOTE_DIR "$CAC_CLIP_REMOTE_DIR")
     else
-      _dk_clip_conf_delete CAC_CLIP_REMOTE_DIR || return 1
+      batch_ops+=(del CAC_CLIP_REMOTE_DIR)
     fi
   fi
   if [[ -n "$_clip_opt_max_file_bytes" ]]; then
-    _dk_clip_conf_set CAC_CLIP_MAX_FILE_BYTES "$_clip_opt_max_file_bytes" || return 1
+    batch_ops+=(set CAC_CLIP_MAX_FILE_BYTES "$_clip_opt_max_file_bytes")
   fi
-  return 0
+  _dk_clip_conf_batch "${batch_ops[@]}"
 }
 
 _dk_clip_is_auth_prompt_error() {

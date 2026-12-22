@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,15 +43,18 @@ type Options struct {
 }
 
 type statusFileReporter struct {
-	mu          sync.Mutex
-	path        string
-	collector   *metrics.Collector
-	logger      *log.Logger
-	logInterval time.Duration
-	failing     bool
-	lastErr     string
-	lastLogTime time.Time
-	suppressed  int
+	mu            sync.Mutex
+	path          string
+	collector     *metrics.Collector
+	logger        *log.Logger
+	logInterval   time.Duration
+	failing       bool
+	lastErr       string
+	lastLogTime   time.Time
+	suppressed    int
+	hasWritten    bool
+	lastWriteTime time.Time
+	lastSnap      metrics.Snapshot
 }
 
 func newStatusFileReporter(collector *metrics.Collector, path string, logger *log.Logger, logInterval time.Duration) *statusFileReporter {
@@ -65,12 +69,53 @@ func newStatusFileReporter(collector *metrics.Collector, path string, logger *lo
 	}
 }
 
+func snapshotCountersEqual(a, b metrics.Snapshot) bool {
+	if a.Ready != b.Ready ||
+		a.EffectiveMode != b.EffectiveMode ||
+		a.FallbackReason != b.FallbackReason ||
+		a.ActiveSessions != b.ActiveSessions ||
+		a.TotalAccepted != b.TotalAccepted ||
+		a.TotalRejectedPolicy != b.TotalRejectedPolicy ||
+		a.TotalRejectedLimit != b.TotalRejectedLimit ||
+		a.TotalHandshakeErrors != b.TotalHandshakeErrors ||
+		a.TotalCompleted != b.TotalCompleted ||
+		a.BytesCopy != b.BytesCopy ||
+		a.BytesSplice != b.BytesSplice ||
+		a.BytesSockmap != b.BytesSockmap ||
+		a.SockmapAttached != b.SockmapAttached ||
+		a.SockmapFallbackPreQ != b.SockmapFallbackPreQ ||
+		a.SockmapFallbackRace != b.SockmapFallbackRace ||
+		a.SockmapFallbackErr != b.SockmapFallbackErr ||
+		a.SockmapRedirectErr != b.SockmapRedirectErr ||
+		len(a.RejectReasons) != len(b.RejectReasons) {
+		return false
+	}
+	for k, v := range a.RejectReasons {
+		if b.RejectReasons[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *statusFileReporter) write(shutdown bool) {
 	if r == nil || r.collector == nil || r.path == "" {
 		return
 	}
-	err := r.collector.WriteStatusFile(r.path)
+	snap := r.collector.Snapshot()
 	now := time.Now()
+
+	const idleHeartbeat = 10 * time.Second
+	r.mu.Lock()
+	if !shutdown && !r.failing && r.hasWritten &&
+		now.Sub(r.lastWriteTime) < idleHeartbeat &&
+		snapshotCountersEqual(snap, r.lastSnap) {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	err := r.collector.WriteSnapshotFile(r.path, snap)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -80,6 +125,9 @@ func (r *statusFileReporter) write(shutdown bool) {
 			r.logger.Printf("WARN failed to write shutdown status file (%s): %v", r.path, err)
 			return
 		}
+		r.hasWritten = true
+		r.lastWriteTime = now
+		r.lastSnap = snap
 		if r.failing {
 			r.logger.Printf("INFO status file write recovered on shutdown (%s, suppressed_errors=%d)", r.path, r.suppressed)
 			r.failing = false
@@ -108,6 +156,9 @@ func (r *statusFileReporter) write(shutdown bool) {
 		return
 	}
 
+	r.hasWritten = true
+	r.lastWriteTime = now
+	r.lastSnap = snap
 	if r.failing {
 		r.logger.Printf("INFO status file write recovered (%s, suppressed_errors=%d)", r.path, r.suppressed)
 		r.failing = false
@@ -116,13 +167,28 @@ func (r *statusFileReporter) write(shutdown bool) {
 	}
 }
 
+const (
+	upstreamDNSCacheTTL = 30 * time.Second
+	serveCtxShardCount  = 16
+)
+
 // Server accepts intercepted TCP connections and forwards them via upstream SOCKS5.
 type Server struct {
-	opts      Options
-	sem       chan struct{}
-	dialer    *net.Dialer
-	logger    *log.Logger
-	wg        sync.WaitGroup
+	opts          Options
+	maxSessions   int64
+	activeSlots   atomic.Int64
+	dialer        *net.Dialer
+	upstreamAddr  string
+	upstreamIsIP  bool
+	upstreamPort  string
+	dnsMu         sync.Mutex
+	cachedUpAddr  string
+	cachedUpUntil time.Time
+	localIPsMu    sync.Mutex
+	cachedLocIPs  []netip.Addr
+	cachedLocAt   time.Time
+	logger        *log.Logger
+	wg            sync.WaitGroup
 }
 
 // NormalizeDNSServer validates an optional explicit DNS server specification,
@@ -199,12 +265,112 @@ func New(opts Options) (*Server, error) {
 		}
 	}
 
+	_, isIPLiteral := netip.ParseAddr(opts.Upstream.Host)
 	return &Server{
-		opts:   opts,
-		sem:    make(chan struct{}, opts.MaxSessions),
-		dialer: dialer,
-		logger: logger,
+		opts:         opts,
+		maxSessions:  int64(opts.MaxSessions),
+		dialer:       dialer,
+		upstreamAddr: opts.Upstream.Address(),
+		upstreamIsIP: isIPLiteral == nil,
+		upstreamPort: strconv.Itoa(opts.Upstream.Port),
+		logger:       logger,
 	}, nil
+}
+
+func (s *Server) tryAcquireSlot() bool {
+	for {
+		cur := s.activeSlots.Load()
+		if cur >= s.maxSessions {
+			return false
+		}
+		if s.activeSlots.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (s *Server) releaseSlot() {
+	s.activeSlots.Add(-1)
+}
+
+func (s *Server) dialUpstream(ctx context.Context) (net.Conn, error) {
+	if s.upstreamIsIP {
+		return s.dialer.DialContext(ctx, "tcp4", s.upstreamAddr)
+	}
+	now := time.Now()
+	s.dnsMu.Lock()
+	cached := s.cachedUpAddr
+	fresh := cached != "" && now.Before(s.cachedUpUntil)
+	s.dnsMu.Unlock()
+
+	if fresh {
+		conn, err := s.dialer.DialContext(ctx, "tcp4", cached)
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		// Invalidate stale cached IP and fall through to fresh resolution.
+		s.dnsMu.Lock()
+		if s.cachedUpAddr == cached {
+			s.cachedUpAddr = ""
+			s.cachedUpUntil = time.Time{}
+		}
+		s.dnsMu.Unlock()
+	}
+
+	resolver := s.dialer.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupIP(ctx, "ip4", s.opts.Upstream.Host)
+	if err == nil && len(ips) > 0 {
+		for _, ip := range ips {
+			if v4 := ip.To4(); v4 != nil {
+				resolvedAddr := net.JoinHostPort(v4.String(), s.upstreamPort)
+				conn, derr := s.dialer.DialContext(ctx, "tcp4", resolvedAddr)
+				if derr == nil {
+					s.dnsMu.Lock()
+					s.cachedUpAddr = resolvedAddr
+					s.cachedUpUntil = time.Now().Add(upstreamDNSCacheTTL)
+					s.dnsMu.Unlock()
+					return conn, nil
+				}
+				err = derr
+				if ctx.Err() != nil {
+					return nil, err
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.dialer.DialContext(ctx, "tcp4", s.upstreamAddr)
+}
+
+func (s *Server) isLocalIPv4(ip netip.Addr) bool {
+	if s.opts.Guard != nil && s.opts.Guard.HasGatewayIPs() {
+		return s.opts.Guard.IsGatewayIP(ip)
+	}
+	now := time.Now()
+	s.localIPsMu.Lock()
+	ips := s.cachedLocIPs
+	if len(ips) == 0 || now.Sub(s.cachedLocAt) > 30*time.Second {
+		if fresh, err := policy.DiscoverLocalIPv4s(); err == nil {
+			ips = fresh
+			s.cachedLocIPs = fresh
+			s.cachedLocAt = now
+		}
+	}
+	s.localIPsMu.Unlock()
+	for _, lip := range ips {
+		if lip == ip {
+			return true
+		}
+	}
+	return false
 }
 
 // Serve runs the accept loop on ln until ctx is cancelled, then waits for active sessions to drain.
@@ -223,6 +389,16 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
+
+	// Shard derived session contexts to eliminate single-mutex contention in
+	// context.AfterFunc across hundreds of concurrent handshakes/relays.
+	var serveShards [serveCtxShardCount]context.Context
+	for i := range serveShards {
+		var cancelShard context.CancelFunc
+		serveShards[i], cancelShard = context.WithCancel(serveCtx)
+		defer cancelShard()
+	}
+	var connSeq uint64
 
 	stopAccept := context.AfterFunc(serveCtx, func() {
 		_ = ln.Close()
@@ -292,9 +468,7 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 		}
 
 		// Fast-reject above configured session budget so existing sessions stay healthy.
-		select {
-		case s.sem <- struct{}{}:
-		default:
+		if !s.tryAcquireSlot() {
 			if s.opts.Collector != nil {
 				s.opts.Collector.TotalRejectedLimit.Add(1)
 			}
@@ -302,12 +476,14 @@ func (s *Server) Serve(ctx context.Context, ln *net.TCPListener) error {
 			continue
 		}
 
+		shardCtx := serveShards[connSeq&(serveCtxShardCount-1)]
+		connSeq++
 		s.wg.Add(1)
-		go func(c *net.TCPConn) {
+		go func(c *net.TCPConn, cctx context.Context) {
 			defer s.wg.Done()
-			defer func() { <-s.sem }()
-			s.handleConn(serveCtx, c, listenerAddr)
-		}(conn)
+			defer s.releaseSlot()
+			s.handleConn(cctx, c, listenerAddr)
+		}(conn, shardCtx)
 	}
 
 	// Cancel derived context before waiting so active sessions and the status writer
@@ -329,7 +505,6 @@ func isTransientAcceptErr(err error) bool {
 
 func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAddr netip.AddrPort) {
 	defer client.Close()
-	_ = client.SetNoDelay(true)
 
 	var (
 		dst netip.AddrPort
@@ -357,9 +532,9 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 		defer s.opts.Collector.ActiveSessions.Add(-1)
 	}
 
-	rawUp, err := s.dialer.DialContext(ctx, "tcp4", s.opts.Upstream.Address())
+	rawUp, err := s.dialUpstream(ctx)
 	if err != nil {
-		s.logger.Printf("upstream dial failed (%s): %v", s.opts.Upstream.Address(), err)
+		s.logger.Printf("upstream dial failed (%s): %v", s.upstreamAddr, err)
 		if s.opts.Collector != nil {
 			s.opts.Collector.TotalHandshakeErrors.Add(1)
 		}
@@ -374,7 +549,6 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 		return
 	}
 	defer upstream.Close()
-	_ = upstream.SetNoDelay(true)
 
 	// Live post-dial anti-loop guard: catches upstream DNS rotation or startup DNS
 	// resolution failure by checking the actual connected upstream peer against dst
@@ -389,15 +563,8 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 				if upAP == listenerAddr {
 					hitsListener = true
 				} else if listenerAddr.Addr().IsUnspecified() && upAP.Port() == listenerAddr.Port() {
-					if upNormIP.IsLoopback() {
+					if upNormIP.IsLoopback() || s.isLocalIPv4(upNormIP) {
 						hitsListener = true
-					} else if localIPs, lerr := policy.DiscoverLocalIPv4s(); lerr == nil {
-						for _, lip := range localIPs {
-							if lip == upNormIP {
-								hitsListener = true
-								break
-							}
-						}
 					}
 				}
 			}

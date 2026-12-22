@@ -314,6 +314,25 @@ def _parse_ss(uri: str) -> ProxyConfig:
 # Format: vmess://BASE64(json)
 # ---------------------------------------------------------------------------
 
+def _extract_ws_early_data(raw_path: str) -> tuple[str, int]:
+    """Strip standard `?ed=N` query param from a WebSocket path and return (clean_path, max_early_data)."""
+    if not raw_path or "?" not in raw_path:
+        return raw_path, 0
+    base, query = raw_path.split("?", 1)
+    ed_val = 0
+    kept_parts: list[str] = []
+    for part in query.split("&"):
+        if not part:
+            continue
+        k, sep, v = part.partition("=")
+        if k == "ed" and sep and v.isdigit() and int(v) > 0:
+            ed_val = int(v)
+        else:
+            kept_parts.append(part)
+    clean_path = f"{base}?{'&'.join(kept_parts)}" if kept_parts else base
+    return clean_path, ed_val
+
+
 def _parse_vmess(uri: str) -> ProxyConfig:
     body = uri[len("vmess://"):].split("#", 1)[0].strip()
     data = json.loads(_b64decode(body))
@@ -342,14 +361,20 @@ def _parse_vmess(uri: str) -> ProxyConfig:
     else:
         raw_alpn = str(raw_alpn_val or "").strip()
         alpn = [p.strip() for p in raw_alpn.split(",") if p.strip()] if raw_alpn else []
+    raw_path = str(data.get("path") or "")
+    ws_ed = 0
+    if transport == "ws":
+        raw_path, ws_ed = _extract_ws_early_data(raw_path)
     extra: dict = {
         "transport": transport,
         "host": str(data.get("host") or ""),
-        "path": str(data.get("path") or ""),
+        "path": raw_path,
         "service_name": str(data.get("path") or "") if transport == "grpc" else "",
         "fp": str(data.get("fp") or ""),
         "insecure": str(data.get("allowInsecure") or data.get("skip-cert-verify") or "").strip().lower() in {"1", "true", "yes"},
     }
+    if ws_ed > 0:
+        extra["max_early_data"] = ws_ed
     if alpn:
         extra["alpn"] = alpn
     return ProxyConfig(
@@ -381,12 +406,16 @@ def _parse_vless(uri: str) -> ProxyConfig:
     elif transport in {"raw", "none"}:
         transport = "tcp"
     alpn = _split_csv_params(params, "alpn")
+    vless_path = _first_param(params, "path")
+    vless_ws_ed = 0
+    if transport == "ws":
+        vless_path, vless_ws_ed = _extract_ws_early_data(vless_path)
     extra: dict = {
         "flow": _first_param(params, "flow"),
         "security": security_mode,
         "transport": transport,
         "host": host,
-        "path": _first_param(params, "path"),
+        "path": vless_path,
         "service_name": _first_param(
             params,
             "serviceName",
@@ -399,6 +428,8 @@ def _parse_vless(uri: str) -> ProxyConfig:
         "fp": _first_param(params, "fp", "fingerprint", "client-fingerprint"),
         "insecure": _bool_param(params, "allowInsecure", "insecure", "skip-cert-verify"),
     }
+    if vless_ws_ed > 0:
+        extra["max_early_data"] = vless_ws_ed
     if alpn:
         extra["alpn"] = alpn
 
@@ -433,10 +464,14 @@ def _parse_trojan(uri: str) -> ProxyConfig:
     elif transport in {"raw", "none"}:
         transport = "tcp"
     alpn = _split_csv_params(params, "alpn")
+    trojan_path = _first_param(params, "path")
+    trojan_ws_ed = 0
+    if transport == "ws":
+        trojan_path, trojan_ws_ed = _extract_ws_early_data(trojan_path)
     extra: dict = {
         "transport": transport,
         "host": host,
-        "path": _first_param(params, "path"),
+        "path": trojan_path,
         "service_name": _first_param(
             params,
             "serviceName",
@@ -447,6 +482,8 @@ def _parse_trojan(uri: str) -> ProxyConfig:
         "fp": _first_param(params, "fp", "fingerprint", "client-fingerprint"),
         "insecure": _bool_param(params, "allowInsecure", "insecure", "skip-cert-verify"),
     }
+    if trojan_ws_ed > 0:
+        extra["max_early_data"] = trojan_ws_ed
     if alpn:
         extra["alpn"] = alpn
 

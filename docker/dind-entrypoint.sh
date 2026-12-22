@@ -185,6 +185,16 @@ write_daemon_json() {
     printf '  "features": {\n'
     printf '    "buildkit": true\n'
     printf '  },\n'
+    buildkit_keep="${CAC_DIND_BUILDKIT_KEEP_STORAGE:-10GB}"
+    case "$buildkit_keep" in
+      ''|*[!0-9A-Za-z.]*) buildkit_keep="10GB" ;;
+    esac
+    printf '  "builder": {\n'
+    printf '    "gc": {\n'
+    printf '      "enabled": true,\n'
+    printf '      "defaultKeepStorage": "%s"\n' "$buildkit_keep"
+    printf '    }\n'
+    printf '  },\n'
     printf '  "live-restore": false\n'
     printf '}\n'
   } > "$target_path"

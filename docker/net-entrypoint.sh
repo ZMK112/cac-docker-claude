@@ -6,33 +6,75 @@ set -euo pipefail
 CAC_NET_READY_FILE="${CAC_NET_READY_FILE:-/run/cac-net/ready}"
 CAC_NET_STATUS_FILE="${CAC_NET_STATUS_FILE:-/run/cac-net/status.json}"
 
-check_net_health() {
-  local expected_id="${CAC_NET_TEST_INSTANCE_ID:-$(awk '{print $22}' /proc/1/stat 2>/dev/null || true)}"
-  [[ -n "$expected_id" && -r "$CAC_NET_STATUS_FILE" && -r "$CAC_NET_READY_FILE" ]] || return 1
-  [[ "$(tr -d ' \t\r\n' < "$CAC_NET_READY_FILE" 2>/dev/null || true)" == "$expected_id" ]] || return 1
+_net_pid1_starttime() {
+  local stat_line="" rest=""
+  local -a fields=()
+  [[ -r /proc/1/stat ]] || return 1
+  IFS= read -r stat_line < /proc/1/stat || return 1
+  rest="${stat_line##*) }"
+  [[ "$rest" != "$stat_line" ]] || return 1
+  read -ra fields <<<"$rest"
+  [[ -n "${fields[19]:-}" ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
 
+_net_json_escape() {
+  local s="${1:-}"
+  s="${s//$'\r'/}"
+  s="${s//$'\n'/ }"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
+check_net_health() {
+  local expected_id="${CAC_NET_TEST_INSTANCE_ID:-$(_net_pid1_starttime 2>/dev/null || true)}"
+  [[ -n "$expected_id" && -r "$CAC_NET_STATUS_FILE" && -r "$CAC_NET_READY_FILE" ]] || return 1
+  local ready_id=""
+  IFS= read -r ready_id < "$CAC_NET_READY_FILE" 2>/dev/null || true
+  ready_id="${ready_id//[[:space:]]/}"
+  [[ "$ready_id" == "$expected_id" ]] || return 1
+
+  # Parse flat status.json without spawning python3 (zero steady-state RSS spikes in 512m cgroup).
   local parsed=""
   parsed="$(
-    python3 - "$CAC_NET_STATUS_FILE" "$expected_id" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-except Exception:
-    raise SystemExit(1)
-if not isinstance(data, dict) or data.get("ready") is not True:
-    raise SystemExit(1)
-if str(data.get("instance_id", "")) != sys.argv[2]:
-    raise SystemExit(1)
-backend = str(data.get("backend") or "none")
-backend_pid = int(data.get("backend_pid") or 0)
-tun_dev = str(data.get("tun_dev") or "")
-ssh_enabled = 1 if data.get("ssh_enabled") else 0
-ssh_pid = int(data.get("ssh_pid") or 0)
-ipv6_blocked = 1 if data.get("ipv6_blocked") else 0
-ipv6_kernel_disabled = 1 if data.get("ipv6_kernel_disabled") else 0
-print(f"{backend}|{backend_pid}|{tun_dev}|{ssh_enabled}|{ssh_pid}|{ipv6_blocked}|{ipv6_kernel_disabled}")
-PY
+    awk -v expected="$expected_id" '
+      BEGIN {
+        ready=""; inst=""; backend="none"; bpid="0"; tun=""; ssh_en="0"; ssh_pid="0"; v6_blk="0"; v6_kdis="0";
+      }
+      { content = content $0 }
+      END {
+        if (match(content, /"ready"[[:space:]]*:[[:space:]]*(true|false)/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); ready = val
+        }
+        if (match(content, /"instance_id"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", val); sub(/"$/, "", val); inst = val
+        }
+        if (ready != "true" || inst != expected) exit 1
+        if (match(content, /"backend"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", val); sub(/"$/, "", val); if (val != "") backend = val
+        }
+        if (match(content, /"backend_pid"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); bpid = val
+        }
+        if (match(content, /"tun_dev"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", val); sub(/"$/, "", val); tun = val
+        }
+        if (match(content, /"ssh_enabled"[[:space:]]*:[[:space:]]*(true|false)/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); ssh_en = (val == "true" ? "1" : "0")
+        }
+        if (match(content, /"ssh_pid"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); ssh_pid = val
+        }
+        if (match(content, /"ipv6_blocked"[[:space:]]*:[[:space:]]*(true|false)/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); v6_blk = (val == "true" ? "1" : "0")
+        }
+        if (match(content, /"ipv6_kernel_disabled"[[:space:]]*:[[:space:]]*(true|false)/)) {
+          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); v6_kdis = (val == "true" ? "1" : "0")
+        }
+        printf "%s|%s|%s|%s|%s|%s|%s\n", backend, bpid, tun, ssh_en, ssh_pid, v6_blk, v6_kdis
+      }
+    ' "$CAC_NET_STATUS_FILE" 2>/dev/null || true
   )"
   [[ -n "$parsed" ]] || return 1
   local backend="" backend_pid="" tun_dev="" ssh_enabled="" ssh_pid="" ipv6_blocked="" ipv6_kernel_disabled=""
@@ -46,7 +88,7 @@ PY
   if [[ "$backend" != "none" ]]; then
     [[ "$backend_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$backend_pid" 2>/dev/null || return 1
     if [[ -n "$tun_dev" ]]; then
-      ip -o link show "$tun_dev" >/dev/null 2>&1 || return 1
+      [[ -d "/sys/class/net/${tun_dev}" ]] || ip -o link show "$tun_dev" >/dev/null 2>&1 || return 1
     fi
   fi
   if [[ "$ssh_enabled" == "1" ]]; then
@@ -226,6 +268,10 @@ install_killswitch() {
   # Prevent internal LAN/DinD containers from reaching the gateway's external SSH forwarder
   # or any other local gateway listeners (e.g., sing-box internal ports, cross-LAN DNS, Clash API).
   # Outbound TCP redirected by sing-box auto_redirect arrives with `ct status dnat` and is permitted.
+  # Fast-path loopback and established traffic first so >99% of input packets short-circuit on rules 1-2.
+  # Initial SYN from LAN/DinD to gateway SSH port hits the drop rules below and never creates an established entry.
+  input_rules+="    iifname \"lo\" accept"$'\n'
+  input_rules+="    ct state established,related accept"$'\n'
   if [[ "$CAC_ENABLE_SSH" == "1" && "$ssh_port" =~ ^[1-9][0-9]*$ ]]; then
     if [[ -n "$lan_dev" ]]; then
       input_rules+="    iifname \"${lan_dev}\" tcp dport ${ssh_port} drop"$'\n'
@@ -247,8 +293,6 @@ install_killswitch() {
       fi
     fi
   fi
-  input_rules+="    iifname \"lo\" accept"$'\n'
-  input_rules+="    ct state established,related accept"$'\n'
   input_rules+="    ct status dnat accept"$'\n'
   if [[ "${CAC_EBPF_TPROXY:-0}" == "1" ]]; then
     local tproxy_mark="${CAC_EBPF_TPROXY_MARK:-0x2080}"
@@ -314,25 +358,24 @@ EOF
 
 install_killswitch
 
-read_net_secret_key() {
-  local key="$1"
-  [[ -r "$CAC_NET_SECRET_FILE" && -f "$CAC_NET_SECRET_FILE" ]] || return 0
-  python3 - "$CAC_NET_SECRET_FILE" "$key" <<'PY'
+if [[ ( -z "$_NET_PROXY_URI" || -z "$_NET_SINGBOX_B64" ) && -r "$CAC_NET_SECRET_FILE" && -f "$CAC_NET_SECRET_FILE" ]]; then
+  while IFS= read -r -d '' _sk && IFS= read -r -d '' _sv; do
+    case "$_sk" in
+      PROXY_URI) [[ -z "$_NET_PROXY_URI" ]] && _NET_PROXY_URI="$_sv" ;;
+      CAC_SINGBOX_CONFIG_B64) [[ -z "$_NET_SINGBOX_B64" ]] && _NET_SINGBOX_B64="$_sv" ;;
+    esac
+  done < <(
+    python3 - "$CAC_NET_SECRET_FILE" <<'PY' 2>/dev/null || true
 from pathlib import Path
 import sys
 from ccimage.dotenv import parse
 
 data = dict(parse(Path(sys.argv[1])))
-if sys.argv[2] in data:
-    sys.stdout.write(data[sys.argv[2]])
+for key in ("PROXY_URI", "CAC_SINGBOX_CONFIG_B64"):
+    if key in data:
+        sys.stdout.write(f"{key}\0{data[key]}\0")
 PY
-}
-
-if [[ -z "$_NET_PROXY_URI" ]]; then
-  _NET_PROXY_URI="$(read_net_secret_key PROXY_URI)"
-fi
-if [[ -z "$_NET_SINGBOX_B64" ]]; then
-  _NET_SINGBOX_B64="$(read_net_secret_key CAC_SINGBOX_CONFIG_B64)"
+  )
 fi
 
 # Enable IPv4 forwarding and loose rp_filter (pre-set via compose sysctls when non-privileged).
@@ -380,7 +423,7 @@ apply_or_verify_sysctl() {
 }
 
 apply_net_tuning() {
-  [[ "${CAC_NET_TUNING:-0}" == "1" ]] || return 0
+  [[ "${CAC_NET_TUNING:-1}" == "1" ]] || return 0
   local proc_root="${CAC_PROC_SYS_ROOT:-/proc/sys}"
   _TUNING_ACTIVE=()
   _TUNING_SKIPPED_RO=()
@@ -391,6 +434,12 @@ apply_net_tuning() {
   apply_or_verify_sysctl net.ipv4.tcp_keepalive_time "${CAC_TCP_KEEPALIVE_TIME:-600}" || true
   apply_or_verify_sysctl net.ipv4.tcp_keepalive_intvl "${CAC_TCP_KEEPALIVE_INTVL:-30}" || true
   apply_or_verify_sysctl net.ipv4.tcp_keepalive_probes "${CAC_TCP_KEEPALIVE_PROBES:-5}" || true
+  if [[ -e "${proc_root}/net/ipv4/tcp_slow_start_after_idle" ]]; then
+    apply_or_verify_sysctl net.ipv4.tcp_slow_start_after_idle "${CAC_TCP_SLOW_START_AFTER_IDLE:-0}" || true
+  fi
+  if [[ -e "${proc_root}/net/ipv4/tcp_tw_reuse" ]]; then
+    apply_or_verify_sysctl net.ipv4.tcp_tw_reuse "${CAC_TCP_TW_REUSE:-1}" || true
+  fi
 
   local bbr_mode="${CAC_NET_TUNING_BBR:-auto}" available=""
   available="$(tr -d '\r\n' < "${proc_root}/net/ipv4/tcp_available_congestion_control" 2>/dev/null || true)"
@@ -435,7 +484,7 @@ apply_net_qos() {
   fi
 
   local -a applied=() skipped=()
-  local seen_devs=" " spec dev dind_dev="" rate="" burst="" latency="" wan_qdisc="fq_codel" tcp_cc=""
+  local seen_devs=" " spec dev lan_dev="" dind_dev="" rate="" burst="" latency="" wan_qdisc="fq_codel" tcp_cc=""
   local proc_root="${CAC_PROC_SYS_ROOT:-/proc/sys}"
   tcp_cc="$(tr -d '\r\n' < "${proc_root}/net/ipv4/tcp_congestion_control" 2>/dev/null || true)"
   if [[ "$tcp_cc" == "bbr" ]]; then
@@ -456,19 +505,31 @@ apply_net_qos() {
     fi
   done
 
+  if [[ -n "${CAC_GATEWAY_IP:-}" ]]; then
+    lan_dev="$(iface_for_ip "$CAC_GATEWAY_IP")"
+    if [[ -n "$lan_dev" && "$lan_dev" != "lo" && "$lan_dev" != "tun0" && "$seen_devs" != *" ${lan_dev} "* ]]; then
+      seen_devs+="${lan_dev} "
+      if tc qdisc replace dev "$lan_dev" root fq_codel 2>/dev/null; then
+        applied+=("${lan_dev}:fq_codel")
+      else
+        skipped+=("${lan_dev}")
+      fi
+    fi
+  fi
+
   if [[ "$CAC_ENABLE_DIND" == "1" && -n "$CAC_DIND_GATEWAY_IP" ]]; then
     dind_dev="$(iface_for_ip "$CAC_DIND_GATEWAY_IP")"
     if [[ -n "$dind_dev" && "$dind_dev" != "lo" && "$dind_dev" != "tun0" && "$seen_devs" != *" ${dind_dev} "* ]]; then
       seen_devs+="${dind_dev} "
       rate="$(printf '%s' "${CAC_DIND_EGRESS_RATE:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
       if [[ -n "$rate" ]]; then
-        burst="$(printf '%s' "${CAC_DIND_EGRESS_BURST:-256kbit}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        burst="$(printf '%s' "${CAC_DIND_EGRESS_BURST:-1mbit}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
         latency="$(printf '%s' "${CAC_DIND_EGRESS_LATENCY:-50ms}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
         if [[ ! "$rate" =~ ^[0-9]+(\.[0-9]+)?(kbit|mbit|gbit|kbps|mbps|gbps)$ ]]; then
           echo "Warning: ignoring invalid CAC_DIND_EGRESS_RATE='${CAC_DIND_EGRESS_RATE}' (expected e.g. 50mbit); applying fq_codel only on ${dind_dev}" >&2
           rate=""
         else
-          [[ "$burst" =~ ^[0-9]+(b|kb|mb|kbit|mbit|k|m)?$ ]] || burst="256kbit"
+          [[ "$burst" =~ ^[0-9]+(b|kb|mb|kbit|mbit|k|m)?$ ]] || burst="1mbit"
           [[ "$latency" =~ ^[0-9]+(us|ms|s)$ ]] || latency="50ms"
         fi
       fi
@@ -1090,9 +1151,15 @@ fi
 if [[ "$CAC_ENABLE_SSH" == "1" ]]; then
   _max_conn="${CAC_SSH_MAX_CONN:-64}"
   [[ "$_max_conn" =~ ^[0-9]+$ ]] && (( _max_conn > 0 )) || _max_conn=64
-  socat "TCP4-LISTEN:${CAC_SSH_CONTAINER_PORT},reuseaddr,fork,max-children=${_max_conn}" "TCP4:${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT}" &
+  socat -b 65536 "TCP4-LISTEN:${CAC_SSH_CONTAINER_PORT},reuseaddr,fork,max-children=${_max_conn},nodelay,keepalive" "TCP4:${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT},nodelay,keepalive" &
   _SOCAT_PID=$!
-  sleep 0.2
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$_SOCAT_PID" 2>/dev/null || break
+    if ss -ltnH "sport = :${CAC_SSH_CONTAINER_PORT}" 2>/dev/null | grep -q .; then
+      break
+    fi
+    sleep 0.02
+  done
   kill -0 "$_SOCAT_PID" 2>/dev/null || { echo "SSH port forwarder failed to start" >&2; exit 1; }
   echo "Gateway SSH forwarder active (:${CAC_SSH_CONTAINER_PORT} -> ${CAC_MAIN_IP}:${CAC_SSH_CONTAINER_PORT}, max-children=${_max_conn})"
 fi
@@ -1129,7 +1196,7 @@ except Exception:
 # Also poke the peer briefly over LAN to trigger bidirectional ARP update if already running.
 if peer_ip and peer_port > 0:
     try:
-        c = socket.create_connection((peer_ip, peer_port), timeout=0.5)
+        c = socket.create_connection((peer_ip, peer_port), timeout=0.3)
         c.close()
     except Exception:
         pass
@@ -1145,65 +1212,33 @@ announce_gateway_arp() {
   fi
 }
 
-announce_gateway_arp
-
 write_net_status() {
-  local ready_flag="${1:-1}" tmp_status=""
+  local ready_flag="${1:-1}" tmp_status="" now_ts=""
+  local ready_json="false" ssh_json="false" v6_blk_json="false" v6_kdis_json="false"
+  local bpid="${_NET_BACKEND_PID:-0}" spid="${_SOCAT_PID:-0}"
+  [[ "$ready_flag" == "1" ]] && ready_json="true"
+  [[ "$CAC_ENABLE_SSH" == "1" ]] && ssh_json="true"
+  [[ "$DISABLE_IPV6" == "1" ]] && v6_blk_json="true"
+  [[ "$_NET_IPV6_KERNEL_DISABLED" == "1" ]] && v6_kdis_json="true"
+  [[ "$bpid" =~ ^[0-9]+$ ]] || bpid=0
+  [[ "$spid" =~ ^[0-9]+$ ]] || spid=0
+  printf -v now_ts '%(%s)T' -1
   tmp_status="${CAC_NET_STATUS_FILE}.tmp.$$"
-  python3 - \
-    "$tmp_status" \
-    "$CAC_NET_INSTANCE_ID" \
-    "$ready_flag" \
-    "$_NET_CONFIGURED_MODE" \
-    "$_NET_EFFECTIVE_MODE" \
-    "$_NET_EFFECTIVE_BACKEND" \
-    "${_NET_BACKEND_PID:-0}" \
-    "$_NET_TUN_DEV" \
-    "$CAC_ENABLE_SSH" \
-    "${_SOCAT_PID:-0}" \
-    "$DISABLE_IPV6" \
-    "$_NET_IPV6_KERNEL_DISABLED" \
-    "$_NET_FALLBACK_REASON" <<'PY'
-import json, os, sys, time
-
-(
-    out_path,
-    instance_id,
-    ready_flag,
-    configured_mode,
-    effective_mode,
-    backend,
-    backend_pid,
-    tun_dev,
-    ssh_enabled,
-    ssh_pid,
-    ipv6_blocked,
-    ipv6_kernel_disabled,
-    fallback_reason,
-) = sys.argv[1:14]
-
-payload = {
-    "schema_version": 1,
-    "instance_id": instance_id,
-    "ready": ready_flag == "1",
-    "configured_mode": configured_mode,
-    "effective_mode": effective_mode,
-    "backend": backend,
-    "backend_pid": int(backend_pid or 0),
-    "tun_dev": tun_dev,
-    "ssh_enabled": ssh_enabled == "1",
-    "ssh_pid": int(ssh_pid or 0),
-    "killswitch_active": True,
-    "ipv6_blocked": ipv6_blocked == "1",
-    "ipv6_kernel_disabled": ipv6_kernel_disabled == "1",
-    "fallback_reason": fallback_reason,
-    "updated_at": int(time.time()),
-}
-with open(out_path, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, sort_keys=True)
-    fh.write("\n")
-os.chmod(out_path, 0o644)
-PY
+  printf '{"backend":"%s","backend_pid":%s,"configured_mode":"%s","effective_mode":"%s","fallback_reason":"%s","instance_id":"%s","ipv6_blocked":%s,"ipv6_kernel_disabled":%s,"killswitch_active":true,"ready":%s,"schema_version":1,"ssh_enabled":%s,"ssh_pid":%s,"tun_dev":"%s","updated_at":%s}\n' \
+    "$(_net_json_escape "$_NET_EFFECTIVE_BACKEND")" \
+    "$bpid" \
+    "$(_net_json_escape "$_NET_CONFIGURED_MODE")" \
+    "$(_net_json_escape "$_NET_EFFECTIVE_MODE")" \
+    "$(_net_json_escape "$_NET_FALLBACK_REASON")" \
+    "$(_net_json_escape "$CAC_NET_INSTANCE_ID")" \
+    "$v6_blk_json" \
+    "$v6_kdis_json" \
+    "$ready_json" \
+    "$ssh_json" \
+    "$spid" \
+    "$(_net_json_escape "$_NET_TUN_DEV")" \
+    "$now_ts" > "$tmp_status"
+  chmod 0644 "$tmp_status"
   mv -f "$tmp_status" "$CAC_NET_STATUS_FILE"
 }
 
@@ -1211,7 +1246,7 @@ verify_net_backend_alive() {
   [[ "$_NET_EFFECTIVE_BACKEND" == "none" ]] && return 0
   [[ "${_NET_BACKEND_PID:-}" =~ ^[1-9][0-9]*$ ]] && kill -0 "$_NET_BACKEND_PID" 2>/dev/null || return 1
   if [[ -n "$_NET_TUN_DEV" ]]; then
-    ip -o link show "$_NET_TUN_DEV" >/dev/null 2>&1 || return 1
+    [[ -d "/sys/class/net/${_NET_TUN_DEV}" ]] || ip -o link show "$_NET_TUN_DEV" >/dev/null 2>&1 || return 1
   fi
   return 0
 }
@@ -1219,6 +1254,8 @@ verify_net_backend_alive() {
 write_net_status 1
 printf '%s\n' "$CAC_NET_INSTANCE_ID" > "$CAC_NET_READY_FILE"
 chmod 0644 "$CAC_NET_READY_FILE"
+# Run GARP/peer refresh asynchronously after signaling readiness so cold boot never stalls on nonexistent peers.
+announce_gateway_arp &
 
 _shutdown() {
   local status=$?
@@ -1251,7 +1288,7 @@ while true; do
     exit 1
   fi
   _status_tick=$((_status_tick + 1))
-  if (( _status_tick >= 5 )); then
+  if (( _status_tick >= 15 )); then
     write_net_status 1 2>/dev/null || true
     _status_tick=0
   fi

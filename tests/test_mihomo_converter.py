@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "docker"))
 
 from lib import mihomo as mcs  # noqa: E402
+from lib.singbox import DNS_SNIFF_RULES, DOMAIN_SNIFF_RULE  # noqa: E402
 
 
 SAMPLE_YAML = """\
@@ -705,8 +706,23 @@ proxy-groups:
         cidr_idx = rules.index({"ip_cidr": ["10.0.0.0/8"], "outbound": "internal-direct"})
         self.assertLess(imds_idx, cidr_idx)
         self.assertFalse(any(r.get("outbound") == "internal-direct" and r.get("ip_is_private") is True for r in rules))
-        self.assertIn({"action": "sniff", "sniffer": ["dns"]}, rules)
+        for dns_rule in DNS_SNIFF_RULES:
+            self.assertIn(dns_rule, rules)
+        self.assertNotIn(DOMAIN_SNIFF_RULE, rules)
+        self.assertEqual(mcfg["dns"].get("cache_capacity"), 4096)
         self.assertIn({"domain": ["corp.local"], "server": "direct-dns"}, mcfg["dns"]["rules"])
+
+        # Outbound TFO, connect_timeout, and WebSocket early-data passthrough from Mihomo proxy dicts.
+        ob_tfo = proxy_to_outbound({
+            "name": "vless-ed", "type": "vless", "server": "198.51.100.3", "port": 443,
+            "uuid": "00000000-0000-0000-0000-000000000000", "tls": True, "tfo": True,
+            "network": "ws",
+            "ws-opts": {"path": "/ws", "max-early-data": 2048, "early-data-header-name": "Sec-WebSocket-Protocol"},
+        })
+        self.assertEqual(ob_tfo.get("connect_timeout"), "5s")
+        self.assertTrue(ob_tfo.get("tcp_fast_open"))
+        self.assertEqual(ob_tfo["transport"].get("max_early_data"), 2048)
+        self.assertEqual(ob_tfo["transport"].get("early_data_header_name"), "Sec-WebSocket-Protocol")
 
         # Item 22: IPv4-mapped IPv6 metadata CIDR rejected by validate_internal_cidrs
         with self.assertRaises(SystemExit):

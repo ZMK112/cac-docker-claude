@@ -120,7 +120,18 @@ def _replace_symlink(link_target: str, dst: str) -> None:
 def _copy_file_safe(src: str, dst: str) -> None:
     if os.path.lexists(dst) and not os.path.islink(dst):
         try:
-            if os.path.samefile(src, dst):
+            src_st = os.lstat(src)
+            dst_st = os.lstat(dst)
+            if os.path.samestat(src_st, dst_st):
+                return
+            if (
+                stat.S_ISREG(src_st.st_mode)
+                and stat.S_ISREG(dst_st.st_mode)
+                and dst_st.st_nlink == 1
+                and src_st.st_size == dst_st.st_size
+                and src_st.st_mtime_ns == dst_st.st_mtime_ns
+                and stat.S_IMODE(src_st.st_mode) == stat.S_IMODE(dst_st.st_mode)
+            ):
                 return
         except OSError:
             pass

@@ -43,9 +43,11 @@ def _extract_shell_func(path: Path, name: str) -> str:
 class NetTuningAndQoSTests(unittest.TestCase):
     def test_compose_defaults_include_gomemlimit_and_qos_without_privilege_regression(self) -> None:
         compose = (ROOT / "docker/docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("GOMEMLIMIT: ${CAC_NET_GOMEMLIMIT:-384MiB}", compose)
+        self.assertIn("GOMEMLIMIT: ${CAC_NET_GOMEMLIMIT:-300MiB}", compose)
+        self.assertIn("CAC_NET_TUNING: ${CAC_NET_TUNING:-1}", compose)
         self.assertIn("CAC_NET_QOS: ${CAC_NET_QOS:-auto}", compose)
         self.assertIn("CAC_DIND_EGRESS_RATE: ${CAC_DIND_EGRESS_RATE:-}", compose)
+        self.assertIn("CAC_DIND_EGRESS_BURST: ${CAC_DIND_EGRESS_BURST:-1mbit}", compose)
         self.assertNotIn("privileged: true", compose)
 
         tuning = (ROOT / "docker/docker-compose.net-tuning.yml").read_text(encoding="utf-8")
@@ -55,6 +57,8 @@ class NetTuningAndQoSTests(unittest.TestCase):
             "net.ipv4.tcp_keepalive_time",
             "net.ipv4.tcp_keepalive_intvl",
             "net.ipv4.tcp_keepalive_probes",
+            "net.ipv4.tcp_slow_start_after_idle",
+            "net.ipv4.tcp_tw_reuse",
         ):
             self.assertIn(key, tuning)
         self.assertNotIn("tcp_congestion_control", tuning)
@@ -237,13 +241,13 @@ apply_net_qos
             )
             self.assertIn("Gateway QoS active: eth0:fq_codel eth2:fq_codel", res.stdout)
 
-            # 3) Explicit DinD egress rate: tbf + child fq_codel on eth2.
+            # 3) Explicit DinD egress rate: tbf (1mbit default burst) + child fq_codel on eth2.
             res, calls = run_case({"CAC_NET_QOS": "auto", "CAC_DIND_EGRESS_RATE": "50Mbit"})
             self.assertEqual(
                 calls,
                 [
                     "qdisc replace dev eth0 root fq_codel",
-                    "qdisc replace dev eth2 root handle 1: tbf rate 50mbit burst 256kbit latency 50ms",
+                    "qdisc replace dev eth2 root handle 1: tbf rate 50mbit burst 1mbit latency 50ms",
                     "qdisc replace dev eth2 parent 1:1 handle 10: fq_codel",
                 ],
             )
@@ -286,6 +290,22 @@ apply_net_qos
                 ],
             )
             self.assertIn("Gateway QoS active: eth0:fq eth2:fq_codel", res.stdout)
+
+            # 8) When CAC_GATEWAY_IP is set, fq_codel is also applied to the workstation LAN iface (eth1).
+            res, calls = run_case({
+                "CAC_NET_QOS": "auto",
+                "CAC_DIND_EGRESS_RATE": "",
+                "CAC_GATEWAY_IP": "192.168.188.2",
+            })
+            self.assertEqual(
+                calls,
+                [
+                    "qdisc replace dev eth0 root fq_codel",
+                    "qdisc replace dev eth1 root fq_codel",
+                    "qdisc replace dev eth2 root fq_codel",
+                ],
+            )
+            self.assertIn("Gateway QoS active: eth0:fq_codel eth1:fq_codel eth2:fq_codel", res.stdout)
 
     def test_install_ssh_bypass_routes_scopes_port_22_to_gateway_wan_ips_only(self) -> None:
         ep = ROOT / "docker/net-entrypoint.sh"
@@ -421,13 +441,16 @@ install_ssh_bypass_routes
             res_stale = subprocess.run(["bash", str(ep), "--healthcheck"], env=env_stale, capture_output=True, text=True)
             self.assertNotEqual(res_stale.returncode, 0)
 
-            # 3) ssh-only mode (backend="none") passes without backend_pid or tun0.
+            # 3) ssh-only mode (backend="none") passes without backend_pid, tun0, OR python3.
             status_file.write_text(
                 '{"schema_version":1,"instance_id":"99999","ready":true,"configured_mode":"ssh-only",'
                 '"effective_mode":"ssh-only","backend":"none","backend_pid":0,"tun_dev":"",'
                 '"ssh_enabled":false,"ssh_pid":0,"ipv6_blocked":false}\n',
                 encoding="utf-8",
             )
+            # Poison python3 in PATH to prove healthcheck executes with 0 Python spawns.
+            (mock_bin / "python3").write_text("#!/usr/bin/env bash\necho 'python3 must not be called' >&2; exit 99\n", encoding="utf-8")
+            (mock_bin / "python3").chmod(0o755)
             res_ssh_only = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
             self.assertEqual(res_ssh_only.returncode, 0, res_ssh_only.stderr)
 

@@ -13,7 +13,12 @@ sys.path.insert(0, str(ROOT / "docker"))
 
 from lib import config as cc_config  # noqa: E402
 from lib.protocols import parse  # noqa: E402
-from lib.singbox import render  # noqa: E402
+from lib.singbox import (  # noqa: E402
+    DNS_SNIFF_RULES,
+    DOMAIN_SNIFF_RULE,
+    UDP_QUIC_STUN_REJECT_RULE,
+    render,
+)
 
 
 class ProtocolsAndSingboxTests(unittest.TestCase):
@@ -967,8 +972,19 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             self.assertFalse(
                 any("domain_keyword" in r for r in cli_cfg["route"]["rules"])
             )
-            self.assertIn({"action": "sniff", "sniffer": ["dns"]}, cli_cfg["route"]["rules"])
-            # Adding explicit keyword upgrades sniff rule; revoking tightens back to DNS-only.
+            self.assertEqual(cli_cfg["dns"].get("cache_capacity"), 4096)
+            self.assertEqual(cli_cfg["inbounds"][0].get("udp_timeout"), "60s")
+            proxy_out = next(o for o in cli_cfg["outbounds"] if o.get("tag") == "proxy")
+            self.assertEqual(proxy_out.get("connect_timeout"), "5s")
+            for dns_rule in DNS_SNIFF_RULES:
+                self.assertIn(dns_rule, cli_cfg["route"]["rules"])
+            self.assertNotIn(DOMAIN_SNIFF_RULE, cli_cfg["route"]["rules"])
+            quic_i = cli_cfg["route"]["rules"].index(UDP_QUIC_STUN_REJECT_RULE)
+            dns_sniff_i = cli_cfg["route"]["rules"].index(DNS_SNIFF_RULES[0])
+            self.assertLess(quic_i, dns_sniff_i)
+
+            # Adding explicit keyword adds scoped HTTP/TLS domain sniff strictly AFTER ip_is_private: reject;
+            # revoking tightens back to DNS-only sniff.
             p_uri_sniff = f"{td}/uri-sniff.json"
             with open(p_uri_sniff, "w", encoding="utf-8") as fh:
                 json.dump(cli_cfg, fh)
@@ -980,8 +996,15 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             )
             with open(p_uri_sniff, "r", encoding="utf-8") as fh:
                 sniff_on = json.load(fh)
-            self.assertIn({"action": "sniff"}, sniff_on["route"]["rules"])
-            self.assertIn({"domain_keyword": ["corp.example"], "outbound": "direct"}, sniff_on["route"]["rules"])
+            dns_in = next(i for i in sniff_on["inbounds"] if i.get("tag") == "dns-in")
+            self.assertEqual(dns_in.get("udp_timeout"), "30s")
+            on_rules = sniff_on["route"]["rules"]
+            self.assertIn(DOMAIN_SNIFF_RULE, on_rules)
+            priv_i = on_rules.index({"ip_is_private": True, "action": "reject"})
+            dom_sniff_i = on_rules.index(DOMAIN_SNIFF_RULE)
+            kw_i = on_rules.index({"domain_keyword": ["corp.example"], "outbound": "direct"})
+            self.assertLess(priv_i, dom_sniff_i)
+            self.assertLess(dom_sniff_i, kw_i)
             patch_gateway_config(
                 p_uri_sniff,
                 gateway_ip="192.168.188.2",
@@ -990,8 +1013,25 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             )
             with open(p_uri_sniff, "r", encoding="utf-8") as fh:
                 sniff_off = json.load(fh)
-            self.assertIn({"action": "sniff", "sniffer": ["dns"]}, sniff_off["route"]["rules"])
+            for dns_rule in DNS_SNIFF_RULES:
+                self.assertIn(dns_rule, sniff_off["route"]["rules"])
+            self.assertNotIn(DOMAIN_SNIFF_RULE, sniff_off["route"]["rules"])
             self.assertFalse(any("domain_keyword" in r for r in sniff_off["route"]["rules"]))
+
+            # WS ?ed=2048 early data extraction on VLESS/Trojan URI.
+            ws_ed = parse("vless://11111111-1111-1111-1111-111111111111@198.51.100.20:443?type=ws&path=%2Fws%3Fed%3D2048&security=tls#n")
+            ws_cfg = render(
+                ws_ed,
+                tun_address="198.18.0.1/30",
+                tun_mtu=1400,
+                dns_server="https://1.1.1.1/dns-query",
+                direct_dns_server="1.1.1.1",
+                direct_domain_keywords=[],
+            )
+            ws_out = next(o for o in ws_cfg["outbounds"] if o.get("tag") == "proxy")
+            self.assertEqual(ws_out["transport"]["path"], "/ws")
+            self.assertEqual(ws_out["transport"]["max_early_data"], 2048)
+            self.assertEqual(ws_out["transport"]["early_data_header_name"], "Sec-WebSocket-Protocol")
 
             # M2: Cached/custom sing-box configs with domain / domain_suffix / domain_regex direct rules
             # positioned ahead of ip_is_private: reject must have all pure domain direct rules relocated

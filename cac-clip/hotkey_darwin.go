@@ -108,8 +108,14 @@ import "C"
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"syscall"
 )
+
+func init() {
+	// Keep goroutine 0 pinned to OS thread 0 so macOS Carbon RunApplicationEventLoop works reliably.
+	runtime.LockOSThread()
+}
 
 var darwinKeyCodeMap = map[string]C.UInt32{
 	"a":        C.kVK_ANSI_A,

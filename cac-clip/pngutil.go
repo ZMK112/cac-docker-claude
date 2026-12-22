@@ -68,9 +68,13 @@ func NormalizeToPNGWithLimit(raw []byte, maxBytes int) ([]byte, error) {
 		if err := validateImageDimensions(cfg.Width, cfg.Height); err != nil {
 			return nil, err
 		}
-		out := make([]byte, len(trimmed))
-		copy(out, trimmed)
-		return out, nil
+		// Copy only when significant trailing padding would pin excess memory (e.g. padded Win32 HGLOBAL).
+		if cap(raw)-len(trimmed) > 64*1024 {
+			out := make([]byte, len(trimmed))
+			copy(out, trimmed)
+			return out, nil
+		}
+		return trimmed[:len(trimmed):len(trimmed)], nil
 	}
 
 	// Enforce dimension bounds via DecodeConfig BEFORE full pixel allocation in image.Decode.
@@ -91,16 +95,12 @@ func NormalizeToPNGWithLimit(raw []byte, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 
-	encBuf := newLimitedBuffer(effLimit, nil)
-	if err := png.Encode(encBuf, img); err != nil {
-		if encBuf.Overflowed() || errors.Is(err, ErrOutputOverflow) {
-			return nil, fmt.Errorf("%w (> %d bytes)", ErrImageTooLarge, effLimit)
+	out, err := encodePNGBounded(img, png.DefaultCompression, effLimit)
+	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("encode png: %w", err)
-	}
-	out := encBuf.Bytes()
-	if len(out) > effLimit {
-		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, len(out), effLimit)
 	}
 	return out, nil
 }

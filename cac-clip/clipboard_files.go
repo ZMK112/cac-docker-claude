@@ -524,13 +524,18 @@ func readRegularFileBounded(localPath string, maxFileBytes int64) ([]byte, strin
 		return nil, "", fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), info.Size(), limit)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	var buf bytes.Buffer
+	if info.Size() > 0 {
+		buf.Grow(int(info.Size()) + 1)
+	}
+	n, err := io.Copy(&buf, io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, "", err
 	}
-	if int64(len(data)) > limit {
+	if n > limit {
 		return nil, "", fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), limit)
 	}
+	data := buf.Bytes()
 	return data, sha256Hex(data), nil
 }
 

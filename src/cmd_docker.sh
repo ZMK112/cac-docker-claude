@@ -2,45 +2,10 @@
 # shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before sourcing
 
 _dk_run_cac_check() {
-  local quick_flag="${1:-}" runtime_user work_dir="" out="" rc="" status="" printed_lines=0 line_count=""
+  local quick_flag="${1:-}" runtime_user
   runtime_user="$(_dk_runtime_user_name)"
-  work_dir="$(
-    _dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -c 'umask 077 && mktemp -d /tmp/cac-docker-check.XXXXXX' 2>/dev/null |
-      tr -d '\r\n'
-  )"
-  [[ -n "$work_dir" ]] || { _err "Failed to initialize temporary check directory inside container"; return 1; }
-  out="${work_dir}/out"
-  rc="${work_dir}/rc"
-
-  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_RC="$rc" -e CAC_CHK_ARGS="$quick_flag" "$_dk_service" sh -c \
-    '(unset CAC_GATEWAY_IP; /usr/local/bin/cac-check $CAC_CHK_ARGS >"$CAC_CHK_OUT" 2>&1; printf "%s" $? >"$CAC_CHK_RC") &' >/dev/null
-
-  for _ in $(seq 1 90); do
-    line_count="$(
-      _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" "$_dk_service" sh -c 'test -f "$CAC_CHK_OUT" && wc -l < "$CAC_CHK_OUT"' 2>/dev/null |
-        tr -d '\r\n'
-    )"
-    if [[ "$line_count" =~ ^[0-9]+$ ]] && (( line_count > printed_lines )); then
-      _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_START="$((printed_lines + 1))" -e CAC_CHK_END="$line_count" "$_dk_service" sh -c \
-        'sed -n "${CAC_CHK_START},${CAC_CHK_END}p" "$CAC_CHK_OUT"' 2>/dev/null || true
-      printed_lines=$line_count
-    fi
-    status=$(_dk_compose exec -T -u "$runtime_user" -e CAC_CHK_RC="$rc" "$_dk_service" sh -c 'test -f "$CAC_CHK_RC" && cat "$CAC_CHK_RC"' 2>/dev/null || true)
-    [[ -n "$status" ]] && break
-    sleep 1
-  done
-
-  line_count="$(
-    _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" "$_dk_service" sh -c 'test -f "$CAC_CHK_OUT" && wc -l < "$CAC_CHK_OUT"' 2>/dev/null |
-      tr -d '\r\n'
-  )"
-  if [[ "$line_count" =~ ^[0-9]+$ ]] && (( line_count > printed_lines )); then
-    _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_OUT="$out" -e CAC_CHK_START="$((printed_lines + 1))" -e CAC_CHK_END="$line_count" "$_dk_service" sh -c \
-      'sed -n "${CAC_CHK_START},${CAC_CHK_END}p" "$CAC_CHK_OUT"' 2>/dev/null || true
-  fi
-  _dk_compose exec -T -u "$runtime_user" -e CAC_CHK_DIR="$work_dir" "$_dk_service" sh -c 'rm -rf "$CAC_CHK_DIR"' >/dev/null 2>&1 || true
-  [[ -n "$status" ]] || { _err "cac-check did not finish"; return 1; }
-  [[ "$status" == "0" ]]
+  _dk_compose exec -T -u "$runtime_user" "$_dk_service" \
+    timeout 90 sh -c 'unset CAC_GATEWAY_IP; exec /usr/local/bin/cac-check "$@"' _ ${quick_flag:+"$quick_flag"}
 }
 
 _dk_probe_mount_writable() {
@@ -1075,8 +1040,15 @@ _dk_cmd_start() {
     else
       _cfg_ws_img="$_dk_image"
     fi
-    _run_ws_id="$(_dk_host_docker inspect -f '{{.Image}}' "$_cname" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
-    _run_ws_ref="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$_cname" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    local _run_ws_meta=""
+    _run_ws_meta="$(_dk_host_docker inspect -f '{{.Image}}|{{.Config.Image}}' "$_cname" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    if [[ "$_run_ws_meta" == *"|"* ]]; then
+      _run_ws_id="${_run_ws_meta%%|*}"
+      _run_ws_ref="${_run_ws_meta#*|}"
+    else
+      _run_ws_id="$_run_ws_meta"
+      _run_ws_ref=""
+    fi
     _cfg_ws_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_cfg_ws_img" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
     if [[ -n "$_run_ws_id" ]] && { [[ -n "$_cfg_ws_id" && "$_run_ws_id" != "$_cfg_ws_id" ]] || [[ -z "$_cfg_ws_id" && -n "$_run_ws_ref" && "$_run_ws_ref" != "$_cfg_ws_img" ]]; }; then
       _warn "Running container image (${_run_ws_ref:-$_run_ws_id}) differs from configured image (${_cfg_ws_img})."
@@ -1341,8 +1313,15 @@ _dk_cmd_net_status() {
   _dk_load_env
   local net_state net_health net_platform main_state proxy_kind proxy _h _p _rest
   local ssh_enabled ssh_bind ssh_port tun_status="inactive" ks_status="inactive" v6_status="unknown"
-  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
-  net_health="$(_dk_compose ps --all --format '{{.Health}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  local _net_ps_line=""
+  _net_ps_line="$(_dk_compose ps --all --format '{{.State}}|{{.Health}}' "$_dk_net_service" 2>/dev/null | head -n1 | tr -d '\r' || true)"
+  if [[ "$_net_ps_line" == *"|"* ]]; then
+    net_state="${_net_ps_line%%|*}"
+    net_health="${_net_ps_line#*|}"
+  else
+    net_state="$_net_ps_line"
+    net_health=""
+  fi
   net_platform="$(_dk_image_platform "$_dk_net_image")"
   main_state="$(_dk_container_state)"
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
@@ -1375,25 +1354,34 @@ _dk_cmd_net_status() {
   fi
 
   if [[ "$net_state" == "running" ]]; then
-    local net_status_line=""
-    net_status_line="$(_dk_compose exec -T "$_dk_net_service" sh -c '
+    local _net_probe_out="" _net_probe_line=""
+    _net_probe_out="$(_dk_compose exec -T "$_dk_net_service" sh -c '
+      backend_line="inactive"
       if [ -r /run/cac-net/status.json ]; then
-        python3 -c '\''import json; d=json.load(open("/run/cac-net/status.json")); b=d.get("backend","none"); t=d.get("tun_dev",""); m=d.get("effective_mode",b); r=d.get("ready",False); print(("active (%s%s)" % (m, (" + " + t) if t else "")) if r else ("not ready (%s)" % m))'\'' 2>/dev/null || true
+        parsed="$(python3 -c '\''import json; d=json.load(open("/run/cac-net/status.json")); b=d.get("backend","none"); t=d.get("tun_dev",""); m=d.get("effective_mode",b); r=d.get("ready",False); print(("active (%s%s)" % (m, (" + " + t) if t else "")) if r else ("not ready (%s)" % m))'\'' 2>/dev/null || true)"
+        [ -n "$parsed" ] && backend_line="$parsed"
+      elif [ -d /sys/class/net/tun0 ] && pgrep -x sing-box >/dev/null 2>&1; then
+        backend_line="active (sing-box + tun0)"
       elif ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; then
-        printf "%s\n" "active (sing-box + tun0)"
+        backend_line="active (sing-box + tun0)"
       fi
-    ' 2>/dev/null | tr -d '\r' | head -n1 || true)"
-    [[ -n "$net_status_line" ]] && tun_status="$net_status_line"
-    _dk_compose exec -T "$_dk_net_service" sh -c 'nft list table inet cac_killswitch 2>/dev/null | grep -q "policy drop"' 2>/dev/null && ks_status="enforced (forward drop)"
-    v6_status="$(_dk_compose exec -T "$_dk_net_service" sh -c '
+      ks_line="inactive"
+      nft list table inet cac_killswitch 2>/dev/null | grep -q "policy drop" && ks_line="enforced (forward drop)"
+      v6_line="partial"
       if [ ! -d /proc/sys/net/ipv6 ]; then
-        printf "%s\n" "blocked (kernel disabled)"
+        v6_line="blocked (kernel disabled)"
       elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" ] && nft list table ip6 cac_block_v6 2>/dev/null | grep -q "policy drop"; then
-        printf "%s\n" "blocked"
-      else
-        printf "%s\n" "partial"
+        v6_line="blocked"
       fi
-    ' 2>/dev/null | tr -d '\r' | head -n1 || echo "unknown")"
+      printf "BACKEND=%s\nKS=%s\nV6=%s\n" "$backend_line" "$ks_line" "$v6_line"
+    ' 2>/dev/null | tr -d '\r' || true)"
+    while IFS= read -r _net_probe_line; do
+      case "$_net_probe_line" in
+        BACKEND=*) tun_status="${_net_probe_line#BACKEND=}" ;;
+        KS=*)      ks_status="${_net_probe_line#KS=}" ;;
+        V6=*)      v6_status="${_net_probe_line#V6=}" ;;
+      esac
+    done <<<"$_net_probe_out"
     [[ -n "$v6_status" ]] || v6_status="unknown"
     printf "  Backend:    %s\n" "$tun_status"
     printf "  KillSwitch: %s\n" "$ks_status"
@@ -1452,7 +1440,7 @@ _dk_docker_err_is_not_found() {
 }
 
 _dk_project_image_cleanup_candidates() {
-  local current_id="" err_out="" protected_file="" images_file="" repo="" container_id=""
+  local current_id="" err_out="" protected_file="" images_file="" container_id=""
   local ps_out="" ls_out="" ref=""
   local -a protect_refs=("$_dk_image" "$_dk_net_image")
 
@@ -1486,16 +1474,25 @@ _dk_project_image_cleanup_candidates() {
     rm -f "$protected_file" "$images_file"
     return 1
   fi
+  local -a container_ids=()
   while IFS= read -r container_id; do
-    [[ -n "$container_id" ]] || continue
-    if err_out="$(_dk_host_docker inspect -f '{{.Image}}' "$container_id" 2>&1)"; then
-      [[ -n "$err_out" ]] && printf '%s\n' "$err_out" >> "$protected_file"
-    elif ! _dk_docker_err_is_not_found "$err_out"; then
-      _err "Failed to inspect container ${container_id} before old image cleanup: ${err_out:-unknown error}"
-      rm -f "$protected_file" "$images_file"
-      return 1
-    fi
+    [[ -n "$container_id" ]] && container_ids+=("$container_id")
   done <<< "$ps_out"
+  if (( ${#container_ids[@]} > 0 )); then
+    if err_out="$(_dk_host_docker inspect -f '{{.Image}}' "${container_ids[@]}" 2>&1)"; then
+      [[ -n "$err_out" ]] && printf '%s\n' "$err_out" >> "$protected_file"
+    else
+      for container_id in "${container_ids[@]}"; do
+        if err_out="$(_dk_host_docker inspect -f '{{.Image}}' "$container_id" 2>&1)"; then
+          [[ -n "$err_out" ]] && printf '%s\n' "$err_out" >> "$protected_file"
+        elif ! _dk_docker_err_is_not_found "$err_out"; then
+          _err "Failed to inspect container ${container_id} before old image cleanup: ${err_out:-unknown error}"
+          rm -f "$protected_file" "$images_file"
+          return 1
+        fi
+      done
+    fi
+  fi
 
   if ! ls_out="$(_dk_host_docker image ls --no-trunc --filter "label=com.cac-docker-claude.project=true" \
     --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>&1)"; then
@@ -1505,27 +1502,27 @@ _dk_project_image_cleanup_candidates() {
   fi
   [[ -n "$ls_out" ]] && printf '%s\n' "$ls_out" >> "$images_file"
 
-  for repo in \
-    "ghcr.io/zmk112/cac-docker-claude" \
-    "ghcr.io/zmk112/cac-docker-claude-cpp" \
-    "ghcr.io/zmk112/cac-docker-claude-cpp-dind-client" \
-    "ghcr.io/zmk112/cac-docker-claude-net" \
-    "ghcr.io/zmk112/cac-docker-claude-dind" \
-    "ghcr.io/zmk112/cac-docker-claude-dind-rootless" \
-    "ghcr.io/zmk112/cac-docker-claude-dind-client" \
-    "ghcr.io/zmk112/claude-docker" \
-    "ghcr.io/zmk112/claude-docker-net" \
-    "ghcr.io/zmk112/cac-docker" \
-    "ghcr.io/nmhjklnm/cac-docker"
-  do
-    if ! ls_out="$(_dk_host_docker image ls --no-trunc "$repo" \
-      --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>&1)"; then
-      _err "Failed to list images for ${repo}: ${ls_out:-unknown error}"
-      rm -f "$protected_file" "$images_file"
-      return 1
-    fi
-    [[ -n "$ls_out" ]] && printf '%s\n' "$ls_out" >> "$images_file"
-  done
+  if ! ls_out="$(_dk_host_docker image ls --no-trunc \
+    --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>&1)"; then
+    _err "Failed to list local Docker images: ${ls_out:-unknown error}"
+    rm -f "$protected_file" "$images_file"
+    return 1
+  fi
+  if [[ -n "$ls_out" ]]; then
+    printf '%s\n' "$ls_out" | awk -F '\t' '
+      $2 == "ghcr.io/zmk112/cac-docker-claude" ||
+      $2 == "ghcr.io/zmk112/cac-docker-claude-cpp" ||
+      $2 == "ghcr.io/zmk112/cac-docker-claude-cpp-dind-client" ||
+      $2 == "ghcr.io/zmk112/cac-docker-claude-net" ||
+      $2 == "ghcr.io/zmk112/cac-docker-claude-dind" ||
+      $2 == "ghcr.io/zmk112/cac-docker-claude-dind-rootless" ||
+      $2 == "ghcr.io/zmk112/cac-docker-claude-dind-client" ||
+      $2 == "ghcr.io/zmk112/claude-docker" ||
+      $2 == "ghcr.io/zmk112/claude-docker-net" ||
+      $2 == "ghcr.io/zmk112/cac-docker" ||
+      $2 == "ghcr.io/nmhjklnm/cac-docker" { print }
+    ' >> "$images_file"
+  fi
 
   awk -F '\t' '
     FILENAME == ARGV[1] { if ($1 != "") protected[$1] = 1; next }
@@ -1784,8 +1781,15 @@ _dk_cmd_check() {
 
   ws_state="$(_dk_container_state 2>/dev/null || true)"
   if [[ "$ws_state" == "running" ]]; then
-    running_ws_id="$(_dk_host_docker inspect -f '{{.Image}}' "$container_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
-    running_ws_ref="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$container_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    local _ws_meta=""
+    _ws_meta="$(_dk_host_docker inspect -f '{{.Image}}|{{.Config.Image}}' "$container_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    if [[ "$_ws_meta" == *"|"* ]]; then
+      running_ws_id="${_ws_meta%%|*}"
+      running_ws_ref="${_ws_meta#*|}"
+    else
+      running_ws_id="${_ws_meta:-$(_dk_host_docker inspect -f '{{.Image}}' "$container_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)}"
+      running_ws_ref="$(_dk_host_docker inspect -f '{{.Config.Image}}' "$container_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    fi
   fi
   if [[ -n "$running_ws_id" ]]; then
     ws_plat="$(_dk_image_platform "$running_ws_id")"
@@ -1815,21 +1819,38 @@ _dk_cmd_check() {
     rc=1
   fi
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
-    if ! _dk_compose exec -T -u "$runtime_user" "$_dk_service" test -x /usr/local/bin/cac-cpp-check 2>/dev/null; then
-      printf "\033[1mC++ Toolchain\033[0m\n"
-      _err "C++ toolchain enabled in .env, but running container lacks /usr/local/bin/cac-cpp-check (apply: cac docker cpp on)"
-      rc=1
-      echo ""
-    elif ! _dk_compose exec -T -u "$runtime_user" "$_dk_service" grep -q 'check_cpp_toolchain' /usr/local/bin/cac-check 2>/dev/null; then
-      printf "\033[1mC++ Toolchain\033[0m\n"
-      if _dk_compose exec -T -u "$runtime_user" "$_dk_service" /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
-        _ok "All 21 pinned C++ development tools verified (details: cac docker cpp status)"
+    local _cpp_probe_status=""
+    _cpp_probe_status="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" sh -c '
+      if [ ! -x /usr/local/bin/cac-cpp-check ]; then
+        printf "MISSING\n"
+      elif grep -q "check_cpp_toolchain" /usr/local/bin/cac-check 2>/dev/null; then
+        printf "EMBEDDED\n"
+      elif /usr/local/bin/cac-cpp-check >/dev/null 2>&1; then
+        printf "OK\n"
       else
+        printf "FAIL\n"
+      fi
+    ' 2>/dev/null | tr -d '\r\n' || echo "MISSING")"
+    case "$_cpp_probe_status" in
+      EMBEDDED) ;;
+      OK)
+        printf "\033[1mC++ Toolchain\033[0m\n"
+        _ok "All 21 pinned C++ development tools verified (details: cac docker cpp status)"
+        echo ""
+        ;;
+      FAIL)
+        printf "\033[1mC++ Toolchain\033[0m\n"
         _err "C++ toolchain version check failed (run: cac docker cpp status)"
         rc=1
-      fi
-      echo ""
-    fi
+        echo ""
+        ;;
+      *)
+        printf "\033[1mC++ Toolchain\033[0m\n"
+        _err "C++ toolchain enabled in .env, but running container lacks /usr/local/bin/cac-cpp-check (apply: cac docker cpp on)"
+        rc=1
+        echo ""
+        ;;
+    esac
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     local dind_img="" dind_plat=""
@@ -1876,7 +1897,21 @@ _dk_cmd_check() {
   printf "\033[1mExit IP Comparison\033[0m\n"
   echo ""
 
-  local container_ip="" host_ip="" ip_url=""
+  local container_ip="" host_ip="" ip_url="" _host_ip_tmp="" _host_ip_pid=""
+  _host_ip_tmp="$(mktemp 2>/dev/null || true)"
+  if [[ -n "$_host_ip_tmp" ]]; then
+    (
+      _hi=""
+      for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
+        _hi="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$_hi" =~ ^[0-9.]+$ ]]; then
+          printf '%s\n' "$_hi" > "$_host_ip_tmp"
+          break
+        fi
+      done
+    ) &
+    _host_ip_pid=$!
+  fi
   for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
     container_ip="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 8 curl -4 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ "$container_ip" =~ ^[0-9.]+$ ]]; then
@@ -1891,13 +1926,19 @@ _dk_cmd_check() {
     rc=1
   fi
 
-  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
-    host_ip="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ "$host_ip" =~ ^[0-9.]+$ ]]; then
-      break
-    fi
-    host_ip=""
-  done
+  if [[ -n "$_host_ip_pid" ]]; then
+    wait "$_host_ip_pid" 2>/dev/null || true
+    host_ip="$(tr -d '[:space:]' < "$_host_ip_tmp" 2>/dev/null || true)"
+    rm -f "$_host_ip_tmp" 2>/dev/null || true
+  else
+    for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
+      host_ip="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ "$host_ip" =~ ^[0-9.]+$ ]]; then
+        break
+      fi
+      host_ip=""
+    done
+  fi
   if [[ -n "$host_ip" ]]; then
     _ok "Host exit:      \033[1m${host_ip}\033[0m"
   else
@@ -2051,8 +2092,8 @@ _dk_cmd_status() {
 
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     local cpp_active_img="" cpp_active_plat=""
-    cpp_active_img="$(_dk_effective_workstation_image_ref)"
-    cpp_active_plat="$(_dk_image_platform "$cpp_active_img")"
+    cpp_active_img="$effective_ws_img"
+    cpp_active_plat="$local_platform"
     printf "  C++ dev:    enabled (%s, %s)\n" "$cpp_active_img" "${cpp_active_plat:-not built}"
   else
     printf "  C++ dev:    disabled (enable: cac docker cpp on)\n"

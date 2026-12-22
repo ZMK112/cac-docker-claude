@@ -406,6 +406,16 @@ def _transport_extra(proxy: dict[str, Any]) -> dict[str, Any]:
             extra["path"] = str(opts["path"])
         if isinstance(opts.get("headers"), dict) and opts["headers"]:
             extra["headers"] = opts["headers"]
+        raw_ed = opts.get("max-early-data")
+        if raw_ed is not None and str(raw_ed).strip():
+            try:
+                ed_val = int(raw_ed)
+            except (TypeError, ValueError):
+                ed_val = 0
+            if ed_val > 0:
+                extra["max_early_data"] = ed_val
+                if opts.get("early-data-header-name"):
+                    extra["early_data_header_name"] = str(opts["early-data-header-name"]).strip()
     elif network == "grpc" and isinstance(proxy.get("grpc-opts"), dict):
         opts = proxy["grpc-opts"]
         if opts.get("grpc-service-name"):
@@ -572,6 +582,8 @@ def proxy_to_outbound(proxy: dict[str, Any]) -> dict[str, Any]:
     alter_id = int(raw_alter_id) if raw_alter_id is not None and str(raw_alter_id).strip() else 0
     raw_sec = proxy.get("cipher") if proxy.get("cipher") is not None else proxy.get("security")
     raw_method = proxy.get("cipher") if proxy.get("cipher") is not None else proxy.get("method")
+    if _parse_bool(proxy.get("tfo"), default=False):
+        extra["tfo"] = True
     cfg = ProxyConfig(
         type=mapped,
         server=server,
@@ -1093,25 +1105,26 @@ def build_config(
     # stays strictly bound to approved internal_cidrs so spoofed TLS SNI / HTTP Host headers
     # cannot bypass ip_is_private: reject for unapproved RFC1918/CGNAT destinations.
     internal_rules.append({"ip_is_private": True, "action": "reject"})
-    internal_rules.extend(post_private_rules)
-    if direct_domain_keywords:
-        internal_rules.append({"domain_keyword": direct_domain_keywords, "outbound": "internal-direct"})
-
     domain_keys = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
     has_domain_route_rules = bool(direct_domain_keywords) or any(
         any(k in r for k in domain_keys) for r in rules
     )
+    if has_domain_route_rules:
+        internal_rules.append({"network": "tcp", "action": "sniff", "sniffer": ["http", "tls"], "timeout": "100ms"})
+    internal_rules.extend(post_private_rules)
+    if direct_domain_keywords:
+        internal_rules.append({"domain_keyword": direct_domain_keywords, "outbound": "internal-direct"})
 
     inbounds = [tun_inbound(tun_address, tun_mtu, lan_subnet=lan_subnet)]
     pre_rules: list[dict[str, Any]] = []
     if gateway_listen_ip:
         inbounds.append(dns_inbound(gateway_listen_ip))
         pre_rules.append({"inbound": "dns-in", "action": "hijack-dns"})
-    sniff_rule: dict[str, Any] = {"action": "sniff"} if has_domain_route_rules else {"action": "sniff", "sniffer": ["dns"]}
     pre_rules.extend([
-        sniff_rule,
-        {"protocol": "dns", "action": "hijack-dns"},
         {"network": "udp", "port": [443, 3478, 3479, 5349, 19302], "action": "reject"},
+        {"network": "udp", "action": "sniff", "sniffer": ["dns"], "timeout": "50ms"},
+        {"network": "tcp", "port": 53, "action": "sniff", "sniffer": ["dns"], "timeout": "50ms"},
+        {"protocol": "dns", "action": "hijack-dns"},
     ])
 
     dns_cfg = dns_section(

@@ -206,24 +206,40 @@ check_exit_ip() {
 check_geo() {
   local tz="${TZ:-not set}" lang="${LANG:-not set}" accept="${ACCEPT_LANGUAGE:-not set}" geo
   geo="$(python3 - <<'PY' 2>/dev/null || true
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json, urllib.request
-for url in ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json"):
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(data, dict) or ("success" in data and not data.get("success")):
+
+def probe(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict) or ("success" in data and not data.get("success")):
+        return None
+    raw_country = data.get("country")
+    fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
+    cc = str(data.get("country_code") or fallback_cc).strip().upper()
+    country = data.get("country_name") or (raw_country if raw_country and raw_country != cc else cc)
+    ip = data.get("ip") or ""
+    if cc:
+        return f"{cc}|{country}|{ip}"
+    return None
+
+urls = ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json")
+pool = ThreadPoolExecutor(max_workers=len(urls))
+try:
+    futs = [pool.submit(probe, u) for u in urls]
+    for fut in as_completed(futs, timeout=5.5):
+        try:
+            res = fut.result()
+        except Exception:
             continue
-        raw_country = data.get("country")
-        fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
-        cc = str(data.get("country_code") or fallback_cc).strip().upper()
-        country = data.get("country_name") or (raw_country if raw_country and raw_country != cc else cc)
-        ip = data.get("ip") or ""
-        if cc:
-            print(f"{cc}|{country}|{ip}")
+        if res:
+            print(res)
             break
-    except Exception:
-        continue
+except Exception:
+    pass
+finally:
+    pool.shutdown(wait=False, cancel_futures=True)
 PY
   )"
   local country_code country_name exit_ip
@@ -458,6 +474,42 @@ check_agy_binary() {
   echo "${first} (${agy_ver})"
 }
 
+_NODE_ID_LOADED=0
+_NODE_ID_HOSTNAME=""
+_NODE_ID_PERSONA=""
+_NODE_ID_UNAME=""
+_NODE_ID_VER=""
+_NODE_ID_OS_RELEASE=""
+_NODE_ID_ISSUE_NET=""
+
+_load_node_identity_probe() {
+  [[ "$_NODE_ID_LOADED" -eq 1 ]] && return 0
+  local _k="" _v=""
+  while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
+    case "$_k" in
+      hostname)   _NODE_ID_HOSTNAME="$_v" ;;
+      persona)    _NODE_ID_PERSONA="$_v" ;;
+      uname)      _NODE_ID_UNAME="$_v" ;;
+      ver)        _NODE_ID_VER="$_v" ;;
+      os_release) _NODE_ID_OS_RELEASE="$_v" ;;
+      issue_net)  _NODE_ID_ISSUE_NET="$_v" ;;
+    esac
+  done < <(
+    node -e '
+      const fs = require("fs");
+      const os = require("os");
+      const emit = (k, v) => process.stdout.write(k + "\0" + v + "\0");
+      emit("hostname", os.hostname());
+      emit("persona", [os.homedir(), process.getuid(), process.getgid()].join("|"));
+      emit("uname", os.type() + " " + os.release());
+      emit("ver", os.version());
+      try { emit("os_release", fs.readFileSync("/etc/os-release", "utf8")); } catch (_) {}
+      try { emit("issue_net", fs.readFileSync("/etc/issue.net", "utf8").trim()); } catch (_) {}
+    ' 2>/dev/null || true
+  )
+  _NODE_ID_LOADED=1
+}
+
 check_hostname() {
   local spoofed_hn current current_hn actual_hn kernel_hn etc_hn node_hn
   spoofed_hn="${CAC_HOSTNAME:-}"
@@ -466,7 +518,11 @@ check_hostname() {
   actual_hn="$(hostname 2>/dev/null || true)"
   kernel_hn="$(/bin/hostname 2>/dev/null || true)"
   etc_hn="$(tr -d '[:space:]' < /etc/hostname 2>/dev/null || true)"
-  node_hn="$(node -e "process.stdout.write(require('os').hostname())" 2>/dev/null || true)"
+  if [[ "${_NODE_ID_LOADED:-0}" -eq 1 ]]; then
+    node_hn="$_NODE_ID_HOSTNAME"
+  else
+    node_hn="$(node -e "process.stdout.write(require('os').hostname())" 2>/dev/null || true)"
+  fi
   if [ -n "$current" ] && [ -f "${CAC_HOME:-$HOME}/.cac/envs/$current/hostname" ]; then
     current_hn=$(tr -d '[:space:]' < "${CAC_HOME:-$HOME}/.cac/envs/$current/hostname")
   fi
@@ -515,7 +571,11 @@ check_persona() {
   [[ "$actual_shell" == "$expected_shell" ]] || return 1
 
   # Verify actual runtime NODE_OPTIONS + CAC_* without manually re-injecting them.
-  node_info="$(node -e "const os=require('os'); process.stdout.write([os.homedir(), process.getuid(), process.getgid()].join('|'))" 2>/dev/null)" || return 1
+  if [[ "${_NODE_ID_LOADED:-0}" -eq 1 && -n "$_NODE_ID_PERSONA" ]]; then
+    node_info="$_NODE_ID_PERSONA"
+  else
+    node_info="$(node -e "const os=require('os'); process.stdout.write([os.homedir(), process.getuid(), process.getgid()].join('|'))" 2>/dev/null)" || return 1
+  fi
   [[ "$node_info" == "$expected_home|$expected_uid|$expected_gid" ]] || return 1
   echo "$expected_user uid=$expected_uid home=$expected_home"
 }
@@ -527,8 +587,13 @@ check_kernel_mask() {
   actual_uname="$(uname -sr 2>/dev/null || true)"
   actual_ver="$(uname -v 2>/dev/null || true)"
   [[ "$actual_uname" == "$expected_type $expected_release" ]] || return 1
-  node_uname="$(node -e "const os=require('os'); process.stdout.write(os.type() + ' ' + os.release())" 2>/dev/null)" || return 1
-  node_ver="$(node -e "const os=require('os'); process.stdout.write(os.version())" 2>/dev/null)" || return 1
+  if [[ "${_NODE_ID_LOADED:-0}" -eq 1 && -n "$_NODE_ID_UNAME" ]]; then
+    node_uname="$_NODE_ID_UNAME"
+    node_ver="$_NODE_ID_VER"
+  else
+    node_uname="$(node -e "const os=require('os'); process.stdout.write(os.type() + ' ' + os.release())" 2>/dev/null)" || return 1
+    node_ver="$(node -e "const os=require('os'); process.stdout.write(os.version())" 2>/dev/null)" || return 1
+  fi
   [[ "$node_uname" == "$expected_type $expected_release" ]] || return 1
   [[ -n "$actual_ver" && "$node_ver" == "$actual_ver" ]] || return 1
   echo "$actual_uname ($actual_ver)"
@@ -541,13 +606,21 @@ check_distro_mask() {
   os_release_text="$(cat /etc/os-release 2>/dev/null || true)"
   grep -q "^ID=${expected_id}$" <<<"$os_release_text" || return 1
   grep -q "^VERSION_ID=\"${expected_version}\"$" <<<"$os_release_text" || return 1
-  node_release_text="$(node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/os-release','utf8'))" 2>/dev/null)" || return 1
+  if [[ "${_NODE_ID_LOADED:-0}" -eq 1 && -n "$_NODE_ID_OS_RELEASE" ]]; then
+    node_release_text="$_NODE_ID_OS_RELEASE"
+  else
+    node_release_text="$(node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/os-release','utf8'))" 2>/dev/null)" || return 1
+  fi
   grep -q "^ID=${expected_id}$" <<<"$node_release_text" || return 1
   grep -q "^VERSION_ID=\"${expected_version}\"$" <<<"$node_release_text" || return 1
   [[ "$node_release_text" == "$os_release_text" ]] || return 1
   local issue_net_cat="" issue_net_node=""
   issue_net_cat="$(cat /etc/issue.net 2>/dev/null | tr -d '\r\n' || true)"
-  issue_net_node="$(node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/issue.net','utf8').trim())" 2>/dev/null || true)"
+  if [[ "${_NODE_ID_LOADED:-0}" -eq 1 && -n "$_NODE_ID_ISSUE_NET" ]]; then
+    issue_net_node="$_NODE_ID_ISSUE_NET"
+  else
+    issue_net_node="$(node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/issue.net','utf8').trim())" 2>/dev/null || true)"
+  fi
   [[ -n "$issue_net_cat" && "$issue_net_cat" == "$issue_net_node" ]] || return 1
   echo "ID=${expected_id} VERSION_ID=${expected_version}"
 }
@@ -575,13 +648,13 @@ check_runtime_user_exec() {
 }
 
 check_sudo_access() {
-  local sudo_err="" sudo_mode="unknown" cap_eff=""
+  local sudo_err="" sudo_rc=0 sudo_mode="unknown" cap_eff=""
   command -v sudo >/dev/null 2>&1 || { echo "sudo binary missing"; return 1; }
-  if timeout 3 sudo -n /usr/bin/id -u >/dev/null 2>&1; then
+  sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null)" || sudo_rc=$?
+  if [[ "$sudo_rc" -eq 0 ]]; then
     echo "passwordless sudo is enabled (security risk)"
     return 1
   fi
-  sudo_err="$(timeout 3 sudo -n /usr/bin/id -u 2>&1 >/dev/null || true)"
   if grep -qi 'unable to resolve host' <<<"$sudo_err"; then
     echo "sudo failed hostname resolution: ${sudo_err}"
     return 1
@@ -826,20 +899,64 @@ check_container_traces() {
 
 # ── Run all checks ──────────────────────────────────────────────────
 
+_CAC_PAR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cac-check-par.XXXXXX" 2>/dev/null || true)"
+_cac_par_cleanup() {
+  [[ -n "${_CAC_PAR_DIR:-}" ]] && rm -rf "$_CAC_PAR_DIR" 2>/dev/null || true
+}
+trap _cac_par_cleanup EXIT
+
+_cac_par_start() {
+  local slot="$1" fn="$2"
+  [[ -n "$_CAC_PAR_DIR" ]] || return 0
+  (
+    _out=""
+    _rc=0
+    _out="$("$fn" 2>&1)" || _rc=$?
+    printf '%s' "$_out" > "${_CAC_PAR_DIR}/${slot}.out"
+    printf '%s\n' "$_rc" > "${_CAC_PAR_DIR}/${slot}.rc"
+  ) &
+  printf -v "_CAC_PAR_PID_${slot}" '%s' "$!"
+}
+
+_cac_par_read() {
+  local slot="$1" fallback_fn="$2"
+  local pid_var="_CAC_PAR_PID_${slot}" pid="" rc="1"
+  pid="${!pid_var:-}"
+  if [[ -n "$pid" && -n "$_CAC_PAR_DIR" ]]; then
+    wait "$pid" 2>/dev/null || true
+    [[ -f "${_CAC_PAR_DIR}/${slot}.out" ]] && cat "${_CAC_PAR_DIR}/${slot}.out"
+    [[ -f "${_CAC_PAR_DIR}/${slot}.rc" ]] && rc="$(cat "${_CAC_PAR_DIR}/${slot}.rc" 2>/dev/null || echo 1)"
+    return "${rc:-1}"
+  fi
+  "$fallback_fn"
+}
+
+# Launch slow independent network probes concurrently so they overlap while printing in order.
+_cac_par_start http check_http
+_cac_par_start exit check_exit_ip
+_cac_par_start geo check_geo
+if [ "$CAC_CHECK_QUICK" -eq 0 ]; then
+  _cac_par_start ytp check_youtube_premium
+  _cac_par_start spd check_proxy_speed
+fi
+
 printf "\033[1mNetwork & Isolation\033[0m\n"
 run_check "ISOL"  "Proxy or TUN artifacts leaked into main container" check_isolation
 run_check "IPV6"  "IPv6 is not fully disabled" check_ipv6_disabled
 run_check "GW"    "Default LAN gateway route missing" check_gateway
 run_check "DNS"   "DNS resolution failed — check gateway DNS" check_dns
 run_check "TCP"   "TCP connect failed — check gateway proxy" check_tcp
-run_check "HTTP"  "HTTP request failed — check TLS and gateway proxy" check_http
-run_check "EXIT"  "Cannot determine exit IP" check_exit_ip
-run_check "GEO"   "Exit geolocation check failed" check_geo
+run_check "HTTP"  "HTTP request failed — check TLS and gateway proxy" _cac_par_read http check_http
+run_check "EXIT"  "Cannot determine exit IP" _cac_par_read exit check_exit_ip
+run_check "GEO"   "Exit geolocation check failed" _cac_par_read geo check_geo
 if [ "$CAC_CHECK_QUICK" -eq 0 ]; then
-  run_check "YTP"   "YouTube Premium is not available in your country" check_youtube_premium
-  run_info_check "SPD" "proxy speed unavailable" check_proxy_speed
+  run_check "YTP"   "YouTube Premium is not available in your country" _cac_par_read ytp check_youtube_premium
+  run_info_check "SPD" "proxy speed unavailable" _cac_par_read spd check_proxy_speed
 fi
 run_check "WS"    "Workspace is not writable by runtime user" check_workspace_write
+
+# Coalesce 6 separate Node identity checks into 1 V8 startup.
+_load_node_identity_probe
 
 echo ""
 printf "\033[1mIdentity\033[0m\n"

@@ -12,6 +12,17 @@ ARG CAC_FAKE_GID=1001
 FROM scratch AS seed-cache
 
 FROM node:${NODE_TAG} AS node-dist
+ARG TARGETARCH
+RUN set -eu; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      amd64) keep_arch="linux-x86_64" ;; \
+      arm64) keep_arch="linux-aarch64" ;; \
+      *) keep_arch="" ;; \
+    esac; \
+    if [ -n "$keep_arch" ] && [ -d /usr/local/include/node/openssl/archs ]; then \
+      find /usr/local/include/node/openssl/archs -mindepth 1 -maxdepth 1 -type d ! -name "$keep_arch" -exec rm -rf {} +; \
+    fi
 FROM docker:${DOCKER_CLI_TAG} AS docker-cli
 
 # Minimal isolated downloader stage for coding-agent seeds.
@@ -184,10 +195,8 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache
 
 # Immutable official Docker CLI + Compose/Buildx plugins (client only; no daemon or socket when DinD is off)
-COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
-RUN chmod 0755 /usr/local/bin/docker \
-    && chmod -R a+rX,go-w /usr/local/libexec/docker/cli-plugins
+COPY --chmod=0755 --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --chmod=0755 --from=docker-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Clean Linux workstation packages + uv (no sing-box, no nftables, no proxy binaries)
 ARG UV_VERSION=0.13.13
@@ -335,6 +344,16 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
     playwright install-deps chromium; \
     if dpkg-query -W -f='${Status}' fonts-wqy-zenhei 2>/dev/null | grep -q 'install ok installed'; then \
       apt-get purge -y fonts-wqy-zenhei; \
+      fc-cache -f; \
+    fi; \
+    extra_bloat=""; \
+    for pkg in fonts-unifont fonts-urw-base35 fonts-freefont-ttf fonts-ipafont-gothic libgs10 poppler-data; do \
+      if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then \
+        extra_bloat="${extra_bloat} ${pkg}"; \
+      fi; \
+    done; \
+    if [ -n "$extra_bloat" ]; then \
+      apt-get purge -y --auto-remove $extra_bloat; \
       fc-cache -f; \
     fi; \
     chown -R "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /ms-playwright; \

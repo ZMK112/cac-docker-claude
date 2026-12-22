@@ -20,7 +20,7 @@ services:
       - cac_dind_rootless_data:/home/rootless/.local/share/docker
       - cac_dind_rootless_meta:/var/lib/cac-dind-mig
     healthcheck:
-      test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && [ \"$$(stat -c %g /run/cac-dind/docker.sock 2>/dev/null)\" = \"${CAC_FAKE_GID:-1001}\" ] && su-exec rootless env HOME=/home/rootless XDG_RUNTIME_DIR=/run/user/$$(id -u rootless) DOCKER_HOST=unix:///run/cac-dind/docker.sock docker info >/dev/null 2>&1"]
+      test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && [ \"$$(stat -c %g /run/cac-dind/docker.sock 2>/dev/null)\" = \"${CAC_FAKE_GID:-1001}\" ] && su-exec rootless env HOME=/home/rootless XDG_RUNTIME_DIR=/run/user/$$(id -u rootless) DOCKER_HOST=unix:///run/cac-dind/docker.sock docker version --format '{{.Server.Version}}' >/dev/null 2>&1"]
       start_period: ${CAC_DIND_HEALTH_START_PERIOD:-300s}
       retries: ${CAC_DIND_HEALTH_RETRIES:-30}
 

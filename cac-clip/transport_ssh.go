@@ -12,10 +12,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -69,8 +71,10 @@ type PersistentSSHSender struct {
 	closeCancel    context.CancelFunc
 	dialMu         sync.Mutex
 	mu             sync.Mutex
-	client         *ssh.Client
-	keepaliveStop  chan struct{}
+	client              *ssh.Client
+	keepaliveStop       chan struct{}
+	lastActivity        atomic.Int64
+	detectedDisplay     string
 	cachedPassword      string
 	passwordTried       bool
 	encryptedKeysTried  bool
@@ -162,35 +166,73 @@ func (s *PersistentSSHSender) effectiveContext(ctx context.Context) (context.Con
 	}
 }
 
+func (s *PersistentSSHSender) effectiveDisplay() string {
+	if s.cfg.Display != "" {
+		return s.cfg.Display
+	}
+	s.mu.Lock()
+	d := s.detectedDisplay
+	s.mu.Unlock()
+	return d
+}
+
+func (s *PersistentSSHSender) cacheDisplay(disp string) {
+	if s.cfg.Display != "" || disp == "" {
+		return
+	}
+	s.mu.Lock()
+	s.detectedDisplay = disp
+	s.mu.Unlock()
+}
+
+func (s *PersistentSSHSender) clearCachedDisplay() {
+	if s.cfg.Display != "" {
+		return
+	}
+	s.mu.Lock()
+	s.detectedDisplay = ""
+	s.mu.Unlock()
+}
+
 func (s *PersistentSSHSender) Check(ctx context.Context) (string, error) {
-	script, err := BuildRemotePingScript(s.cfg.Display)
+	script, err := BuildRemotePingScript(s.effectiveDisplay())
 	if err != nil {
 		return "", err
 	}
 	out, _, err := s.runRemoteScript(ctx, script, nil, true)
 	if err != nil {
+		s.clearCachedDisplay()
 		return "", err
 	}
-	return parseRemoteReadyLine(out)
+	disp, err := parseRemoteReadyLine(out)
+	if err == nil {
+		s.cacheDisplay(disp)
+	}
+	return disp, err
 }
 
 func (s *PersistentSSHSender) HasPNG(ctx context.Context, expectedSHA256 string) (string, bool, error) {
-	script, err := BuildRemoteHasPNGScript(s.cfg.Display, expectedSHA256)
+	script, err := BuildRemoteHasPNGScript(s.effectiveDisplay(), expectedSHA256)
 	if err != nil {
 		return "", false, err
 	}
 	out, _, err := s.runRemoteScript(ctx, script, nil, true)
 	if err != nil {
+		s.clearCachedDisplay()
 		return "", false, err
 	}
-	return parseRemoteHasPNGLine(out, expectedSHA256)
+	disp, hit, err := parseRemoteHasPNGLine(out, expectedSHA256)
+	if err == nil {
+		s.cacheDisplay(disp)
+	}
+	return disp, hit, err
 }
 
 // HasPNGWithTimeout uses connectCtx for initial SSH connection/interactive auth so
 // password/passphrase prompts are never cut off by probeTimeout, then applies
 // probeTimeout strictly to the remote clipboard query.
 func (s *PersistentSSHSender) HasPNGWithTimeout(connectCtx context.Context, probeTimeout time.Duration, expectedSHA256 string) (string, bool, error) {
-	script, err := BuildRemoteHasPNGScript(s.cfg.Display, expectedSHA256)
+	script, err := BuildRemoteHasPNGScript(s.effectiveDisplay(), expectedSHA256)
 	if err != nil {
 		return "", false, err
 	}
@@ -208,9 +250,14 @@ func (s *PersistentSSHSender) HasPNGWithTimeout(connectCtx context.Context, prob
 	}
 	out, _, err := s.runRemoteScript(probeCtx, script, nil, true)
 	if err != nil {
+		s.clearCachedDisplay()
 		return "", false, err
 	}
-	return parseRemoteHasPNGLine(out, expectedSHA256)
+	disp, hit, err := parseRemoteHasPNGLine(out, expectedSHA256)
+	if err == nil {
+		s.cacheDisplay(disp)
+	}
+	return disp, hit, err
 }
 
 func (s *PersistentSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
@@ -222,35 +269,45 @@ func (s *PersistentSSHSender) PushPNG(ctx context.Context, pngData []byte) (Push
 	if maxBytes <= 0 {
 		maxBytes = MaxImageBytes
 	}
-	script, err := BuildRemotePushScript(s.cfg.Display, len(pngData), expectedSHA, maxBytes)
+	script, err := BuildRemotePushScript(s.effectiveDisplay(), len(pngData), expectedSHA, maxBytes)
 	if err != nil {
 		return PushResult{}, err
 	}
 	out, stage, err := s.runRemoteScript(ctx, script, pngData, false)
 	if err != nil {
+		s.clearCachedDisplay()
 		var exitErr *ssh.ExitError
 		if stage == sshStageRemoteRunning && !errors.As(err, &exitErr) {
 			return PushResult{}, fmt.Errorf("remote commit status unknown (connection interrupted before OK receipt): %w", err)
 		}
 		return PushResult{}, err
 	}
-	return parseRemoteOKLine(out, len(pngData), expectedSHA)
+	res, err := parseRemoteOKLine(out, len(pngData), expectedSHA)
+	if err == nil {
+		s.cacheDisplay(res.Display)
+	}
+	return res, err
 }
 
 func (s *PersistentSSHSender) CheckFiles(ctx context.Context, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
-	script, err := BuildRemoteCheckFilesScript(s.cfg.Display, files, expectedURIListSHA256)
+	script, err := BuildRemoteCheckFilesScript(s.effectiveDisplay(), files, expectedURIListSHA256)
 	if err != nil {
 		return RemoteFilesStatus{}, err
 	}
 	out, _, err := s.runRemoteScript(ctx, script, nil, true)
 	if err != nil {
+		s.clearCachedDisplay()
 		return RemoteFilesStatus{}, err
 	}
-	return parseRemoteCheckFilesOutput(out, len(files), expectedURIListSHA256)
+	st, err := parseRemoteCheckFilesOutput(out, len(files), expectedURIListSHA256)
+	if err == nil {
+		s.cacheDisplay(st.Display)
+	}
+	return st, err
 }
 
 func (s *PersistentSSHSender) CheckFilesWithTimeout(connectCtx context.Context, probeTimeout time.Duration, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
-	script, err := BuildRemoteCheckFilesScript(s.cfg.Display, files, expectedURIListSHA256)
+	script, err := BuildRemoteCheckFilesScript(s.effectiveDisplay(), files, expectedURIListSHA256)
 	if err != nil {
 		return RemoteFilesStatus{}, err
 	}
@@ -268,9 +325,14 @@ func (s *PersistentSSHSender) CheckFilesWithTimeout(connectCtx context.Context, 
 	}
 	out, _, err := s.runRemoteScript(probeCtx, script, nil, true)
 	if err != nil {
+		s.clearCachedDisplay()
 		return RemoteFilesStatus{}, err
 	}
-	return parseRemoteCheckFilesOutput(out, len(files), expectedURIListSHA256)
+	st, err := parseRemoteCheckFilesOutput(out, len(files), expectedURIListSHA256)
+	if err == nil {
+		s.cacheDisplay(st.Display)
+	}
+	return st, err
 }
 
 func (s *PersistentSSHSender) PushFile(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error) {
@@ -304,21 +366,68 @@ func (s *PersistentSSHSender) PushFile(ctx context.Context, remoteDir string, ma
 	return parseRemoteOKFileLine(out, remoteFilePathFor(cleanDir, actualSHA, safeName), int64(len(data)), actualSHA)
 }
 
+func (s *PersistentSSHSender) PushFileReader(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, r io.Reader) (FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = s.cfg.MaxFileBytes
+	}
+	execTimeout := fileTransferTimeout(file.Size)
+	return pushFileReaderWithRunner(ctx, remoteDir, effMax, file, r, func(rctx context.Context, script string, stdin io.Reader) (string, error) {
+		out, stage, err := s.runRemoteScriptReaderWithTimeout(rctx, script, stdin, false, execTimeout)
+		if err != nil {
+			var exitErr *ssh.ExitError
+			if stage == sshStageRemoteRunning && !errors.As(err, &exitErr) {
+				return "", fmt.Errorf("remote file upload status unknown (connection interrupted before OK_FILE receipt): %w", err)
+			}
+			return "", err
+		}
+		return out, nil
+	})
+}
+
+func (s *PersistentSSHSender) PushFilesBatch(ctx context.Context, remoteDir string, maxFileBytes int64, uploads []BatchFileUpload) ([]FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = s.cfg.MaxFileBytes
+	}
+	var totalBytes int64
+	for _, u := range uploads {
+		totalBytes += u.File.Size
+	}
+	execTimeout := fileTransferTimeout(totalBytes)
+	return pushFilesBatchWithRunner(ctx, remoteDir, effMax, uploads, func(rctx context.Context, script string, stdin io.Reader) (string, error) {
+		out, stage, err := s.runRemoteScriptReaderWithTimeout(rctx, script, stdin, false, execTimeout)
+		if err != nil {
+			var exitErr *ssh.ExitError
+			if stage == sshStageRemoteRunning && !errors.As(err, &exitErr) {
+				return "", fmt.Errorf("remote batch upload status unknown (connection interrupted before OK_FILE receipt): %w", err)
+			}
+			return "", err
+		}
+		return out, nil
+	})
+}
+
 func (s *PersistentSSHSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {
 	uriSHA := sha256Hex(uriList)
-	script, err := BuildRemoteSetFilesClipboardScript(s.cfg.Display, remotePaths, len(uriList), uriSHA)
+	script, err := BuildRemoteSetFilesClipboardScript(s.effectiveDisplay(), remotePaths, len(uriList), uriSHA)
 	if err != nil {
 		return FilesClipboardResult{}, err
 	}
 	out, stage, err := s.runRemoteScript(ctx, script, uriList, false)
 	if err != nil {
+		s.clearCachedDisplay()
 		var exitErr *ssh.ExitError
 		if stage == sshStageRemoteRunning && !errors.As(err, &exitErr) {
 			return FilesClipboardResult{}, fmt.Errorf("remote clipboard commit status unknown (connection interrupted before OK_CLIP receipt): %w", err)
 		}
 		return FilesClipboardResult{}, err
 	}
-	return parseRemoteOKClipLine(out, len(uriList), uriSHA)
+	res, err := parseRemoteOKClipLine(out, len(uriList), uriSHA)
+	if err == nil {
+		s.cacheDisplay(res.Display)
+	}
+	return res, err
 }
 
 func (s *PersistentSSHSender) Close() error {
@@ -345,6 +454,7 @@ func (s *PersistentSSHSender) closeClientLocked() {
 		_ = s.client.Close()
 		s.client = nil
 	}
+	s.detectedDisplay = ""
 }
 
 func (s *PersistentSSHSender) evictClient(client *ssh.Client) {
@@ -362,6 +472,14 @@ func (s *PersistentSSHSender) runRemoteScript(ctx context.Context, script string
 }
 
 func (s *PersistentSSHSender) runRemoteScriptWithTimeout(ctx context.Context, script string, stdinData []byte, allowIdempotentRetry bool, customExecTimeout time.Duration) (string, sshExecStage, error) {
+	var stdin io.Reader
+	if stdinData != nil {
+		stdin = bytes.NewReader(stdinData)
+	}
+	return s.runRemoteScriptReaderWithTimeout(ctx, script, stdin, allowIdempotentRetry, customExecTimeout)
+}
+
+func (s *PersistentSSHSender) runRemoteScriptReaderWithTimeout(ctx context.Context, script string, stdin io.Reader, allowIdempotentRetry bool, customExecTimeout time.Duration) (string, sshExecStage, error) {
 	opCtx, cancel := s.effectiveContext(ctx)
 	defer cancel()
 
@@ -391,9 +509,10 @@ func (s *PersistentSSHSender) runRemoteScriptWithTimeout(ctx context.Context, sc
 			execTimeout = 25 * time.Second
 		}
 		execCtx, cancelExec := context.WithTimeout(opCtx, execTimeout)
-		out, stage, err := execSSHSession(execCtx, client, "sh -c "+shellSingleQuote(script), stdinData)
+		out, stage, err := execSSHSession(execCtx, client, "sh -c "+shellSingleQuote(script), stdin)
 		cancelExec()
 		if err == nil {
+			s.lastActivity.Store(time.Now().UnixNano())
 			return out, stage, nil
 		}
 		lastErr = err
@@ -403,6 +522,7 @@ func (s *PersistentSSHSender) runRemoteScriptWithTimeout(ctx context.Context, sc
 		// healthy SSH connection pooled and never retry.
 		var exitErr *ssh.ExitError
 		if errors.As(err, &exitErr) {
+			s.lastActivity.Store(time.Now().UnixNano())
 			return "", stage, err
 		}
 
@@ -416,15 +536,15 @@ func (s *PersistentSSHSender) runRemoteScriptWithTimeout(ctx context.Context, sc
 			return "", stage, lastErr
 		}
 		// Only retry once when an idle pooled connection failed before remote commit
-		// (or for read-only idempotent Check probes).
-		if !wasPooled || (stage != sshStageChannelOpen && !allowIdempotentRetry) {
+		// (or for read-only idempotent Check probes with no consumed stdin).
+		if !wasPooled || (stage != sshStageChannelOpen && (!allowIdempotentRetry || stdin != nil)) {
 			return "", stage, lastErr
 		}
 	}
 	return "", lastStage, lastErr
 }
 
-func execSSHSession(ctx context.Context, client *ssh.Client, command string, stdinData []byte) (string, sshExecStage, error) {
+func execSSHSession(ctx context.Context, client *ssh.Client, command string, stdin io.Reader) (string, sshExecStage, error) {
 	type openResult struct {
 		session *ssh.Session
 		err     error
@@ -454,8 +574,8 @@ func execSSHSession(ctx context.Context, client *ssh.Client, command string, std
 	}
 	defer session.Close()
 
-	if stdinData != nil {
-		session.Stdin = bytes.NewReader(stdinData)
+	if stdin != nil {
+		session.Stdin = stdin
 	}
 	stdout := newLimitedBuffer(MaxRemoteOutputBytes, func() {
 		_ = session.Close()
@@ -606,6 +726,7 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 		return nil, false, errors.New("SSH sender closed")
 	}
 	s.client = client
+	s.lastActivity.Store(time.Now().UnixNano())
 	stopCh := make(chan struct{})
 	s.keepaliveStop = stopCh
 	s.mu.Unlock()
@@ -754,27 +875,55 @@ func (s *PersistentSSHSender) dialOnce(ctx context.Context, hkCallback ssh.HostK
 }
 
 func (s *PersistentSSHSender) runKeepalive(client *ssh.Client, stopCh <-chan struct{}) {
-	ticker := time.NewTicker(25 * time.Second)
-	defer ticker.Stop()
+	const (
+		idleInterval = 60 * time.Second
+		replyTimeout = 10 * time.Second
+	)
+	idleTimer := time.NewTimer(idleInterval)
+	defer idleTimer.Stop()
+	replyTimer := time.NewTimer(replyTimeout)
+	if !replyTimer.Stop() {
+		select {
+		case <-replyTimer.C:
+		default:
+		}
+	}
+	defer replyTimer.Stop()
+
 	for {
 		select {
 		case <-stopCh:
 			return
-		case <-ticker.C:
+		case <-idleTimer.C:
+			if last := s.lastActivity.Load(); last > 0 {
+				if idle := time.Since(time.Unix(0, last)); idle < idleInterval {
+					idleTimer.Reset(idleInterval - idle)
+					continue
+				}
+			}
 			done := make(chan error, 1)
 			go func() {
 				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
 				done <- err
 			}()
+			replyTimer.Reset(replyTimeout)
 			select {
 			case <-stopCh:
 				return
 			case err := <-done:
+				if !replyTimer.Stop() {
+					select {
+					case <-replyTimer.C:
+					default:
+					}
+				}
 				if err != nil {
 					s.evictClient(client)
 					return
 				}
-			case <-time.After(10 * time.Second):
+				s.lastActivity.Store(time.Now().UnixNano())
+				idleTimer.Reset(idleInterval)
+			case <-replyTimer.C:
 				s.evictClient(client)
 				return
 			}
@@ -1428,8 +1577,13 @@ func promptPlainContext(ctx context.Context, prompt string) (string, error) {
 // original target alias and `-T` so ProxyJump, Include, Match, IdentityAgent,
 // and HostKeyAlias in ~/.ssh/config work identically to OpenSSH.
 type SystemSSHSender struct {
-	cfg      SSHConfig
-	resolved ResolvedSSH
+	cfg             SSHConfig
+	resolved        ResolvedSSH
+	mu              sync.Mutex
+	detectedDisplay string
+	controlDir      string
+	controlPath     string
+	controlInit     bool
 }
 
 func newSystemSSHSender(cfg SSHConfig, resolved ResolvedSSH) *SystemSSHSender {
@@ -1437,6 +1591,57 @@ func newSystemSSHSender(cfg SSHConfig, resolved ResolvedSSH) *SystemSSHSender {
 		cfg.SystemSSHBinary = "ssh"
 	}
 	return &SystemSSHSender{cfg: cfg, resolved: resolved}
+}
+
+func (s *SystemSSHSender) effectiveDisplay() string {
+	if s.cfg.Display != "" {
+		return s.cfg.Display
+	}
+	s.mu.Lock()
+	d := s.detectedDisplay
+	s.mu.Unlock()
+	return d
+}
+
+func (s *SystemSSHSender) cacheDisplay(disp string) {
+	if s.cfg.Display != "" || disp == "" {
+		return
+	}
+	s.mu.Lock()
+	s.detectedDisplay = disp
+	s.mu.Unlock()
+}
+
+func (s *SystemSSHSender) clearCachedDisplay() {
+	if s.cfg.Display != "" {
+		return
+	}
+	s.mu.Lock()
+	s.detectedDisplay = ""
+	s.mu.Unlock()
+}
+
+// ensureControlPath lazily allocates a private 0700 socket directory under /tmp
+// (keeping Unix socket path lengths safely under macOS's 104-byte SUN_LEN cap)
+// so consecutive OpenSSH invocations multiplex over a single persistent TCP+SSH master.
+func (s *SystemSSHSender) ensureControlPath() string {
+	if runtime.GOOS == "windows" || filepath.Base(s.cfg.SystemSSHBinary) != "ssh" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.controlInit {
+		return s.controlPath
+	}
+	s.controlInit = true
+	dir, err := os.MkdirTemp("/tmp", "cclip-")
+	if err != nil {
+		return ""
+	}
+	_ = os.Chmod(dir, 0700)
+	s.controlDir = dir
+	s.controlPath = filepath.Join(dir, "m-%C")
+	return s.controlPath
 }
 
 func (s *SystemSSHSender) Name() string {
@@ -1484,6 +1689,16 @@ func (s *SystemSSHSender) sshArgs(remoteCmd string) []string {
 			}
 		}
 	}
+	s.mu.Lock()
+	cp := s.controlPath
+	s.mu.Unlock()
+	if cp != "" {
+		args = append(args,
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPersist=120s",
+			"-o", "ControlPath="+cp,
+		)
+	}
 	args = append(args, "--", s.resolved.OriginalAlias)
 	if remoteCmd != "" {
 		args = append(args, remoteCmd)
@@ -1492,16 +1707,25 @@ func (s *SystemSSHSender) sshArgs(remoteCmd string) []string {
 }
 
 func (s *SystemSSHSender) runScript(ctx context.Context, script string, stdinData []byte) (string, error) {
+	var stdin io.Reader
+	if stdinData != nil {
+		stdin = bytes.NewReader(stdinData)
+	}
+	return s.runScriptReader(ctx, script, stdin)
+}
+
+func (s *SystemSSHSender) runScriptReader(ctx context.Context, script string, stdin io.Reader) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
+	_ = s.ensureControlPath()
 	args := s.sshArgs("sh -c " + shellSingleQuote(script))
 	cmd := exec.CommandContext(runCtx, s.cfg.SystemSSHBinary, args...)
-	if stdinData != nil {
-		cmd.Stdin = bytes.NewReader(stdinData)
+	if stdin != nil {
+		cmd.Stdin = stdin
 	}
 	stdout := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
 	stderr := newLimitedBuffer(MaxRemoteOutputBytes, cancelRun)
@@ -1525,19 +1749,43 @@ func (s *SystemSSHSender) runScript(ctx context.Context, script string, stdinDat
 }
 
 func (s *SystemSSHSender) Check(ctx context.Context) (string, error) {
-	return checkWithRunner(ctx, s.cfg.Display, s.runScript)
+	disp, err := checkWithRunner(ctx, s.effectiveDisplay(), s.runScript)
+	if err != nil {
+		s.clearCachedDisplay()
+		return "", err
+	}
+	s.cacheDisplay(disp)
+	return disp, nil
 }
 
 func (s *SystemSSHSender) HasPNG(ctx context.Context, expectedSHA256 string) (string, bool, error) {
-	return hasPNGWithRunner(ctx, s.cfg.Display, expectedSHA256, s.runScript)
+	disp, hit, err := hasPNGWithRunner(ctx, s.effectiveDisplay(), expectedSHA256, s.runScript)
+	if err != nil {
+		s.clearCachedDisplay()
+		return "", false, err
+	}
+	s.cacheDisplay(disp)
+	return disp, hit, nil
 }
 
 func (s *SystemSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	return pushPNGWithRunner(ctx, s.cfg.Display, s.cfg.MaxBytes, pngData, s.runScript)
+	res, err := pushPNGWithRunner(ctx, s.effectiveDisplay(), s.cfg.MaxBytes, pngData, s.runScript)
+	if err != nil {
+		s.clearCachedDisplay()
+		return PushResult{}, err
+	}
+	s.cacheDisplay(res.Display)
+	return res, nil
 }
 
 func (s *SystemSSHSender) CheckFiles(ctx context.Context, files []RemoteFileSpec, expectedURIListSHA256 string) (RemoteFilesStatus, error) {
-	return checkFilesWithRunner(ctx, s.cfg.Display, files, expectedURIListSHA256, s.runScript)
+	st, err := checkFilesWithRunner(ctx, s.effectiveDisplay(), files, expectedURIListSHA256, s.runScript)
+	if err != nil {
+		s.clearCachedDisplay()
+		return RemoteFilesStatus{}, err
+	}
+	s.cacheDisplay(st.Display)
+	return st, nil
 }
 
 func (s *SystemSSHSender) PushFile(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, data []byte) (FilePushResult, error) {
@@ -1548,10 +1796,57 @@ func (s *SystemSSHSender) PushFile(ctx context.Context, remoteDir string, maxFil
 	return pushFileWithRunner(ctx, remoteDir, effMax, file, data, s.runScript)
 }
 
+func (s *SystemSSHSender) PushFileReader(ctx context.Context, remoteDir string, maxFileBytes int64, file PreparedFile, r io.Reader) (FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = s.cfg.MaxFileBytes
+	}
+	return pushFileReaderWithRunner(ctx, remoteDir, effMax, file, r, s.runScriptReader)
+}
+
+func (s *SystemSSHSender) PushFilesBatch(ctx context.Context, remoteDir string, maxFileBytes int64, uploads []BatchFileUpload) ([]FilePushResult, error) {
+	effMax := maxFileBytes
+	if effMax <= 0 {
+		effMax = s.cfg.MaxFileBytes
+	}
+	return pushFilesBatchWithRunner(ctx, remoteDir, effMax, uploads, s.runScriptReader)
+}
+
 func (s *SystemSSHSender) SetFilesClipboard(ctx context.Context, remotePaths []string, uriList []byte) (FilesClipboardResult, error) {
-	return setFilesClipboardWithRunner(ctx, s.cfg.Display, remotePaths, uriList, s.runScript)
+	res, err := setFilesClipboardWithRunner(ctx, s.effectiveDisplay(), remotePaths, uriList, s.runScript)
+	if err != nil {
+		s.clearCachedDisplay()
+		return FilesClipboardResult{}, err
+	}
+	s.cacheDisplay(res.Display)
+	return res, nil
 }
 
 func (s *SystemSSHSender) Close() error {
+	s.mu.Lock()
+	cp := s.controlPath
+	dir := s.controlDir
+	s.controlPath = ""
+	s.controlDir = ""
+	s.mu.Unlock()
+	if cp != "" {
+		exitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		args := []string{"-O", "exit", "-o", "ControlPath=" + cp}
+		if s.cfg.SSHConfigPath != "" {
+			args = append(args, "-F", expandHomePath(s.cfg.SSHConfigPath))
+		}
+		if s.resolved.ExplicitUser != "" {
+			args = append(args, "-l", s.resolved.ExplicitUser)
+		}
+		if s.resolved.ExplicitPort > 0 {
+			args = append(args, "-p", strconv.Itoa(s.resolved.ExplicitPort))
+		}
+		args = append(args, "--", s.resolved.OriginalAlias)
+		_ = exec.CommandContext(exitCtx, s.cfg.SystemSSHBinary, args...).Run()
+		cancel()
+	}
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
 	return nil
 }

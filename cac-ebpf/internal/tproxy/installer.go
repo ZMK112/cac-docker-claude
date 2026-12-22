@@ -102,8 +102,9 @@ func RenderNFTablesRules(cfg InstallConfig) (string, error) {
 	// Priority mangle (-150) runs before filter (0) and dstnat (-100), keeping TPROXY cleanly layered.
 	b.WriteString("    type filter hook prerouting priority mangle; policy accept;\n")
 	b.WriteString("    iifname \"lo\" return\n")
-	// Scope strictly to IPv4 so IPv6 sockets/marks (e.g. sing-box IPv6) are never modified.
+	// Scope strictly to IPv4 TCP so IPv6, UDP (DNS/QUIC), and ICMP bypass the rest of this chain immediately.
 	b.WriteString("    meta nfproto != ipv4 return\n")
+	b.WriteString("    meta l4proto != tcp return\n")
 	b.WriteString("    meta mark 0x1022 return\n")
 	b.WriteString("    meta mark 0x2023 return\n")
 	b.WriteString("    meta mark 0x2024 return\n")

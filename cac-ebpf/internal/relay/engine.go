@@ -101,23 +101,26 @@ func relayBidirectional(
 		}
 	}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 1)
 	go func() {
-		errCh <- oneWay(upstream, client, collector)
-	}()
-	go func() {
-		errCh <- oneWay(client, upstream, collector)
+		err := oneWay(upstream, client, collector)
+		if err != nil {
+			// Unblock the reverse direction promptly on one-sided RST or write failure
+			// so a wedged peer cannot leak goroutines and session slots.
+			past := time.Now().Add(-time.Second)
+			_ = client.SetDeadline(past)
+			_ = upstream.SetDeadline(past)
+		}
+		errCh <- err
 	}()
 
-	err1 := <-errCh
-	if err1 != nil {
-		// Unblock the reverse goroutine promptly on one-sided RST or write failure
-		// so a wedged peer cannot leak goroutines and session slots.
+	err2 := oneWay(client, upstream, collector)
+	if err2 != nil {
 		past := time.Now().Add(-time.Second)
 		_ = client.SetDeadline(past)
 		_ = upstream.SetDeadline(past)
 	}
-	err2 := <-errCh
+	err1 := <-errCh
 	return errors.Join(err1, err2)
 }
 

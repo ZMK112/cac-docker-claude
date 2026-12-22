@@ -110,18 +110,39 @@ func (b *limitedBuffer) Bytes() []byte {
 	return out
 }
 
-func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+// TakeBytes returns the accumulated bytes without copying and detaches the internal buffer.
+// Callers must ensure no further writes can occur on b after calling TakeBytes.
+func (b *limitedBuffer) TakeBytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.buf.Bytes()
+	b.buf = bytes.Buffer{}
+	return out
+}
+
+func readAllBoundedWithHint(r io.Reader, maxBytes int64, sizeHint int64) ([]byte, error) {
 	if maxBytes <= 0 || maxBytes > MaxHardRawInputBytes {
 		maxBytes = MaxHardRawInputBytes
 	}
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	var buf bytes.Buffer
+	if sizeHint > 0 {
+		if sizeHint > maxBytes {
+			sizeHint = maxBytes
+		}
+		buf.Grow(int(sizeHint) + 1)
+	}
+	n, err := io.Copy(&buf, io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > maxBytes {
+	if n > maxBytes {
 		return nil, fmt.Errorf("%w (exceeds %d bytes)", ErrImageTooLarge, maxBytes)
 	}
-	return data, nil
+	return buf.Bytes(), nil
+}
+
+func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	return readAllBoundedWithHint(r, maxBytes, 0)
 }
 
 func readFileBounded(path string, maxBytes int64) ([]byte, error) {
@@ -134,10 +155,14 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 	}
 	defer f.Close()
 
-	if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() && info.Size() > maxBytes {
-		return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, info.Size(), maxBytes)
+	var sizeHint int64
+	if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() {
+		if info.Size() > maxBytes {
+			return nil, fmt.Errorf("%w (%d > %d bytes)", ErrImageTooLarge, info.Size(), maxBytes)
+		}
+		sizeHint = info.Size()
 	}
-	return readAllBounded(f, maxBytes)
+	return readAllBoundedWithHint(f, maxBytes, sizeHint)
 }
 
 func readBoundedLine(r *bufio.Reader, maxLen int) (string, error) {
