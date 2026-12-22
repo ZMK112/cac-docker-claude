@@ -2,7 +2,7 @@
 # requires explicit opt-in on native Linux hosts).
 services:
   dind:
-    image: ${CAC_DIND_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind:v0.2.39}
+    image: ${CAC_DIND_IMAGE:-ghcr.io/zmk112/cac-docker-claude-dind:v0.2.40}
     environment:
       CAC_DIND_MODE: privileged
     privileged: true
