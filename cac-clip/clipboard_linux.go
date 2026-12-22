@@ -51,34 +51,50 @@ func parseLinuxClipboardFilePaths(mime string, raw []byte) []string {
 	return parseURIListFilePaths(raw)
 }
 
+type lookPathCacheEntry struct {
+	ok      bool
+	expires time.Time
+}
+
 var (
 	lookPathCacheMu   sync.Mutex
 	lookPathCachePATH string
-	lookPathCache     = make(map[string]bool)
+	lookPathCache     = make(map[string]lookPathCacheEntry)
 )
 
 func hasClipboardTool(name string) bool {
 	curPath := os.Getenv("PATH")
+	now := time.Now()
 	lookPathCacheMu.Lock()
 	if lookPathCachePATH != curPath {
 		lookPathCachePATH = curPath
 		clear(lookPathCache)
 	}
-	if ok, found := lookPathCache[name]; found {
+	if entry, found := lookPathCache[name]; found && now.Before(entry.expires) {
 		lookPathCacheMu.Unlock()
-		return ok
+		return entry.ok
 	}
 	lookPathCacheMu.Unlock()
 
 	_, err := exec.LookPath(name)
 	ok := err == nil
+	ttl := 5 * time.Second
+	if ok {
+		ttl = 60 * time.Second
+	}
 
 	lookPathCacheMu.Lock()
 	if lookPathCachePATH == curPath {
-		lookPathCache[name] = ok
+		lookPathCache[name] = lookPathCacheEntry{ok: ok, expires: time.Now().Add(ttl)}
 	}
 	lookPathCacheMu.Unlock()
 	return ok
+}
+
+func invalidateClipboardTool(name string) {
+	lookPathCacheMu.Lock()
+	delete(lookPathCache, name)
+	lookPathCacheMu.Unlock()
 }
 
 func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
@@ -102,7 +118,12 @@ func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPaylo
 	}
 
 	if hasClipboardTool("xclip") {
-		return readXclipClipboardPayload(maxImageBytes, maxFileBytes)
+		payload, err := readXclipClipboardPayload(maxImageBytes, maxFileBytes)
+		if err != nil && errors.Is(err, exec.ErrNotFound) {
+			invalidateClipboardTool("xclip")
+			return readX11ClipboardPayloadPureGo(maxImageBytes, maxFileBytes)
+		}
+		return payload, err
 	}
 	return readX11ClipboardPayloadPureGo(maxImageBytes, maxFileBytes)
 }
@@ -315,7 +336,9 @@ func readX11ClipboardRawPureGo(maxImageBytes int, includeFiles bool) (filePaths 
 	}
 	defer xproto.DestroyWindow(conn, win)
 
-	evCh := startX11EventPump(conn)
+	pumpDone := make(chan struct{})
+	defer close(pumpDone)
+	evCh := startX11EventPump(conn, pumpDone)
 
 	// Pipeline InternAtom requests for CLIPBOARD, TARGETS, CAC_CLIP_DATA, and INCR into one RTT.
 	cClipboard := xproto.InternAtom(conn, false, uint16(len("CLIPBOARD")), "CLIPBOARD")
@@ -348,25 +371,41 @@ func readX11ClipboardRawPureGo(maxImageBytes int, includeFiles bool) (filePaths 
 		return nil, nil, ErrNoImage
 	}
 
-	// Pipeline GetAtomName cookies so N target atoms resolve in a single X11 round-trip.
-	cookies := make([]xproto.GetAtomNameCookie, 0, len(targetsRaw)/4)
+	// Pipeline GetAtomName cookies so N target atoms resolve in a single X11 round-trip,
+	// retaining each atom ID so we never re-intern already-resolved target atoms.
+	type atomCookiePair struct {
+		id     xproto.Atom
+		cookie xproto.GetAtomNameCookie
+	}
+	cookies := make([]atomCookiePair, 0, len(targetsRaw)/4)
 	for i := 0; i+4 <= len(targetsRaw); i += 4 {
 		atomID := xproto.Atom(uint32(targetsRaw[i]) | uint32(targetsRaw[i+1])<<8 | uint32(targetsRaw[i+2])<<16 | uint32(targetsRaw[i+3])<<24)
 		if atomID == 0 {
 			continue
 		}
-		cookies = append(cookies, xproto.GetAtomName(conn, atomID))
+		cookies = append(cookies, atomCookiePair{id: atomID, cookie: xproto.GetAtomName(conn, atomID)})
 	}
 	availNames := make([]string, 0, len(cookies))
-	for _, c := range cookies {
-		if rep, rerr := c.Reply(); rerr == nil {
+	availAtoms := make(map[string]xproto.Atom, len(cookies))
+	for _, pair := range cookies {
+		if rep, rerr := pair.cookie.Reply(); rerr == nil {
 			availNames = append(availNames, rep.Name)
+			if _, exists := availAtoms[rep.Name]; !exists {
+				availAtoms[rep.Name] = pair.id
+			}
 		}
+	}
+
+	resolveTargetAtom := func(name string) (xproto.Atom, error) {
+		if id, ok := availAtoms[name]; ok && id != 0 {
+			return id, nil
+		}
+		return internAtom(conn, name)
 	}
 
 	if includeFiles {
 		for _, fmime := range pickAvailableFileMIMEs(availNames) {
-			atomFileMime, aerr := internAtom(conn, fmime)
+			atomFileMime, aerr := resolveTargetAtom(fmime)
 			if aerr != nil {
 				continue
 			}
@@ -387,7 +426,7 @@ func readX11ClipboardRawPureGo(maxImageBytes int, includeFiles bool) (filePaths 
 	if mime == "" {
 		return nil, nil, ErrNoImage
 	}
-	atomMime, err := internAtom(conn, mime)
+	atomMime, err := resolveTargetAtom(mime)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -434,7 +473,7 @@ type x11EventMsg struct {
 	err xgb.Error
 }
 
-func startX11EventPump(conn *xgb.Conn) <-chan x11EventMsg {
+func startX11EventPump(conn *xgb.Conn, done <-chan struct{}) <-chan x11EventMsg {
 	ch := make(chan x11EventMsg, 16)
 	go func() {
 		defer close(ch)
@@ -443,7 +482,11 @@ func startX11EventPump(conn *xgb.Conn) <-chan x11EventMsg {
 			if ev == nil && xerr == nil {
 				return
 			}
-			ch <- x11EventMsg{ev: ev, err: xerr}
+			select {
+			case ch <- x11EventMsg{ev: ev, err: xerr}:
+			case <-done:
+				return
+			}
 		}
 	}()
 	return ch
@@ -522,7 +565,7 @@ func readX11PropertyLoop(
 			}
 		}
 		totalExpected := int64(buf.Len()) + int64(len(rep.Value)) + int64(rep.BytesAfter)
-		if maxRawBytes > 0 && totalExpected > maxRawBytes {
+		if maxRawBytes >= 0 && totalExpected > maxRawBytes {
 			if deleteAfter && deleteProp != nil {
 				deleteProp()
 			}

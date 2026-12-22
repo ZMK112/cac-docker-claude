@@ -1903,6 +1903,72 @@ class FingerprintHookTests(unittest.TestCase):
                 "aHost": "report-host-01",
             })
 
+    def test_v0241_codex_review_fixes_virtual_fh_close_encoded_readdir_proc_cwd_and_invalid_path_obj(self) -> None:
+        env = os.environ.copy()
+        env["NODE_OPTIONS"] = f"--require {HOOK}"
+        env["CAC_HOSTNAME"] = "demo-host-v41"
+        script = r"""
+        const fs = require('fs');
+        const fsp = fs.promises;
+        (async () => {
+          // 1) Closing an old virtual FileHandle twice must NOT delete a newer handle reusing the same FD.
+          const fhA = await fsp.open('/etc/hostname', 'r');
+          const fdA = fhA.fd;
+          await fhA.close();
+          const fhB = await fsp.open('/etc/hostname', 'r');
+          const fdB = fhB.fd;
+          const sizeBefore = fs.fstatSync(fhB.fd).size;
+          await fhA.close().catch(() => {});
+          const sizeAfter = fs.fstatSync(fhB.fd).size;
+          await fhB.close();
+
+          // 2) Encoded readdir (hex / base64) must still filter /.dockerenv and /.containerenv.
+          const hexRoot = fs.readdirSync('/', { encoding: 'hex' });
+          const b64Root = fs.readdirSync('/', { encoding: 'base64' });
+          const hexHasDocker = hexRoot.includes(Buffer.from('.dockerenv').toString('hex'));
+          const b64HasDocker = b64Root.includes(Buffer.from('.dockerenv').toString('base64'));
+
+          // 3) Async readdir on /proc/self/cwd captures cwd before process.chdir().
+          const origCwd = process.cwd();
+          process.chdir('/');
+          const p = fsp.readdir('/proc/self/cwd');
+          process.chdir('/tmp');
+          const procCwdEntries = await p;
+          process.chdir(origCwd);
+          const procCwdHasDocker = procCwdEntries.includes('.dockerenv');
+
+          // 4) Arbitrary objects with toString() must match native Node validation (not spoof paths).
+          const fakeObj = { toString() { return '/etc/passwd'; } };
+          const objExists = fs.existsSync(fakeObj);
+          let objStatCode = 'OK';
+          try { fs.statSync(fakeObj); } catch (e) { objStatCode = e.code || 'ERR'; }
+
+          // 5) Async fsp.stat on plain file works without sync blocking.
+          const stAsync = await fsp.stat('/etc/passwd');
+
+          console.log(JSON.stringify({
+            fdReused: fdA === fdB,
+            sizeBefore,
+            sizeAfter,
+            hexHasDocker,
+            b64HasDocker,
+            procCwdHasDocker,
+            objExists,
+            objStatCode,
+            stAsyncIsFile: stAsync.isFile(),
+          }));
+        })().catch((e) => { console.error(e); process.exit(1); });
+        """
+        out = json.loads(subprocess.check_output(["node", "-e", script], env=env, text=True))
+        self.assertGreater(out["sizeBefore"], 0)
+        self.assertEqual(out["sizeAfter"], out["sizeBefore"])
+        self.assertFalse(out["hexHasDocker"])
+        self.assertFalse(out["b64HasDocker"])
+        self.assertFalse(out["procCwdHasDocker"])
+        self.assertFalse(out["objExists"])
+        self.assertEqual(out["objStatCode"], "ERR_INVALID_ARG_TYPE")
+        self.assertTrue(out["stAsyncIsFile"])
+
 
 if __name__ == "__main__":
     unittest.main()

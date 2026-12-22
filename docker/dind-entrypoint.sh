@@ -186,9 +186,10 @@ write_daemon_json() {
     printf '    "buildkit": true\n'
     printf '  },\n'
     buildkit_keep="${CAC_DIND_BUILDKIT_KEEP_STORAGE:-10GB}"
-    case "$buildkit_keep" in
-      ''|*[!0-9A-Za-z.]*) buildkit_keep="10GB" ;;
-    esac
+    if ! printf '%s' "$buildkit_keep" | grep -qiE '^[0-9]+(\.[0-9]+)?(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB|K|M|G|T)?$'; then
+      echo "warning: invalid CAC_DIND_BUILDKIT_KEEP_STORAGE (${buildkit_keep}); falling back to 10GB" >&2
+      buildkit_keep="10GB"
+    fi
     printf '  "builder": {\n'
     printf '    "gc": {\n'
     printf '      "enabled": true,\n'
@@ -595,13 +596,16 @@ if [ "$CAC_DIND_MODE" = "rootless" ]; then
     echo "error: CAC_DIND_SOCK_UID (${CAC_DIND_SOCK_UID}) collides with system user '${conflict_user}' in DinD image" >&2
     exit 1
   fi
+  conflict_group="$(awk -F: -v g="$CAC_DIND_SOCK_GID" '$1 != "rootless" && $3 == g {print $1; exit}' /etc/group 2>/dev/null || true)"
+  if [ -n "$conflict_group" ]; then
+    echo "error: CAC_DIND_SOCK_GID (${CAC_DIND_SOCK_GID}) collides with system group '${conflict_group}' in DinD image" >&2
+    exit 1
+  fi
   cur_rootless_uid="$(awk -F: '$1=="rootless"{print $3; exit}' /etc/passwd 2>/dev/null || true)"
   cur_rootless_gid="$(awk -F: '$1=="rootless"{print $4; exit}' /etc/passwd 2>/dev/null || true)"
   if [ "$cur_rootless_uid" != "$CAC_DIND_SOCK_UID" ] || [ "$cur_rootless_gid" != "$CAC_DIND_SOCK_GID" ]; then
     sed -i "s|^rootless:x:[0-9]*:[0-9]*:|rootless:x:${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}:|" /etc/passwd
-    if ! grep -qE "^[^:]+:x:${CAC_DIND_SOCK_GID}:" /etc/group; then
-      sed -i "s|^rootless:x:[0-9]*:|rootless:x:${CAC_DIND_SOCK_GID}:|" /etc/group
-    fi
+    sed -i "s|^rootless:x:[0-9]*:|rootless:x:${CAC_DIND_SOCK_GID}:|" /etc/group
   fi
   chown "${CAC_DIND_SOCK_UID}:${CAC_DIND_SOCK_GID}" "$CAC_DIND_SOCK_DIR"
   chmod 2750 "$CAC_DIND_SOCK_DIR"

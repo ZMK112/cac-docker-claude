@@ -332,3 +332,47 @@ func TestSharedSockmapReactorMultiSessionRDHUPAndShutdown(t *testing.T) {
 		t.Fatalf("shared reactor test failed: %v", e)
 	}
 }
+
+func TestV0241CodexReviewFixes_RLimitModeBudgetAndReactorClosedReject(t *testing.T) {
+	// P1 #2: CheckRLimitNoFileForMode reserves 6 FDs/session for splice/sockmap vs 2 FDs/session for copy.
+	effCopy, limit, err := CheckRLimitNoFileForMode(1<<20, ModeCopy)
+	if err != nil {
+		t.Fatalf("CheckRLimitNoFileForMode(copy): %v", err)
+	}
+	effSplice, _, err := CheckRLimitNoFileForMode(1<<20, ModeSplice)
+	if err != nil {
+		t.Fatalf("CheckRLimitNoFileForMode(splice): %v", err)
+	}
+	effSockmap, _, err := CheckRLimitNoFileForMode(1<<20, ModeSockmap)
+	if err != nil {
+		t.Fatalf("CheckRLimitNoFileForMode(sockmap): %v", err)
+	}
+	if limit > 128 && effCopy <= effSplice {
+		t.Fatalf("expected copy budget (%d) > splice budget (%d) for RLIMIT_NOFILE=%d", effCopy, effSplice, limit)
+	}
+	if effSplice != effSockmap {
+		t.Fatalf("expected sockmap budget (%d) to match splice fallback budget (%d)", effSockmap, effSplice)
+	}
+
+	// Perf #9: BPF map scaling helper scales above 4096 and caps at 65536.
+	if got := sockmapMapEntriesForSessions(512); got != 4096 {
+		t.Fatalf("sockmapMapEntriesForSessions(512) = %d, want 4096", got)
+	}
+	if got := sockmapMapEntriesForSessions(3000); got != 8192 {
+		t.Fatalf("sockmapMapEntriesForSessions(3000) = %d, want 8192", got)
+	}
+	if got := sockmapMapEntriesForSessions(100000); got != 65536 {
+		t.Fatalf("sockmapMapEntriesForSessions(100000) = %d, want 65536", got)
+	}
+
+	// P1 #3: Once reactor terminates, registerSession rejects new sessions immediately.
+	reactor, err := newSockmapReactor(&SockmapEngine{})
+	if err != nil {
+		t.Fatalf("newSockmapReactor: %v", err)
+	}
+	reactor.close()
+	_, pCli, pUp, _ := tcpPair(t)
+	if _, _, _, rerr := reactor.registerSession(pCli, pUp, 1, 2); rerr == nil {
+		t.Fatal("expected registerSession to fail on closed/terminated reactor")
+	}
+}

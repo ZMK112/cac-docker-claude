@@ -47,18 +47,21 @@ type Engine interface {
 	Close() error
 }
 
-// NewEngine constructs the requested relay engine.
-// If mode is ModeSockmap and allowFallbackToSplice is true, initialization failures
-// (e.g., missing CAP_BPF or unsupported kernel) return a C1 splice engine plus a
-// non-empty fallbackReason so callers can record degraded state truthfully.
+// NewEngine constructs the requested relay engine with default BPF map capacity.
 func NewEngine(mode Mode, collector *metrics.Collector, allowFallbackToSplice bool) (eng Engine, fallbackReason string, err error) {
+	return NewEngineWithCapacity(mode, collector, allowFallbackToSplice, 0)
+}
+
+// NewEngineWithCapacity constructs the requested relay engine, sizing BPF sockmap
+// maps to accommodate maxSessions when mode is ModeSockmap.
+func NewEngineWithCapacity(mode Mode, collector *metrics.Collector, allowFallbackToSplice bool, maxSessions int) (eng Engine, fallbackReason string, err error) {
 	switch mode {
 	case ModeCopy:
 		return NewCopyEngine(collector), "", nil
 	case ModeSplice:
 		return NewSpliceEngine(collector), "", nil
 	case ModeSockmap:
-		sm, smErr := NewSockmapEngine(collector)
+		sm, smErr := NewSockmapEngineWithCapacity(collector, maxSessions)
 		if smErr == nil {
 			return sm, "", nil
 		}

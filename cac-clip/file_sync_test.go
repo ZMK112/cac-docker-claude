@@ -1238,3 +1238,90 @@ func TestBuildRemotePushFilesBatchScript_EndToEndAndDedupCacheNoOpWrite(t *testi
 		t.Fatalf("expected unchanged RecordFiles call to skip rewriting cache file (mtime changed %v -> %v)", oldTime, st.ModTime())
 	}
 }
+
+func TestV0241CodexReviewFixes_RemoteDisplayAtomicBatchAndDedupBudget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test requires Unix shell")
+	}
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	tmp := t.TempDir()
+
+	// 1. P1 #1: resolveRemoteDisplaySnippet must NOT mangle `%%` inside _read_env_val via fmt.Sprintf.
+	envFile := filepath.Join(tmp, "runtime.env")
+	if err := os.WriteFile(envFile, []byte("export DISPLAY=\":99\"\nexport XAUTHORITY='/tmp/xauth-file'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snippet := resolveRemoteDisplaySnippet("")
+	probeScript := snippet + fmt.Sprintf("\nprintf 'D=%%s|X=%%s\\n' \"$(_read_env_val %s 'export DISPLAY=')\" \"$(_read_env_val %s 'export XAUTHORITY=')\"\n",
+		shellSingleQuote(envFile), shellSingleQuote(envFile))
+	cmd := exec.Command(shPath, "-c", probeScript)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("_read_env_val probe failed: %v (out=%q)", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "D=:99|X=/tmp/xauth-file" {
+		t.Fatalf("_read_env_val truncated values: got %q, want %q", got, "D=:99|X=/tmp/xauth-file")
+	}
+
+	// 2. P2 #7: Batch upload stages all files before committing; failure on file 2 leaves 0 files committed on disk.
+	remoteDir := filepath.Join(tmp, "atomic-batch")
+	f1 := []byte("first-file-payload")
+	f2 := []byte("second-file-payload")
+	sha1 := sha256Hex(f1)
+	badSHA2 := strings.Repeat("0", 64)
+	specs := []RemoteBatchFileSpec{
+		{SHAPrefix: sha1[:16], SafeName: "first.txt", Size: int64(len(f1)), SHA256: sha1},
+		{SHAPrefix: badSHA2[:16], SafeName: "second.txt", Size: int64(len(f2)), SHA256: badSHA2},
+	}
+	batchScript, err := BuildRemotePushFilesBatchScript(remoteDir, specs, DefaultMaxFileBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bcmd := exec.Command(shPath, "-c", batchScript)
+	bcmd.Stdin = bytes.NewReader(append(append([]byte{}, f1...), f2...))
+	if _, berr := bcmd.CombinedOutput(); berr == nil {
+		t.Fatal("expected batch with mismatched file 2 digest to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(remoteDir, sha1[:16], "first.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected file 1 NOT to be committed when file 2 failed, statErr=%v", statErr)
+	}
+
+	// 3. P2 #13: writeDedupCacheFile enforces maxDedupCacheBytes so loadDedupCache always succeeds.
+	oversizeRecs := make(map[string]dedupRecord)
+	for ti := 0; ti < maxDedupTargets; ti++ {
+		target := fmt.Sprintf("ssh:user@host%d.example.com:22", ti)
+		filesMap := make(map[string]fileDedupRecord, maxDedupFilesPerTarget)
+		for fi := 0; fi < maxDedupFilesPerTarget; fi++ {
+			rp := fmt.Sprintf("/tmp/cac-clip/files/%016x/%s-%02d.txt", fi, strings.Repeat("longname", 20), fi)
+			filesMap[rp] = fileDedupRecord{
+				RemotePath:    rp,
+				SHA256:        sha1,
+				Bytes:         123,
+				UpdatedAtUnix: int64(1000 + ti*100 + fi),
+			}
+		}
+		oversizeRecs[target] = dedupRecord{
+			Target:        target,
+			UpdatedAtUnix: int64(2000 + ti),
+			Files:         filesMap,
+		}
+	}
+	cacheFile := filepath.Join(tmp, "budget-cache.json")
+	if err := writeDedupCacheFile(cacheFile, oversizeRecs); err != nil {
+		t.Fatalf("writeDedupCacheFile oversize: %v", err)
+	}
+	info, err := os.Stat(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > maxDedupCacheBytes {
+		t.Fatalf("dedup cache file size %d exceeds loader limit %d", info.Size(), maxDedupCacheBytes)
+	}
+	reloaded := loadDedupCache(cacheFile)
+	if len(reloaded.records) == 0 {
+		t.Fatal("expected loadDedupCache to reload trimmed cache without dropping all state")
+	}
+}

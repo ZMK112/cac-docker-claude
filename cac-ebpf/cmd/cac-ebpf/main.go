@@ -134,12 +134,12 @@ func main() {
 		logger.Fatalf("%v", err)
 	}
 
-	effMax, nofileLimit, err := relay.CheckRLimitNoFile(*maxSessions)
+	effMax, nofileLimit, err := relay.CheckRLimitNoFileForMode(*maxSessions, reqMode)
 	if err != nil {
 		logger.Fatalf("FD budget check failed: %v", err)
 	}
 	if effMax < *maxSessions {
-		logger.Printf("capped max-sessions from %d to %d based on RLIMIT_NOFILE=%d", *maxSessions, effMax, nofileLimit)
+		logger.Printf("capped max-sessions from %d to %d based on RLIMIT_NOFILE=%d (mode=%s)", *maxSessions, effMax, nofileLimit, reqMode)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -147,7 +147,7 @@ func main() {
 
 	// Initialize relay engine once (with optional truthful fallback from sockmap -> splice).
 	collector := metrics.NewCollector(string(reqMode), string(reqMode), "", effMax)
-	eng, fallbackReason, err := relay.NewEngine(reqMode, collector, *fallbackToSplice)
+	eng, fallbackReason, err := relay.NewEngineWithCapacity(reqMode, collector, *fallbackToSplice, effMax)
 	if err != nil {
 		logger.Fatalf("init relay engine (%s): %v", reqMode, err)
 	}

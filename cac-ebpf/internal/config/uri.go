@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var schemePrefixRe = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*)://`)
 
 // UpstreamSOCKS5 holds parsed upstream SOCKS5 connection details.
 // String() intentionally redacts credentials so secrets never leak to logs.
@@ -73,14 +76,17 @@ func ParseSOCKS5URI(raw string) (UpstreamSOCKS5, error) {
 
 	var cfg UpstreamSOCKS5
 	var err error
-	if idx := strings.Index(uri, "://"); idx != -1 {
-		scheme := strings.ToLower(uri[:idx])
+	if m := schemePrefixRe.FindStringSubmatch(uri); len(m) == 2 {
+		scheme := strings.ToLower(m[1])
 		switch scheme {
 		case "socks5", "socks5h":
 			cfg, err = parseSOCKS5URL(uri)
 		case "socks":
 			cfg, err = parseSocksScheme(uri)
 		default:
+			if len(scheme) > 24 {
+				scheme = scheme[:24]
+			}
 			return UpstreamSOCKS5{}, fmt.Errorf("unsupported non-SOCKS5 protocol scheme: %q", scheme)
 		}
 	} else {

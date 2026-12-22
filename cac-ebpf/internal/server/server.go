@@ -78,6 +78,7 @@ func snapshotCountersEqual(a, b metrics.Snapshot) bool {
 		a.TotalRejectedPolicy != b.TotalRejectedPolicy ||
 		a.TotalRejectedLimit != b.TotalRejectedLimit ||
 		a.TotalHandshakeErrors != b.TotalHandshakeErrors ||
+		a.TotalRelayErrors != b.TotalRelayErrors ||
 		a.TotalCompleted != b.TotalCompleted ||
 		a.BytesCopy != b.BytesCopy ||
 		a.BytesSplice != b.BytesSplice ||
@@ -105,7 +106,9 @@ func (r *statusFileReporter) write(shutdown bool) {
 	snap := r.collector.Snapshot()
 	now := time.Now()
 
-	const idleHeartbeat = 10 * time.Second
+	// Keep idle heartbeat well below the 10s CheckStatusFreshness ceiling so scheduling
+	// or filesystem jitter cannot trigger false stale-status alarms.
+	const idleHeartbeat = 5 * time.Second
 	r.mu.Lock()
 	if !shutdown && !r.failing && r.hasWritten &&
 		now.Sub(r.lastWriteTime) < idleHeartbeat &&
@@ -297,20 +300,31 @@ func (s *Server) dialUpstream(ctx context.Context) (net.Conn, error) {
 	if s.upstreamIsIP {
 		return s.dialer.DialContext(ctx, "tcp4", s.upstreamAddr)
 	}
+	// Enforce one overall DialTimeout ceiling across cached-IP attempt, DNS resolution,
+	// and all resolved IPv4 candidate dials so multi-A-record failures never multiply timeout.
+	dialCtx := ctx
+	var cancel context.CancelFunc
+	if s.opts.DialTimeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, s.opts.DialTimeout)
+		defer cancel()
+	}
+
 	now := time.Now()
 	s.dnsMu.Lock()
 	cached := s.cachedUpAddr
 	fresh := cached != "" && now.Before(s.cachedUpUntil)
 	s.dnsMu.Unlock()
 
+	failedCached := ""
 	if fresh {
-		conn, err := s.dialer.DialContext(ctx, "tcp4", cached)
+		conn, err := s.dialer.DialContext(dialCtx, "tcp4", cached)
 		if err == nil {
 			return conn, nil
 		}
-		if ctx.Err() != nil {
+		if dialCtx.Err() != nil {
 			return nil, err
 		}
+		failedCached = cached
 		// Invalidate stale cached IP and fall through to fresh resolution.
 		s.dnsMu.Lock()
 		if s.cachedUpAddr == cached {
@@ -324,35 +338,70 @@ func (s *Server) dialUpstream(ctx context.Context) (net.Conn, error) {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	ips, err := resolver.LookupIP(ctx, "ip4", s.opts.Upstream.Host)
+	ips, err := resolver.LookupIP(dialCtx, "ip4", s.opts.Upstream.Host)
 	if err == nil && len(ips) > 0 {
+		candidates := make([]string, 0, len(ips))
 		for _, ip := range ips {
 			if v4 := ip.To4(); v4 != nil {
-				resolvedAddr := net.JoinHostPort(v4.String(), s.upstreamPort)
-				conn, derr := s.dialer.DialContext(ctx, "tcp4", resolvedAddr)
-				if derr == nil {
-					s.dnsMu.Lock()
-					s.cachedUpAddr = resolvedAddr
-					s.cachedUpUntil = time.Now().Add(upstreamDNSCacheTTL)
-					s.dnsMu.Unlock()
-					return conn, nil
+				addr := net.JoinHostPort(v4.String(), s.upstreamPort)
+				if addr == failedCached {
+					continue
 				}
-				err = derr
-				if ctx.Err() != nil {
-					return nil, err
-				}
+				candidates = append(candidates, addr)
 			}
 		}
-		if err != nil {
-			return nil, err
+		var lastErr error
+		for i, resolvedAddr := range candidates {
+			attemptCtx := dialCtx
+			var attemptCancel context.CancelFunc
+			if dl, ok := dialCtx.Deadline(); ok {
+				rem := time.Until(dl)
+				if rem <= 0 {
+					return nil, dialCtx.Err()
+				}
+				left := len(candidates) - i
+				if left > 1 {
+					per := rem / time.Duration(left)
+					if per < 250*time.Millisecond && rem >= 250*time.Millisecond {
+						per = 250 * time.Millisecond
+					}
+					attemptCtx, attemptCancel = context.WithTimeout(dialCtx, per)
+				}
+			}
+			conn, derr := s.dialer.DialContext(attemptCtx, "tcp4", resolvedAddr)
+			if attemptCancel != nil {
+				attemptCancel()
+			}
+			if derr == nil {
+				s.dnsMu.Lock()
+				s.cachedUpAddr = resolvedAddr
+				s.cachedUpUntil = time.Now().Add(upstreamDNSCacheTTL)
+				s.dnsMu.Unlock()
+				return conn, nil
+			}
+			lastErr = derr
+			if dialCtx.Err() != nil {
+				return nil, lastErr
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		if failedCached != "" {
+			return nil, fmt.Errorf("upstream %s failed on cached address %s with no alternate IPv4 records", s.opts.Upstream.Host, failedCached)
 		}
 	}
-	return s.dialer.DialContext(ctx, "tcp4", s.upstreamAddr)
+	if dialCtx.Err() != nil {
+		return nil, dialCtx.Err()
+	}
+	return s.dialer.DialContext(dialCtx, "tcp4", s.upstreamAddr)
 }
 
 func (s *Server) isLocalIPv4(ip netip.Addr) bool {
-	if s.opts.Guard != nil && s.opts.Guard.HasGatewayIPs() {
-		return s.opts.Guard.IsGatewayIP(ip)
+	// Fast positive hit against startup gateway IPs, but always fall through to the
+	// 30-second dynamic interface cache on misses so post-startup IPs are caught.
+	if s.opts.Guard != nil && s.opts.Guard.IsGatewayIP(ip) {
+		return true
 	}
 	now := time.Now()
 	s.localIPsMu.Lock()
@@ -577,7 +626,7 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 		}
 	}
 
-	hsRes, err := socks5.Handshake(ctx, upstream, s.opts.Upstream, dst, s.opts.HandshakeTimeout)
+	hsRes, err := socks5.HandshakeFast(ctx, upstream, s.opts.Upstream, dst, s.opts.HandshakeTimeout)
 	if err != nil {
 		if s.opts.Collector != nil {
 			s.opts.Collector.TotalHandshakeErrors.Add(1)
@@ -585,9 +634,13 @@ func (s *Server) handleConn(ctx context.Context, client *net.TCPConn, listenerAd
 		return
 	}
 
-	_ = s.opts.Engine.Relay(ctx, client, upstream, hsRes.TrailingBytes)
+	relayErr := s.opts.Engine.Relay(ctx, client, upstream, hsRes.TrailingBytes)
 	if s.opts.Collector != nil {
-		s.opts.Collector.TotalCompleted.Add(1)
+		if relayErr != nil {
+			s.opts.Collector.TotalRelayErrors.Add(1)
+		} else {
+			s.opts.Collector.TotalCompleted.Add(1)
+		}
 	}
 }
 

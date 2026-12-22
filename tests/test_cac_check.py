@@ -252,6 +252,47 @@ class YouTubePremiumCheckTests(unittest.TestCase):
             self.assertNotEqual(res_fail.returncode, 0)
             self.assertIn("CMake,nvim", res_fail.stdout)
 
+    def test_v0241_parallel_worker_wait_and_distro_newline_fix(self) -> None:
+        text = CAC_CHECK.read_text(encoding="utf-8")
+        now_fn = extract_function(text, "_cac_now_ms_into")
+        run_fn = extract_function(text, "run_check")
+        start_fn = extract_function(text, "_cac_par_start")
+        cleanup_fn = extract_function(text, "_cac_par_cleanup")
+        distro_fn = extract_function(text, "check_distro_mask")
+        node_probe_fn = extract_function(text, "_load_node_identity_probe")
+
+        # 1) Parallel worker wait executes in the parent shell (never inside a subshell),
+        # waits for a 250ms background worker, and reports real worker elapsed ms >= 200ms.
+        par_script = f"""
+set -uo pipefail
+PASS=PASS
+FAIL=FAIL
+errors=0
+_CAC_PAR_DIR="$(mktemp -d)"
+_CAC_PAR_PIDS=()
+{now_fn}
+{run_fn}
+{cleanup_fn}
+trap _cac_par_cleanup EXIT
+{start_fn}
+slow_probe() {{ sleep 0.25; echo "probe-ok-198.51.100.77"; }}
+_cac_par_start slow slow_probe
+run_check "EXIT" "failed" _cac_par_read slow slow_probe
+printf 'ERRORS=%d\\n' "$errors"
+"""
+        res = subprocess.run(["bash", "-c", par_script], text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("PASS  probe-ok-198.51.100.77", res.stdout)
+        self.assertIn("ERRORS=0", res.stdout)
+        m = re.search(r"\((\d+)ms\)", res.stdout)
+        self.assertIsNotNone(m, res.stdout)
+        self.assertGreaterEqual(int(m.group(1)), 200, res.stdout)
+
+        # 2) _load_node_identity_probe trims trailing newline on /etc/os-release so
+        # check_distro_mask matches $(cat /etc/os-release) without false failure.
+        self.assertIn('.replace(/\\r?\\n+$/, "")', node_probe_fn)
+        self.assertIn('node_release_text="${node_release_text%$\'\\n\'}"', distro_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

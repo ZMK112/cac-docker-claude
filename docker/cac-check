@@ -55,14 +55,43 @@ read_profile_value() {
   tr -d '\r\n' < "$file"
 }
 
+_cac_now_ms_into() {
+  local _var="$1" _rt="${EPOCHREALTIME:-}" _sec="" _frac=""
+  if [[ -n "$_rt" && "$_rt" == *.* ]]; then
+    _sec="${_rt%%.*}"
+    _frac="${_rt#*.}000"
+    printf -v "$_var" '%s' $(( _sec * 1000 + 10#${_frac:0:3} ))
+    return 0
+  fi
+  printf -v "$_var" '%s' "$(( $(date +%s%N) / 1000000 ))"
+}
+
 run_check() {
   local label="$1" hint="$2"
   shift 2
-  local start end ms output
-  start=$(date +%s%N)
+  local start=0 end=0 ms=0 output="" rc=0
+  if [[ "${1:-}" == "_cac_par_read" ]]; then
+    local _slot="$2" _fallback="$3" _pid_var="_CAC_PAR_PID_${2}" _pid=""
+    _pid="${!_pid_var:-}"
+    if [[ -n "$_pid" && -n "${_CAC_PAR_DIR:-}" ]]; then
+      wait "$_pid" 2>/dev/null || true
+      output="$(cat "${_CAC_PAR_DIR}/${_slot}.out" 2>/dev/null || true)"
+      rc="$(cat "${_CAC_PAR_DIR}/${_slot}.rc" 2>/dev/null || echo 1)"
+      ms="$(cat "${_CAC_PAR_DIR}/${_slot}.ms" 2>/dev/null || echo 0)"
+      if [[ "${rc:-1}" -eq 0 ]]; then
+        printf "[%-5s] $PASS  %s (%dms)\n" "$label" "$output" "${ms:-0}"
+      else
+        printf "[%-5s] $FAIL  %s\n" "$label" "${output:-$hint}"
+        errors=$((errors + 1))
+      fi
+      return 0
+    fi
+    set -- "$_fallback"
+  fi
+  _cac_now_ms_into start
   if output=$("$@" 2>&1); then
-    end=$(date +%s%N)
-    ms=$(( (end - start) / 1000000 ))
+    _cac_now_ms_into end
+    ms=$(( end - start ))
     printf "[%-5s] $PASS  %s (%dms)\n" "$label" "$output" "$ms"
   else
     printf "[%-5s] $FAIL  %s\n" "$label" "${output:-$hint}"
@@ -73,15 +102,32 @@ run_check() {
 run_info_check() {
   local label="$1" hint="$2"
   shift 2
-  local start end ms output
-  start=$(date +%s%N)
+  local start=0 end=0 ms=0 output="" rc=0
+  if [[ "${1:-}" == "_cac_par_read" ]]; then
+    local _slot="$2" _fallback="$3" _pid_var="_CAC_PAR_PID_${2}" _pid=""
+    _pid="${!_pid_var:-}"
+    if [[ -n "$_pid" && -n "${_CAC_PAR_DIR:-}" ]]; then
+      wait "$_pid" 2>/dev/null || true
+      output="$(cat "${_CAC_PAR_DIR}/${_slot}.out" 2>/dev/null || true)"
+      rc="$(cat "${_CAC_PAR_DIR}/${_slot}.rc" 2>/dev/null || echo 1)"
+      ms="$(cat "${_CAC_PAR_DIR}/${_slot}.ms" 2>/dev/null || echo 0)"
+      if [[ "${rc:-1}" -eq 0 ]]; then
+        printf "[%-5s] $INFO %s (%dms)\n" "$label" "$output" "${ms:-0}"
+      else
+        printf "[%-5s] $INFO %s (%dms)\n" "$label" "${output:-$hint}" "${ms:-0}"
+      fi
+      return 0
+    fi
+    set -- "$_fallback"
+  fi
+  _cac_now_ms_into start
   if output=$("$@" 2>&1); then
-    end=$(date +%s%N)
-    ms=$(( (end - start) / 1000000 ))
+    _cac_now_ms_into end
+    ms=$(( end - start ))
     printf "[%-5s] $INFO %s (%dms)\n" "$label" "$output" "$ms"
   else
-    end=$(date +%s%N)
-    ms=$(( (end - start) / 1000000 ))
+    _cac_now_ms_into end
+    ms=$(( end - start ))
     printf "[%-5s] $INFO %s (%dms)\n" "$label" "${output:-$hint}" "$ms"
   fi
 }
@@ -205,14 +251,13 @@ check_exit_ip() {
 
 check_geo() {
   local tz="${TZ:-not set}" lang="${LANG:-not set}" accept="${ACCEPT_LANGUAGE:-not set}" geo
-  geo="$(python3 - <<'PY' 2>/dev/null || true
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import json, urllib.request
+  geo="$(timeout 7 python3 - <<'PY' 2>/dev/null || true
+import json, os, queue, sys, threading, urllib.request
 
 def probe(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5"})
     with urllib.request.urlopen(req, timeout=5) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        data = json.loads(resp.read(65536).decode("utf-8"))
     if not isinstance(data, dict) or ("success" in data and not data.get("success")):
         return None
     raw_country = data.get("country")
@@ -225,21 +270,36 @@ def probe(url: str):
     return None
 
 urls = ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json")
-pool = ThreadPoolExecutor(max_workers=len(urls))
-try:
-    futs = [pool.submit(probe, u) for u in urls]
-    for fut in as_completed(futs, timeout=5.5):
-        try:
-            res = fut.result()
-        except Exception:
-            continue
-        if res:
-            print(res)
-            break
-except Exception:
-    pass
-finally:
-    pool.shutdown(wait=False, cancel_futures=True)
+result_q: queue.Queue[str | None] = queue.Queue()
+
+def worker(url: str) -> None:
+    try:
+        res = probe(url)
+    except Exception:
+        res = None
+    result_q.put(res)
+
+for u in urls:
+    threading.Thread(target=worker, args=(u,), daemon=True).start()
+
+import time
+deadline = time.monotonic() + 5.5
+finished = 0
+while finished < len(urls):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        break
+    try:
+        res = result_q.get(timeout=rem)
+    except queue.Empty:
+        break
+    finished += 1
+    if res:
+        print(res)
+        sys.stdout.flush()
+        os._exit(0)
+sys.stdout.flush()
+os._exit(0)
 PY
   )"
   local country_code country_name exit_ip
@@ -503,7 +563,7 @@ _load_node_identity_probe() {
       emit("persona", [os.homedir(), process.getuid(), process.getgid()].join("|"));
       emit("uname", os.type() + " " + os.release());
       emit("ver", os.version());
-      try { emit("os_release", fs.readFileSync("/etc/os-release", "utf8")); } catch (_) {}
+      try { emit("os_release", fs.readFileSync("/etc/os-release", "utf8").replace(/\r?\n+$/, "")); } catch (_) {}
       try { emit("issue_net", fs.readFileSync("/etc/issue.net", "utf8").trim()); } catch (_) {}
     ' 2>/dev/null || true
   )
@@ -611,6 +671,8 @@ check_distro_mask() {
   else
     node_release_text="$(node -e "const fs=require('fs'); process.stdout.write(fs.readFileSync('/etc/os-release','utf8'))" 2>/dev/null)" || return 1
   fi
+  os_release_text="${os_release_text%$'\n'}"
+  node_release_text="${node_release_text%$'\n'}"
   grep -q "^ID=${expected_id}$" <<<"$node_release_text" || return 1
   grep -q "^VERSION_ID=\"${expected_version}\"$" <<<"$node_release_text" || return 1
   [[ "$node_release_text" == "$os_release_text" ]] || return 1
@@ -900,7 +962,14 @@ check_container_traces() {
 # ── Run all checks ──────────────────────────────────────────────────
 
 _CAC_PAR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cac-check-par.XXXXXX" 2>/dev/null || true)"
+_CAC_PAR_PIDS=()
 _cac_par_cleanup() {
+  local _p=""
+  for _p in "${_CAC_PAR_PIDS[@]}"; do
+    [[ -n "$_p" ]] || continue
+    kill "$_p" 2>/dev/null || true
+    wait "$_p" 2>/dev/null || true
+  done
   [[ -n "${_CAC_PAR_DIR:-}" ]] && rm -rf "$_CAC_PAR_DIR" 2>/dev/null || true
 }
 trap _cac_par_cleanup EXIT
@@ -909,13 +978,20 @@ _cac_par_start() {
   local slot="$1" fn="$2"
   [[ -n "$_CAC_PAR_DIR" ]] || return 0
   (
+    _t0=0
+    _t1=0
     _out=""
     _rc=0
+    _cac_now_ms_into _t0
     _out="$("$fn" 2>&1)" || _rc=$?
+    _cac_now_ms_into _t1
     printf '%s' "$_out" > "${_CAC_PAR_DIR}/${slot}.out"
     printf '%s\n' "$_rc" > "${_CAC_PAR_DIR}/${slot}.rc"
+    printf '%s\n' "$(( _t1 - _t0 ))" > "${_CAC_PAR_DIR}/${slot}.ms"
   ) &
-  printf -v "_CAC_PAR_PID_${slot}" '%s' "$!"
+  local _bg_pid="$!"
+  _CAC_PAR_PIDS+=("$_bg_pid")
+  printf -v "_CAC_PAR_PID_${slot}" '%s' "$_bg_pid"
 }
 
 _cac_par_read() {

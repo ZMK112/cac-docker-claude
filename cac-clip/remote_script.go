@@ -105,6 +105,17 @@ file_size_bytes() {
 
 const remoteEnsureSafeDirFn = `
 _cur_uid="${_cur_uid:-$(id -u 2>/dev/null || true)}"
+ensure_no_symlink_dir() {
+  _d="$1"
+  if [ -L "$_d" ]; then
+    echo "remote error: refusing symlink ancestor directory: $_d" >&2
+    exit 1
+  fi
+  if [ -e "$_d" ] && [ ! -d "$_d" ]; then
+    echo "remote error: ancestor path exists and is not a directory: $_d" >&2
+    exit 1
+  fi
+}
 ensure_safe_dir() {
   _d="$1"
   if [ -L "$_d" ]; then
@@ -123,15 +134,53 @@ ensure_safe_dir() {
     echo "remote error: remote directory is not a writable directory: $_d" >&2
     exit 1
   fi
-  if command -v stat >/dev/null 2>&1 && [ -n "$_cur_uid" ]; then
+  if [ -n "$_cur_uid" ] && command -v stat >/dev/null 2>&1; then
     _owner="$(stat -c '%u' "$_d" 2>/dev/null || stat -f '%u' "$_d" 2>/dev/null || true)"
-    if [ -n "$_owner" ] && [ "$_owner" != "$_cur_uid" ]; then
+    if [ -z "$_owner" ]; then
+      echo "remote error: unable to verify directory owner for: $_d" >&2
+      exit 1
+    fi
+    if [ "$_owner" != "$_cur_uid" ]; then
       echo "remote error: refusing directory not owned by current user: $_d" >&2
       exit 1
     fi
+  elif [ -n "$_cur_uid" ] && [ ! -O "$_d" ]; then
+    echo "remote error: refusing directory not owned by current user: $_d" >&2
+    exit 1
   fi
 }
 `
+
+func buildParentDirChecks(cleanDir string) string {
+	var parentChecks strings.Builder
+	for _, rootPrefix := range []string{"/tmp/", "/var/tmp/"} {
+		if strings.HasPrefix(cleanDir, rootPrefix) {
+			rel := strings.TrimPrefix(cleanDir, rootPrefix)
+			parts := strings.Split(rel, "/")
+			cur := strings.TrimSuffix(rootPrefix, "/")
+			for i := 0; i < len(parts)-1; i++ {
+				if parts[i] == "" {
+					continue
+				}
+				cur = cur + "/" + parts[i]
+				fmt.Fprintf(&parentChecks, "ensure_safe_dir %s\n", shellSingleQuote(cur))
+			}
+			return parentChecks.String()
+		}
+	}
+	// For custom remote directories outside /tmp and /var/tmp, check every existing
+	// ancestor component so an intermediate symlink can never redirect uploads.
+	parts := strings.Split(strings.TrimPrefix(cleanDir, "/"), "/")
+	cur := ""
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i] == "" {
+			continue
+		}
+		cur = cur + "/" + parts[i]
+		fmt.Fprintf(&parentChecks, "ensure_no_symlink_dir %s\n", shellSingleQuote(cur))
+	}
+	return parentChecks.String()
+}
 
 func validateDisplayOverride(display string) (string, error) {
 	d := strings.TrimSpace(display)
@@ -148,9 +197,9 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
-func resolveRemoteDisplaySnippet(displayOverride string) string {
-	override := shellSingleQuote(displayOverride)
-	return fmt.Sprintf(`
+// remoteReadEnvValFn lives outside fmt.Sprintf so POSIX shell `%%` parameter
+// expansion is never mangled into single `%` by Go format verb parsing.
+const remoteReadEnvValFn = `
 _read_env_val() {
   _f="$1"
   _pfx="$2"
@@ -159,21 +208,25 @@ _read_env_val() {
     case "$_line" in
       "${_pfx}"*)
         _v="${_line#"$_pfx"}"
-        _v="${_v%%$(printf '\r')}"
+        _v="${_v%$(printf '\r')}"
         case "$_v" in
-          \"*\") _v="${_v#\"}"; _v="${_v%%\"}" ;;
-          \'*\') _v="${_v#\'}"; _v="${_v%%\'}" ;;
+          \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
+          \'*\') _v="${_v#\'}"; _v="${_v%\'}" ;;
         esac
         _v="${_v#"${_v%%[! ]*}"}"
-        _v="${_v%%"${_v##*[! ]}"}"
-        printf '%%s' "$_v"
+        _v="${_v%"${_v##*[! ]}"}"
+        printf '%s' "$_v"
         return 0
         ;;
     esac
   done < "$_f"
   return 1
 }
-disp=%s
+`
+
+func resolveRemoteDisplaySnippet(displayOverride string) string {
+	override := shellSingleQuote(displayOverride)
+	return remoteReadEnvValFn + fmt.Sprintf(`disp=%s
 [ -n "$disp" ] || disp="${DISPLAY:-}"
 [ -n "$disp" ] || disp="$(_read_env_val /etc/cac/runtime.env 'export DISPLAY=' || true)"
 [ -n "$disp" ] || disp="$(_read_env_val /etc/environment 'DISPLAY=' || true)"
@@ -360,7 +413,21 @@ func BuildRemoteHasPNGScript(displayOverride string, expectedSHA256 string) (str
 command -v xclip >/dev/null 2>&1 || { echo "remote error: xclip is not installed on target" >&2; exit 127; }
 exp_sha=%s
 
-if xclip -display "$disp" -selection clipboard -t TARGETS -o 2>/dev/null | grep -Fxq "image/png"; then
+_err_file="$(mktemp 2>/dev/null || true)"
+_targets=""
+if [ -n "$_err_file" ]; then
+  _targets="$(xclip -display "$disp" -selection clipboard -t TARGETS -o 2>"$_err_file" || true)"
+  if grep -Eqi "can't open display|cannot open display|unable to open display|authorization required" "$_err_file" 2>/dev/null; then
+    cat "$_err_file" >&2
+    rm -f "$_err_file"
+    exit 1
+  fi
+  rm -f "$_err_file"
+else
+  _targets="$(xclip -display "$disp" -selection clipboard -t TARGETS -o 2>/dev/null || true)"
+fi
+
+if printf '%%s\n' "$_targets" | grep -Fxq "image/png"; then
   got_sha="$(xclip -display "$disp" -selection clipboard -t image/png -o 2>/dev/null | sha256_stdin)"
   if [ -n "$got_sha" ] && [ "$got_sha" = "$exp_sha" ]; then
     printf 'HIT %%s %%s\n' "$disp" "$got_sha"
@@ -493,23 +560,7 @@ func BuildRemotePushFileScript(remoteDir string, shaPrefix string, safeName stri
 
 	// Verify every intermediate parent directory under shared world-writable roots (/tmp, /var/tmp)
 	// so symlink or foreign-owner hijacks at any depth are rejected before mkdir -p / write.
-	var parentChecks strings.Builder
-	for _, rootPrefix := range []string{"/tmp/", "/var/tmp/"} {
-		if strings.HasPrefix(cleanDir, rootPrefix) {
-			rel := strings.TrimPrefix(cleanDir, rootPrefix)
-			parts := strings.Split(rel, "/")
-			cur := strings.TrimSuffix(rootPrefix, "/")
-			for i := 0; i < len(parts)-1; i++ {
-				if parts[i] == "" {
-					continue
-				}
-				cur = cur + "/" + parts[i]
-				fmt.Fprintf(&parentChecks, "ensure_safe_dir %s\n", shellSingleQuote(cur))
-			}
-			break
-		}
-	}
-	parentCheck := parentChecks.String()
+	parentCheck := buildParentDirChecks(cleanDir)
 
 	return remoteSHA256FileFn + remoteFileSizeFn + remoteEnsureSafeDirFn + fmt.Sprintf(`
 umask 077
@@ -593,22 +644,7 @@ func BuildRemotePushFilesBatchScript(remoteDir string, files []RemoteBatchFileSp
 	}
 	effMax := effectiveMaxFileBytes(maxFileBytes)
 
-	var parentChecks strings.Builder
-	for _, rootPrefix := range []string{"/tmp/", "/var/tmp/"} {
-		if strings.HasPrefix(cleanDir, rootPrefix) {
-			rel := strings.TrimPrefix(cleanDir, rootPrefix)
-			parts := strings.Split(rel, "/")
-			cur := strings.TrimSuffix(rootPrefix, "/")
-			for i := 0; i < len(parts)-1; i++ {
-				if parts[i] == "" {
-					continue
-				}
-				cur = cur + "/" + parts[i]
-				fmt.Fprintf(&parentChecks, "ensure_safe_dir %s\n", shellSingleQuote(cur))
-			}
-			break
-		}
-	}
+	parentCheck := buildParentDirChecks(cleanDir)
 
 	var b strings.Builder
 	b.WriteString(remoteSHA256FileFn)
@@ -618,14 +654,28 @@ func BuildRemotePushFilesBatchScript(remoteDir string, files []RemoteBatchFileSp
 umask 077
 remote_dir=%s
 max_bytes=%d
-tmp_file=""
-trap '[ -n "$tmp_file" ] && rm -f "$tmp_file"' EXIT INT TERM
+_stage_count=0
+_cur_tmp=""
+cleanup_staged() {
+  [ -n "$_cur_tmp" ] && rm -f "$_cur_tmp"
+  _ci=0
+  while [ "$_ci" -lt "$_stage_count" ]; do
+    eval "_ct=\"\${_st_tmp_${_ci}:-}\""
+    [ -n "$_ct" ] && rm -f "$_ct"
+    _ci=$((_ci + 1))
+  done
+}
+trap cleanup_staged EXIT INT TERM
 
 %sensure_safe_dir "$remote_dir"
 
 _dd_fullblock=0
 if dd if=/dev/zero of=/dev/null bs=1 count=1 iflag=fullblock 2>/dev/null; then
   _dd_fullblock=1
+fi
+_has_py3=0
+if [ "$_dd_fullblock" != "1" ] && command -v python3 >/dev/null 2>&1; then
+  _has_py3=1
 fi
 
 copy_exact() {
@@ -646,12 +696,26 @@ copy_exact() {
         dd bs="$_rem" count=1 iflag=fullblock 2>/dev/null || return 1
       fi
     } > "$_out"
+  elif [ "$_has_py3" = "1" ]; then
+    # Unbuffered os.read(0, ...) reads exact byte count in 64KiB chunks with zero stdin read-ahead.
+    python3 -c '
+import os, sys
+rem = int(sys.argv[1])
+out_path = sys.argv[2]
+with open(out_path, "wb") as out:
+    while rem > 0:
+        chunk = os.read(0, 65536 if rem > 65536 else rem)
+        if not chunk:
+            break
+        out.write(chunk)
+        rem -= len(chunk)
+' "$_want" "$_out" || return 1
   else
     dd bs=1 count="$_want" > "$_out" 2>/dev/null || return 1
   fi
 }
 
-recv_one_file() {
+stage_one_file() {
   _idx="$1"
   _sha_prefix="$2"
   _safe_name="$3"
@@ -660,14 +724,18 @@ recv_one_file() {
   dst_dir="${remote_dir}/${_sha_prefix}"
   ensure_safe_dir "$dst_dir"
   dst_file="${dst_dir}/${_safe_name}"
-  tmp_file="$(mktemp "${dst_dir}/.cac-clip-part.XXXXXX")" || exit 1
-  copy_exact "$_exp_bytes" "$tmp_file" || exit 1
-  size="$(file_size_bytes "$tmp_file")"
+  if [ -L "$dst_file" ] || [ -d "$dst_file" ]; then
+    echo "remote error: refusing to overwrite symlink or directory destination: $dst_file" >&2
+    exit 1
+  fi
+  _cur_tmp="$(mktemp "${dst_dir}/.cac-clip-part.XXXXXX")" || exit 1
+  copy_exact "$_exp_bytes" "$_cur_tmp" || exit 1
+  size="$(file_size_bytes "$_cur_tmp")"
   if [ -z "$size" ] || [ "$size" -gt "$max_bytes" ] || [ "$size" -ne "$_exp_bytes" ]; then
     echo "remote error: batch file ${_idx} truncated or size mismatch (got ${size}, expected ${_exp_bytes})" >&2
     exit 1
   fi
-  got_sha="$(sha256_file "$tmp_file")"
+  got_sha="$(sha256_file "$_cur_tmp")"
   if [ -z "$got_sha" ]; then
     echo "remote error: no SHA-256 tool (sha256sum/shasum/openssl) available on target" >&2
     exit 1
@@ -676,16 +744,35 @@ recv_one_file() {
     echo "remote error: batch file ${_idx} SHA-256 mismatch (got ${got_sha}, expected ${_exp_sha})" >&2
     exit 1
   fi
-  chmod 0600 "$tmp_file" 2>/dev/null || true
-  if [ -L "$dst_file" ] || [ -d "$dst_file" ]; then
-    echo "remote error: refusing to overwrite symlink or directory destination: $dst_file" >&2
-    exit 1
-  fi
-  mv -f "$tmp_file" "$dst_file" || exit 1
-  tmp_file=""
-  printf 'OK_FILE %%s %%s %%s\n' "$_idx" "$size" "$got_sha"
+  chmod 0600 "$_cur_tmp" 2>/dev/null || true
+  eval "_st_tmp_${_stage_count}=\$_cur_tmp"
+  eval "_st_dst_${_stage_count}=\$dst_file"
+  eval "_st_idx_${_stage_count}=\$_idx"
+  eval "_st_sz_${_stage_count}=\$size"
+  eval "_st_sha_${_stage_count}=\$got_sha"
+  _cur_tmp=""
+  _stage_count=$((_stage_count + 1))
 }
-`, shellSingleQuote(cleanDir), effMax, parentChecks.String())
+
+commit_staged_files() {
+  _ci=0
+  while [ "$_ci" -lt "$_stage_count" ]; do
+    eval "_ct=\"\$_st_tmp_${_ci}\""
+    eval "_cd=\"\$_st_dst_${_ci}\""
+    eval "_cidx=\"\$_st_idx_${_ci}\""
+    eval "_csz=\"\$_st_sz_${_ci}\""
+    eval "_csha=\"\$_st_sha_${_ci}\""
+    if [ -L "$_cd" ] || [ -d "$_cd" ]; then
+      echo "remote error: refusing to overwrite symlink or directory destination: $_cd" >&2
+      exit 1
+    fi
+    mv -f "$_ct" "$_cd" || exit 1
+    eval "_st_tmp_${_ci}=''"
+    printf 'OK_FILE %%s %%s %%s\n' "$_cidx" "$_csz" "$_csha"
+    _ci=$((_ci + 1))
+  done
+}
+`, shellSingleQuote(cleanDir), effMax, parentCheck)
 
 	for i, f := range files {
 		if f.Size < 0 {
@@ -705,7 +792,7 @@ recv_one_file() {
 		if f.SafeName == "" || f.SafeName == "." || f.SafeName == ".." || strings.ContainsAny(f.SafeName, `/\`) || sanitizeRemoteFilename(f.SafeName) != f.SafeName {
 			return "", fmt.Errorf("invalid remote filename %q", f.SafeName)
 		}
-		fmt.Fprintf(&b, "recv_one_file %d %s %s %d %s\n",
+		fmt.Fprintf(&b, "stage_one_file %d %s %s %d %s\n",
 			i, shellSingleQuote(prefixLower), shellSingleQuote(f.SafeName), f.Size, shellSingleQuote(shaLower))
 	}
 
@@ -717,6 +804,7 @@ if [ "${_extra:-0}" -ne 0 ]; then
   echo "remote error: unexpected trailing bytes after batch file upload" >&2
   exit 1
 fi
+commit_staged_files
 trap - EXIT INT TERM
 `)
 	return b.String(), nil

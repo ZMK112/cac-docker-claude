@@ -58,8 +58,20 @@ type dedupRecord struct {
 
 type dedupCache struct {
 	mu      sync.Mutex
+	writeMu sync.Mutex
 	path    string
 	records map[string]dedupRecord
+	dirty   bool
+}
+
+// imageDedupRecord is a lightweight, allocation-free image-only projection of dedupRecord
+// used on image dedup lookups so callers avoid deep-cloning 64-entry file histories.
+type imageDedupRecord struct {
+	RawSHA256         string
+	CompressThreshold int
+	SentSHA256        string
+	SentBytes         int
+	Display           string
 }
 
 func defaultDedupCachePath() string {
@@ -174,6 +186,51 @@ func loadDedupCache(path string) *dedupCache {
 	return c
 }
 
+func (c *dedupCache) LookupImage(target string, rawSHA string, compressThreshold int) (imageDedupRecord, bool) {
+	if c == nil || target == "" || rawSHA == "" {
+		return imageDedupRecord{}, false
+	}
+	c.mu.Lock()
+	rec, ok := c.records[target]
+	c.mu.Unlock()
+	if !ok || rec.SentSHA256 == "" || rec.SentBytes <= 0 {
+		return imageDedupRecord{}, false
+	}
+	if (rec.RawSHA256 == rawSHA && rec.CompressThreshold == compressThreshold) ||
+		(rec.SentSHA256 == rawSHA && (compressThreshold == 0 || rec.SentBytes <= compressThreshold)) {
+		return imageDedupRecord{
+			RawSHA256:         rec.RawSHA256,
+			CompressThreshold: rec.CompressThreshold,
+			SentSHA256:        rec.SentSHA256,
+			SentBytes:         rec.SentBytes,
+			Display:           rec.Display,
+		}, true
+	}
+	return imageDedupRecord{}, false
+}
+
+func (c *dedupCache) LookupImageSent(target string, sentSHA string) (imageDedupRecord, bool) {
+	if c == nil || target == "" || sentSHA == "" {
+		return imageDedupRecord{}, false
+	}
+	c.mu.Lock()
+	rec, ok := c.records[target]
+	c.mu.Unlock()
+	if !ok || rec.SentSHA256 == "" || rec.SentBytes <= 0 {
+		return imageDedupRecord{}, false
+	}
+	if rec.SentSHA256 == strings.ToLower(strings.TrimSpace(sentSHA)) {
+		return imageDedupRecord{
+			RawSHA256:         rec.RawSHA256,
+			CompressThreshold: rec.CompressThreshold,
+			SentSHA256:        rec.SentSHA256,
+			SentBytes:         rec.SentBytes,
+			Display:           rec.Display,
+		}, true
+	}
+	return imageDedupRecord{}, false
+}
+
 func (c *dedupCache) Lookup(target string, rawSHA string, compressThreshold int) (dedupRecord, bool) {
 	if c == nil || target == "" || rawSHA == "" {
 		return dedupRecord{}, false
@@ -253,6 +310,26 @@ func (c *dedupCache) snapshotLocked() (map[string]dedupRecord, string) {
 	return snapshot, c.path
 }
 
+func (c *dedupCache) flushSerialized() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.Lock()
+	if !c.dirty || c.path == "" {
+		c.mu.Unlock()
+		return
+	}
+	snapshot, path := c.snapshotLocked()
+	c.dirty = false
+	c.mu.Unlock()
+
+	if err := writeDedupCacheFile(path, snapshot); err != nil {
+		// Mark dirty again so the next identical operation retries persistence.
+		c.mu.Lock()
+		c.dirty = true
+		c.mu.Unlock()
+	}
+}
+
 // Record persists the last synced image record for rec.Target while preserving
 // any tracked file records for the same target.
 func (c *dedupCache) Record(rec dedupRecord) {
@@ -274,12 +351,10 @@ func (c *dedupCache) Record(rec dedupRecord) {
 	merged.UpdatedAtUnix = rec.UpdatedAtUnix
 	c.records[rec.Target] = merged
 	c.pruneTargetsLocked()
-	snapshot, path := c.snapshotLocked()
+	c.dirty = true
 	c.mu.Unlock()
 
-	if path != "" {
-		_ = writeDedupCacheFile(path, snapshot)
-	}
+	c.flushSerialized()
 }
 
 // RecordFiles persists verified remote files and the active file-list clipboard
@@ -293,7 +368,7 @@ func (c *dedupCache) RecordFiles(target string, display string, uriListSHA256 st
 	c.mu.Lock()
 	existing := c.records[target]
 	remotePaths := make([]string, 0, len(specs))
-	changed := existing.LastFileClip == nil ||
+	changed := c.dirty || existing.LastFileClip == nil ||
 		existing.LastFileClip.URIListSHA256 != normURI ||
 		existing.LastFileClip.Display != display ||
 		existing.LastFileClip.TotalBytes != totalBytes
@@ -342,12 +417,61 @@ func (c *dedupCache) RecordFiles(target string, display string, uriListSHA256 st
 	}
 	c.records[target] = merged
 	c.pruneTargetsLocked()
-	snapshot, path := c.snapshotLocked()
+	c.dirty = true
 	c.mu.Unlock()
 
-	if path != "" {
-		_ = writeDedupCacheFile(path, snapshot)
+	c.flushSerialized()
+}
+
+func trimRecordsToByteBudget(records map[string]dedupRecord, maxBytes int) ([]byte, error) {
+	data, err := json.Marshal(records)
+	if err != nil || len(data) <= maxBytes {
+		return data, err
 	}
+	// Work on a shallow copy so we can evict oldest file records (then oldest targets)
+	// until serialized JSON fits safely within maxDedupCacheBytes.
+	trimmed := make(map[string]dedupRecord, len(records))
+	for k, v := range records {
+		trimmed[k] = cloneDedupRecord(v)
+	}
+	for len(data) > maxBytes {
+		var oldestTarget, oldestFile string
+		var oldestTS int64 = 1<<63 - 1
+		for tk, rec := range trimmed {
+			for fk, fr := range rec.Files {
+				if fr.UpdatedAtUnix < oldestTS {
+					oldestTS = fr.UpdatedAtUnix
+					oldestTarget = tk
+					oldestFile = fk
+				}
+			}
+		}
+		if oldestFile != "" {
+			rec := trimmed[oldestTarget]
+			delete(rec.Files, oldestFile)
+			if len(rec.Files) == 0 {
+				rec.Files = nil
+			}
+			trimmed[oldestTarget] = rec
+		} else if len(trimmed) > 1 {
+			var dropTarget string
+			var dropTS int64 = 1<<63 - 1
+			for tk, rec := range trimmed {
+				if rec.UpdatedAtUnix < dropTS {
+					dropTS = rec.UpdatedAtUnix
+					dropTarget = tk
+				}
+			}
+			delete(trimmed, dropTarget)
+		} else {
+			break
+		}
+		data, err = json.Marshal(trimmed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return data, nil
 }
 
 func writeDedupCacheFile(path string, records map[string]dedupRecord) error {
@@ -355,9 +479,12 @@ func writeDedupCacheFile(path string, records map[string]dedupRecord) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(records)
+	data, err := trimRecordsToByteBudget(records, maxDedupCacheBytes)
 	if err != nil {
 		return err
+	}
+	if len(data) > maxDedupCacheBytes {
+		return fmt.Errorf("dedup cache exceeds %d byte limit", maxDedupCacheBytes)
 	}
 	tmp, err := os.CreateTemp(dir, "last-sync-*.tmp")
 	if err != nil {
@@ -461,7 +588,7 @@ func syncPNGWithDedup(
 
 	probedSentSHA := ""
 	if !force && cache != nil {
-		if rec, ok := cache.Lookup(sender.Name(), rawSHA, compressThreshold); ok {
+		if rec, ok := cache.LookupImage(sender.Name(), rawSHA, compressThreshold); ok {
 			probedSentSHA = rec.SentSHA256
 			disp, hit, probed, err := probeRemoteHasPNG(ctx, sender, rec.SentSHA256)
 			if probed {
@@ -494,12 +621,16 @@ func syncPNGWithDedup(
 		return syncOutcome{}, err
 	}
 
+	sendSHA := rawSHA
+	if didCompress {
+		sendSHA = sha256Hex(compressed)
+	}
+
 	// Post-compression dedup check: handles cases where an image was previously pushed
 	// as pre-compressed bytes (e.g. push-png-exact) and later synced from raw source.
 	if didCompress && !force && cache != nil {
-		compSHA := sha256Hex(compressed)
-		if compSHA != rawSHA && compSHA != probedSentSHA {
-			if rec, ok := cache.LookupSent(sender.Name(), compSHA); ok {
+		if sendSHA != rawSHA && sendSHA != probedSentSHA {
+			if rec, ok := cache.LookupImageSent(sender.Name(), sendSHA); ok {
 				disp, hit, probed, perr := probeRemoteHasPNG(ctx, sender, rec.SentSHA256)
 				if probed {
 					if perr == nil && hit {
@@ -537,7 +668,12 @@ func syncPNGWithDedup(
 		}
 	}
 
-	res, err := sender.PushPNG(ctx, compressed)
+	var res PushResult
+	if prehashed, ok := sender.(PrehashedPNGSender); ok {
+		res, err = prehashed.PushPNGWithSHA(ctx, compressed, sendSHA)
+	} else {
+		res, err = sender.PushPNG(ctx, compressed)
+	}
 	if err != nil {
 		return syncOutcome{}, err
 	}
@@ -692,27 +828,20 @@ func syncFilesWithDedup(
 		uploadIndices = append(uploadIndices, i)
 	}
 
-	openForStream := func(idx int) (*os.File, PreparedFile, error) {
+	openForStream := func(idx int, forceRehash bool) (*os.File, PreparedFile, error) {
 		f := workFiles[idx]
-		fh, err := os.Open(f.LocalPath)
+		fh, info, err := openRegularFileNonBlock(f.LocalPath)
 		if err != nil {
 			return nil, f, err
-		}
-		info, serr := fh.Stat()
-		if serr != nil {
-			_ = fh.Close()
-			return nil, f, serr
-		}
-		if !info.Mode().IsRegular() {
-			_ = fh.Close()
-			return nil, f, fmt.Errorf("unsupported non-regular file %q", f.LocalPath)
 		}
 		if info.Size() > effMaxFile {
 			_ = fh.Close()
 			return nil, f, fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(f.LocalPath), info.Size(), effMaxFile)
 		}
-		// If file size changed after preparePayloadFromPaths, re-hash in streaming mode and rewind.
-		if info.Size() != f.Size || !validSHA256Re.MatchString(f.SHA256) {
+		// Re-hash in streaming mode whenever size OR mtime changed (catches same-size in-place
+		// modifications between preparePayloadFromPaths and streaming upload) or on explicit retry.
+		modChanged := f.ModTimeUnixNano != 0 && info.ModTime().UnixNano() != f.ModTimeUnixNano
+		if forceRehash || info.Size() != f.Size || modChanged || !validSHA256Re.MatchString(f.SHA256) {
 			h := sha256.New()
 			n, cerr := io.Copy(h, io.LimitReader(fh, effMaxFile+1))
 			if cerr != nil {
@@ -729,6 +858,7 @@ func syncFilesWithDedup(
 			}
 			f.Size = n
 			f.SHA256 = hex.EncodeToString(h.Sum(nil))
+			f.ModTimeUnixNano = info.ModTime().UnixNano()
 			newRP := remoteFilePathFor(cleanDir, f.SHA256, f.Name)
 			workFiles[idx] = f
 			specs[idx] = RemoteFileSpec{
@@ -744,63 +874,85 @@ func syncFilesWithDedup(
 
 	batchSender, canBatch := sender.(BatchFileSender)
 	streamSender, canStream := sender.(StreamingFileSender)
+	isDigestMismatchErr := func(err error) bool {
+		return err != nil && strings.Contains(err.Error(), "SHA-256 mismatch")
+	}
 
 	switch {
 	case len(uploadIndices) >= 2 && canBatch:
-		uploads := make([]BatchFileUpload, 0, len(uploadIndices))
-		openHandles := make([]*os.File, 0, len(uploadIndices))
-		closeHandles := func() {
-			for _, fh := range openHandles {
-				_ = fh.Close()
+		baseTotalBytes := totalBytes
+		for attempt := 0; attempt < 2; attempt++ {
+			forceRehash := attempt > 0
+			totalBytes = baseTotalBytes
+			uploads := make([]BatchFileUpload, 0, len(uploadIndices))
+			openHandles := make([]*os.File, 0, len(uploadIndices))
+			closeHandles := func() {
+				for _, fh := range openHandles {
+					_ = fh.Close()
+				}
 			}
-		}
-		for _, idx := range uploadIndices {
-			fh, f, oerr := openForStream(idx)
-			if oerr != nil {
-				closeHandles()
-				return fileSyncOutcome{}, oerr
+			for _, idx := range uploadIndices {
+				fh, f, oerr := openForStream(idx, forceRehash)
+				if oerr != nil {
+					closeHandles()
+					return fileSyncOutcome{}, oerr
+				}
+				openHandles = append(openHandles, fh)
+				totalBytes += f.Size
+				if totalBytes > MaxTotalFileSyncBytes {
+					closeHandles()
+					return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+				}
+				uploads = append(uploads, BatchFileUpload{File: f, Reader: fh})
 			}
-			openHandles = append(openHandles, fh)
-			totalBytes += f.Size
-			if totalBytes > MaxTotalFileSyncBytes {
-				closeHandles()
-				return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+			results, berr := batchSender.PushFilesBatch(ctx, cleanDir, effMaxFile, uploads)
+			closeHandles()
+			if berr != nil {
+				if attempt == 0 && isDigestMismatchErr(berr) {
+					continue
+				}
+				return fileSyncOutcome{}, berr
 			}
-			uploads = append(uploads, BatchFileUpload{File: f, Reader: fh})
-		}
-		results, berr := batchSender.PushFilesBatch(ctx, cleanDir, effMaxFile, uploads)
-		closeHandles()
-		if berr != nil {
-			return fileSyncOutcome{}, berr
-		}
-		for k, idx := range uploadIndices {
-			res := results[k]
-			uploadedFiles++
-			uploadedBytes += res.Bytes
-			if res.RemotePath != remotePaths[idx] {
-				changedPath = true
+			for k, idx := range uploadIndices {
+				res := results[k]
+				uploadedFiles++
+				uploadedBytes += res.Bytes
+				if res.RemotePath != remotePaths[idx] {
+					changedPath = true
+				}
+				remotePaths[idx] = res.RemotePath
+				specs[idx].RemotePath = res.RemotePath
+				specs[idx].Size = res.Bytes
+				specs[idx].SHA256 = res.SHA256
 			}
-			remotePaths[idx] = res.RemotePath
-			specs[idx].RemotePath = res.RemotePath
-			specs[idx].Size = res.Bytes
-			specs[idx].SHA256 = res.SHA256
+			break
 		}
 
 	case len(uploadIndices) >= 1 && canStream:
 		for _, idx := range uploadIndices {
-			fh, f, oerr := openForStream(idx)
-			if oerr != nil {
-				return fileSyncOutcome{}, oerr
-			}
-			totalBytes += f.Size
-			if totalBytes > MaxTotalFileSyncBytes {
+			baseBytes := totalBytes
+			var res FilePushResult
+			for attempt := 0; attempt < 2; attempt++ {
+				totalBytes = baseBytes
+				fh, f, oerr := openForStream(idx, attempt > 0)
+				if oerr != nil {
+					return fileSyncOutcome{}, oerr
+				}
+				totalBytes += f.Size
+				if totalBytes > MaxTotalFileSyncBytes {
+					_ = fh.Close()
+					return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
+				}
+				var perr error
+				res, perr = streamSender.PushFileReader(ctx, cleanDir, effMaxFile, f, fh)
 				_ = fh.Close()
-				return fileSyncOutcome{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
-			}
-			res, perr := streamSender.PushFileReader(ctx, cleanDir, effMaxFile, f, fh)
-			_ = fh.Close()
-			if perr != nil {
-				return fileSyncOutcome{}, perr
+				if perr != nil {
+					if attempt == 0 && isDigestMismatchErr(perr) {
+						continue
+					}
+					return fileSyncOutcome{}, perr
+				}
+				break
 			}
 			uploadedFiles++
 			uploadedBytes += res.Bytes

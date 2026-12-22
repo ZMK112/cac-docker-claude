@@ -26,11 +26,15 @@ class ProxyConfig:
     extra: dict = field(default_factory=dict)
 
 
+_SCHEME_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+
+
 def parse(uri: str) -> ProxyConfig:
     """Auto-detect format and parse into ProxyConfig."""
     uri = uri.strip()
-    if "://" in uri:
-        scheme = uri.split("://", 1)[0].lower()
+    m = _SCHEME_PREFIX_RE.match(uri)
+    if m:
+        scheme = m.group(1).lower()
         parsers = {
             "http": _parse_http,
             "https": _parse_http,
@@ -46,7 +50,7 @@ def parse(uri: str) -> ProxyConfig:
         }
         parser = parsers.get(scheme)
         if not parser:
-            raise ValueError(f"Unsupported protocol: {scheme}")
+            raise ValueError(f"Unsupported protocol: {scheme[:24]}")
         cfg = parser(uri)
     else:
         cfg = _parse_compact(uri)
@@ -315,21 +319,27 @@ def _parse_ss(uri: str) -> ProxyConfig:
 # ---------------------------------------------------------------------------
 
 def _extract_ws_early_data(raw_path: str) -> tuple[str, int]:
-    """Strip standard `?ed=N` query param from a WebSocket path and return (clean_path, max_early_data)."""
+    """Strip standard `?ed=N` query param from a WebSocket path and return (clean_path, max_early_data).
+
+    Preserves raw_path verbatim when no valid `ed=N` parameter is present so unrelated
+    query strings (including empty segments) are never mutated.
+    """
     if not raw_path or "?" not in raw_path:
         return raw_path, 0
     base, query = raw_path.split("?", 1)
     ed_val = 0
+    found_ed = False
     kept_parts: list[str] = []
     for part in query.split("&"):
-        if not part:
-            continue
         k, sep, v = part.partition("=")
         if k == "ed" and sep and v.isdigit() and int(v) > 0:
             ed_val = int(v)
+            found_ed = True
         else:
             kept_parts.append(part)
-    clean_path = f"{base}?{'&'.join(kept_parts)}" if kept_parts else base
+    if not found_ed:
+        return raw_path, 0
+    clean_path = f"{base}?{'&'.join(kept_parts)}" if any(kept_parts) else base
     return clean_path, ed_val
 
 

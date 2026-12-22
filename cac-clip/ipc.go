@@ -129,10 +129,18 @@ func handleTriggerConnWithFiles(
 			_, _ = fmt.Fprintf(c, "ERR image size %d exceeds maximum %d bytes\n", n, ipcCap)
 			return
 		}
+		var releaseQuota func()
 		if payloadQuota != nil {
 			select {
 			case payloadQuota <- struct{}{}:
-				defer func() { <-payloadQuota }()
+				released := false
+				releaseQuota = func() {
+					if !released {
+						released = true
+						<-payloadQuota
+					}
+				}
+				defer releaseQuota()
 			default:
 				_, _ = fmt.Fprintln(c, "ERR sync already in progress")
 				return
@@ -142,14 +150,25 @@ func handleTriggerConnWithFiles(
 		// cannot force an upfront 25 MiB heap allocation.
 		var payloadBuf bytes.Buffer
 		if _, err := io.Copy(&payloadBuf, io.LimitReader(r, int64(n))); err != nil {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintf(c, "ERR failed reading PNG payload: %s\n", sanitizeSocketReply(err.Error()))
 			return
 		}
 		if payloadBuf.Len() != n {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintf(c, "ERR truncated PNG payload: got %d of %d bytes\n", payloadBuf.Len(), n)
 			return
 		}
 		reply := sanitizeSocketReply(onPushPNG(payloadBuf.Bytes(), skipCompress, force))
+		// Release quota BEFORE sending the reply so an immediate follow-up client request
+		// never races with our deferred return and sees spurious "ERR sync already in progress".
+		if releaseQuota != nil {
+			releaseQuota()
+		}
 		_, _ = fmt.Fprintln(c, reply)
 	case strings.HasPrefix(cmd, "push-files "):
 		if onPushFiles == nil {
@@ -170,10 +189,18 @@ func handleTriggerConnWithFiles(
 			_, _ = fmt.Fprintf(c, "ERR push-files payload size %d exceeds maximum %d bytes\n", n, MaxFileListClipboardBytes)
 			return
 		}
+		var releaseQuota func()
 		if payloadQuota != nil {
 			select {
 			case payloadQuota <- struct{}{}:
-				defer func() { <-payloadQuota }()
+				released := false
+				releaseQuota = func() {
+					if !released {
+						released = true
+						<-payloadQuota
+					}
+				}
+				defer releaseQuota()
 			default:
 				_, _ = fmt.Fprintln(c, "ERR sync already in progress")
 				return
@@ -181,37 +208,61 @@ func handleTriggerConnWithFiles(
 		}
 		var payloadBuf bytes.Buffer
 		if _, err := io.Copy(&payloadBuf, io.LimitReader(r, int64(n))); err != nil {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintf(c, "ERR failed reading push-files payload: %s\n", sanitizeSocketReply(err.Error()))
 			return
 		}
 		if payloadBuf.Len() != n {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintf(c, "ERR truncated push-files payload: got %d of %d bytes\n", payloadBuf.Len(), n)
 			return
 		}
 		var req ipcPushFilesRequest
 		if err := json.Unmarshal(payloadBuf.Bytes(), &req); err != nil {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintf(c, "ERR invalid push-files JSON: %s\n", sanitizeSocketReply(err.Error()))
 			return
 		}
 		if !req.FromClipboard && len(req.Paths) == 0 {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintln(c, "ERR push-files requires at least one path")
 			return
 		}
 		if len(req.Paths) > MaxFilesPerSync*4 {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintf(c, "ERR too many file paths (%d)\n", len(req.Paths))
 			return
 		}
 		if req.RemoteDir != "" {
 			if _, verr := validateRemoteDir(req.RemoteDir); verr != nil {
+				if releaseQuota != nil {
+					releaseQuota()
+				}
 				_, _ = fmt.Fprintf(c, "ERR %s\n", sanitizeSocketReply(verr.Error()))
 				return
 			}
 		}
 		if req.MaxFileBytes < 0 || req.MaxFileBytes > MaxHardFileBytes {
+			if releaseQuota != nil {
+				releaseQuota()
+			}
 			_, _ = fmt.Fprintf(c, "ERR invalid max_file_bytes %d (must be 1..%d)\n", req.MaxFileBytes, MaxHardFileBytes)
 			return
 		}
 		reply := sanitizeSocketReply(onPushFiles(req))
+		if releaseQuota != nil {
+			releaseQuota()
+		}
 		_, _ = fmt.Fprintln(c, reply)
 	default:
 		_, _ = fmt.Fprintln(c, "ERR unknown command")

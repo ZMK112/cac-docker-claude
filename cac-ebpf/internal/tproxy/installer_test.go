@@ -208,6 +208,16 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 }`
 
 	var cmds []string
+	var sbComment, ksComment string
+	extractComment := func(line string) string {
+		if idx := strings.Index(line, `comment "`); idx >= 0 {
+			rest := line[idx+len(`comment "`):]
+			if end := strings.IndexByte(rest, '"'); end >= 0 {
+				return rest[:end]
+			}
+		}
+		return ""
+	}
 	ins.run = func(_ string, name string, args ...string) ([]byte, error) {
 		line := name + " " + strings.Join(args, " ")
 		cmds = append(cmds, line)
@@ -220,11 +230,17 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 			return []byte(singBoxDump), nil
 		case "nft -a list table inet cac_killswitch":
 			return []byte(killswitchDump), nil
+		case "nft -a list chain inet sing-box prerouting":
+			return []byte("chain prerouting {\n\tmeta mark 0x2080 accept comment \"" + sbComment + "\" # handle 41\n}\n"), nil
+		case "nft -a list chain inet cac_killswitch input":
+			return []byte("chain input {\n\tmeta l4proto tcp meta mark 0x2080 socket transparent 1 accept comment \"" + ksComment + "\" # handle 42\n}\n"), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet sing-box prerouting ") {
+			sbComment = extractComment(line)
 			return []byte(line + " # handle 41"), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet cac_killswitch input ") {
+			ksComment = extractComment(line)
 			return []byte(line + " # handle 42"), nil
 		}
 		return nil, nil
@@ -259,6 +275,7 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 		t.Fatalf("NewInstaller(fail): %v", err)
 	}
 	var failCmds []string
+	var failSBComment string
 	insFail.run = func(_ string, name string, args ...string) ([]byte, error) {
 		line := name + " " + strings.Join(args, " ")
 		failCmds = append(failCmds, line)
@@ -271,8 +288,11 @@ func TestInstallerCoexistSingBoxAndKillswitchInjectionAndRollback(t *testing.T) 
 			return []byte(singBoxDump), nil
 		case "nft -a list table inet cac_killswitch":
 			return []byte(killswitchDump), nil
+		case "nft -a list chain inet sing-box prerouting":
+			return []byte("chain prerouting {\n\tmeta mark 0x2080 accept comment \"" + failSBComment + "\" # handle 77\n}\n"), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet sing-box prerouting ") {
+			failSBComment = extractComment(line)
 			return []byte(line + " # handle 77"), nil
 		}
 		if strings.HasPrefix(line, "nft -a -e insert rule inet cac_killswitch input ") {
@@ -400,6 +420,9 @@ func TestInstallerRollbackRetainsFailedStateForRetryAndErrorsOnUnresolvedHandle(
 			return []byte("transient busy"), errors.New("exit status 1")
 		}
 		if line == "nft -a list chain inet sing-box prerouting" {
+			if failOnce {
+				return []byte("chain prerouting {\n\tmeta mark 0x2080 accept comment \"" + injectedComment + "\" # handle 51\n}\n"), nil
+			}
 			// After reload, handle changed from 51 -> 88, found via unique transaction comment!
 			return []byte("chain prerouting {\n\tmeta mark 0x2080 accept comment \"" + injectedComment + "\" # handle 88\n}\n"), nil
 		}
@@ -455,5 +478,35 @@ func TestInstallerRollbackRetainsFailedStateForRetryAndErrorsOnUnresolvedHandle(
 	}
 	if len(insUnresolved.injectedRules) != 1 {
 		t.Fatalf("expected unresolved injected rule retained for retry, got %+v", insUnresolved.injectedRules)
+	}
+
+	// P2 #8: Cached handle reused by an UNRELATED rule after table recreation must NOT be deleted.
+	insStaleHandle, err := NewInstaller(cfg)
+	if err != nil {
+		t.Fatalf("NewInstaller: %v", err)
+	}
+	insStaleHandle.injectedRules = []injectedNFTRule{{
+		family:  "inet",
+		table:   "sing-box",
+		chain:   "prerouting",
+		handle:  "41",
+		comment: "cac-ebpf-coexist-0x2080-tx-mine",
+	}}
+	deletedUnrelated := false
+	insStaleHandle.run = func(_ string, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		if line == "nft -a list chain inet sing-box prerouting" {
+			return []byte("chain prerouting {\n\tmeta mark 0x9999 accept comment \"unrelated-other-rule\" # handle 41\n}\n"), nil
+		}
+		if strings.HasPrefix(line, "nft delete rule ") {
+			deletedUnrelated = true
+		}
+		return nil, nil
+	}
+	if err := insStaleHandle.Rollback(); err != nil {
+		t.Fatalf("expected clean skip when unique comment is confirmed absent, got %v", err)
+	}
+	if deletedUnrelated {
+		t.Fatal("Rollback deleted unrelated rule reusing stale cached handle 41")
 	}
 }

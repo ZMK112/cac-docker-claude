@@ -1076,6 +1076,66 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             self.assertLess(m2_rej_i, m2_suf_i)
             self.assertLess(m2_rej_i, m2_reg_i)
 
+    def test_v0241_codex_review_fixes_compact_creds_ws_query_and_baked_domain_reject(self) -> None:
+        import json
+        import tempfile
+        from docker.lib.mihomo import proxy_to_outbound
+        from docker.lib.protocols import _extract_ws_early_data
+        from docker.lib.singbox import DOMAIN_SNIFF_RULE, patch_gateway_config
+
+        # P1 #1: Compact proxy with "://" inside password parses as compact SOCKS5 without leaking creds.
+        cfg = parse("example.org:1080:alice:DEMO_SECRET://xyz")
+        self.assertEqual(cfg.type, "socks5")
+        self.assertEqual(cfg.server, "example.org")
+        self.assertEqual(cfg.port, 1080)
+        self.assertEqual(cfg.username, "alice")
+        self.assertEqual(cfg.password, "DEMO_SECRET://xyz")
+
+        # P3: Unrelated WS query without `ed` parameter is preserved verbatim; Mihomo ws-opts ?ed= extracts cleanly.
+        self.assertEqual(_extract_ws_early_data("/ws?sig=A&&b="), ("/ws?sig=A&&b=", 0))
+        self.assertEqual(_extract_ws_early_data("/ws?ed=2048"), ("/ws", 2048))
+        mihomo_ws = proxy_to_outbound({
+            "name": "ws-node",
+            "type": "vless",
+            "server": "198.51.100.10",
+            "port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": True,
+            "network": "ws",
+            "ws-opts": {"path": "/ws?ed=2048"},
+        })
+        self.assertEqual(mihomo_ws["transport"]["path"], "/ws")
+        self.assertEqual(mihomo_ws["transport"]["max_early_data"], 2048)
+
+        # P1 #4: Baked config with custom port sniffer and pre-private domain REJECT rule
+        # preserves the custom sniffer AND places DOMAIN_SNIFF_RULE before the domain REJECT rule.
+        with tempfile.TemporaryDirectory() as td:
+            p = f"{td}/baked-domain-reject.json"
+            custom_sniff = {"action": "sniff", "sniffer": ["tls"], "network": "tcp", "port": 8443}
+            domain_rej = {"domain": ["blocked.example.org"], "action": "reject"}
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "inbounds": [{"type": "tun", "tag": "tun-in"}],
+                        "outbounds": [{"type": "direct", "tag": "direct"}],
+                        "route": {
+                            "rules": [
+                                {"protocol": "dns", "action": "hijack-dns"},
+                                custom_sniff,
+                                domain_rej,
+                                {"ip_is_private": True, "action": "reject"},
+                            ]
+                        },
+                    },
+                    fh,
+                )
+            patch_gateway_config(p, gateway_ip="192.168.188.2", lan_subnet="192.168.188.0/24")
+            with open(p, "r", encoding="utf-8") as fh:
+                patched = json.load(fh)
+            rules = patched["route"]["rules"]
+            self.assertIn(custom_sniff, rules)
+            self.assertLess(rules.index(DOMAIN_SNIFF_RULE), rules.index(domain_rej))
+
 
 if __name__ == "__main__":
     unittest.main()

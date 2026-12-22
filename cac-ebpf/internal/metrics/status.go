@@ -24,6 +24,7 @@ type Snapshot struct {
 	TotalRejectedPolicy  uint64            `json:"total_rejected_policy"`
 	TotalRejectedLimit   uint64            `json:"total_rejected_limit"`
 	TotalHandshakeErrors uint64            `json:"total_handshake_errors"`
+	TotalRelayErrors     uint64            `json:"total_relay_errors,omitempty"`
 	TotalCompleted       uint64            `json:"total_completed"`
 	BytesCopy            uint64            `json:"bytes_copy"`
 	BytesSplice          uint64            `json:"bytes_splice"`
@@ -50,6 +51,7 @@ type Collector struct {
 	TotalRejectedPolicy  atomic.Uint64
 	TotalRejectedLimit   atomic.Uint64
 	TotalHandshakeErrors atomic.Uint64
+	TotalRelayErrors     atomic.Uint64
 	TotalCompleted       atomic.Uint64
 	BytesCopy            atomic.Uint64
 	BytesSplice          atomic.Uint64
@@ -116,6 +118,7 @@ func (c *Collector) Snapshot() Snapshot {
 		TotalRejectedPolicy:  c.TotalRejectedPolicy.Load(),
 		TotalRejectedLimit:   c.TotalRejectedLimit.Load(),
 		TotalHandshakeErrors: c.TotalHandshakeErrors.Load(),
+		TotalRelayErrors:     c.TotalRelayErrors.Load(),
 		TotalCompleted:       c.TotalCompleted.Load(),
 		BytesCopy:            c.BytesCopy.Load(),
 		BytesSplice:          c.BytesSplice.Load(),

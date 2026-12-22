@@ -9,25 +9,35 @@ _dk_env_cache_file=""
 _dk_env_cache_sig=""
 _dk_env_cache_keys=""
 
-_dk_env_file_sig() {
-  local target="$1" sig=""
+_dk_env_file_sig_into() {
+  local _out_var="$1" target="$2" sig=""
+  printf -v "$_out_var" '%s' ""
   [[ -f "$target" ]] || return 1
   if [[ -z "$_dk_env_stat_flavor" ]]; then
-    if stat -c '%i:%s:%Y:%y' "$target" >/dev/null 2>&1; then
+    if stat -L -c '%d:%i:%s:%Y:%Z:%y' "$target" >/dev/null 2>&1; then
       _dk_env_stat_flavor="gnu"
-    elif stat -f '%i:%z:%m:%c' "$target" >/dev/null 2>&1; then
+    elif stat -L -f '%d:%i:%z:%m:%c' "$target" >/dev/null 2>&1; then
       _dk_env_stat_flavor="bsd"
     else
-      _dk_env_stat_flavor="none"
+      _dk_env_stat_flavor="py"
     fi
   fi
   case "$_dk_env_stat_flavor" in
-    gnu) sig="$(stat -c '%i:%s:%Y:%y' "$target" 2>/dev/null || true)" ;;
-    bsd) sig="$(stat -f '%i:%z:%m:%c' "$target" 2>/dev/null || true)" ;;
+    gnu) sig="$(stat -L -c '%d:%i:%s:%Y:%Z:%y' "$target" 2>/dev/null || true)" ;;
+    bsd) sig="$(stat -L -f '%d:%i:%z:%m:%c' "$target" 2>/dev/null || true)" ;;
+    py)
+      sig="$(python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}:{s.st_ctime_ns}")' "$target" 2>/dev/null || true)"
+      ;;
     *) sig="" ;;
   esac
   [[ -n "$sig" ]] || return 1
-  printf '%s\n' "$sig"
+  printf -v "$_out_var" '%s' "$sig"
+}
+
+_dk_env_file_sig() {
+  local _sig=""
+  _dk_env_file_sig_into _sig "$1" || return 1
+  printf '%s\n' "$_sig"
 }
 
 _dk_env_cache_clear() {
@@ -47,11 +57,11 @@ _dk_env_cache_ensure() {
     _dk_env_cache_clear
     return 1
   }
-  sig="$(_dk_env_file_sig "$file" 2>/dev/null || true)"
+  _dk_env_file_sig_into sig "$file" 2>/dev/null || sig=""
   if [[ -n "$sig" && "$file" == "$_dk_env_cache_file" && "$sig" == "$_dk_env_cache_sig" ]]; then
     return 0
   fi
-  tool="$(_dk_env_tool)" || return 1
+  _dk_env_tool_into tool || return 1
   parsed="$(umask 077 && mktemp)" || return 1
   if ! python3 "$tool" "$file" export0 > "$parsed"; then
     rm -f "$parsed"
@@ -70,36 +80,44 @@ _dk_env_cache_ensure() {
   return 0
 }
 
-_dk_env_tool() {
+_dk_env_tool_into() {
+  local _out_var="$1"
   local cache_key="${_dk_env_file:-}|${CAC_DOCKER_DIR:-}|${CAC_ROOT:-}" candidate="" docker_dir=""
+  printf -v "$_out_var" '%s' ""
   if [[ -n "$_dk_env_tool_cache_val" && "$cache_key" == "$_dk_env_tool_cache_key" && -f "$_dk_env_tool_cache_val" ]]; then
-    printf '%s\n' "$_dk_env_tool_cache_val"
+    printf -v "$_out_var" '%s' "$_dk_env_tool_cache_val"
     return 0
   fi
   candidate="${_dk_env_file%/*}/lib/dotenv.py"
   if [[ -n "$_dk_env_file" && -f "$candidate" ]]; then
     _dk_env_tool_cache_key="$cache_key"
     _dk_env_tool_cache_val="$candidate"
-    printf '%s\n' "$candidate"
+    printf -v "$_out_var" '%s' "$candidate"
     return 0
   fi
   if [[ -n "${CAC_ROOT:-}" && -f "${CAC_ROOT}/docker/lib/dotenv.py" ]]; then
     _dk_env_tool_cache_key="$cache_key"
     _dk_env_tool_cache_val="${CAC_ROOT}/docker/lib/dotenv.py"
-    printf '%s\n' "$_dk_env_tool_cache_val"
+    printf -v "$_out_var" '%s' "$_dk_env_tool_cache_val"
     return 0
   fi
   if declare -F _docker_dir >/dev/null 2>&1; then
     docker_dir="$(_docker_dir 2>/dev/null || true)"
-    if [[ -n "$docker_dir" && -f "${docker_dir}/lib/dotenv.py" ]]; then
-      _dk_env_tool_cache_key="$cache_key"
-      _dk_env_tool_cache_val="${docker_dir}/lib/dotenv.py"
-      printf '%s\n' "$_dk_env_tool_cache_val"
-      return 0
-    fi
+  fi
+  if [[ -n "$docker_dir" && -f "${docker_dir}/lib/dotenv.py" ]]; then
+    _dk_env_tool_cache_key="$cache_key"
+    _dk_env_tool_cache_val="${docker_dir}/lib/dotenv.py"
+    printf -v "$_out_var" '%s' "$_dk_env_tool_cache_val"
+    return 0
   fi
   _err "Cannot find Docker environment parser: ${_dk_env_file%/*}/lib/dotenv.py"
   return 1
+}
+
+_dk_env_tool() {
+  local _t=""
+  _dk_env_tool_into _t || return 1
+  printf '%s\n' "$_t"
 }
 
 _dk_env_mark_loaded() {
@@ -208,8 +226,8 @@ _dk_read_env() {
 }
 
 _dk_write_env() {
-  local key="$1" value="$2" tool
-  tool="$(_dk_env_tool)" || return 1
+  local key="$1" value="$2" tool=""
+  _dk_env_tool_into tool || return 1
   printf '%s' "$value" | python3 "$tool" "$_dk_env_file" set --value-stdin --mode 0600 -- "$key" || return 1
   _dk_env_cache_clear
   _dk_env_assign_shell_var "$key" "$value"
@@ -221,7 +239,7 @@ _dk_write_env_batch() {
   local tool="" op="" key="" val="" i=0 j=0 k=0 n=$#
   local -a arg_list=("$@")
   (( n > 0 )) || return 0
-  tool="$(_dk_env_tool)" || return 1
+  _dk_env_tool_into tool || return 1
 
   while (( i < n )); do
     op="${arg_list[i]}"
@@ -282,9 +300,9 @@ _dk_write_env_batch() {
 }
 
 _dk_delete_env_keys() {
-  local tool key
+  local tool="" key=""
   if [[ -f "$_dk_env_file" ]]; then
-    tool="$(_dk_env_tool)" || return 1
+    _dk_env_tool_into tool || return 1
     python3 "$tool" "$_dk_env_file" delete --mode 0600 -- "$@" || return 1
   fi
   _dk_env_cache_clear

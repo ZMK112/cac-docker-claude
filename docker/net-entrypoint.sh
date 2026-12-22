@@ -35,44 +35,131 @@ check_net_health() {
   ready_id="${ready_id//[[:space:]]/}"
   [[ "$ready_id" == "$expected_id" ]] || return 1
 
-  # Parse flat status.json without spawning python3 (zero steady-state RSS spikes in 512m cgroup).
+  # Strictly validate & parse flat status.json without spawning python3 (zero steady-state RSS
+  # spikes in 512m cgroup). Rejects malformed JSON, trailing garbage, or missing required fields.
   local parsed=""
   parsed="$(
     awk -v expected="$expected_id" '
-      BEGIN {
-        ready=""; inst=""; backend="none"; bpid="0"; tun=""; ssh_en="0"; ssh_pid="0"; v6_blk="0"; v6_kdis="0";
+      BEGIN { content = "" }
+      { content = content $0 " " }
+      function skip_ws() {
+        while (pos <= len && substr(content, pos, 1) ~ /[ \t\r\n]/) pos++
       }
-      { content = content $0 }
+      function parse_string(    s, ch, esc) {
+        if (substr(content, pos, 1) != "\"") return "\034ERR"
+        pos++
+        s = ""
+        while (pos <= len) {
+          ch = substr(content, pos, 1)
+          pos++
+          if (ch == "\"") return s
+          if (ch == "\\") {
+            if (pos > len) return "\034ERR"
+            esc = substr(content, pos, 1)
+            pos++
+            if (esc ~ /^["\\\/bfnrt]$/) {
+              s = s esc
+            } else if (esc == "u" && substr(content, pos, 4) ~ /^[0-9A-Fa-f]{4}$/) {
+              s = s "\\u" substr(content, pos, 4)
+              pos += 4
+            } else {
+              return "\034ERR"
+            }
+          } else if (ch ~ /[\001-\037]/) {
+            return "\034ERR"
+          } else {
+            s = s ch
+          }
+        }
+        return "\034ERR"
+      }
+      function parse_scalar(    rest, tok) {
+        skip_ws()
+        if (pos > len) return "\034ERR"
+        if (substr(content, pos, 1) == "\"") {
+          tok = parse_string()
+          if (tok == "\034ERR") return "\034ERR"
+          val_type = "str"
+          return tok
+        }
+        rest = substr(content, pos)
+        if (match(rest, /^(true|false)([ \t\r\n,}]|$)/)) {
+          tok = (substr(rest, 1, 4) == "true" ? "true" : "false")
+          pos += length(tok)
+          val_type = "bool"
+          return tok
+        }
+        if (match(rest, /^null([ \t\r\n,}]|$)/)) {
+          pos += 4
+          val_type = "null"
+          return "null"
+        }
+        if (match(rest, /^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?([ \t\r\n,}]|$)/)) {
+          match(rest, /^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?/)
+          tok = substr(rest, 1, RLENGTH)
+          pos += RLENGTH
+          val_type = "num"
+          return tok
+        }
+        return "\034ERR"
+      }
       END {
-        if (match(content, /"ready"[[:space:]]*:[[:space:]]*(true|false)/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); ready = val
+        len = length(content)
+        pos = 1
+        skip_ws()
+        if (substr(content, pos, 1) != "{") exit 1
+        pos++
+        skip_ws()
+        if (substr(content, pos, 1) == "}") {
+          pos++
+        } else {
+          while (1) {
+            skip_ws()
+            key = parse_string()
+            if (key == "\034ERR") exit 1
+            skip_ws()
+            if (substr(content, pos, 1) != ":") exit 1
+            pos++
+            val = parse_scalar()
+            if (val == "\034ERR") exit 1
+            seen[key] = 1
+            types[key] = val_type
+            vals[key] = val
+            skip_ws()
+            ch = substr(content, pos, 1)
+            if (ch == ",") {
+              pos++
+              continue
+            }
+            if (ch == "}") {
+              pos++
+              break
+            }
+            exit 1
+          }
         }
-        if (match(content, /"instance_id"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", val); sub(/"$/, "", val); inst = val
+        skip_ws()
+        if (pos <= len) exit 1
+
+        # Require complete expected schema with strict types.
+        if (!seen["ready"] || types["ready"] != "bool" || vals["ready"] != "true") exit 1
+        if (!seen["instance_id"] || types["instance_id"] != "str" || vals["instance_id"] != expected) exit 1
+        if (!seen["backend"] || types["backend"] != "str") exit 1
+        if (vals["backend"] !~ /^(none|sing-box|cac-ebpf)$/) exit 1
+        if (!seen["backend_pid"] || types["backend_pid"] != "num" || vals["backend_pid"] !~ /^[0-9]+$/) exit 1
+        if (!seen["tun_dev"] || types["tun_dev"] != "str") exit 1
+        if (!seen["ssh_enabled"] || types["ssh_enabled"] != "bool") exit 1
+        if (!seen["ssh_pid"] || types["ssh_pid"] != "num" || vals["ssh_pid"] !~ /^[0-9]+$/) exit 1
+        if (!seen["ipv6_blocked"] || types["ipv6_blocked"] != "bool") exit 1
+        v6_kdis = "0"
+        if (seen["ipv6_kernel_disabled"]) {
+          if (types["ipv6_kernel_disabled"] != "bool") exit 1
+          v6_kdis = (vals["ipv6_kernel_disabled"] == "true" ? "1" : "0")
         }
-        if (ready != "true" || inst != expected) exit 1
-        if (match(content, /"backend"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", val); sub(/"$/, "", val); if (val != "") backend = val
-        }
-        if (match(content, /"backend_pid"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); bpid = val
-        }
-        if (match(content, /"tun_dev"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*"/, "", val); sub(/"$/, "", val); tun = val
-        }
-        if (match(content, /"ssh_enabled"[[:space:]]*:[[:space:]]*(true|false)/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); ssh_en = (val == "true" ? "1" : "0")
-        }
-        if (match(content, /"ssh_pid"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); ssh_pid = val
-        }
-        if (match(content, /"ipv6_blocked"[[:space:]]*:[[:space:]]*(true|false)/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); v6_blk = (val == "true" ? "1" : "0")
-        }
-        if (match(content, /"ipv6_kernel_disabled"[[:space:]]*:[[:space:]]*(true|false)/)) {
-          val = substr(content, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", val); v6_kdis = (val == "true" ? "1" : "0")
-        }
-        printf "%s|%s|%s|%s|%s|%s|%s\n", backend, bpid, tun, ssh_en, ssh_pid, v6_blk, v6_kdis
+        printf "%s|%s|%s|%s|%s|%s|%s\n", \
+          vals["backend"], vals["backend_pid"], vals["tun_dev"], \
+          (vals["ssh_enabled"] == "true" ? "1" : "0"), vals["ssh_pid"], \
+          (vals["ipv6_blocked"] == "true" ? "1" : "0"), v6_kdis
       }
     ' "$CAC_NET_STATUS_FILE" 2>/dev/null || true
   )"
@@ -535,8 +622,38 @@ apply_net_qos() {
       fi
       if [[ -n "$rate" ]]; then
         if tc qdisc replace dev "$dind_dev" root handle 1: tbf rate "$rate" burst "$burst" latency "$latency" 2>/dev/null; then
-          if tc qdisc replace dev "$dind_dev" parent 1:1 handle 10: fq_codel 2>/dev/null; then
-            applied+=("${dind_dev}:tbf(${rate})+fq_codel")
+          # Replacing TBF's inner bfifo with fq_codel disables TBF's latency bound (per tc-tbf(8));
+          # derive an explicit fq_codel packet limit from rate * latency / 1500B so queue depth stays bounded.
+          local fq_limit=""
+          fq_limit="$(awk -v r="$rate" -v l="$latency" '
+            BEGIN {
+              bps = 0
+              if (match(r, /^[0-9]+(\.[0-9]+)?/)) {
+                num = substr(r, 1, RLENGTH) + 0
+                unit = substr(r, RLENGTH + 1)
+                if (unit == "kbit") bps = num * 125
+                else if (unit == "mbit") bps = num * 125000
+                else if (unit == "gbit") bps = num * 125000000
+                else if (unit == "kbps") bps = num * 1000
+                else if (unit == "mbps") bps = num * 1000000
+                else if (unit == "gbps") bps = num * 1000000000
+              }
+              sec = 0.05
+              if (match(l, /^[0-9]+/)) {
+                lnum = substr(l, 1, RLENGTH) + 0
+                lunit = substr(l, RLENGTH + 1)
+                if (lunit == "us") sec = lnum / 1000000.0
+                else if (lunit == "ms") sec = lnum / 1000.0
+                else if (lunit == "s") sec = lnum + 0
+              }
+              pkts = int((bps * sec) / 1500.0 + 0.999)
+              if (pkts < 64) pkts = 64
+              if (pkts > 10240) pkts = 10240
+              print pkts
+            }' 2>/dev/null || echo 1024)"
+          [[ "$fq_limit" =~ ^[0-9]+$ ]] || fq_limit=1024
+          if tc qdisc replace dev "$dind_dev" parent 1:1 handle 10: fq_codel limit "$fq_limit" 2>/dev/null; then
+            applied+=("${dind_dev}:tbf(${rate})+fq_codel(limit=${fq_limit})")
           else
             applied+=("${dind_dev}:tbf(${rate})")
           fi
@@ -751,13 +868,30 @@ capture_named_route() {
   fi
   [[ "${#addrs[@]}" -gt 0 ]] || return 0
 
-  local dev via src alias_field
+  local dev="" via="" src="" alias_field="" tok="" next_field=""
+  local -a _route_toks=()
   for resolved in "${addrs[@]}"; do
-    route_line="$(ip -4 route get "$resolved" 2>/dev/null | head -n1 || true)"
+    # Deduplicate resolved IPs across calls when _CAC_SEEN_ROUTE_IPS is tracked by caller.
+    if [[ -n "${_CAC_SEEN_ROUTE_IPS:-}" && "$_CAC_SEEN_ROUTE_IPS" == *"|${resolved}|"* ]]; then
+      continue
+    fi
+    route_line="$(ip -4 route get "$resolved" 2>/dev/null || true)"
+    route_line="${route_line%%$'\n'*}"
     [[ -z "$route_line" ]] && continue
-    dev="$(awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<<"$route_line")"
-    via="$(awk '{for (i = 1; i <= NF; i++) if ($i == "via") {print $(i + 1); exit}}' <<<"$route_line")"
-    src="$(awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}' <<<"$route_line")"
+    dev="" via="" src="" next_field=""
+    read -ra _route_toks <<<"$route_line"
+    for tok in "${_route_toks[@]}"; do
+      case "$next_field" in
+        dev) [[ -z "$dev" ]] && dev="$tok"; next_field="" ;;
+        via) [[ -z "$via" ]] && via="$tok"; next_field="" ;;
+        src) [[ -z "$src" ]] && src="$tok"; next_field="" ;;
+        *)
+          case "$tok" in
+            dev|via|src) next_field="$tok" ;;
+          esac
+          ;;
+      esac
+    done
     [[ -z "$dev" ]] && continue
     alias_field=""
     if [[ "$first" -eq 1 && -n "$host_alias" ]]; then
@@ -1268,15 +1402,34 @@ _shutdown() {
 }
 trap _shutdown EXIT INT TERM
 
+_verify_gateway_nft_rules() {
+  # Single nft invocation per supervisor tick (cuts 3 forks/2s -> 1 fork/2s = ~3,600 forks/hr saved).
+  local ruleset=""
+  ruleset="$(nft list ruleset 2>/dev/null)" || return 1
+  awk -v check_v6="$([[ "$DISABLE_IPV6" == "1" && "$_NET_IPV6_KERNEL_DISABLED" != "1" ]] && echo 1 || echo 0)" '
+    /^table inet cac_killswitch[[:space:]]*\{/ { in_ks = 1; has_ks = 1; next }
+    /^table ip6 cac_block_v6[[:space:]]*\{/    { in_ks = 0; has_v6 = 1; next }
+    /^table /                                   { in_ks = 0; next }
+    /^\}/                                       { in_ks = 0; next }
+    in_ks && /^[[:space:]]*chain forward[[:space:]]*\{/ { has_fwd = 1 }
+    in_ks && /^[[:space:]]*chain input[[:space:]]*\{/   { has_in  = 1 }
+    END {
+      if (!has_ks || !has_fwd || !has_in) exit 2
+      if (check_v6 == "1" && !has_v6) exit 3
+      exit 0
+    }
+  ' <<<"$ruleset"
+}
+
 _status_tick=0
 while true; do
-  if ! nft list chain inet cac_killswitch forward >/dev/null 2>&1 ||
-     ! nft list chain inet cac_killswitch input >/dev/null 2>&1; then
-    echo "Gateway nftables kill-switch missing; stopping gateway immediately" >&2
-    exit 1
-  fi
-  if [[ "$DISABLE_IPV6" == "1" && "$_NET_IPV6_KERNEL_DISABLED" != "1" ]] && ! nft list table ip6 cac_block_v6 >/dev/null 2>&1; then
+  _nft_rc=0
+  _verify_gateway_nft_rules || _nft_rc=$?
+  if [[ "$_nft_rc" -eq 3 ]]; then
     echo "Gateway IPv6 block nftables table missing; stopping gateway immediately" >&2
+    exit 1
+  elif [[ "$_nft_rc" -ne 0 ]]; then
+    echo "Gateway nftables kill-switch missing; stopping gateway immediately" >&2
     exit 1
   fi
   if ! verify_net_backend_alive; then

@@ -77,6 +77,29 @@ func Handshake(
 	target netip.AddrPort,
 	timeouts HandshakeTimeouts,
 ) (HandshakeResult, error) {
+	return handshake(ctx, conn, upstream, target, timeouts, true)
+}
+
+// HandshakeFast performs the same strict RFC 1928 + RFC 1929 handshake as Handshake
+// but skips string-formatting BND.ADDR/BND.PORT when the caller only needs TrailingBytes.
+func HandshakeFast(
+	ctx context.Context,
+	conn net.Conn,
+	upstream config.UpstreamSOCKS5,
+	target netip.AddrPort,
+	timeouts HandshakeTimeouts,
+) (HandshakeResult, error) {
+	return handshake(ctx, conn, upstream, target, timeouts, false)
+}
+
+func handshake(
+	ctx context.Context,
+	conn net.Conn,
+	upstream config.UpstreamSOCKS5,
+	target netip.AddrPort,
+	timeouts HandshakeTimeouts,
+	formatBoundAddr bool,
+) (HandshakeResult, error) {
 	if err := upstream.Validate(); err != nil {
 		return HandshakeResult{}, err
 	}
@@ -134,12 +157,15 @@ func Handshake(
 	}
 
 	if err := stageDeadline(); err != nil {
-		return HandshakeResult{}, fmt.Errorf("socks5 method exchange deadline: %w", err)
+		return HandshakeResult{}, fmt.Errorf("socks5 method write deadline: %w", err)
 	}
 	if err := writeAll(conn, methodReq[:]); err != nil {
 		return HandshakeResult{}, fmt.Errorf("socks5 write method request: %w", err)
 	}
 
+	if err := stageDeadline(); err != nil {
+		return HandshakeResult{}, fmt.Errorf("socks5 method read deadline: %w", err)
+	}
 	var methodResp [2]byte
 	if _, err := io.ReadFull(br, methodResp[:]); err != nil {
 		return HandshakeResult{}, fmt.Errorf("socks5 read method reply: %w", err)
@@ -172,7 +198,7 @@ func Handshake(
 
 		if err := stageDeadline(); err != nil {
 			clear(authBuf)
-			return HandshakeResult{}, fmt.Errorf("socks5 auth exchange deadline: %w", err)
+			return HandshakeResult{}, fmt.Errorf("socks5 auth write deadline: %w", err)
 		}
 		err := writeAll(conn, authBuf)
 		// Scrub credential bytes from temporary buffer immediately.
@@ -181,6 +207,9 @@ func Handshake(
 			return HandshakeResult{}, fmt.Errorf("socks5 write RFC 1929 auth: %w", err)
 		}
 
+		if err := stageDeadline(); err != nil {
+			return HandshakeResult{}, fmt.Errorf("socks5 auth read deadline: %w", err)
+		}
 		var authResp [2]byte
 		if _, err := io.ReadFull(br, authResp[:]); err != nil {
 			return HandshakeResult{}, fmt.Errorf("socks5 read RFC 1929 reply: %w", err)
@@ -204,13 +233,16 @@ func Handshake(
 	binary.BigEndian.PutUint16(connectReq[8:10], target.Port())
 
 	if err := stageDeadline(); err != nil {
-		return HandshakeResult{}, fmt.Errorf("socks5 connect exchange deadline: %w", err)
+		return HandshakeResult{}, fmt.Errorf("socks5 connect write deadline: %w", err)
 	}
 	if err := writeAll(conn, connectReq[:]); err != nil {
 		return HandshakeResult{}, fmt.Errorf("socks5 write CONNECT request: %w", err)
 	}
 
 	// 4. CONNECT reply (RFC 1928 §6).
+	if err := stageDeadline(); err != nil {
+		return HandshakeResult{}, fmt.Errorf("socks5 connect read deadline: %w", err)
+	}
 	var hdr [4]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return HandshakeResult{}, fmt.Errorf("socks5 read CONNECT header: %w", err)
@@ -232,7 +264,9 @@ func Handshake(
 		if _, err := io.ReadFull(br, addr[:]); err != nil {
 			return HandshakeResult{}, fmt.Errorf("socks5 read IPv4 BND.ADDR: %w", err)
 		}
-		boundHost = netip.AddrFrom4(addr).String()
+		if formatBoundAddr {
+			boundHost = netip.AddrFrom4(addr).String()
+		}
 	case AtypDomain:
 		var lenBuf [1]byte
 		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
@@ -245,13 +279,17 @@ func Handshake(
 				return HandshakeResult{}, fmt.Errorf("socks5 read domain BND.ADDR: %w", err)
 			}
 		}
-		boundHost = string(dom)
+		if formatBoundAddr {
+			boundHost = string(dom)
+		}
 	case AtypIPv6:
 		var addr [16]byte
 		if _, err := io.ReadFull(br, addr[:]); err != nil {
 			return HandshakeResult{}, fmt.Errorf("socks5 read IPv6 BND.ADDR: %w", err)
 		}
-		boundHost = netip.AddrFrom16(addr).String()
+		if formatBoundAddr {
+			boundHost = netip.AddrFrom16(addr).String()
+		}
 	default:
 		return HandshakeResult{}, fmt.Errorf("socks5 unsupported ATYP in CONNECT reply: 0x%02x", hdr[3])
 	}
@@ -260,7 +298,11 @@ func Handshake(
 	if _, err := io.ReadFull(br, portBuf[:]); err != nil {
 		return HandshakeResult{}, fmt.Errorf("socks5 read BND.PORT: %w", err)
 	}
-	boundPort := binary.BigEndian.Uint16(portBuf[:])
+	var boundAddr string
+	if formatBoundAddr {
+		boundPort := binary.BigEndian.Uint16(portBuf[:])
+		boundAddr = net.JoinHostPort(boundHost, strconv.Itoa(int(boundPort)))
+	}
 
 	// Extract any coalesced application bytes already buffered in br.
 	var trailing []byte
@@ -277,7 +319,7 @@ func Handshake(
 	}
 
 	return HandshakeResult{
-		BoundAddr:     net.JoinHostPort(boundHost, strconv.Itoa(int(boundPort))),
+		BoundAddr:     boundAddr,
 		TrailingBytes: trailing,
 	}, nil
 }

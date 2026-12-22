@@ -67,6 +67,7 @@ func DecodeDIBToPNGWithLimit(dib []byte, maxBytes int) ([]byte, error) {
 
 	pixelOffset := int(biSize)
 	var rMask, gMask, bMask, aMask uint32
+	explicitAlphaMask := false
 	if bitCount == 32 {
 		switch compression {
 		case dibCompressionRGB:
@@ -89,6 +90,7 @@ func DecodeDIBToPNGWithLimit(dib []byte, maxBytes int) ([]byte, error) {
 				bMask = binary.LittleEndian.Uint32(dib[48:52])
 				if biSize >= 56 {
 					aMask = binary.LittleEndian.Uint32(dib[52:56])
+					explicitAlphaMask = aMask != 0
 				}
 			} else {
 				return nil, fmt.Errorf("%w: unexpected header size %d for BI_BITFIELDS", ErrNoImage, biSize)
@@ -173,9 +175,10 @@ func DecodeDIBToPNGWithLimit(dib []byte, maxBytes int) ([]byte, error) {
 		}
 	}
 
-	// Windows GDI screenshots written as 32-bit CF_DIB frequently leave all
-	// alpha bytes set to 0x00 even when opaque; normalize to 0xFF in that case.
-	if bitCount == 32 && aMask != 0 && !anyNonZeroAlpha {
+	// Windows GDI screenshots written as 32-bit BI_RGB CF_DIB frequently leave all
+	// alpha bytes set to 0x00 even when opaque; normalize to 0xFF ONLY for implicit-alpha
+	// BI_RGB images, preserving explicitly transparent BI_BITFIELDS images with an alpha mask.
+	if bitCount == 32 && aMask != 0 && !explicitAlphaMask && !anyNonZeroAlpha {
 		for y := 0; y < h; y++ {
 			row := img.Pix[y*img.Stride : y*img.Stride+w*4]
 			for i := 3; i < len(row); i += 4 {

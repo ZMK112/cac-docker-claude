@@ -30,6 +30,10 @@ func NewSockmapEngine(_ *metrics.Collector) (*SockmapEngine, error) {
 	return nil, errors.New("eBPF sockmap is only supported on Linux")
 }
 
+func NewSockmapEngineWithCapacity(_ *metrics.Collector, _ int) (*SockmapEngine, error) {
+	return nil, errors.New("eBPF sockmap is only supported on Linux")
+}
+
 func (e *SockmapEngine) Mode() Mode   { return ModeSockmap }
 func (e *SockmapEngine) Close() error { return nil }
 func (e *SockmapEngine) Relay(_ context.Context, _, _ *net.TCPConn, _ []byte) error {

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 var validDockerContainerRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -26,11 +27,14 @@ type DockerConfig struct {
 	MaxFileBytes   int64
 }
 
+const displayCacheTTL = 60 * time.Second
+
 // DockerSender runs xclip inside a local Docker container using `docker exec -i`.
 type DockerSender struct {
-	cfg             DockerConfig
-	mu              sync.Mutex
-	detectedDisplay string
+	cfg               DockerConfig
+	mu                sync.Mutex
+	detectedDisplay   string
+	detectedDisplayAt time.Time
 }
 
 func (d *DockerSender) effectiveDisplay() string {
@@ -39,6 +43,11 @@ func (d *DockerSender) effectiveDisplay() string {
 	}
 	d.mu.Lock()
 	disp := d.detectedDisplay
+	if disp != "" && time.Since(d.detectedDisplayAt) > displayCacheTTL {
+		d.detectedDisplay = ""
+		d.detectedDisplayAt = time.Time{}
+		disp = ""
+	}
 	d.mu.Unlock()
 	return disp
 }
@@ -49,6 +58,7 @@ func (d *DockerSender) cacheDisplay(disp string) {
 	}
 	d.mu.Lock()
 	d.detectedDisplay = disp
+	d.detectedDisplayAt = time.Now()
 	d.mu.Unlock()
 }
 
@@ -58,6 +68,7 @@ func (d *DockerSender) clearCachedDisplay() {
 	}
 	d.mu.Lock()
 	d.detectedDisplay = ""
+	d.detectedDisplayAt = time.Time{}
 	d.mu.Unlock()
 }
 
@@ -164,7 +175,11 @@ func (d *DockerSender) HasPNG(ctx context.Context, expectedSHA256 string) (strin
 }
 
 func (d *DockerSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	res, err := pushPNGWithRunner(ctx, d.effectiveDisplay(), d.cfg.MaxBytes, pngData, d.execCommand)
+	return d.PushPNGWithSHA(ctx, pngData, "")
+}
+
+func (d *DockerSender) PushPNGWithSHA(ctx context.Context, pngData []byte, expectedSHA256 string) (PushResult, error) {
+	res, err := pushPNGWithRunnerAndSHA(ctx, d.effectiveDisplay(), d.cfg.MaxBytes, pngData, expectedSHA256, d.execCommand)
 	if err != nil {
 		d.clearCachedDisplay()
 		return PushResult{}, err

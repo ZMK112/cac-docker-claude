@@ -107,4 +107,31 @@ func TestReadX11PropertyLoopMultiChunkAndGuards(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "stalled") {
 		t.Fatalf("expected stall error on empty chunk with BytesAfter>0, got: %v", err)
 	}
+
+	// 5. P2 #4: maxRawBytes == 0 (INCR remaining == 0) accepts empty terminating chunk
+	// and immediately rejects any non-empty chunk with ErrImageTooLarge.
+	emptyGot, _, err := readX11PropertyLoop(
+		func(_, _ uint32) (x11PropertyChunk, error) {
+			return x11PropertyChunk{Type: 42, Value: nil, BytesAfter: 0}, nil
+		},
+		func() {},
+		0,
+		0,
+		true,
+	)
+	if err != nil || len(emptyGot) != 0 {
+		t.Fatalf("expected empty terminating property to pass with maxRawBytes=0, got len=%d err=%v", len(emptyGot), err)
+	}
+	_, _, err = readX11PropertyLoop(
+		func(_, _ uint32) (x11PropertyChunk, error) {
+			return x11PropertyChunk{Type: 42, Value: []byte{1, 2, 3, 4}, BytesAfter: 0}, nil
+		},
+		func() {},
+		0,
+		0,
+		true,
+	)
+	if !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected ErrImageTooLarge when maxRawBytes=0 and non-empty chunk arrives, got %v", err)
+	}
 }

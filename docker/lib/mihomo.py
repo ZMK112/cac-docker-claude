@@ -20,6 +20,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from lib.protocols import (  # type: ignore[no-redef]
         ProxyConfig,
+        _extract_ws_early_data,
         normalize_hop_interval,
         normalize_hy2_ports,
         parse_mbps_value,
@@ -38,7 +39,7 @@ if __package__ in (None, ""):
         tun_inbound,
     )
 else:
-    from .protocols import ProxyConfig, normalize_hop_interval, normalize_hy2_ports, parse_mbps_value
+    from .protocols import ProxyConfig, _extract_ws_early_data, normalize_hop_interval, normalize_hy2_ports, parse_mbps_value
     from .singbox import (
         ALLOWED_INTERNAL_V4_NETS,
         ALLOWED_INTERNAL_V6_NETS,
@@ -402,20 +403,26 @@ def _transport_extra(proxy: dict[str, Any]) -> dict[str, Any]:
             extra["path"] = str(opts["path"])
     elif network == "ws" and isinstance(proxy.get("ws-opts"), dict):
         opts = proxy["ws-opts"]
+        path_ed = 0
         if opts.get("path"):
-            extra["path"] = str(opts["path"])
+            raw_ws_path = str(opts["path"])
+            clean_ws_path, path_ed = _extract_ws_early_data(raw_ws_path)
+            extra["path"] = clean_ws_path
         if isinstance(opts.get("headers"), dict) and opts["headers"]:
             extra["headers"] = opts["headers"]
         raw_ed = opts.get("max-early-data")
+        ed_val = 0
         if raw_ed is not None and str(raw_ed).strip():
             try:
                 ed_val = int(raw_ed)
             except (TypeError, ValueError):
                 ed_val = 0
-            if ed_val > 0:
-                extra["max_early_data"] = ed_val
-                if opts.get("early-data-header-name"):
-                    extra["early_data_header_name"] = str(opts["early-data-header-name"]).strip()
+        if ed_val <= 0 and path_ed > 0:
+            ed_val = path_ed
+        if ed_val > 0:
+            extra["max_early_data"] = ed_val
+            if opts.get("early-data-header-name"):
+                extra["early_data_header_name"] = str(opts["early-data-header-name"]).strip()
     elif network == "grpc" and isinstance(proxy.get("grpc-opts"), dict):
         opts = proxy["grpc-opts"]
         if opts.get("grpc-service-name"):

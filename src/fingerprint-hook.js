@@ -503,7 +503,7 @@ function safeCwd() {
 }
 
 function captureCwdFor(pathValue) {
-  if (typeof pathValue === 'string' && pathValue.charCodeAt(0) === 47) return '';
+  if (typeof pathValue === 'string' && pathValue.charCodeAt(0) === 47 && !pathValue.startsWith('/proc/')) return '';
   return safeCwd();
 }
 
@@ -618,8 +618,7 @@ function toRawPathString(p) {
       return '';
     }
   }
-  if (p && typeof p === 'object' && typeof p.fd === 'number') return '';
-  return p && p.toString ? p.toString() : '';
+  return '';
 }
 
 function normalizePathValue(p, baseCwd) {
@@ -1069,15 +1068,35 @@ function isHiddenEntryNameCandidate(name) {
     || name.endsWith('/.containerenv');
 }
 
-function filterReaddirEntries(dirPath, entries, capturedCwd, options) {
+function extractReaddirEncoding(options) {
+  const raw = typeof options === 'string'
+    ? options
+    : (options && typeof options === 'object' ? options.encoding : null);
+  if (!raw || typeof raw !== 'string') return 'utf8';
+  const low = raw.toLowerCase();
+  if (low === 'utf-8' || low === 'utf8' || low === 'buffer') return low;
+  return low;
+}
+
+function decodeEncodedEntryName(name, enc) {
+  if (!name || enc === 'utf8' || enc === 'utf-8' || enc === 'buffer') return name;
+  try {
+    return Buffer.from(name, enc).toString('utf8');
+  } catch (_) {
+    return name;
+  }
+}
+
+function filterReaddirEntries(dirPath, entries, capturedCwd, options, preResolvedBase) {
   if (!Array.isArray(entries) || entries.length === 0) return entries;
   const cwd = capturedCwd || captureCwdFor(dirPath);
-  const base = resolveDirCanonical(dirPath, cwd);
+  const base = preResolvedBase || resolveDirCanonical(dirPath, cwd);
   if (!base) return entries;
   const isRecursive = Boolean(options && typeof options === 'object' && options.recursive);
   if (!isRecursive && base !== '/' && base !== '/run') {
     return entries;
   }
+  const enc = extractReaddirEncoding(options);
   let parentCache = null;
   let filtered = null;
   for (let i = 0; i < entries.length; i++) {
@@ -1085,11 +1104,13 @@ function filterReaddirEntries(dirPath, entries, capturedCwd, options) {
     let name = '';
     let entryParent = '';
     if (typeof entry === 'string') {
-      name = entry;
+      name = decodeEncodedEntryName(entry, enc);
     } else if (Buffer.isBuffer(entry)) {
       name = entry.toString('utf8');
     } else if (entry && typeof entry === 'object' && entry.name) {
-      name = Buffer.isBuffer(entry.name) ? entry.name.toString('utf8') : String(entry.name);
+      name = Buffer.isBuffer(entry.name)
+        ? entry.name.toString('utf8')
+        : decodeEncodedEntryName(String(entry.name), enc);
       entryParent = entry.parentPath || entry.path || '';
     }
     let hidden = false;
@@ -1369,14 +1390,17 @@ function createVirtualReadStream(filePath, fakeData, options) {
   return stream;
 }
 
-function wrapVirtualDir(dirPath, dir, capturedCwd) {
+function wrapVirtualDir(dirPath, dir, capturedCwd, options, preResolvedBase) {
   if (!dir) return dir;
   const cwd = capturedCwd || captureCwdFor(dirPath);
-  const base = resolveDirCanonical(dirPath, cwd);
+  const base = preResolvedBase || resolveDirCanonical(dirPath, cwd);
+  const enc = extractReaddirEncoding(options);
   let parentCache = null;
   const isHiddenEntry = (dirent) => {
     if (!dirent || !dirent.name) return false;
-    const name = Buffer.isBuffer(dirent.name) ? dirent.name.toString('utf8') : String(dirent.name);
+    const name = Buffer.isBuffer(dirent.name)
+      ? dirent.name.toString('utf8')
+      : decodeEncodedEntryName(String(dirent.name), enc);
     if (!isHiddenEntryNameCandidate(name)) return false;
     const rawParent = dirent.parentPath || dirent.path;
     let parent = base;
@@ -1770,7 +1794,8 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
     if (!cb) return _origReaddir(pathValue, ...args);
     const opts = args.length >= 2 ? args[0] : undefined;
     const capturedCwd = captureCwdFor(pathValue);
-    const wrapped = (err, files) => cb(err, err ? files : filterReaddirEntries(pathValue, files, capturedCwd, opts));
+    const preBase = resolveDirCanonical(pathValue, capturedCwd);
+    const wrapped = (err, files) => cb(err, err ? files : filterReaddirEntries(pathValue, files, capturedCwd, opts, preBase));
     args[args.length - 1] = wrapped;
     return _origReaddir(pathValue, ...args);
   };
@@ -1779,7 +1804,7 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
     const _origOpendirSync = fs.opendirSync.bind(fs);
     fs.opendirSync = (pathValue, options) => {
       const capturedCwd = captureCwdFor(pathValue);
-      return wrapVirtualDir(pathValue, _origOpendirSync(pathValue, options), capturedCwd);
+      return wrapVirtualDir(pathValue, _origOpendirSync(pathValue, options), capturedCwd, options);
     };
   }
   if (typeof fs.opendir === 'function') {
@@ -1787,8 +1812,10 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
     fs.opendir = (pathValue, ...args) => {
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (!cb) return _origOpendir(pathValue, ...args);
+      const opts = args.length >= 2 ? args[0] : undefined;
       const capturedCwd = captureCwdFor(pathValue);
-      args[args.length - 1] = (err, dir) => cb(err, err ? dir : wrapVirtualDir(pathValue, dir, capturedCwd));
+      const preBase = resolveDirCanonical(pathValue, capturedCwd);
+      args[args.length - 1] = (err, dir) => cb(err, err ? dir : wrapVirtualDir(pathValue, dir, capturedCwd, opts, preBase));
       return _origOpendir(pathValue, ...args);
     };
   }
@@ -2367,13 +2394,38 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
   try {
     const fsp = require('fs').promises || require('fs/promises');
     if (fsp) {
+      const _origLstatPromise = fsp.lstat?.bind(fsp);
       const _origAccessPromise = fsp.access?.bind(fsp);
       if (_origAccessPromise) {
         fsp.access = (pathValue, mode) => {
           const raw = toRawPathString(pathValue);
-          if (raw) {
-            const fast = tryFastPlainPathFollow(raw);
-            if (fast) return _origAccessPromise(pathValue, mode);
+          if (raw && _origLstatPromise && isPlainNonSpecialNoFollow(raw, true)) {
+            return _origLstatPromise(pathValue).then(
+              (st) => {
+                if (st && !(typeof st.isSymbolicLink === 'function' && st.isSymbolicLink())) {
+                  return _origAccessPromise(pathValue, mode);
+                }
+                const info = classifyPath(pathValue, { followLeaf: true });
+                if (info.isMissing) return Promise.reject(notFoundError(normalizePathValue(pathValue), 'access'));
+                return _origAccessPromise(pathValue, mode).catch((err) => {
+                  if (err && err.code === 'ENOENT' && info.staticData !== null) {
+                    if (typeof mode === 'number' && (mode & (_W_OK | _X_OK))) {
+                      throw accessDeniedError(normalizePathValue(pathValue), 'access');
+                    }
+                    return;
+                  }
+                  throw err;
+                });
+              },
+              (err) => {
+                if (err && err.code === 'ENOENT') {
+                  return _origAccessPromise(pathValue, mode);
+                }
+                const info = classifyPath(pathValue, { followLeaf: true });
+                if (info.isMissing) return Promise.reject(notFoundError(normalizePathValue(pathValue), 'access'));
+                return _origAccessPromise(pathValue, mode);
+              }
+            );
           }
           const info = classifyPath(pathValue, { followLeaf: true });
           if (info.isMissing) return Promise.reject(notFoundError(normalizePathValue(pathValue), 'access'));
@@ -2391,12 +2443,45 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       const _origStatPromise = fsp.stat?.bind(fsp);
       if (_origStatPromise) {
         fsp.stat = (pathValue, options) => {
-          const raw = toRawPathString(pathValue);
-          if (raw) {
-            const fast = tryFastPlainPathFollow(raw);
-            if (fast) return _origStatPromise(pathValue, options);
-          }
           const capturedCwd = captureCwdFor(pathValue);
+          const raw = toRawPathString(pathValue);
+          if (raw && _origLstatPromise && isPlainNonSpecialNoFollow(raw, true)) {
+            // Non-blocking single-syscall fast path: ordinary non-symlink files return directly
+            // from async lstat without blocking the event loop or issuing a second stat syscall.
+            return _origLstatPromise(pathValue, options).then(
+              (st) => {
+                if (st && !(typeof st.isSymbolicLink === 'function' && st.isSymbolicLink())) {
+                  return st;
+                }
+                const info = classifyPath(pathValue, { followLeaf: true, baseCwd: capturedCwd });
+                if (info.isMissing) return Promise.reject(notFoundError(normalizePathValue(pathValue, capturedCwd), 'stat'));
+                return _origStatPromise(pathValue, options).then(
+                  (targetSt) => {
+                    if (targetSt && info.virtualData !== null && !(typeof targetSt.isSymbolicLink === 'function' && targetSt.isSymbolicLink())) {
+                      const byteLen = Buffer.byteLength(info.virtualData, 'utf8');
+                      try { targetSt.size = typeof targetSt.size === 'bigint' ? BigInt(byteLen) : byteLen; } catch (_) {}
+                    }
+                    return targetSt;
+                  },
+                  (err) => {
+                    if (err && err.code === 'ENOENT' && info.staticData !== null) {
+                      const synth = buildSyntheticVirtualStat(info.staticData, options);
+                      if (synth) return synth;
+                    }
+                    throw err;
+                  }
+                );
+              },
+              (err) => {
+                if (err && err.code === 'ENOENT') {
+                  return _origStatPromise(pathValue, options);
+                }
+                const info = classifyPath(pathValue, { followLeaf: true, baseCwd: capturedCwd });
+                if (info.isMissing) return Promise.reject(notFoundError(normalizePathValue(pathValue, capturedCwd), 'stat'));
+                return _origStatPromise(pathValue, options);
+              }
+            );
+          }
           const info = classifyPath(pathValue, { followLeaf: true, baseCwd: capturedCwd });
           if (info.isMissing) return Promise.reject(notFoundError(normalizePathValue(pathValue, capturedCwd), 'stat'));
           return _origStatPromise(pathValue, options).then(
@@ -2417,7 +2502,6 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
           );
         };
       }
-      const _origLstatPromise = fsp.lstat?.bind(fsp);
       if (_origLstatPromise) {
         fsp.lstat = (pathValue, options) => {
           const raw = toRawPathString(pathValue);
@@ -2454,14 +2538,16 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
       if (_origReaddirPromise) {
         fsp.readdir = (pathValue, options) => {
           const capturedCwd = captureCwdFor(pathValue);
-          return _origReaddirPromise(pathValue, options).then((files) => filterReaddirEntries(pathValue, files, capturedCwd, options));
+          const preBase = resolveDirCanonical(pathValue, capturedCwd);
+          return _origReaddirPromise(pathValue, options).then((files) => filterReaddirEntries(pathValue, files, capturedCwd, options, preBase));
         };
       }
       const _origOpendirPromise = fsp.opendir?.bind(fsp);
       if (_origOpendirPromise) {
         fsp.opendir = (pathValue, options) => {
           const capturedCwd = captureCwdFor(pathValue);
-          return _origOpendirPromise(pathValue, options).then((dir) => wrapVirtualDir(pathValue, dir, capturedCwd));
+          const preBase = resolveDirCanonical(pathValue, capturedCwd);
+          return _origOpendirPromise(pathValue, options).then((dir) => wrapVirtualDir(pathValue, dir, capturedCwd, options, preBase));
         };
       }
       const _origGlobPromise = fsp.glob?.bind(fsp);
@@ -2616,11 +2702,19 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
               const origFd = fh.fd;
               let handleClosed = false;
               const isHandleClosed = () => handleClosed || fh.fd === -1;
+              const releaseVirtualFd = () => {
+                if (typeof origFd === 'number' && origFd >= 0 && VIRTUAL_FDS.get(origFd) === entry) {
+                  VIRTUAL_FDS.delete(origFd);
+                }
+                if (typeof fh.fd === 'number' && fh.fd >= 0 && VIRTUAL_FDS.get(fh.fd) === entry) {
+                  VIRTUAL_FDS.delete(fh.fd);
+                }
+              };
               if (typeof origFd === 'number' && origFd >= 0) VIRTUAL_FDS.set(origFd, entry);
               if (typeof fh.once === 'function') {
                 fh.once('close', () => {
                   handleClosed = true;
-                  if (typeof origFd === 'number' && origFd >= 0) VIRTUAL_FDS.delete(origFd);
+                  releaseVirtualFd();
                 });
               }
               const _origCloseFh = fh.close.bind(fh);
@@ -2689,9 +2783,9 @@ function wrapVirtualDir(dirPath, dir, capturedCwd) {
                 return stream;
               };
               fh.close = async () => {
+                if (handleClosed) return _origCloseFh();
                 handleClosed = true;
-                if (typeof origFd === 'number' && origFd >= 0) VIRTUAL_FDS.delete(origFd);
-                if (typeof fh.fd === 'number' && fh.fd >= 0) VIRTUAL_FDS.delete(fh.fd);
+                releaseVirtualFd();
                 return _origCloseFh();
               };
               if (typeof fh.readableWebStream === 'function') {

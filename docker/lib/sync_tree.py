@@ -93,8 +93,24 @@ def _rmtree_onerror(func, path, exc_info, _retried: set[str] | None = None) -> N
 
 def _safe_rmtree(path: str) -> None:
     retried: set[str] = set()
-    _make_tree_removable(path)
+    # Avoid an upfront recursive os.walk + chmod pass on ordinary writable trees;
+    # _rmtree_onerror repairs permissions lazily only when a PermissionError occurs.
     shutil.rmtree(path, onerror=lambda f, p, e: _rmtree_onerror(f, p, e, retried))
+
+
+def _files_equal(src: str, dst: str) -> bool:
+    buf_size = 65536
+    try:
+        with open(src, "rb") as f1, open(dst, "rb") as f2:
+            while True:
+                b1 = f1.read(buf_size)
+                b2 = f2.read(buf_size)
+                if b1 != b2:
+                    return False
+                if not b1:
+                    return True
+    except OSError:
+        return False
 
 
 def _safe_unlink(path: str) -> None:
@@ -131,6 +147,7 @@ def _copy_file_safe(src: str, dst: str) -> None:
                 and src_st.st_size == dst_st.st_size
                 and src_st.st_mtime_ns == dst_st.st_mtime_ns
                 and stat.S_IMODE(src_st.st_mode) == stat.S_IMODE(dst_st.st_mode)
+                and _files_equal(src, dst)
             ):
                 return
         except OSError:
@@ -211,8 +228,8 @@ def sync_tree(
     expected_dirs: set[str] = {""}
     expected_files: set[str] = set()
     dirs_to_sync: list[tuple[str, str]] = []
-    links_to_sync: list[tuple[str, str]] = []
-    files_to_sync: list[tuple[str, str]] = []
+    links_to_sync: list[tuple[str, str, str]] = []
+    files_to_sync: list[tuple[str, str, str]] = []
 
     # Phase 1: Scan the entire source tree before modifying dst_root so any unreadable
     # source directory aborts cleanly without mutating or deleting destination files.
@@ -229,7 +246,7 @@ def sync_tree(
             dst_d = os.path.join(dst_root, r)
             if os.path.islink(src_d):
                 expected_files.add(norm_rel(r))
-                links_to_sync.append((os.readlink(src_d), dst_d))
+                links_to_sync.append((os.readlink(src_d), dst_d, r))
             else:
                 expected_dirs.add(norm_rel(r))
                 dirs_to_sync.append((src_d, dst_d))
@@ -244,9 +261,34 @@ def sync_tree(
             src_f = os.path.join(root, f)
             dst_f = os.path.join(dst_root, r)
             if os.path.islink(src_f):
-                links_to_sync.append((os.readlink(src_f), dst_f))
+                links_to_sync.append((os.readlink(src_f), dst_f, r))
             else:
-                files_to_sync.append((src_f, dst_f))
+                files_to_sync.append((src_f, dst_f, r))
+
+    def _dir_contains_excluded(dst_dir: str, rel_base: str) -> bool:
+        if norm_rel(rel_base) in exclude_ancestors:
+            return True
+        if not exclude_paths_cmp and not exclude_names_cmp:
+            return False
+        for wroot, wdirs, wfiles in os.walk(dst_dir, topdown=True, followlinks=False, onerror=_walk_onerror):
+            sub_rel = os.path.relpath(wroot, dst_dir).replace(os.sep, "/")
+            prefix = rel_base if sub_rel == "." else f"{rel_base}/{sub_rel}"
+            for name in wdirs:
+                if is_excluded(f"{prefix}/{name}"):
+                    return True
+            for name in wfiles:
+                if is_excluded(f"{prefix}/{name}"):
+                    return True
+        return False
+
+    # Pre-flight validation: refuse replacing an existing destination directory with a file
+    # or symlink if that directory contains any preserved/excluded path or name.
+    for _link_target, dst_l, rel_l in links_to_sync:
+        if os.path.isdir(dst_l) and not os.path.islink(dst_l) and _dir_contains_excluded(dst_l, rel_l):
+            raise ValueError(f"refusing to replace directory containing excluded paths with symlink: {rel_l}")
+    for _src_f, dst_f, rel_f in files_to_sync:
+        if os.path.isdir(dst_f) and not os.path.islink(dst_f) and _dir_contains_excluded(dst_f, rel_f):
+            raise ValueError(f"refusing to replace directory containing excluded paths with file: {rel_f}")
 
     # Phase 2: Create directories, symlinks, and copy files. Any failure aborts before --delete.
     os.makedirs(dst_root, exist_ok=True)
@@ -257,11 +299,11 @@ def sync_tree(
         os.makedirs(dst_d, exist_ok=True)
         _make_writable(dst_d)
 
-    for link_target, dst_l in links_to_sync:
+    for link_target, dst_l, _rel_l in links_to_sync:
         os.makedirs(os.path.dirname(dst_l), exist_ok=True)
         _replace_symlink(link_target, dst_l)
 
-    for src_f, dst_f in files_to_sync:
+    for src_f, dst_f, _rel_f in files_to_sync:
         os.makedirs(os.path.dirname(dst_f), exist_ok=True)
         _copy_file_safe(src_f, dst_f)
 

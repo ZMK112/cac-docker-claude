@@ -27,6 +27,12 @@ type Sender interface {
 	Close() error
 }
 
+// PrehashedPNGSender is an optional Sender capability that accepts an already-computed
+// SHA-256 hex digest for pngData, avoiding a redundant full-buffer hash in the transport.
+type PrehashedPNGSender interface {
+	PushPNGWithSHA(ctx context.Context, pngData []byte, expectedSHA256 string) (PushResult, error)
+}
+
 // ClipboardChecker is an optional Sender capability that verifies whether the
 // remote X11 clipboard already holds an image/png matching expectedSHA256.
 type ClipboardChecker interface {
@@ -232,10 +238,17 @@ func checkWithRunner(ctx context.Context, display string, run remoteScriptRunner
 }
 
 func pushPNGWithRunner(ctx context.Context, display string, maxBytes int, pngData []byte, run remoteScriptRunner) (PushResult, error) {
+	return pushPNGWithRunnerAndSHA(ctx, display, maxBytes, pngData, "", run)
+}
+
+func pushPNGWithRunnerAndSHA(ctx context.Context, display string, maxBytes int, pngData []byte, precomputedSHA string, run remoteScriptRunner) (PushResult, error) {
 	if len(pngData) == 0 {
 		return PushResult{}, ErrNoImage
 	}
-	expectedSHA := sha256Hex(pngData)
+	expectedSHA := strings.ToLower(strings.TrimSpace(precomputedSHA))
+	if !validSHA256Re.MatchString(expectedSHA) {
+		expectedSHA = sha256Hex(pngData)
+	}
 	effMax := effectiveMaxPNGBytes(maxBytes)
 	script, err := BuildRemotePushScript(display, len(pngData), expectedSHA, effMax)
 	if err != nil {

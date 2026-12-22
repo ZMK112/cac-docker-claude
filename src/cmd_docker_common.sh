@@ -9,9 +9,10 @@ _dk_script_dir_cache=""
 _dk_docker_dir_cache_key=""
 _dk_docker_dir_cache_val=""
 
-_dk_script_dir() {
+_dk_script_dir_into() {
+  local _out_var="$1"
   if [[ -n "$_dk_script_dir_cache" && -d "$_dk_script_dir_cache" ]]; then
-    printf '%s\n' "$_dk_script_dir_cache"
+    printf -v "$_out_var" '%s' "$_dk_script_dir_cache"
     return 0
   fi
   local ref target resolved=""
@@ -24,24 +25,32 @@ _dk_script_dir() {
   done
   resolved="$(cd "$(dirname "$ref")" && pwd -P)"
   _dk_script_dir_cache="$resolved"
-  printf '%s\n' "$resolved"
+  printf -v "$_out_var" '%s' "$resolved"
 }
 
-_docker_dir() {
+_dk_script_dir() {
+  local _dir=""
+  _dk_script_dir_into _dir
+  printf '%s\n' "$_dir"
+}
+
+_docker_dir_into() {
+  local _out_var="$1"
   local cache_key="${CAC_DOCKER_DIR:-}|${CAC_ROOT:-}|${HOME:-}" resolved=""
+  printf -v "$_out_var" '%s' ""
   if [[ -n "$_dk_docker_dir_cache_val" && "$cache_key" == "$_dk_docker_dir_cache_key" && -f "${_dk_docker_dir_cache_val}/docker-compose.yml" ]]; then
-    printf '%s\n' "$_dk_docker_dir_cache_val"
+    printf -v "$_out_var" '%s' "$_dk_docker_dir_cache_val"
     return 0
   fi
   if [[ -n "${CAC_DOCKER_DIR:-}" && -d "$CAC_DOCKER_DIR" && -f "$CAC_DOCKER_DIR/docker-compose.yml" ]]; then
     resolved="$(cd "$CAC_DOCKER_DIR" && pwd -P)"
     _dk_docker_dir_cache_key="$cache_key"
     _dk_docker_dir_cache_val="$resolved"
-    printf '%s\n' "$resolved"
+    printf -v "$_out_var" '%s' "$resolved"
     return 0
   fi
 
-  local script_dir
+  local script_dir=""
   script_dir="$(_dk_script_dir)"
 
   local -a candidates=()
@@ -58,12 +67,16 @@ _docker_dir() {
       resolved="$(cd "$d" && pwd -P)"
       _dk_docker_dir_cache_key="$cache_key"
       _dk_docker_dir_cache_val="$resolved"
-      printf '%s\n' "$resolved"
+      printf -v "$_out_var" '%s' "$resolved"
       return 0
     fi
   done
+}
 
-  echo ""
+_docker_dir() {
+  local _dir=""
+  _docker_dir_into _dir
+  printf '%s\n' "$_dir"
 }
 
 # shellcheck disable=SC2034  # shared across sourced cmd_docker_*.sh modules

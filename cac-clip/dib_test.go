@@ -101,6 +101,29 @@ func TestDecodeDIBToPNG_32BitPreservesNonZeroAlphaAndBitfields(t *testing.T) {
 	}
 	assertPixel(t, img.At(0, 0), color.NRGBA{200, 100, 50, 128})
 	assertPixel(t, img.At(1, 0), color.NRGBA{10, 20, 30, 255})
+
+	// P3 #16: BI_BITFIELDS with explicit alpha mask and all-zero alpha stays transparent (not forced opaque).
+	dibTrans := buildTestDIBHeader(56, 2, -1, 32, dibCompressionBitfields)
+	binary.LittleEndian.PutUint32(dibTrans[40:44], 0x000000FF)
+	binary.LittleEndian.PutUint32(dibTrans[44:48], 0x0000FF00)
+	binary.LittleEndian.PutUint32(dibTrans[48:52], 0x00FF0000)
+	binary.LittleEndian.PutUint32(dibTrans[52:56], 0xFF000000)
+	dibTrans = append(dibTrans,
+		200, 100, 50, 0,
+		10, 20, 30, 0,
+	)
+	transPNG, err := DecodeDIBToPNG(dibTrans)
+	if err != nil {
+		t.Fatalf("DecodeDIBToPNG explicit transparent bitfields: %v", err)
+	}
+	transImg, err := png.Decode(bytes.NewReader(transPNG))
+	if err != nil {
+		t.Fatalf("png.Decode transparent: %v", err)
+	}
+	_, _, _, a0 := transImg.At(0, 0).RGBA()
+	if a0 != 0 {
+		t.Fatalf("expected explicit BI_BITFIELDS alpha=0 preserved, got alpha=%d", a0)
+	}
 }
 
 func TestDecodeDIBToPNG_Invalid(t *testing.T) {

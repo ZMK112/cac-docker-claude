@@ -144,16 +144,23 @@ func run(args []string) int {
 		// Fast path for --socket --file without an explicit client-side --compress-threshold:
 		// forward absolute paths straight to the running daemon so large files are read/hashed
 		// once in the daemon instead of twice (CLI + daemon).
+		// IMPORTANT: Do NOT call filepath.Abs / filepath.Clean here because lexical cleaning
+		// collapses `symlink/..` differently from OS traversal. Preserve original components.
 		if len(opts.filePaths) > 0 && !opts.useStdin && !opts.compressThresholdExplicit {
+			cwd, cwdErr := os.Getwd()
 			absPaths := make([]string, 0, len(opts.filePaths))
 			for _, raw := range opts.filePaths {
 				p := strings.Trim(raw, "\r\n")
 				if strings.TrimSpace(p) == "" {
 					continue
 				}
-				abs, aerr := filepath.Abs(p)
-				if aerr != nil {
-					abs = p
+				abs := p
+				if !filepath.IsAbs(p) && cwdErr == nil && cwd != "" {
+					if strings.HasSuffix(cwd, string(os.PathSeparator)) {
+						abs = cwd + p
+					} else {
+						abs = cwd + string(os.PathSeparator) + p
+					}
 				}
 				absPaths = append(absPaths, abs)
 			}
@@ -646,7 +653,12 @@ func readPayloadForPush(opts cliOptions) (ClipboardPayload, error) {
 	}
 }
 
-var daemonFilePrepareTimeout = 15 * time.Second
+var (
+	daemonFilePrepareTimeout = 15 * time.Second
+	// Bound concurrent uncancellable OS/filesystem preparation goroutines so repeated
+	// timeouts on hung mounts cannot leak unbounded background workers.
+	daemonPrepSem = make(chan struct{}, 2)
+)
 
 func preparePayloadBounded(ctx context.Context, timeout time.Duration, fn func() (ClipboardPayload, error)) (ClipboardPayload, error) {
 	if timeout <= 0 {
@@ -655,12 +667,22 @@ func preparePayloadBounded(ctx context.Context, timeout time.Duration, fn func()
 	prepCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	select {
+	case daemonPrepSem <- struct{}{}:
+	case <-prepCtx.Done():
+		if errors.Is(prepCtx.Err(), context.DeadlineExceeded) {
+			return ClipboardPayload{}, fmt.Errorf("clipboard file preparation busy/timed out after %s", timeout)
+		}
+		return ClipboardPayload{}, prepCtx.Err()
+	}
+
 	type result struct {
 		payload ClipboardPayload
 		err     error
 	}
 	ch := make(chan result, 1)
 	go func() {
+		defer func() { <-daemonPrepSem }()
 		p, err := fn()
 		ch <- result{payload: p, err: err}
 	}()
@@ -924,11 +946,38 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 
 	go func() {
 		defer close(workerDoneCh)
+		// Reclaim large transient image/compression heap pages only after 30s of genuine
+		// idleness following a large transfer so bursts & small cached requests never STW-GC
+		// or flush warm sync.Pool buffers.
+		const idleReclaimDelay = 30 * time.Second
+		var (
+			idleTimer *time.Timer
+			idleC     <-chan time.Time
+		)
+		stopIdleTimer := func() {
+			if idleTimer != nil {
+				if !idleTimer.Stop() {
+					select {
+					case <-idleTimer.C:
+					default:
+					}
+				}
+				idleC = nil
+			}
+		}
+		defer stopIdleTimer()
+
 		for {
 			select {
 			case <-daemonCtx.Done():
 				return
+			case <-idleC:
+				idleC = nil
+				if len(triggerCh) == 0 {
+					debug.FreeOSMemory()
+				}
 			case req := <-triggerCh:
+				stopIdleTimer()
 				var res string
 				switch {
 				case len(req.pngData) > 0:
@@ -941,9 +990,16 @@ func runDaemon(ctx context.Context, sender Sender, opts cliOptions) int {
 				if req.replyCh != nil {
 					req.replyCh <- res
 				}
-				// Release large transient image/compression heap pages when idle.
-				if len(triggerCh) == 0 && (len(req.pngData) >= 4*1024*1024 || req.fileReq != nil || (len(req.pngData) == 0 && strings.HasPrefix(res, "OK ") && !strings.Contains(res, "cached=true"))) {
-					debug.FreeOSMemory()
+				// Arm deferred reclamation only after non-cached image/large-payload transfers.
+				largeOp := len(req.pngData) >= 4*1024*1024 ||
+					(req.fileReq == nil && len(req.pngData) == 0 && strings.HasPrefix(res, "OK ") && !strings.Contains(res, "cached=true"))
+				if largeOp && len(triggerCh) == 0 {
+					if idleTimer == nil {
+						idleTimer = time.NewTimer(idleReclaimDelay)
+					} else {
+						idleTimer.Reset(idleReclaimDelay)
+					}
+					idleC = idleTimer.C
 				}
 			}
 		}

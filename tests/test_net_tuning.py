@@ -241,17 +241,17 @@ apply_net_qos
             )
             self.assertIn("Gateway QoS active: eth0:fq_codel eth2:fq_codel", res.stdout)
 
-            # 3) Explicit DinD egress rate: tbf (1mbit default burst) + child fq_codel on eth2.
+            # 3) Explicit DinD egress rate: tbf (1mbit default burst) + child fq_codel with derived packet limit on eth2.
             res, calls = run_case({"CAC_NET_QOS": "auto", "CAC_DIND_EGRESS_RATE": "50Mbit"})
             self.assertEqual(
                 calls,
                 [
                     "qdisc replace dev eth0 root fq_codel",
                     "qdisc replace dev eth2 root handle 1: tbf rate 50mbit burst 1mbit latency 50ms",
-                    "qdisc replace dev eth2 parent 1:1 handle 10: fq_codel",
+                    "qdisc replace dev eth2 parent 1:1 handle 10: fq_codel limit 209",
                 ],
             )
-            self.assertIn("eth2:tbf(50mbit)+fq_codel", res.stdout)
+            self.assertIn("eth2:tbf(50mbit)+fq_codel(limit=209)", res.stdout)
 
             # 4) Invalid DinD rate is rejected safely and falls back to fq_codel only.
             res, calls = run_case({"CAC_NET_QOS": "auto", "CAC_DIND_EGRESS_RATE": "50mbit;id"})
@@ -453,6 +453,16 @@ install_ssh_bypass_routes
             (mock_bin / "python3").chmod(0o755)
             res_ssh_only = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
             self.assertEqual(res_ssh_only.returncode, 0, res_ssh_only.stderr)
+
+            # 4) Malformed JSON or missing required fields must fail closed (still with 0 Python spawns).
+            for label, bad_payload in (
+                ("truncated_garbage", '{"instance_id":"99999","ready":trueBROKEN\n'),
+                ("missing_fields", '{"instance_id":"99999","ready":true}\n'),
+                ("invalid_backend", '{"instance_id":"99999","ready":true,"backend":"bogus","backend_pid":0,"tun_dev":"","ssh_enabled":false,"ssh_pid":0,"ipv6_blocked":false}\n'),
+            ):
+                status_file.write_text(bad_payload, encoding="utf-8")
+                res_bad = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
+                self.assertNotEqual(res_bad.returncode, 0, f"expected malformed/incomplete status ({label}) to fail healthcheck")
 
     def test_iface_for_ip_rejects_default_wan_local_and_tun0(self) -> None:
         ep = ROOT / "docker/net-entrypoint.sh"

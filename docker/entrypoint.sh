@@ -360,9 +360,8 @@ configure_lan_gateway() {
 
 detect_exit_geo() {
   setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --bounding-set=-all -- \
-    env -i PATH="/usr/local/bin:/usr/bin:/bin" python3 - <<'PY' 2>/dev/null || true
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import json, os, re, urllib.request
+    env -i PATH="/usr/local/bin:/usr/bin:/bin" timeout 6 python3 - <<'PY' 2>/dev/null || true
+import json, os, queue, re, sys, threading, time, urllib.request
 
 MAX_GEO_BYTES = 65536
 TZ_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+){0,3}$")
@@ -412,26 +411,36 @@ def probe(url: str):
     return None
 
 urls = ("https://ipwho.is/", "https://ipapi.co/json/", "https://ipinfo.io/json")
-info = None
-pool = ThreadPoolExecutor(max_workers=len(urls))
-try:
-    futs = [pool.submit(probe, u) for u in urls]
-    for fut in as_completed(futs, timeout=4.5):
-        try:
-            res = fut.result()
-        except Exception:
-            continue
-        if res:
-            info = res
-            break
-except Exception:
-    pass
-finally:
-    pool.shutdown(wait=False, cancel_futures=True)
+result_q: queue.Queue[tuple[str, str] | None] = queue.Queue()
 
-if info:
-    tz, lang = info
-    print(f"{tz}|{lang}")
+def worker(url: str) -> None:
+    try:
+        res = probe(url)
+    except Exception:
+        res = None
+    result_q.put(res)
+
+for u in urls:
+    threading.Thread(target=worker, args=(u,), daemon=True).start()
+
+deadline = time.monotonic() + 4.5
+finished = 0
+while finished < len(urls):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        break
+    try:
+        res = result_q.get(timeout=rem)
+    except queue.Empty:
+        break
+    finished += 1
+    if res:
+        tz, lang = res
+        print(f"{tz}|{lang}")
+        sys.stdout.flush()
+        os._exit(0)
+sys.stdout.flush()
+os._exit(0)
 PY
 }
 
@@ -2211,17 +2220,25 @@ prepare_runtime_user() {
     local chown_err="" chown_rc=0 verify_err="" verify_rc=0 remaining_bad=""
     chown_err="$(mktemp /run/cac-secrets/.home-chown.XXXXXX 2>/dev/null || mktemp)"
     verify_err="$(mktemp /run/cac-secrets/.home-chown-verify.XXXXXX 2>/dev/null || mktemp)"
+    # Never chown multiply-hardlinked regular files (-type f -links +1) in place, which could
+    # mutate ownership of external files sharing the same inode outside PROFILE_HOME.
     if find "$PROFILE_HOME" -xdev \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) \
+      \( ! -type f -o -links 1 \) \
       -exec chown -h "$CURRENT_RUNTIME_UID:$CURRENT_RUNTIME_GID" {} + 2>"$chown_err"; then
       chown_rc=0
     else
       chown_rc=$?
     fi
     if [[ "$chown_rc" -eq 0 ]]; then
-      if remaining_bad="$(find "$PROFILE_HOME" -xdev \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) -print -quit 2>"$verify_err")"; then
+      if remaining_bad="$(find "$PROFILE_HOME" -xdev \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) \( ! -type f -o -links 1 \) -print -quit 2>"$verify_err")"; then
         verify_rc=0
       else
         verify_rc=$?
+      fi
+      local skipped_hl=""
+      skipped_hl="$(find "$PROFILE_HOME" -xdev -type f -links +1 \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) -print -quit 2>/dev/null || true)"
+      if [[ -n "$skipped_hl" ]]; then
+        echo "Warning: skipped ownership migration on multiply-hardlinked file to protect external hardlinks: ${skipped_hl}" >&2
       fi
     fi
     if [[ "$chown_rc" -eq 0 && "$verify_rc" -eq 0 && -z "$remaining_bad" ]]; then
@@ -2252,13 +2269,22 @@ repair_runtime_home_permissions() {
   ensure_profile_home_root
   # Repair any root-owned leftovers in top-level home/tool directories without traversing
   # deep caches/histories (full-tree UID/GID migration is handled once by prepare_runtime_home_ownership).
+  # Skip multiply-hardlinked regular files (-type f -links +1) so external hardlinks are never modified.
   find "$PROFILE_HOME" -maxdepth 3 -xdev \( ! -uid "$CURRENT_RUNTIME_UID" -o ! -gid "$CURRENT_RUNTIME_GID" \) \
+    \( ! -type f -o -links 1 \) \
     -exec chown -h "$uid_gid" {} + 2>/dev/null || true
 
   # All directory creations and chmod calls inside PROFILE_HOME execute with runtime user privileges.
   run_as_runtime_user /bin/bash -c '
     set -euo pipefail
     home="$1"
+    _safe_chmod_single_file() {
+      local mode="$1" f="$2" nlink=""
+      [[ -f "$f" && ! -L "$f" ]] || return 0
+      nlink="$(stat -c %h "$f" 2>/dev/null || echo 2)"
+      [[ "$nlink" == "1" ]] || return 0
+      chmod "$mode" "$f" 2>/dev/null || true
+    }
     for sub in .local .local/bin .local/share/pnpm .local/share/pnpm/bin .local/share/pnpm/store .npm-global .npm-global/bin .cache .config .claude .codex .gemini .cac; do
       if [[ -L "$home/$sub" && ! -d "$home/$sub" ]]; then
         rm -f "$home/$sub"
@@ -2269,6 +2295,7 @@ repair_runtime_home_permissions() {
     # Only repair missing owner permissions (never broaden group bits like g+rwX onto 0600 credentials,
     # and avoid unconditionally chmod-ing thousands of unchanged files on virtiofs every boot).
     # Also strip any world-writable (o+w) bits left behind if a prior container runtime started with umask 0000.
+    # Never chmod multiply-hardlinked regular files (-type f -links +1).
     _perm_roots=()
     for sub in .local .npm-global .cache .config .claude .codex .gemini .cac; do
       [[ -L "$home/$sub" || ! -d "$home/$sub" ]] && continue
@@ -2276,12 +2303,12 @@ repair_runtime_home_permissions() {
       _perm_roots+=("$home/$sub")
     done
     if (( ${#_perm_roots[@]} > 0 )); then
-      find "${_perm_roots[@]}" -maxdepth 3 -xdev ! -type l \
+      find "${_perm_roots[@]}" -maxdepth 3 -xdev ! -type l \( ! -type f -o -links 1 \) \
         \( \( -type d ! -perm -u=rwx \) -o \( -type f ! -perm -u=rw \) -o -perm -o=w \) \
         -exec chmod u+rwX,o-w {} + 2>/dev/null || true
     fi
     for rc_item in "$home/.bashrc" "$home/.bash_profile" "$home/.profile" "$home/.zshrc" "$home/.zprofile" "$home/.zshenv" "$home/.tmux.conf"; do
-      [[ -f "$rc_item" && ! -L "$rc_item" ]] && chmod go-w "$rc_item" 2>/dev/null || true
+      _safe_chmod_single_file go-w "$rc_item"
     done
     for secret in \
       "$home/.cac-env" \
@@ -2291,12 +2318,11 @@ repair_runtime_home_permissions() {
       "$home/.config/gh/hosts.yml" \
       "$home/.Xauthority"
     do
-      [[ -f "$secret" && ! -L "$secret" ]] && chmod 0600 "$secret" 2>/dev/null || true
+      _safe_chmod_single_file 0600 "$secret"
     done
     if [[ -d "$home/.ssh" && ! -L "$home/.ssh" ]]; then
       chmod 0700 "$home/.ssh" 2>/dev/null || true
-      [[ -f "$home/.ssh/authorized_keys" && ! -L "$home/.ssh/authorized_keys" ]] && \
-        chmod 0600 "$home/.ssh/authorized_keys" 2>/dev/null || true
+      _safe_chmod_single_file 0600 "$home/.ssh/authorized_keys"
     fi
   ' _ "$PROFILE_HOME"
 }

@@ -1777,7 +1777,32 @@ _dk_cmd_check() {
     _dk_dind_run_host_inspect_check || rc=1
   fi
 
-  _dk_run_cac_check "$quick_arg" || rc=1
+  local _host_ip_tmp="" _host_ip_pid="" _cac_check_tmp="" _cac_check_rc=0
+  if [[ -z "$quick_arg" ]]; then
+    _host_ip_tmp="$(mktemp 2>/dev/null || true)"
+    if [[ -n "$_host_ip_tmp" ]]; then
+      (
+        _hi=""
+        for _ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
+          _hi="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$_ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+          if [[ "$_hi" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '%s\n' "$_hi" > "$_host_ip_tmp"
+            break
+          fi
+        done
+      ) &
+      _host_ip_pid=$!
+    fi
+    _cac_check_tmp="$(mktemp 2>/dev/null || true)"
+  fi
+
+  if [[ -n "$_cac_check_tmp" ]]; then
+    _dk_run_cac_check "$quick_arg" | tee "$_cac_check_tmp"
+    _cac_check_rc="${PIPESTATUS[0]:-1}"
+    [[ "$_cac_check_rc" -eq 0 ]] || rc=1
+  else
+    _dk_run_cac_check "$quick_arg" || rc=1
+  fi
 
   ws_state="$(_dk_container_state 2>/dev/null || true)"
   if [[ "$ws_state" == "running" ]]; then
@@ -1897,28 +1922,25 @@ _dk_cmd_check() {
   printf "\033[1mExit IP Comparison\033[0m\n"
   echo ""
 
-  local container_ip="" host_ip="" ip_url="" _host_ip_tmp="" _host_ip_pid=""
-  _host_ip_tmp="$(mktemp 2>/dev/null || true)"
-  if [[ -n "$_host_ip_tmp" ]]; then
-    (
-      _hi=""
-      for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
-        _hi="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-        if [[ "$_hi" =~ ^[0-9.]+$ ]]; then
-          printf '%s\n' "$_hi" > "$_host_ip_tmp"
-          break
-        fi
-      done
-    ) &
-    _host_ip_pid=$!
-  fi
-  for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
-    container_ip="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 8 curl -4 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ "$container_ip" =~ ^[0-9.]+$ ]]; then
-      break
+  local container_ip="" host_ip="" ip_url="" _exit_line=""
+  if [[ -n "$_cac_check_tmp" && -f "$_cac_check_tmp" ]]; then
+    # Reuse the validated IPv4 already obtained by cac-check's [EXIT ] probe instead of
+    # spawning a duplicate container exec + external HTTP request.
+    _exit_line="$(sed -e $'s/\033\\[[0-9;]*[A-Za-z]//g' "$_cac_check_tmp" 2>/dev/null | awk '/^\[EXIT[[:space:]]*\][[:space:]]+PASS/{print; exit}' || true)"
+    rm -f "$_cac_check_tmp" 2>/dev/null || true
+    if [[ "$_exit_line" =~ ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}) ]]; then
+      container_ip="${BASH_REMATCH[1]}"
     fi
-    container_ip=""
-  done
+  fi
+  if [[ -z "$container_ip" ]]; then
+    for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
+      container_ip="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 8 curl -4 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ "$container_ip" =~ ^[0-9.]+$ ]]; then
+        break
+      fi
+      container_ip=""
+    done
+  fi
   if [[ -n "$container_ip" ]]; then
     _ok "Container exit: \033[1m${container_ip}\033[0m"
   else
@@ -1942,7 +1964,7 @@ _dk_cmd_check() {
   if [[ -n "$host_ip" ]]; then
     _ok "Host exit:      \033[1m${host_ip}\033[0m"
   else
-    _info "Host cannot reach exit IP probe endpoints (blocked or no proxy — this is fine)"
+    _info "Host exit IP probe unavailable (host curl missing, blocked, or timed out)"
   fi
 
   echo ""
@@ -1953,7 +1975,7 @@ _dk_cmd_check() {
       _info "Exit IPs are the same — verify \033[1m${container_ip}\033[0m is your proxy's exit IP"
     fi
   elif [[ -n "$container_ip" && -z "$host_ip" ]]; then
-    _ok "Container can reach internet, host cannot — proxy is working"
+    _info "Host exit IP comparison unavailable — verify \033[1m${container_ip}\033[0m is your proxy's exit IP"
   fi
   echo ""
   return "$rc"

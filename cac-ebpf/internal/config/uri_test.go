@@ -237,4 +237,14 @@ func TestParseSOCKS5URI_UrlEncodedBase64PaddingAndDotenvEscapes(t *testing.T) {
 	if err != nil || parsedLarge != "socks5://u:p@198.51.100.11:1080" {
 		t.Fatalf("large secrets parse failed: got %q, err=%v", parsedLarge, err)
 	}
+
+	// P1 #1: Compact proxy password containing "://" must parse as compact SOCKS5
+	// and never leak credentials into an unsupported-scheme error.
+	compSep, err := ParseSOCKS5URI("example.org:1080:alice:DEMO_SECRET://xyz")
+	if err != nil {
+		t.Fatalf("ParseSOCKS5URI compact password with '://': %v", err)
+	}
+	if compSep.Host != "example.org" || compSep.Port != 1080 || compSep.Username != "alice" || compSep.Password != "DEMO_SECRET://xyz" {
+		t.Fatalf("unexpected compact parse result: %+v", compSep)
+	}
 }

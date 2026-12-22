@@ -2773,12 +2773,15 @@ EOF
 #!/usr/bin/env bash
 printf 'CALL: %s\n' "\$*" >> "$d03_log"
 if [[ "\${1:-}" == "inspect" ]]; then
-  case "\${@: -1}" in
-    boris-net)  echo "cac03|net|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; exit 0 ;;
-    boris-main) echo "cac03|cac|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; exit 0 ;;
-    boris-dind) echo "cac03|dind|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; exit 0 ;;
-  esac
-  exit 1
+  _rc=1
+  for _arg in "\$@"; do
+    case "\$_arg" in
+      boris-net)  echo "/boris-net|cac03|net|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; _rc=0 ;;
+      boris-main) echo "/boris-main|cac03|cac|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; _rc=0 ;;
+      boris-dind) echo "/boris-dind|cac03|dind|${d03_home}/.cac/docker|${d03_home}/.cac/docker/docker-compose.yml"; _rc=0 ;;
+    esac
+  done
+  exit \$_rc
 fi
 if [[ "\${1:-}" == "volume" && "\${2:-}" == "inspect" ]]; then
   case "\${3:-}" in
@@ -3130,7 +3133,7 @@ EOF
           local _arg=\"\" _rc=1
           for _arg in \"\$@\"; do
             if [[ \"\$_arg\" == \"boris-net\" ]]; then
-              echo \"cac07|net|${d07_home}/.cac/docker|${d07_home}/.cac/docker/docker-compose.yml\"
+              echo \"/boris-net|cac07|net|${d07_home}/.cac/docker|${d07_home}/.cac/docker/docker-compose.yml\"
               _rc=0
             fi
           done
@@ -5176,13 +5179,13 @@ if [[ "${1:-}" == "inspect" ]]; then
   for target in "$@"; do
     case "$target" in
       boris-net)
-        if [[ -n "${MOCK_INSPECT_NET:-}" ]]; then printf '%s\n' "$MOCK_INSPECT_NET"; else rc=1; fi
+        if [[ -n "${MOCK_INSPECT_NET:-}" ]]; then printf '/boris-net|%s\n' "$MOCK_INSPECT_NET"; else rc=1; fi
         ;;
       boris-main)
-        if [[ -n "${MOCK_INSPECT_MAIN:-}" ]]; then printf '%s\n' "$MOCK_INSPECT_MAIN"; else rc=1; fi
+        if [[ -n "${MOCK_INSPECT_MAIN:-}" ]]; then printf '/boris-main|%s\n' "$MOCK_INSPECT_MAIN"; else rc=1; fi
         ;;
       boris-dind)
-        if [[ -n "${MOCK_INSPECT_DIND:-}" ]]; then printf '%s\n' "$MOCK_INSPECT_DIND"; else rc=1; fi
+        if [[ -n "${MOCK_INSPECT_DIND:-}" ]]; then printf '/boris-dind|%s\n' "$MOCK_INSPECT_DIND"; else rc=1; fi
         ;;
       *)
         rc=1
@@ -5314,7 +5317,7 @@ EOF
       _dk_workspace_host_current() { printf '%s\n' "$d56c/ws"; }
       _dk_host_docker() {
         if [[ "${1:-}" == "inspect" ]]; then
-          printf 'other-proj|net|/srv/other-app|/srv/other-app/docker-compose.yml\n'
+          printf '/boris-net|other-proj|net|/srv/other-app|/srv/other-app/docker-compose.yml\n'
           return 0
         fi
         if [[ "${1:-}" == "volume" && "${2:-}" == "rm" ]]; then
@@ -5737,7 +5740,7 @@ YAML
       _docker_dir() { printf '%s/current/docker\n' "$tmp56"; }
       mkdir -p "$tmp56/current/docker"
       _dk_host_docker() {
-        [[ "${1:-}" == "inspect" ]] && printf 'cac_prod|net|%s|%s/docker-compose.yml\n' "$ext_dir" "$ext_dir"
+        [[ "${1:-}" == "inspect" ]] && printf '/boris-net|cac_prod|net|%s|%s/docker-compose.yml\n' "$ext_dir" "$ext_dir"
       }
       [[ "$(_dk_existing_compose_project --include-dind --extra-dir "$ext_dir")" == "cac_prod" ]]
     )
@@ -6566,5 +6569,35 @@ EOF
     fi
     grep -q 'refusing to recreate container with stale cached config' <<<"$m1_rebuild_err"
     if grep -q 'BUG:compose-called-on-rebuild' <<<"$m1_rebuild_err"; then exit 1; fi
+  )
+
+  # 57. v0.2.41 Codex review fixes: symlinked .env cache invalidation, parent-shell stat flavor cache,
+  # and exact {{.Name}}:service matching in _dk_existing_compose_project.
+  (
+    v41_dir="$tmp_dir/v0241-checks"
+    mkdir -p "$v41_dir/docker/lib"
+    cp "$repo_root/docker/lib/dotenv.py" "$v41_dir/docker/lib/dotenv.py"
+    touch "$v41_dir/docker/docker-compose.yml"
+    printf 'CAC_TEST_VAL=first-target\n' > "$v41_dir/env-a"
+    printf 'CAC_TEST_VAL=second-target-updated\n' > "$v41_dir/env-b"
+    ln -s "$v41_dir/env-a" "$v41_dir/docker/.env"
+    _dk_env_file="$v41_dir/docker/.env"
+    _dk_env_stat_flavor=""
+    _dk_env_cache_clear
+    [[ "$(_dk_read_env CAC_TEST_VAL)" == "first-target" ]]
+    # Warm in parent shell via _dk_env_cache_ensure and verify _dk_env_stat_flavor persists.
+    _dk_env_cache_ensure "$_dk_env_file"
+    [[ -n "$_dk_env_stat_flavor" ]]
+    # Retarget symlink to env-b -> stat -L detects target change and invalidates cache.
+    ln -sfn "$v41_dir/env-b" "$v41_dir/docker/.env"
+    _dk_env_cache_ensure "$_dk_env_file"
+    [[ "${_DK_ENV_CACHE_VAL_CAC_TEST_VAL:-}" == "second-target-updated" ]]
+
+    # Mismatched container name vs service label (boris-main claiming service 'net') must be ignored.
+    _docker_dir() { printf '%s/docker\n' "$v41_dir"; }
+    _dk_host_docker() {
+      [[ "${1:-}" == "inspect" ]] && printf '/boris-main|spoofed-proj|net|%s/docker|%s/docker/docker-compose.yml\n' "$v41_dir" "$v41_dir"
+    }
+    [[ -z "$(_dk_existing_compose_project)" ]]
   )
 )

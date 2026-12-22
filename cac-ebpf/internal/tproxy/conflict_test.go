@@ -104,6 +104,17 @@ table inet cac_ssh_bypass
 	if !repTarget.HasTargetTable || !repTarget.HasConflicts() {
 		t.Fatalf("expected pre-existing target nftables table conflict, got %+v", repTarget)
 	}
+
+	// P2 #9: Masked fwmark selector overlapping our target mark (0x2000/0xff00 matches 0x2080) must conflict.
+	repMasked := InspectRules("", "0:\tfrom all lookup local\n50:\tfrom all fwmark 0x2000/0xff00 lookup 500\n", DefaultConflictConfig())
+	if !repMasked.ConflictingMark || !repMasked.HasConflicts() {
+		t.Fatalf("expected masked fwmark 0x2000/0xff00 to overlap 0x2080, got %+v", repMasked)
+	}
+	// Non-overlapping masked selector (0x3000/0xff00 does not match 0x2080) must pass.
+	repDisjointMask := InspectRules("", "0:\tfrom all lookup local\n50:\tfrom all fwmark 0x3000/0xff00 lookup 500\n", DefaultConflictConfig())
+	if repDisjointMask.ConflictingMark || repDisjointMask.HasConflicts() {
+		t.Fatalf("expected disjoint masked fwmark 0x3000/0xff00 not to conflict, got %+v", repDisjointMask)
+	}
 }
 
 func TestRunPreflightDetectsExistingRoutesAndTreatsMissingFIBTableAsEmpty(t *testing.T) {

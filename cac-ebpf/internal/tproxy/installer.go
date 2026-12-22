@@ -443,35 +443,33 @@ func (ins *Installer) Rollback() error {
 	var remainingRev []injectedNFTRule
 	for i := len(ins.injectedRules) - 1; i >= 0; i-- {
 		r := ins.injectedRules[i]
-		handle := r.handle
+		// Always verify our unique transaction comment in the live chain before deleting
+		// by handle so a recreated table reusing numeric handles can never lose an unrelated rule.
+		listOut, listErr := ins.run("", "nft", "-a", "list", "chain", r.family, r.table, r.chain)
+		if listErr != nil {
+			if isNFTResourceMissing(string(listOut)) {
+				continue
+			}
+			errs = append(errs, fmt.Sprintf("list chain %s %s/%s to verify injected rule %q: %v (%s)", r.family, r.table, r.chain, r.comment, listErr, strings.TrimSpace(string(listOut))))
+			remainingRev = append(remainingRev, r)
+			continue
+		}
+		listText := string(listOut)
+		handle := extractHandleByComment(listText, r.comment)
 		if handle == "" {
-			listOut, listErr := ins.run("", "nft", "-a", "list", "chain", r.family, r.table, r.chain)
-			if listErr != nil {
-				if isNFTResourceMissing(string(listOut)) {
-					continue
-				}
-				errs = append(errs, fmt.Sprintf("list chain %s %s/%s to locate injected rule %q: %v (%s)", r.family, r.table, r.chain, r.comment, listErr, strings.TrimSpace(string(listOut))))
-				remainingRev = append(remainingRev, r)
+			// Confirm rule absence only if we got a valid chain dump without our unique transaction comment.
+			if reNFTChainHeader.MatchString(listText) && !strings.Contains(listText, r.comment) {
 				continue
 			}
-			listText := string(listOut)
-			handle = extractHandleByComment(listText, r.comment)
-			if handle == "" {
-				// Confirm rule absence only if we got a valid chain dump without our unique transaction comment.
-				if reNFTChainHeader.MatchString(listText) && !strings.Contains(listText, r.comment) {
-					continue
-				}
-				errs = append(errs, fmt.Sprintf("unable to locate handle for injected nft rule %s %s/%s (%q)", r.family, r.table, r.chain, r.comment))
-				remainingRev = append(remainingRev, r)
-				continue
-			}
+			errs = append(errs, fmt.Sprintf("unable to locate handle for injected nft rule %s %s/%s (%q)", r.family, r.table, r.chain, r.comment))
+			remainingRev = append(remainingRev, r)
+			continue
 		}
 		if out, err := ins.run("", "nft", "delete", "rule", r.family, r.table, r.chain, "handle", handle); err != nil {
 			if isNFTResourceMissing(string(out)) {
 				continue
 			}
 			errs = append(errs, fmt.Sprintf("delete injected nft rule %s %s/%s handle %s: %v (%s)", r.family, r.table, r.chain, handle, err, strings.TrimSpace(string(out))))
-			// Clear cached handle so a subsequent Rollback() re-resolves by unique transaction comment.
 			r.handle = ""
 			remainingRev = append(remainingRev, r)
 		}

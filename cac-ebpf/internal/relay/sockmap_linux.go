@@ -73,6 +73,7 @@ type sockmapReactor struct {
 	nextID   int32
 	entries  map[int32]reactorFDEntry
 	sessions map[*reactorSession]struct{}
+	fatalErr error
 	closed   atomic.Bool
 	done     chan struct{}
 }
@@ -149,15 +150,17 @@ func (r *sockmapReactor) registerSession(client, upstream *net.TCPConn, cCookie,
 
 	r.mu.Lock()
 	if r.closed.Load() {
+		ferr := r.fatalErr
 		r.mu.Unlock()
+		if ferr != nil {
+			return nil, 0, 0, fmt.Errorf("sockmap reactor terminated: %w", ferr)
+		}
 		return nil, 0, 0, errors.New("sockmap reactor closed")
 	}
-	wasEmpty := len(r.sessions) == 0
 	cID := r.allocIDLocked()
 	r.entries[cID] = reactorFDEntry{sess: sess, side: reactorSideClient}
 	uID := r.allocIDLocked()
 	r.entries[uID] = reactorFDEntry{sess: sess, side: reactorSideUpstream}
-	r.sessions[sess] = struct{}{}
 	r.mu.Unlock()
 
 	if err := epollAddTCP(r.epfd, client, cID, watchEvents); err != nil {
@@ -168,6 +171,26 @@ func (r *sockmapReactor) registerSession(client, upstream *net.TCPConn, cCookie,
 		r.unregisterSession(sess, cID, uID, client, nil)
 		return nil, 0, 0, err
 	}
+
+	// Publish into r.sessions only after both epoll registrations succeed so a failed
+	// concurrent registration can never hide wasEmpty and swallow a required wakeup.
+	r.mu.Lock()
+	if r.closed.Load() {
+		ferr := r.fatalErr
+		delete(r.entries, cID)
+		delete(r.entries, uID)
+		r.mu.Unlock()
+		_ = epollDelTCP(r.epfd, client)
+		_ = epollDelTCP(r.epfd, upstream)
+		if ferr != nil {
+			return nil, 0, 0, fmt.Errorf("sockmap reactor terminated: %w", ferr)
+		}
+		return nil, 0, 0, errors.New("sockmap reactor closed")
+	}
+	wasEmpty := len(r.sessions) == 0
+	r.sessions[sess] = struct{}{}
+	r.mu.Unlock()
+
 	if wasEmpty {
 		r.wake()
 	}
@@ -224,6 +247,12 @@ func (r *sockmapReactor) run() {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
+			// Mark reactor terminated before defer close(r.done) wakes every attached session
+			// and prevents future registrations from attaching to a dead reactor.
+			r.mu.Lock()
+			r.fatalErr = err
+			r.closed.Store(true)
+			r.mu.Unlock()
 			return
 		}
 
@@ -277,6 +306,11 @@ func (r *sockmapReactor) run() {
 					}
 				}
 			}
+			// Release pointers to completed sessions so GC reclaims them after traffic bursts.
+			clear(sessScratch)
+			if cap(sessScratch) > 256 && len(sessScratch)*4 < cap(sessScratch) {
+				sessScratch = nil
+			}
 		}
 	}
 }
@@ -321,14 +355,55 @@ type SockmapEngine struct {
 	reactor   *sockmapReactor
 }
 
-// NewSockmapEngine loads the embedded UAPI-only BPF objects and attaches the
+// NewSockmapEngine loads the embedded UAPI-only BPF objects with default map
+// capacities (4,096 entries = 2,048 simultaneous pairs) and attaches the
 // SK_SKB stream verdict program to sock_hash.
 func NewSockmapEngine(collector *metrics.Collector) (*SockmapEngine, error) {
+	return NewSockmapEngineWithCapacity(collector, 0)
+}
+
+func sockmapMapEntriesForSessions(maxSessions int) uint32 {
+	const (
+		minEntries = 4096
+		maxEntries = 65536
+	)
+	if maxSessions <= 0 {
+		return minEntries
+	}
+	want := uint64(maxSessions) * 2
+	if want <= minEntries {
+		return minEntries
+	}
+	if want >= maxEntries {
+		return maxEntries
+	}
+	// Round up to power of two for optimal hash-table load factor.
+	p := uint32(minEntries)
+	for uint64(p) < want && p < maxEntries {
+		p <<= 1
+	}
+	return p
+}
+
+// NewSockmapEngineWithCapacity loads the embedded BPF objects, scaling SockHash,
+// PeerMap, and MetaMap capacities to accommodate maxSessions (clamped to [4096, 65536]).
+func NewSockmapEngineWithCapacity(collector *metrics.Collector, maxSessions int) (*SockmapEngine, error) {
 	// Best-effort memlock lift for pre-5.11 kernels; ignored on Linux 5.11+ cgroup-accounted BPF.
 	_ = rlimit.RemoveMemlock()
 
+	spec, err := loadBpf()
+	if err != nil {
+		return nil, fmt.Errorf("load sockmap BPF spec: %w", err)
+	}
+	entries := sockmapMapEntriesForSessions(maxSessions)
+	for _, mapName := range []string{"sock_hash", "peer_map", "meta_map"} {
+		if m, ok := spec.Maps[mapName]; ok && m.MaxEntries < entries {
+			m.MaxEntries = entries
+		}
+	}
+
 	var objs bpfObjects
-	if err := loadBpfObjects(&objs, nil); err != nil {
+	if err := spec.LoadAndAssign(&objs, nil); err != nil {
 		return nil, fmt.Errorf("load sockmap BPF objects (requires Linux >=5.13, CAP_BPF+CAP_NET_ADMIN, and seccomp allowing bpf): %w", err)
 	}
 
@@ -534,40 +609,60 @@ func (e *SockmapEngine) fallbackWithErr(ctx context.Context, client, upstream *n
 }
 
 func (e *SockmapEngine) preDrainOneWay(src, dst *net.TCPConn) (eof bool, drained int64, err error) {
-	n, err := tcpFionread(src)
-	if err != nil || n <= 0 {
-		return false, 0, nil
-	}
-	if n > maxPreDrainBytes {
-		// Leave large pre-queued floods to C1 splice fallback.
-		return false, 0, nil
-	}
-	bufPtr := preDrainBufPool.Get().(*[]byte)
-	buf := (*bufPtr)[:n]
-	defer preDrainBufPool.Put(bufPtr)
+	const maxDrainIters = 4
+	deadline := time.Now().Add(50 * time.Millisecond)
+	var bufPtr *[]byte
+	defer func() {
+		if bufPtr != nil {
+			preDrainBufPool.Put(bufPtr)
+		}
+	}()
 
-	_ = src.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	nr, rErr := src.Read(buf)
-	_ = src.SetReadDeadline(time.Time{})
-	if nr > 0 {
-		nw, wErr := writeAllTCP(dst, buf[:nr])
-		if e.collector != nil && nw > 0 {
-			e.collector.BytesSplice.Add(uint64(nw))
-		}
-		drained = nw
-		if wErr != nil {
-			return false, drained, wErr
-		}
-	}
-	if rErr != nil {
-		if errors.Is(rErr, io.EOF) {
-			return true, drained, nil
-		}
-		var ne net.Error
-		if errors.As(rErr, &ne) && ne.Timeout() {
+	for iter := 0; iter < maxDrainIters; iter++ {
+		n, ferr := tcpFionread(src)
+		if ferr != nil || n <= 0 {
 			return false, drained, nil
 		}
-		return false, drained, rErr
+		remainingBudget := int64(maxPreDrainBytes) - drained
+		if remainingBudget <= 0 || int64(n) > remainingBudget {
+			// Leave large pre-queued floods to C1 splice fallback.
+			return false, drained, nil
+		}
+		if bufPtr == nil {
+			bufPtr = preDrainBufPool.Get().(*[]byte)
+		}
+		buf := (*bufPtr)[:n]
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false, drained, nil
+		}
+		_ = src.SetReadDeadline(time.Now().Add(rem))
+		nr, rErr := src.Read(buf)
+		_ = src.SetReadDeadline(time.Time{})
+		if nr > 0 {
+			nw, wErr := writeAllTCP(dst, buf[:nr])
+			if e.collector != nil && nw > 0 {
+				e.collector.BytesSplice.Add(uint64(nw))
+			}
+			drained += nw
+			if wErr != nil {
+				return false, drained, wErr
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return true, drained, nil
+			}
+			var ne net.Error
+			if errors.As(rErr, &ne) && ne.Timeout() {
+				return false, drained, nil
+			}
+			return false, drained, rErr
+		}
+		if nr == 0 {
+			return false, drained, nil
+		}
 	}
 	return false, drained, nil
 }
@@ -603,6 +698,9 @@ func (e *SockmapEngine) collectAndDetach(cCookie, uCookie uint64) {
 }
 
 func (e *SockmapEngine) hasSKPassOrRedirectErr(cCookie, uCookie uint64, checkClient, checkUpstream bool) bool {
+	if e == nil || e.objs.MetaMap == nil {
+		return false
+	}
 	if checkClient {
 		var meta bpfSockMeta
 		if err := e.objs.MetaMap.Lookup(&cCookie, &meta); err == nil && (meta.RedirectErrors > 0 || meta.SkPassCount > 0) {
@@ -722,38 +820,26 @@ func runBidirectionalHandoff(
 	cancelHandoff context.CancelFunc,
 	dir1, dir2 func() error,
 ) error {
-	errCh := make(chan error, 2)
-	var wg sync.WaitGroup
-	wg.Add(2)
+	errCh := make(chan error, 1)
 	go func() {
-		defer wg.Done()
 		err := dir1()
 		if err != nil {
 			cancelHandoff()
 		}
 		errCh <- err
 	}()
-	go func() {
-		defer wg.Done()
-		err := dir2()
-		if err != nil {
-			cancelHandoff()
-		}
-		errCh <- err
-	}()
-	wg.Wait()
-	close(errCh)
-
-	var firstErr error
-	for err := range errCh {
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
+	err2 := dir2()
+	if err2 != nil {
+		cancelHandoff()
 	}
+	err1 := <-errCh
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return firstErr
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
 func (e *SockmapEngine) detachPair(cCookie, uCookie uint64) {
@@ -801,6 +887,14 @@ func (e *SockmapEngine) waitEpollAndFinish(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-e.reactor.done:
+			// Shared reactor terminated (fatal epoll error or engine close): never strand
+			// attached sockets; hand off cleanly while attached to drain any queued bytes.
+			detached = true
+			if e.collector != nil {
+				e.collector.SockmapFallbackErr.Add(1)
+			}
+			return e.handoffToCopyWhileAttached(ctx, client, upstream, cCookie, uCookie, cBaseTarget, uBaseTarget, clientEOF, upstreamEOF)
 		case ev := <-sess.ch:
 			switch ev.side {
 			case reactorSideRedirectErr:
@@ -1040,8 +1134,12 @@ func waitDirectionDrainWith(
 	var lastEnqueued uint64
 	lastProgress := time.Now()
 	sleepDur := 1 * time.Millisecond
-	timer := time.NewTimer(sleepDur)
-	defer timer.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1075,13 +1173,17 @@ func waitDirectionDrainWith(
 				sleepDur = 10 * time.Millisecond
 			}
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
+		if timer == nil {
+			timer = time.NewTimer(sleepDur)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
+			timer.Reset(sleepDur)
 		}
-		timer.Reset(sleepDur)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

@@ -124,13 +124,46 @@ func readAllBoundedWithHint(r io.Reader, maxBytes int64, sizeHint int64) ([]byte
 	if maxBytes <= 0 || maxBytes > MaxHardRawInputBytes {
 		maxBytes = MaxHardRawInputBytes
 	}
-	var buf bytes.Buffer
-	if sizeHint > 0 {
-		if sizeHint > maxBytes {
-			sizeHint = maxBytes
+	if sizeHint > 0 && sizeHint <= maxBytes {
+		// Exact-size allocation path for known regular files avoids bytes.Buffer.ReadFrom's
+		// extra ~2x reallocation when probing for EOF on a nearly-full buffer.
+		data := make([]byte, sizeHint)
+		n, err := io.ReadFull(r, data)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return data[:n], nil
 		}
-		buf.Grow(int(sizeHint) + 1)
+		if err != nil {
+			return nil, err
+		}
+		// Probe 1 extra byte to detect whether the file grew while reading.
+		var extra [1]byte
+		en, eerr := r.Read(extra[:])
+		if en == 0 && eerr == io.EOF {
+			return data, nil
+		}
+		if eerr != nil && eerr != io.EOF {
+			return nil, eerr
+		}
+		if en > 0 {
+			if sizeHint+1 > maxBytes {
+				return nil, fmt.Errorf("%w (exceeds %d bytes)", ErrImageTooLarge, maxBytes)
+			}
+			var tail bytes.Buffer
+			tail.Write(data)
+			tail.Write(extra[:en])
+			rem := maxBytes - int64(tail.Len())
+			copied, cerr := io.Copy(&tail, io.LimitReader(r, rem+1))
+			if cerr != nil {
+				return nil, cerr
+			}
+			if copied > rem {
+				return nil, fmt.Errorf("%w (exceeds %d bytes)", ErrImageTooLarge, maxBytes)
+			}
+			return tail.Bytes(), nil
+		}
+		return data, nil
 	}
+	var buf bytes.Buffer
 	n, err := io.Copy(&buf, io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, err

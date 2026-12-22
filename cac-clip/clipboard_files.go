@@ -132,10 +132,11 @@ const (
 
 // PreparedFile describes a verified local regular file ready for dedup check or upload.
 type PreparedFile struct {
-	LocalPath string
-	Name      string
-	Size      int64
-	SHA256    string
+	LocalPath       string
+	Name            string
+	Size            int64
+	SHA256          string
+	ModTimeUnixNano int64
 }
 
 // ClipboardPayload holds either a normalized PNG image or one or more prepared regular files.
@@ -474,68 +475,54 @@ func parseWindowsHDropWithANSIDecoder(raw []byte, decodeANSI func([]byte) (strin
 // hashRegularFileBounded streams a regular file with a small fixed buffer to
 // compute its exact size and SHA-256 without loading large files into RAM.
 func hashRegularFileBounded(localPath string, maxFileBytes int64) (int64, string, error) {
+	n, sha, _, err := hashRegularFileBoundedWithMeta(localPath, maxFileBytes)
+	return n, sha, err
+}
+
+func hashRegularFileBoundedWithMeta(localPath string, maxFileBytes int64) (int64, string, int64, error) {
 	limit := effectiveMaxFileBytes(maxFileBytes)
-	f, err := os.Open(localPath)
+	f, info, err := openRegularFileNonBlock(localPath)
 	if err != nil {
-		return 0, "", err
+		return 0, "", 0, err
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil {
-		return 0, "", err
-	}
-	if !info.Mode().IsRegular() {
-		return 0, "", fmt.Errorf("unsupported non-regular file %q", localPath)
-	}
 	if info.Size() > limit {
-		return 0, "", fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), info.Size(), limit)
+		return 0, "", 0, fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), info.Size(), limit)
 	}
 
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, limit+1))
 	if err != nil {
-		return 0, "", err
+		return 0, "", 0, err
 	}
 	if n > limit {
-		return 0, "", fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), limit)
+		return 0, "", 0, fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), limit)
 	}
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+	return n, hex.EncodeToString(h.Sum(nil)), info.ModTime().UnixNano(), nil
 }
 
 // readRegularFileBounded reads a regular file into memory up to maxFileBytes
 // and returns its bytes together with its freshly computed SHA-256.
 func readRegularFileBounded(localPath string, maxFileBytes int64) ([]byte, string, error) {
 	limit := effectiveMaxFileBytes(maxFileBytes)
-	f, err := os.Open(localPath)
+	f, info, err := openRegularFileNonBlock(localPath)
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil {
-		return nil, "", err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, "", fmt.Errorf("unsupported non-regular file %q", localPath)
-	}
 	if info.Size() > limit {
 		return nil, "", fmt.Errorf("%w (%s: %d > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), info.Size(), limit)
 	}
 
-	var buf bytes.Buffer
-	if info.Size() > 0 {
-		buf.Grow(int(info.Size()) + 1)
-	}
-	n, err := io.Copy(&buf, io.LimitReader(f, limit+1))
+	data, err := readAllBoundedWithHint(f, limit, info.Size())
 	if err != nil {
+		if errors.Is(err, ErrImageTooLarge) {
+			return nil, "", fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), limit)
+		}
 		return nil, "", err
 	}
-	if n > limit {
-		return nil, "", fmt.Errorf("%w (%s: > %d bytes)", ErrFileTooLarge, filepath.Base(localPath), limit)
-	}
-	data := buf.Bytes()
 	return data, sha256Hex(data), nil
 }
 
@@ -619,7 +606,7 @@ func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFil
 		seenContent = make(map[string]struct{})
 	)
 	for _, p := range regPaths {
-		sz, sha, err := hashRegularFileBounded(p, effMaxFile)
+		sz, sha, modNano, err := hashRegularFileBoundedWithMeta(p, effMaxFile)
 		if err != nil {
 			return ClipboardPayload{}, err
 		}
@@ -635,10 +622,11 @@ func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFil
 			return ClipboardPayload{}, fmt.Errorf("%w (total batch %d > %d bytes)", ErrFileTooLarge, totalBytes, MaxTotalFileSyncBytes)
 		}
 		prepared = append(prepared, PreparedFile{
-			LocalPath: p,
-			Name:      safeName,
-			Size:      sz,
-			SHA256:    sha,
+			LocalPath:       p,
+			Name:            safeName,
+			Size:            sz,
+			SHA256:          sha,
+			ModTimeUnixNano: modNano,
 		})
 	}
 

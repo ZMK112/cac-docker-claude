@@ -276,6 +276,56 @@ class SyncTreeTests(unittest.TestCase):
             finally:
                 ext_ro.chmod(0o644)
 
+    def test_v0241_refuses_replacing_dir_with_excluded_descendants_and_verifies_same_meta_content(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            dst = root / "dst"
+            src.mkdir()
+            (dst / "docker" / "data").mkdir(parents=True)
+            (dst / "docker" / "data" / "precious.db").write_text("keep-me\n", encoding="utf-8")
+
+            # 1) Replacing directory containing exclude_paths descendant with file must raise BEFORE mutating dst.
+            (src / "docker").write_text("not-a-dir\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                sync_tree.sync_tree(
+                    str(src),
+                    str(dst),
+                    exclude_paths={"docker/data"},
+                    exclude_names=(),
+                    delete=True,
+                )
+            self.assertEqual((dst / "docker" / "data" / "precious.db").read_text(encoding="utf-8"), "keep-me\n")
+
+            # 2) Same protection when replacing with symlink or when descendant matches exclude_names.
+            (src / "docker").unlink()
+            os.symlink("/tmp/other", src / "docker")
+            with self.assertRaises(ValueError):
+                sync_tree.sync_tree(
+                    str(src),
+                    str(dst),
+                    exclude_paths=set(),
+                    exclude_names=("precious.db",),
+                    delete=True,
+                )
+            self.assertEqual((dst / "docker" / "data" / "precious.db").read_text(encoding="utf-8"), "keep-me\n")
+
+            # 3) Same size + same mtime_ns + same mode but DIFFERENT content must still overwrite dst.
+            src2 = root / "src2"
+            dst2 = root / "dst2"
+            src2.mkdir()
+            dst2.mkdir()
+            f_src = src2 / "cfg.txt"
+            f_dst = dst2 / "cfg.txt"
+            f_src.write_text("AAAA", encoding="utf-8")
+            f_dst.write_text("BBBB", encoding="utf-8")
+            os.chmod(f_src, 0o644)
+            os.chmod(f_dst, 0o644)
+            st = f_src.stat()
+            os.utime(f_dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+            sync_tree.sync_tree(str(src2), str(dst2), exclude_paths=set(), exclude_names=(), delete=False)
+            self.assertEqual(f_dst.read_text(encoding="utf-8"), "AAAA")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,6 +75,7 @@ type PersistentSSHSender struct {
 	keepaliveStop       chan struct{}
 	lastActivity        atomic.Int64
 	detectedDisplay     string
+	detectedDisplayAt   time.Time
 	cachedPassword      string
 	passwordTried       bool
 	encryptedKeysTried  bool
@@ -172,6 +173,11 @@ func (s *PersistentSSHSender) effectiveDisplay() string {
 	}
 	s.mu.Lock()
 	d := s.detectedDisplay
+	if d != "" && time.Since(s.detectedDisplayAt) > displayCacheTTL {
+		s.detectedDisplay = ""
+		s.detectedDisplayAt = time.Time{}
+		d = ""
+	}
 	s.mu.Unlock()
 	return d
 }
@@ -182,6 +188,7 @@ func (s *PersistentSSHSender) cacheDisplay(disp string) {
 	}
 	s.mu.Lock()
 	s.detectedDisplay = disp
+	s.detectedDisplayAt = time.Now()
 	s.mu.Unlock()
 }
 
@@ -191,6 +198,7 @@ func (s *PersistentSSHSender) clearCachedDisplay() {
 	}
 	s.mu.Lock()
 	s.detectedDisplay = ""
+	s.detectedDisplayAt = time.Time{}
 	s.mu.Unlock()
 }
 
@@ -261,10 +269,17 @@ func (s *PersistentSSHSender) HasPNGWithTimeout(connectCtx context.Context, prob
 }
 
 func (s *PersistentSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
+	return s.PushPNGWithSHA(ctx, pngData, "")
+}
+
+func (s *PersistentSSHSender) PushPNGWithSHA(ctx context.Context, pngData []byte, precomputedSHA string) (PushResult, error) {
 	if len(pngData) == 0 {
 		return PushResult{}, ErrNoImage
 	}
-	expectedSHA := sha256Hex(pngData)
+	expectedSHA := strings.ToLower(strings.TrimSpace(precomputedSHA))
+	if !validSHA256Re.MatchString(expectedSHA) {
+		expectedSHA = sha256Hex(pngData)
+	}
 	maxBytes := s.cfg.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = MaxImageBytes
@@ -1580,8 +1595,9 @@ type SystemSSHSender struct {
 	cfg             SSHConfig
 	resolved        ResolvedSSH
 	mu              sync.Mutex
-	detectedDisplay string
-	controlDir      string
+	detectedDisplay   string
+	detectedDisplayAt time.Time
+	controlDir        string
 	controlPath     string
 	controlInit     bool
 }
@@ -1599,6 +1615,11 @@ func (s *SystemSSHSender) effectiveDisplay() string {
 	}
 	s.mu.Lock()
 	d := s.detectedDisplay
+	if d != "" && time.Since(s.detectedDisplayAt) > displayCacheTTL {
+		s.detectedDisplay = ""
+		s.detectedDisplayAt = time.Time{}
+		d = ""
+	}
 	s.mu.Unlock()
 	return d
 }
@@ -1609,6 +1630,7 @@ func (s *SystemSSHSender) cacheDisplay(disp string) {
 	}
 	s.mu.Lock()
 	s.detectedDisplay = disp
+	s.detectedDisplayAt = time.Now()
 	s.mu.Unlock()
 }
 
@@ -1618,6 +1640,7 @@ func (s *SystemSSHSender) clearCachedDisplay() {
 	}
 	s.mu.Lock()
 	s.detectedDisplay = ""
+	s.detectedDisplayAt = time.Time{}
 	s.mu.Unlock()
 }
 
@@ -1769,7 +1792,11 @@ func (s *SystemSSHSender) HasPNG(ctx context.Context, expectedSHA256 string) (st
 }
 
 func (s *SystemSSHSender) PushPNG(ctx context.Context, pngData []byte) (PushResult, error) {
-	res, err := pushPNGWithRunner(ctx, s.effectiveDisplay(), s.cfg.MaxBytes, pngData, s.runScript)
+	return s.PushPNGWithSHA(ctx, pngData, "")
+}
+
+func (s *SystemSSHSender) PushPNGWithSHA(ctx context.Context, pngData []byte, expectedSHA256 string) (PushResult, error) {
+	res, err := pushPNGWithRunnerAndSHA(ctx, s.effectiveDisplay(), s.cfg.MaxBytes, pngData, expectedSHA256, s.runScript)
 	if err != nil {
 		s.clearCachedDisplay()
 		return PushResult{}, err

@@ -64,7 +64,7 @@ func DefaultConflictConfig() ConflictCheckConfig {
 }
 
 var (
-	reFWMark   = regexp.MustCompile(`fwmark\s+(0x[0-9a-fA-F]+|[0-9]+)`)
+	reFWMark   = regexp.MustCompile(`fwmark\s+(0x[0-9a-fA-F]+|[0-9]+)(?:/(0x[0-9a-fA-F]+|[0-9]+))?`)
 	reLookup   = regexp.MustCompile(`lookup\s+([0-9]+)`)
 	reNFTTable = regexp.MustCompile(`(?m)^table\s+(inet|ip|ip6)\s+([A-Za-z0-9_-]+)`)
 )
@@ -115,10 +115,23 @@ func InspectRules(nftRuleset, ipRules string, cfg ConflictCheckConfig) ConflictR
 		if line == "" {
 			continue
 		}
-		if m := reFWMark.FindStringSubmatch(line); len(m) == 2 {
-			if val, err := strconv.ParseUint(m[1], 0, 32); err == nil && uint32(val) == cfg.FWMark {
-				rep.ConflictingMark = true
-				rep.Details = append(rep.Details, fmt.Sprintf("ip rule already uses fwmark 0x%x: %s", cfg.FWMark, line))
+		if m := reFWMark.FindStringSubmatch(line); len(m) >= 2 {
+			if val, err := strconv.ParseUint(m[1], 0, 32); err == nil {
+				mask := uint32(0xffffffff)
+				if len(m) >= 3 && m[2] != "" {
+					if parsedMask, merr := strconv.ParseUint(m[2], 0, 32); merr == nil {
+						mask = uint32(parsedMask)
+					}
+				}
+				isInverted := strings.Contains(line, "\tnot ") || strings.Contains(line, " not ")
+				matchesMark := (cfg.FWMark & mask) == (uint32(val) & mask)
+				if isInverted {
+					matchesMark = !matchesMark
+				}
+				if matchesMark {
+					rep.ConflictingMark = true
+					rep.Details = append(rep.Details, fmt.Sprintf("ip rule selector overlaps fwmark 0x%x: %s", cfg.FWMark, line))
+				}
 			}
 		}
 		if m := reLookup.FindStringSubmatch(line); len(m) == 2 {

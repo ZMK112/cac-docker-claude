@@ -1088,22 +1088,38 @@ def patch_gateway_config(
         # or user REJECT rules (matching mihomo.py build_config ordering).
         filtered_rules.append({"domain_keyword": override_keywords, "outbound": direct_tag})
 
-    # Scope route sniffing cleanly:
+    # Scope route sniffing cleanly while preserving custom port-specific sniff rules and
+    # ensuring every sniff-dependent domain rule (including pre-private domain REJECT/proxy
+    # policies in custom/legacy baked configs) sits AFTER domain sniffing:
     # 1) Preamble: UDP QUIC/STUN reject -> scoped DNS sniff (UDP + TCP/53, 50ms) -> hijack-dns.
-    # 2) Post-private: when domain rules exist, emit TCP HTTP/TLS sniff (100ms) right after
-    #    ip_is_private: reject so non-domain traffic and LAN/private targets pay zero sniff overhead.
+    # 2) Domain sniff: only strip our own generated/unscoped sniffers (never custom port-specific
+    #    sniffers); place DOMAIN_SNIFF_RULE after ip_is_private: reject when all domain rules follow
+    #    it, or immediately before the earliest pre-private domain rule when one exists.
     needs_domain_sniff = any(
         isinstance(r, dict) and any(k in r for k in domain_rule_keys)
         for r in filtered_rules
     )
-    filtered_rules = [
-        r for r in filtered_rules
-        if not (
-            isinstance(r, dict)
-            and r.get("action") == "sniff"
-            and set(r.keys()) <= {"action", "sniffer", "network", "port", "timeout"}
-        )
-    ]
+
+    def _is_generated_sniff_rule(rule: Any) -> bool:
+        if not isinstance(rule, dict) or rule.get("action") != "sniff":
+            return False
+        keys = set(rule.keys())
+        # Legacy catch-all {"action": "sniff"} or {"action": "sniff", "timeout": ...}
+        if keys <= {"action", "timeout"}:
+            return True
+        # Exact match for our managed DNS or domain sniff rules (possibly with tuned timeout).
+        if rule in DNS_SNIFF_RULES or rule == DOMAIN_SNIFF_RULE:
+            return True
+        if keys <= {"action", "sniffer", "network", "port", "timeout"}:
+            sniffer = rule.get("sniffer")
+            port = rule.get("port")
+            if sniffer == ["dns"] and (port is None or port == 53):
+                return True
+            if sniffer == ["http", "tls"] and port is None and rule.get("network") == "tcp":
+                return True
+        return False
+
+    filtered_rules = [r for r in filtered_rules if not _is_generated_sniff_rule(r)]
     dns_hijack_idx = next(
         (i for i, r in enumerate(filtered_rules) if isinstance(r, dict) and r.get("protocol") == "dns" and r.get("action") == "hijack-dns"),
         None,
@@ -1127,8 +1143,19 @@ def patch_gateway_config(
     if missing_allow:
         filtered_rules.insert(reject_idx, {"ip_cidr": missing_allow, "outbound": direct_tag})
         reject_idx += 1
-    if needs_domain_sniff and reject_idx < len(filtered_rules):
-        filtered_rules.insert(reject_idx + 1, dict(DOMAIN_SNIFF_RULE))
+    if needs_domain_sniff:
+        earliest_pre_private_domain_idx = next(
+            (
+                i
+                for i, r in enumerate(filtered_rules[:reject_idx])
+                if isinstance(r, dict) and any(k in r for k in domain_rule_keys)
+            ),
+            None,
+        )
+        if earliest_pre_private_domain_idx is not None:
+            filtered_rules.insert(earliest_pre_private_domain_idx, dict(DOMAIN_SNIFF_RULE))
+        elif reject_idx < len(filtered_rules):
+            filtered_rules.insert(reject_idx + 1, dict(DOMAIN_SNIFF_RULE))
 
     # Ensure cloud IMDS & link-local ranges (169.254.0.0/16, fe80::/10, 100.100.100.200/32,
     # and IPv4-mapped IPv6 forms) are rejected immediately after the sniff/hijack-dns/UDP-reject

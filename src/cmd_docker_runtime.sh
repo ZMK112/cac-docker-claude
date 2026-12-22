@@ -943,6 +943,13 @@ PY
 )"
   local claude_ver="" agy_ver=""
   IFS='|' read -r claude_ver agy_ver <<<"$summary"
+  # Expose validated ELF cache-hit booleans so export skipping never trusts raw file existence.
+  # shellcheck disable=SC2034
+  _dk_seed_cache_claude_hit=0
+  # shellcheck disable=SC2034
+  _dk_seed_cache_agy_hit=0
+  [[ -n "$claude_ver" ]] && _dk_seed_cache_claude_hit=1
+  [[ -n "$agy_ver" ]] && _dk_seed_cache_agy_hit=1
   if [[ -n "$claude_ver" || -n "$agy_ver" ]]; then
     _info "Local seed cache (${arch}): claude=${claude_ver:-miss}, agy=${agy_ver:-miss} (${cache_dir})"
   fi
@@ -1054,12 +1061,6 @@ _dk_build_runtime_image_locally() {
     dind_actual="$(_dk_image_platform "$dind_img")"
   fi
 
-  local prev_seed_cache_dir="${CAC_SEED_CACHE_DIR:-}"
-  if _dk_prepare_seed_cache "$platform"; then
-    seed_cache_dir="$CAC_SEED_CACHE_DIR"
-    CAC_SEED_CACHE_DIR="$prev_seed_cache_dir"
-  fi
-
   local need_ws_build=0 need_net_build=0 need_dind_build=0
   if _dk_force_local_rebuild; then
     need_ws_build=1
@@ -1091,14 +1092,18 @@ _dk_build_runtime_image_locally() {
     fi
   fi
 
-  local _skip_claude_export=0 _skip_agy_export=0 _cached_cver=""
-  if [[ "$need_ws_build" -eq 1 && -n "$seed_cache_dir" && "$agent_bust" == "0" ]]; then
-    if [[ "$claude_bust" == "0" && -s "${seed_cache_dir}/claude/version" ]]; then
-      _cached_cver="$(tr -d ' \t\r\n' < "${seed_cache_dir}/claude/version" 2>/dev/null || true)"
-      [[ -n "$_cached_cver" && -f "${seed_cache_dir}/claude/versions/${_cached_cver}" ]] && _skip_claude_export=1
+  # Prepare local seed cache only when the workstation image actually needs building.
+  local _skip_claude_export=0 _skip_agy_export=0
+  local _dk_seed_cache_claude_hit=0 _dk_seed_cache_agy_hit=0
+  if [[ "$need_ws_build" -eq 1 ]]; then
+    local prev_seed_cache_dir="${CAC_SEED_CACHE_DIR:-}"
+    if _dk_prepare_seed_cache "$platform"; then
+      seed_cache_dir="$CAC_SEED_CACHE_DIR"
+      CAC_SEED_CACHE_DIR="$prev_seed_cache_dir"
     fi
-    if [[ "$agy_bust" == "0" && -f "${seed_cache_dir}/agy/agy" ]]; then
-      _skip_agy_export=1
+    if [[ -n "$seed_cache_dir" && "$agent_bust" == "0" ]]; then
+      [[ "$claude_bust" == "0" && "$_dk_seed_cache_claude_hit" -eq 1 ]] && _skip_claude_export=1
+      [[ "$agy_bust" == "0" && "$_dk_seed_cache_agy_hit" -eq 1 ]] && _skip_agy_export=1
     fi
   fi
 
@@ -1836,17 +1841,19 @@ _dk_existing_compose_project() {
   done
   local raw_lines=""
   if (( ${#inspect_names[@]} > 0 )); then
-    raw_lines="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${inspect_names[@]}" 2>/dev/null || true)"
+    raw_lines="$(_dk_host_docker inspect -f '{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "${inspect_names[@]}" 2>/dev/null || true)"
   fi
 
+  local inspected_name=""
   while IFS= read -r raw; do
     raw="${raw//$'\r'/}"
     [[ "$raw" == *"|"* ]] || continue
-    IFS='|' read -r proj svc workdir cfg_files <<<"$raw"
-    [[ -n "$proj" && "$proj" != "<no value>" && "$proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
+    IFS='|' read -r inspected_name proj svc workdir cfg_files <<<"$raw"
+    inspected_name="${inspected_name#/}"
+    [[ -n "$inspected_name" && -n "$proj" && "$proj" != "<no value>" && "$proj" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
     cname=""
     for entry in "${candidates[@]}"; do
-      if [[ "${entry#*:}" == "$svc" ]]; then
+      if [[ "${entry%%:*}" == "$inspected_name" && "${entry#*:}" == "$svc" ]]; then
         cname="${entry%%:*}"
         break
       fi
@@ -2199,9 +2206,13 @@ _dk_wait_runtime_ready() {
       phase="state"
       detail="${state:-starting}"
     else
+      local _rem_sec=$(( deadline - SECONDS )) _inner_tries=1
+      (( _rem_sec < 1 )) && _rem_sec=1
+      _inner_tries=$(( _rem_sec * 2 ))
+      (( _inner_tries > 6 )) && _inner_tries=6
       runtime_rc="$(
-        _dk_compose exec -T -u "$runtime_user" -e CAC_RUNTIME_HOME="$runtime_home" "$_dk_service" sh -c \
-          'test "$(id -u)" != "0" && test -f /run/cac/runtime-ready && test "$(cat /run/cac/runtime-ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && test -f "$CAC_RUNTIME_HOME/.cac-env" && test -d "$CAC_RUNTIME_HOME/.cac/shim-bin"; printf "%s" $?' \
+        _dk_compose exec -T -u "$runtime_user" -e CAC_RUNTIME_HOME="$runtime_home" -e CAC_WAIT_TRIES="$_inner_tries" "$_dk_service" sh -c \
+          'i=0; max="${CAC_WAIT_TRIES:-1}"; rc=1; while [ "$i" -lt "$max" ]; do if test "$(id -u)" != "0" && test -f /run/cac/runtime-ready && test "$(cat /run/cac/runtime-ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && test -f "$CAC_RUNTIME_HOME/.cac-env" && test -d "$CAC_RUNTIME_HOME/.cac/shim-bin"; then rc=0; break; fi; i=$((i + 1)); [ "$i" -lt "$max" ] && sleep 0.5; done; printf "%s" "$rc"' \
           2>/dev/null | tr -d '\r\n'
       )"
       if [[ "$runtime_rc" == "0" ]]; then
@@ -2255,9 +2266,13 @@ _dk_wait_net_ready() {
       fi
     done <<<"$ps_out"
     if [[ "$net_state" == "running" ]]; then
+      local _net_rem=$(( deadline - SECONDS )) _net_tries=1
+      (( _net_rem < 1 )) && _net_rem=1
+      _net_tries=$(( _net_rem * 2 ))
+      (( _net_tries > 6 )) && _net_tries=6
       ready_rc="$(
-        _dk_compose exec -T -e SINGBOX_ENABLE="$singbox_enabled" "$_dk_net_service" sh -c \
-          'if [ -x /usr/local/bin/net-entrypoint.sh ] && grep -q -- "--healthcheck" /usr/local/bin/net-entrypoint.sh 2>/dev/null; then /usr/local/bin/net-entrypoint.sh --healthcheck; else test -f /run/cac-net/ready && test "$(cat /run/cac-net/ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && { [ "$SINGBOX_ENABLE" != "1" ] || { ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; }; }; fi; printf "%s" $?' \
+        _dk_compose exec -T -e SINGBOX_ENABLE="$singbox_enabled" -e CAC_WAIT_TRIES="$_net_tries" "$_dk_net_service" sh -c \
+          'i=0; max="${CAC_WAIT_TRIES:-1}"; rc=1; while [ "$i" -lt "$max" ]; do if [ -x /usr/local/bin/net-entrypoint.sh ] && grep -q -- "--healthcheck" /usr/local/bin/net-entrypoint.sh 2>/dev/null; then /usr/local/bin/net-entrypoint.sh --healthcheck && { rc=0; break; }; else if test -f /run/cac-net/ready && test "$(cat /run/cac-net/ready)" = "$(awk '\''{print $22}'\'' /proc/1/stat)" && { [ "$SINGBOX_ENABLE" != "1" ] || { ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; }; }; then rc=0; break; fi; fi; i=$((i + 1)); [ "$i" -lt "$max" ] && sleep 0.5; done; printf "%s" "$rc"' \
           2>/dev/null | tr -d '\r\n'
       )"
       [[ "$ready_rc" == "0" ]] && return 0

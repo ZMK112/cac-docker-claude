@@ -130,10 +130,19 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 	}
 
 	var (
-		cachedEdge   int
-		cachedImg    *image.NRGBA
-		skip24BitSub bool
+		cachedEdge        int
+		cachedImg         *image.NRGBA
+		cachedPalettedW   int
+		cachedPalettedH   int
+		cachedPalettedImg *image.Paletted
+		skip24BitSub      bool
 	)
+	type stageKey struct {
+		w, h    int
+		bitMask uint8
+	}
+	triedStages := make(map[stageKey]bool, len(stages))
+
 	getScaled := func(maxEdge int) *image.NRGBA {
 		w, h := bounds.Dx(), bounds.Dy()
 		tw, th := scaledDimensions(w, h, maxEdge)
@@ -159,6 +168,14 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 			continue
 		}
 		base := getScaled(st.maxLongEdge)
+		bw, bh := base.Bounds().Dx(), base.Bounds().Dy()
+		isLastStage := i == len(stages)-1
+		sk := stageKey{w: bw, h: bh, bitMask: st.bitMask}
+		if triedStages[sk] && !isLastStage {
+			continue
+		}
+		triedStages[sk] = true
+
 		var candidateImg image.Image
 		switch st.bitMask {
 		case 0xff:
@@ -168,18 +185,34 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 				candidateImg = base
 			}
 		case 0x00:
-			candidateImg = quantizeNRGBAToPaletted(base, hasAlpha)
+			if cachedPalettedImg != nil && cachedPalettedW == bw && cachedPalettedH == bh {
+				candidateImg = cachedPalettedImg
+			} else {
+				cachedPalettedImg = quantizeNRGBAToPaletted(base, hasAlpha)
+				cachedPalettedW, cachedPalettedH = bw, bh
+				candidateImg = cachedPalettedImg
+			}
 		default:
 			candidateImg = maskNRGBABits(base, st.bitMask, hasAlpha)
 		}
 
+		// Bound candidate encoding tightly by the best result found so far so we never spend
+		// CPU/memory encoding bytes that cannot beat `best`. On Stage 0 keep enough ceiling
+		// for the `> targetThreshold*2` skip-to-PNG8 heuristic.
+		candLimit := effLimit
+		if len(best) > 1 && len(best)-1 < candLimit {
+			candLimit = len(best) - 1
+		}
+		probeLimit := candLimit
+		if i == 0 {
+			heurFloor := targetThreshold*2 + 1
+			if heurFloor > probeLimit && heurFloor <= effLimit {
+				probeLimit = heurFloor
+			}
+		}
+
 		// Probe with fast zlib (BestSpeed) first: it is ~4x faster than DefaultCompression.
-		// - If BestSpeed already fits <= thresholdBytes, return immediately.
-		// - On Stage 0 (2048px 24-bit), if BestSpeed is > 2x threshold, skip DefaultCompression
-		//   and 24-bit bit-masking and jump straight to 8-bit indexed PNG8 stages.
-		// - Otherwise (when BestSpeed is close to threshold or on the final stage), encode with
-		//   DefaultCompression to squeeze out the remaining ~10-20%.
-		encoded, encErr := encodePNGBounded(candidateImg, png.BestSpeed, effLimit)
+		encoded, encErr := encodePNGBounded(candidateImg, png.BestSpeed, probeLimit)
 		if encErr == nil {
 			if len(encoded) < len(best) {
 				best = encoded
@@ -191,11 +224,17 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 				skip24BitSub = true
 				continue
 			}
+		} else if i == 0 && errors.Is(encErr, ErrOutputOverflow) && probeLimit >= targetThreshold*2+1 {
+			skip24BitSub = true
+			continue
 		}
 
-		isLastStage := i == len(stages)-1
-		if encErr != nil || len(encoded) <= (targetThreshold*3)/2 || isLastStage {
-			defEncoded, defErr := encodePNGBounded(candidateImg, st.level, effLimit)
+		if (encErr != nil && !errors.Is(encErr, ErrOutputOverflow)) || (encErr == nil && len(encoded) <= (targetThreshold*3)/2) || isLastStage {
+			defLimit := effLimit
+			if len(best) > 1 && len(best)-1 < defLimit {
+				defLimit = len(best) - 1
+			}
+			defEncoded, defErr := encodePNGBounded(candidateImg, st.level, defLimit)
 			if defErr == nil {
 				if len(defEncoded) < len(best) {
 					best = defEncoded
