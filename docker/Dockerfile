@@ -346,16 +346,11 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
       apt-get purge -y fonts-wqy-zenhei; \
       fc-cache -f; \
     fi; \
-    extra_bloat=""; \
-    for pkg in fonts-unifont fonts-urw-base35 fonts-freefont-ttf fonts-ipafont-gothic libgs10 poppler-data; do \
-      if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then \
-        extra_bloat="${extra_bloat} ${pkg}"; \
-      fi; \
+    # Purging shared packages such as libgs10 also removes Openbox.
+    for cmd in Xvfb xauth dbus-daemon openbox; do \
+      command -v "$cmd" >/dev/null || { echo "Missing desktop dependency: $cmd" >&2; exit 1; }; \
     done; \
-    if [ -n "$extra_bloat" ]; then \
-      apt-get purge -y --auto-remove $extra_bloat; \
-      fc-cache -f; \
-    fi; \
+    openbox --version; \
     chown -R "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /ms-playwright; \
     chmod -R a+rX /ms-playwright; \
     chmod 4755 /usr/bin/bwrap; \
