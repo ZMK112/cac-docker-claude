@@ -248,6 +248,17 @@ func TestPreparePayloadFromPaths_ClassificationAndDirectorySkipping(t *testing.T
 	}
 }
 
+// The remote script rejects symlink ancestors. macOS normally puts TMPDIR
+// under /var, a symlink to /private/var. Resolve only the test fixture root.
+func remoteScriptTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestBuildRemoteFileScripts_EndToEndIntegrityAndSymlinkGuard(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sh test runs on Unix hosts")
@@ -257,7 +268,7 @@ func TestBuildRemoteFileScripts_EndToEndIntegrityAndSymlinkGuard(t *testing.T) {
 		t.Skip("sh not found")
 	}
 
-	tmp := t.TempDir()
+	tmp := remoteScriptTestDir(t)
 	binDir := filepath.Join(tmp, "bin")
 	clipStore := filepath.Join(tmp, "x11-store.bin")
 	clipTypeFile := filepath.Join(tmp, "x11-type.txt")
@@ -1173,7 +1184,7 @@ func TestBuildRemotePushFilesBatchScript_EndToEndAndDedupCacheNoOpWrite(t *testi
 	if err != nil {
 		t.Skip("sh not found")
 	}
-	tmp := t.TempDir()
+	tmp := remoteScriptTestDir(t)
 	remoteDir := filepath.Join(tmp, "batch-files")
 
 	p1 := bytes.Repeat([]byte{0x00, 0xff, 'A', 'B'}, 20000) // 80 KiB (> 64 KiB block + remainder + NULs)
@@ -1215,8 +1226,8 @@ func TestBuildRemotePushFilesBatchScript_EndToEndAndDedupCacheNoOpWrite(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runSh(context.Background(), script, bytes.NewReader(append(append([]byte{}, p3...), 'X'))); err == nil {
-		t.Fatalf("expected trailing bytes after batch upload to fail")
+	if out, err := runSh(context.Background(), script, bytes.NewReader(append(append([]byte{}, p3...), 'X'))); err == nil || !strings.Contains(out, "unexpected trailing bytes") {
+		t.Fatalf("expected trailing byte rejection, got err=%v output=%q", err, out)
 	}
 
 	// RecordFiles unchanged dedup hit must skip disk rewrite (mtime unchanged).
@@ -1247,7 +1258,7 @@ func TestV0241CodexReviewFixes_RemoteDisplayAtomicBatchAndDedupBudget(t *testing
 	if err != nil {
 		t.Skip("sh not available")
 	}
-	tmp := t.TempDir()
+	tmp := remoteScriptTestDir(t)
 
 	// 1. P1 #1: resolveRemoteDisplaySnippet must NOT mangle `%%` inside _read_env_val via fmt.Sprintf.
 	envFile := filepath.Join(tmp, "runtime.env")
@@ -1282,8 +1293,8 @@ func TestV0241CodexReviewFixes_RemoteDisplayAtomicBatchAndDedupBudget(t *testing
 	}
 	bcmd := exec.Command(shPath, "-c", batchScript)
 	bcmd.Stdin = bytes.NewReader(append(append([]byte{}, f1...), f2...))
-	if _, berr := bcmd.CombinedOutput(); berr == nil {
-		t.Fatal("expected batch with mismatched file 2 digest to fail")
+	if out, berr := bcmd.CombinedOutput(); berr == nil || !bytes.Contains(out, []byte("batch file 1 SHA-256 mismatch")) {
+		t.Fatalf("expected second file digest rejection, got err=%v output=%q", berr, out)
 	}
 	if _, statErr := os.Stat(filepath.Join(remoteDir, sha1[:16], "first.txt")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected file 1 NOT to be committed when file 2 failed, statErr=%v", statErr)

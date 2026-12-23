@@ -770,6 +770,13 @@ function walkResolveSymlinks(rawAbs, followLeaf, baseCwd) {
   return walkResolveSymlinksMeta(rawAbs, followLeaf, baseCwd).path;
 }
 
+// realpath also succeeds for regular files. Require a directory before
+// appending a leaf, so non-directory parents go through the segment walker.
+function resolveParentDir(rawAbs) {
+  const parent = path.posix.dirname(rawAbs);
+  return _rawRealpathSync(parent === '/' ? parent : parent + '/');
+}
+
 function resolveCanonicalPathMeta(raw, followLeaf, baseCwd) {
   if (!raw) return { path: '', requiresDir: false };
   const rawAbs = toRawAbsolutePath(raw, baseCwd);
@@ -787,9 +794,8 @@ function resolveCanonicalPathMeta(raw, followLeaf, baseCwd) {
         try {
           const leafSt = _rawLstatSync(rawAbs, { throwIfNoEntry: false });
           if (leafSt === undefined) {
-            const parentDir = path.posix.dirname(rawAbs);
             const leafName = path.posix.basename(rawAbs);
-            const realParent = _rawRealpathSync(parentDir);
+            const realParent = resolveParentDir(rawAbs);
             if (realParent && leafName && leafName !== '/') {
               const joined = realParent === '/' ? `/${leafName}` : `${realParent}/${leafName}`;
               return { path: canonicalizeVirtualAliases(joined, baseCwd), requiresDir: false };
@@ -803,9 +809,8 @@ function resolveCanonicalPathMeta(raw, followLeaf, baseCwd) {
   } else if (simplePath) {
     // followLeaf === false: resolve parent directory in 1 kernel realpath instead of O(depth) throwing readlinkSync loop.
     try {
-      const parentDir = path.posix.dirname(rawAbs);
       const leafName = path.posix.basename(rawAbs);
-      const realParent = _rawRealpathSync(parentDir);
+      const realParent = resolveParentDir(rawAbs);
       if (realParent && leafName && leafName !== '/') {
         const joined = realParent === '/' ? `/${leafName}` : `${realParent}/${leafName}`;
         return { path: canonicalizeVirtualAliases(joined, baseCwd), requiresDir: false };

@@ -2017,6 +2017,9 @@ class FingerprintHookTests(unittest.TestCase):
               const rlDockerTravAsync = await catchCode(() => fsp.readlink(linkDocker + '/child'));
               const statLinkDocker = await catchCode(() => fsp.stat(linkDocker));
               const statThroughFile = await catchCode(() => fsp.stat(f3 + '/child'));
+              const linkFile = path.join(td, 'link-file');
+              fs.symlinkSync(f3, linkFile);
+              const readlinkThroughFile = await catchCode(() => fsp.readlink(linkFile + '/child'));
 
               // 5) Lazy readdir (sync, callback, promises) returns normal dir entries and still filters /.dockerenv.
               const plainDirSync = fs.readdirSync(td);
@@ -2041,6 +2044,7 @@ class FingerprintHookTests(unittest.TestCase):
                 rlDockerTravAsync,
                 statLinkDocker,
                 statThroughFile,
+                readlinkThroughFile,
                 plainDirMatches:
                   plainDirSync.includes('plain-3.txt') &&
                   plainDirAsync.includes('plain-3.txt') &&
@@ -2064,6 +2068,7 @@ class FingerprintHookTests(unittest.TestCase):
             self.assertEqual(out["rlDockerTravAsync"], "ENOENT")
             self.assertEqual(out["statLinkDocker"], "ENOENT")
             self.assertEqual(out["statThroughFile"], "ENOTDIR")
+            self.assertEqual(out["readlinkThroughFile"], "ENOTDIR")
             self.assertTrue(out["plainDirMatches"])
             self.assertFalse(out["rootHasDockerDirent"])
             self.assertFalse(out["rootHasDockerBuf"])
