@@ -197,8 +197,10 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 		}
 
 		// Bound candidate encoding tightly by the best result found so far so we never spend
-		// CPU/memory encoding bytes that cannot beat `best`. On Stage 0 keep enough ceiling
-		// for the `> targetThreshold*2` skip-to-PNG8 heuristic.
+		// CPU/memory encoding bytes that cannot beat `best`.
+		// On Stage 0 keep enough ceiling for the `> targetThreshold*2` skip-to-PNG8 heuristic.
+		// On subsequent stages keep at least 1.5*targetThreshold so BestSpeed does not prematurely
+		// reject candidates that DefaultCompression can still bring under targetThreshold.
 		candLimit := effLimit
 		if len(best) > 1 && len(best)-1 < candLimit {
 			candLimit = len(best) - 1
@@ -209,10 +211,16 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 			if heurFloor > probeLimit && heurFloor <= effLimit {
 				probeLimit = heurFloor
 			}
+		} else {
+			tryDefFloor := (targetThreshold * 3) / 2
+			if tryDefFloor > probeLimit && tryDefFloor <= effLimit {
+				probeLimit = tryDefFloor
+			}
 		}
 
 		// Probe with fast zlib (BestSpeed) first: it is ~4x faster than DefaultCompression.
 		encoded, encErr := encodePNGBounded(candidateImg, png.BestSpeed, probeLimit)
+		isLimitOverflow := encErr != nil && (errors.Is(encErr, ErrOutputOverflow) || errors.Is(encErr, ErrImageTooLarge))
 		if encErr == nil {
 			if len(encoded) < len(best) {
 				best = encoded
@@ -224,12 +232,12 @@ func CompressPNGIfNeeded(pngBytes []byte, thresholdBytes int, maxBytes int) ([]b
 				skip24BitSub = true
 				continue
 			}
-		} else if i == 0 && errors.Is(encErr, ErrOutputOverflow) && probeLimit >= targetThreshold*2+1 {
+		} else if i == 0 && isLimitOverflow && probeLimit >= targetThreshold*2+1 {
 			skip24BitSub = true
 			continue
 		}
 
-		if (encErr != nil && !errors.Is(encErr, ErrOutputOverflow)) || (encErr == nil && len(encoded) <= (targetThreshold*3)/2) || isLastStage {
+		if (encErr != nil && !isLimitOverflow) || (encErr == nil && len(encoded) <= (targetThreshold*3)/2) || isLastStage {
 			defLimit := effLimit
 			if len(best) > 1 && len(best)-1 < defLimit {
 				defLimit = len(best) - 1

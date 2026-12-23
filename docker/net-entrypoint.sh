@@ -1247,8 +1247,8 @@ except Exception as exc:
   if [[ "$_sb_auto_redirect" == "1" ]]; then
     for _ in $(seq 1 160); do
       if _sb_tbl="$(nft list table inet sing-box 2>/dev/null)" &&
-         printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*output' &&
-         printf '%s\n' "$_sb_tbl" | grep -Eq '^[[:space:]]*chain[[:space:]]+.*(prerouting|input)'; then
+         grep -Eq '^[[:space:]]*chain[[:space:]]+.*output' <<<"$_sb_tbl" &&
+         grep -Eq '^[[:space:]]*chain[[:space:]]+.*(prerouting|input)' <<<"$_sb_tbl"; then
         _sb_chains_ready=1
         break
       fi
@@ -1289,7 +1289,8 @@ if [[ "$CAC_ENABLE_SSH" == "1" ]]; then
   _SOCAT_PID=$!
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     kill -0 "$_SOCAT_PID" 2>/dev/null || break
-    if ss -ltnH "sport = :${CAC_SSH_CONTAINER_PORT}" 2>/dev/null | grep -q .; then
+    _ss_out="$(ss -ltnH "sport = :${CAC_SSH_CONTAINER_PORT}" 2>/dev/null || true)"
+    if [[ -n "$_ss_out" ]]; then
       break
     fi
     sleep 0.02

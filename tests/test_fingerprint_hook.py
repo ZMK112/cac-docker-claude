@@ -1969,6 +1969,105 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertEqual(out["objStatCode"], "ERR_INVALID_ARG_TYPE")
         self.assertTrue(out["stAsyncIsFile"])
 
+    def test_fast_path_fs_ops_uint8array_write_append_and_lazy_readdir(self) -> None:
+        env = os.environ.copy()
+        env["NODE_OPTIONS"] = f"--require {HOOK}"
+        env["CAC_HOSTNAME"] = "fastpath-host"
+        with tempfile.TemporaryDirectory() as td:
+            script = r"""
+            const fs = require('fs');
+            const fsp = fs.promises;
+            const path = require('path');
+            const td = process.argv[1];
+            const enc = new TextEncoder();
+            (async () => {
+              // 1) fsp.writeFile / fsp.appendFile must intercept Uint8Array paths (not just strings/Buffer/URL).
+              const catchCode = async (fn) => {
+                try { await fn(); return 'OK'; } catch (e) { return e.code || String(e); }
+              };
+              const writeDockerU8 = await catchCode(() => fsp.writeFile(enc.encode('/.dockerenv'), 'x'));
+              const appendDockerU8 = await catchCode(() => fsp.appendFile(enc.encode('/.dockerenv'), 'x'));
+              const writeContU8 = await catchCode(() => fsp.writeFile(enc.encode('/run/.containerenv'), 'x'));
+              const appendContU8 = await catchCode(() => fsp.appendFile(enc.encode('/run/.containerenv'), 'x'));
+
+              // 2) FileHandle passed to fsp.writeFile / fsp.appendFile still works cleanly.
+              const fhPath = path.join(td, 'fh-target.txt');
+              const fh = await fsp.open(fhPath, 'w+');
+              await fsp.writeFile(fh, 'hello');
+              await fh.close();
+              const fhContent = await fsp.readFile(fhPath, 'utf8');
+
+              // 3) Fast-path plain file writeFile/appendFile/rename/link/readlink work and preserve errors.
+              const f1 = path.join(td, 'plain-1.txt');
+              const f2 = path.join(td, 'plain-2.txt');
+              const f3 = path.join(td, 'plain-3.txt');
+              await fsp.writeFile(f1, 'a');
+              await fsp.appendFile(f1, 'b');
+              await fsp.link(f1, f2);
+              await fsp.rename(f2, f3);
+              const f3Text = await fsp.readFile(f3, 'utf8');
+              const readlinkPlainSync = (() => { try { fs.readlinkSync(f3); return 'OK'; } catch (e) { return e.code; } })();
+              const readlinkPlainAsync = await catchCode(() => fsp.readlink(f3));
+
+              // 4) Hidden marker paths return ENOENT for readlink & traversal through symlink to /.dockerenv.
+              const linkDocker = path.join(td, 'link-docker');
+              fs.symlinkSync('/.dockerenv', linkDocker);
+              const rlDockerSync = (() => { try { fs.readlinkSync('/.dockerenv'); return 'OK'; } catch (e) { return e.code; } })();
+              const rlDockerAsync = await catchCode(() => fsp.readlink('/.dockerenv'));
+              const rlDockerTravAsync = await catchCode(() => fsp.readlink(linkDocker + '/child'));
+              const statLinkDocker = await catchCode(() => fsp.stat(linkDocker));
+              const statThroughFile = await catchCode(() => fsp.stat(f3 + '/child'));
+
+              // 5) Lazy readdir (sync, callback, promises) returns normal dir entries and still filters /.dockerenv.
+              const plainDirSync = fs.readdirSync(td);
+              const plainDirAsync = await fsp.readdir(td);
+              const plainDirCb = await new Promise((res, rej) => fs.readdir(td, (e, list) => e ? rej(e) : res(list)));
+              const rootDirents = await fsp.readdir('/', { withFileTypes: true });
+              const rootBufs = await fsp.readdir('/', { encoding: 'buffer' });
+              const rootHasDockerDirent = rootDirents.some((d) => d.name === '.dockerenv');
+              const rootHasDockerBuf = rootBufs.some((b) => b.toString('utf8') === '.dockerenv');
+
+              console.log(JSON.stringify({
+                writeDockerU8,
+                appendDockerU8,
+                writeContU8,
+                appendContU8,
+                fhContent,
+                f3Text,
+                readlinkPlainSync,
+                readlinkPlainAsync,
+                rlDockerSync,
+                rlDockerAsync,
+                rlDockerTravAsync,
+                statLinkDocker,
+                statThroughFile,
+                plainDirMatches:
+                  plainDirSync.includes('plain-3.txt') &&
+                  plainDirAsync.includes('plain-3.txt') &&
+                  plainDirCb.includes('plain-3.txt'),
+                rootHasDockerDirent,
+                rootHasDockerBuf,
+              }));
+            })().catch((e) => { console.error(e); process.exit(1); });
+            """
+            out = json.loads(subprocess.check_output(["node", "-e", script, td], env=env, text=True))
+            self.assertEqual(out["writeDockerU8"], "EACCES")
+            self.assertEqual(out["appendDockerU8"], "EACCES")
+            self.assertEqual(out["writeContU8"], "EACCES")
+            self.assertEqual(out["appendContU8"], "EACCES")
+            self.assertEqual(out["fhContent"], "hello")
+            self.assertEqual(out["f3Text"], "ab")
+            self.assertEqual(out["readlinkPlainSync"], "EINVAL")
+            self.assertEqual(out["readlinkPlainAsync"], "EINVAL")
+            self.assertEqual(out["rlDockerSync"], "ENOENT")
+            self.assertEqual(out["rlDockerAsync"], "ENOENT")
+            self.assertEqual(out["rlDockerTravAsync"], "ENOENT")
+            self.assertEqual(out["statLinkDocker"], "ENOENT")
+            self.assertEqual(out["statThroughFile"], "ENOTDIR")
+            self.assertTrue(out["plainDirMatches"])
+            self.assertFalse(out["rootHasDockerDirent"])
+            self.assertFalse(out["rootHasDockerBuf"])
+
 
 if __name__ == "__main__":
     unittest.main()

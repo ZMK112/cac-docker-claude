@@ -225,3 +225,48 @@ func TestReadImageForPush_Default1MBAndFlagOverride(t *testing.T) {
 		t.Fatalf("expected --compress-threshold 0 to preserve %d bytes, got %d", len(large), len(gotRaw))
 	}
 }
+
+func TestCompressPNGIfNeeded_BestSpeedOverflowTriggersEarlySkip(t *testing.T) {
+	// Construct a well-compressed (BestCompression) 1920x1080 noisy PNG (~3.8MB) so
+	// Stage 0 BestSpeed overflows probeLimit (> 2*threshold) and returns ErrImageTooLarge.
+	w, h := 1920, 1080
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	var state uint32 = 12345
+	for y := 0; y < h; y++ {
+		row := img.Pix[y*img.Stride : y*img.Stride+w*4]
+		for x := 0; x < w; x++ {
+			i := x * 4
+			state = state*1664525 + 1013904223
+			noise := uint8((state >> 24) & 0x3f)
+			row[i+0] = uint8((x*255/w + int(noise)) & 0xff)
+			row[i+1] = uint8((y*255/h + int(noise>>1)) & 0xff)
+			row[i+2] = uint8(((x+y)*127/(w+h) + int(noise)) & 0xff)
+			row[i+3] = 255
+		}
+	}
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	if err := enc.Encode(&buf, img); err != nil {
+		t.Fatalf("encode BestCompression png: %v", err)
+	}
+	rawPNG := buf.Bytes()
+	if len(rawPNG) <= DefaultCompressThresholdBytes*2 {
+		t.Fatalf("expected BestCompression PNG > 2MB, got %d bytes", len(rawPNG))
+	}
+
+	// Verify encodePNGBounded overflow returns ErrImageTooLarge (which CompressPNGIfNeeded must recognize).
+	if _, err := encodePNGBounded(img, png.BestSpeed, DefaultCompressThresholdBytes*2+1); err == nil {
+		t.Fatalf("expected Stage 0 BestSpeed probe to overflow 2MB+1 limit")
+	}
+
+	out, compressed, err := CompressPNGIfNeeded(rawPNG, DefaultCompressThresholdBytes, MaxImageBytes)
+	if err != nil {
+		t.Fatalf("CompressPNGIfNeeded(BestCompression): %v", err)
+	}
+	if !compressed || len(out) > DefaultCompressThresholdBytes {
+		t.Fatalf("expected compressed output <= 1MB, got compressed=%v size=%d", compressed, len(out))
+	}
+	if _, err := png.Decode(bytes.NewReader(out)); err != nil {
+		t.Fatalf("compressed output invalid PNG: %v", err)
+	}
+}

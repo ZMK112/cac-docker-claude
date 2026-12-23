@@ -6601,3 +6601,76 @@ EOF
     [[ -z "$(_dk_existing_compose_project)" ]]
   )
 )
+
+# 60. Runtime performance & bug-fix regressions:
+#     (a) zero-fork /proc/self/status umask repair in bash-env.sh, runtime.env, root.env
+#     (b) runtime shims (cat multi-file/flag/stdin/argv0, uname $HOSTTYPE, id fast-path & /etc/group)
+#     (c) apply_lan_mac non-empty UDP ARP refresh probe
+#     (d) NODE_COMPILE_CACHE prefers XDG_RUNTIME_DIR over VirtioFS HOME
+#     (e) port forwarder uses socat fast-path with python3 fallback
+(
+  set -euo pipefail
+  t60="$tmp_dir/perf-fixes-60"
+  mkdir -p "$t60/cac" "$t60/env"
+
+  # (a) bash-env.sh umask 0000 -> 0022 repair and non-zero umask 0077 preservation
+  cat > "$t60/env/runtime.env" <<'EOF'
+export CAC_RUNTIME_USER='cherny'
+EOF
+  python3 - "$repo_root/docker/entrypoint.sh" "$t60/env" <<'PY'
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r'cat > "\$\{CAC_SYSTEM_ENV_DIR\}/bash-env\.sh" <<EOF\n(.*?)\nEOF', text, re.S)
+assert m, "bash-env.sh template missing"
+rendered = m.group(1)
+rendered = rendered.replace("${CAC_SYSTEM_RUNTIME_ENV_FILE}", f"{sys.argv[2]}/runtime.env")
+rendered = rendered.replace(r"\${", "${").replace(r"\$(", "$(")
+open(f"{sys.argv[2]}/bash-env.sh", "w", encoding="utf-8").write(rendered + "\n")
+PY
+  got_u0="$(CAC_RUNTIME_USER=cherny BASH_ENV="$t60/env/bash-env.sh" bash -c 'umask 0000; bash -c umask')"
+  [[ "$got_u0" == "0022" ]]
+  got_u77="$(CAC_RUNTIME_USER=cherny BASH_ENV="$t60/env/bash-env.sh" bash -c 'umask 0077; bash -c umask')"
+  [[ "$got_u77" == "0077" ]]
+
+  # (b) write_runtime_shims: cat multi-file/flags/stdin/argv0/virtual-spoof, uname, id
+  bash -euo pipefail -c '
+    source "$1" --source-only
+    CAC_DIR="$2"
+    write_runtime_shims
+  ' _ "$repo_root/docker/entrypoint.sh" "$t60/cac"
+  shim="$t60/cac/shim-bin"
+  printf 'alpha\n' > "$t60/a.txt"
+  printf 'beta\n' > "$t60/b.txt"
+  ln -s /etc/hostname "$t60/link-host"
+
+  # cat: 0-arg stdin, 1 file, 2 files, -n flag, virtual file, symlink-to-virtual, argv0 error prefix
+  [[ "$(printf 'hi\n' | "$shim/cat")" == "hi" ]]
+  [[ "$("$shim/cat" "$t60/a.txt")" == "alpha" ]]
+  [[ "$("$shim/cat" "$t60/a.txt" "$t60/b.txt")" == $'alpha\nbeta' ]]
+  [[ "$("$shim/cat" -n "$t60/a.txt")" == *"1"*"alpha" ]]
+  [[ "$(CAC_HOSTNAME=shim-host-60 "$shim/cat" /etc/hostname)" == "shim-host-60" ]]
+  [[ "$(CAC_HOSTNAME=shim-host-60 "$shim/cat" "$t60/link-host")" == "shim-host-60" ]]
+  [[ "$(CAC_HOSTNAME=shim-host-60 "$shim/cat" -n /etc/hostname "$t60/a.txt")" == *"shim-host-60"*"alpha"* ]]
+  miss_err="$("$shim/cat" "$t60/no-such-file" 2>&1 || true)"
+  [[ "$miss_err" == cat:* ]]
+
+  # uname & id shims
+  got_un="$(CAC_HOSTNAME=shim-host-60 CAC_OS_RELEASE=6.6.31-test CAC_KERNEL_VERSION='#1 SMP TEST' "$shim/uname" -s -n -r -m)"
+  [[ "$got_un" == "Linux shim-host-60 6.6.31-test "* ]]
+  [[ "$(CAC_UID=1234 CAC_GID=5678 CAC_USERNAME=alice "$shim/id" -u)" == "1234" ]]
+  [[ "$(CAC_UID=1234 CAC_GID=5678 CAC_USERNAME=alice "$shim/id" -g)" == "5678" ]]
+  [[ "$(CAC_UID=1234 CAC_GID=5678 CAC_USERNAME=alice "$shim/id" -un)" == "alice" ]]
+  got_gn0="$(CAC_UID=1234 CAC_GID=0 CAC_USERNAME=alice "$shim/id" -gn)"
+  [[ "$got_gn0" == "root" || "$got_gn0" == "wheel" ]]
+
+  # (c) apply_lan_mac sends a non-empty UDP byte so kernel emits ARP/UDP packet
+  _lan_mac_fn="$(awk '/^apply_lan_mac\(\)/,/^}/' "$repo_root/docker/entrypoint.sh")"
+  grep -Fq "printf '\\0' >&3" <<<"$_lan_mac_fn"
+
+  # (d) NODE_COMPILE_CACHE prefers XDG_RUNTIME_DIR over HOME/.cache
+  grep -Fq 'export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}}/node-compile-cache}"' "$repo_root/docker/entrypoint.sh"
+
+  # (e) _dk_port_forward uses socat fast-path with python3 fallback
+  grep -Fq 'command -v socat' "$repo_root/src/cmd_docker_ports.sh"
+  grep -Fq 'exec python3 -c' "$repo_root/src/cmd_docker_ports.sh"
+)

@@ -541,6 +541,8 @@ _NODE_ID_UNAME=""
 _NODE_ID_VER=""
 _NODE_ID_OS_RELEASE=""
 _NODE_ID_ISSUE_NET=""
+_NODE_ID_PW_INFO=""
+_NODE_ID_TRACE_RC=""
 
 _load_node_identity_probe() {
   [[ "$_NODE_ID_LOADED" -eq 1 ]] && return 0
@@ -553,6 +555,8 @@ _load_node_identity_probe() {
       ver)        _NODE_ID_VER="$_v" ;;
       os_release) _NODE_ID_OS_RELEASE="$_v" ;;
       issue_net)  _NODE_ID_ISSUE_NET="$_v" ;;
+      pw_info)    _NODE_ID_PW_INFO="$_v" ;;
+      trace_rc)   _NODE_ID_TRACE_RC="$_v" ;;
     esac
   done < <(
     node -e '
@@ -565,6 +569,48 @@ _load_node_identity_probe() {
       emit("ver", os.version());
       try { emit("os_release", fs.readFileSync("/etc/os-release", "utf8").replace(/\r?\n+$/, "")); } catch (_) {}
       try { emit("issue_net", fs.readFileSync("/etc/issue.net", "utf8").trim()); } catch (_) {}
+      if (process.env.CAC_ENABLE_DESKTOP !== "0") {
+        try {
+          const { chromium } = require("playwright");
+          const p = chromium.executablePath();
+          if (p && fs.existsSync(p)) {
+            emit("pw_info", "playwright/" + require("playwright/package.json").version);
+          }
+        } catch (_) {}
+      }
+      let traceRc = 0;
+      try {
+        if (typeof fs.realpathSync.native !== "function") traceRc = 2;
+        else if (fs.existsSync("/.dockerenv") || fs.existsSync("/var/run/.containerenv")) traceRc = 3;
+        else if (/docker|containerd|overlay/i.test(fs.readFileSync("/proc/self/mounts", "utf8"))) traceRc = 4;
+        else if (/docker|containerd|overlay|virtiofs/i.test(fs.readFileSync("/proc/self/mountstats", "utf8"))) traceRc = 8;
+        else if (/docker|containerd|overlay/i.test(fs.readFileSync("/proc/self/root/../proc/self/mountinfo", "utf8"))) traceRc = 6;
+        else if (/entrypoint\.sh/i.test(fs.readFileSync("/proc/1/cmdline", "utf8"))) traceRc = 7;
+        else {
+          const fakeMac = (process.env.CAC_MAC || "").toLowerCase();
+          let expectedMac = fakeMac;
+          if (fakeMac && fs.existsSync("/sys/class/net/eth0/address")) {
+            const nics = os.networkInterfaces();
+            expectedMac = ((nics.eth0 && nics.eth0[0] && nics.eth0[0].mac) || fakeMac).toLowerCase();
+            const directMac = fs.readFileSync("/sys/class/net/eth0/address", "utf8").trim().toLowerCase();
+            const realMac = fs.readFileSync(fs.realpathSync("/sys/class/net/eth0/address"), "utf8").trim().toLowerCase();
+            const bypassMac = fs.readFileSync("/proc/self/root/../sys/class/net/eth0/address", "utf8").trim().toLowerCase();
+            if (directMac !== expectedMac || realMac !== expectedMac || bypassMac !== expectedMac) traceRc = 5;
+          }
+          if (traceRc === 0 && process.report && typeof process.report.getReport === "function") {
+            const hdr = (process.report.getReport() || {}).header || {};
+            if (hdr.osRelease !== os.release() || hdr.osVersion !== os.version() || hdr.osName !== os.type() || hdr.host !== os.hostname()) {
+              traceRc = 9;
+            } else if (expectedMac && Array.isArray(hdr.networkInterfaces)) {
+              const eth = hdr.networkInterfaces.find(x => x && x.name === "eth0" && x.mac && x.mac !== "00:00:00:00:00:00");
+              if (eth && eth.mac.toLowerCase() !== expectedMac) traceRc = 10;
+            }
+          }
+        }
+      } catch (_) {
+        traceRc = 1;
+      }
+      emit("trace_rc", String(traceRc));
     ' 2>/dev/null || true
   )
   _NODE_ID_LOADED=1
@@ -798,7 +844,11 @@ check_desktop() {
   [[ "$got" == "$probe" ]] || { echo "X11 clipboard roundtrip mismatch"; return 1; }
   ja_fonts="$(fc-list :lang=ja 2>/dev/null | wc -l | tr -d '[:space:]')"
   [[ "${ja_fonts:-0}" -gt 0 ]] || { echo "Japanese fonts missing"; return 1; }
-  pw_info="$(node -e "const fs=require('fs'), {chromium}=require('playwright'); const p=chromium.executablePath(); if (!p || !fs.existsSync(p)) process.exit(1); console.log('playwright/' + require('playwright/package.json').version);" 2>/dev/null || true)"
+  if [[ "${_NODE_ID_LOADED:-0}" -eq 1 && -n "${_NODE_ID_PW_INFO:-}" ]]; then
+    pw_info="$_NODE_ID_PW_INFO"
+  else
+    pw_info="$(node -e "const fs=require('fs'), {chromium}=require('playwright'); const p=chromium.executablePath(); if (!p || !fs.existsSync(p)) process.exit(1); console.log('playwright/' + require('playwright/package.json').version);" 2>/dev/null || true)"
+  fi
   [[ -n "$pw_info" ]] || { echo "Playwright Chromium missing (PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-unset})"; return 1; }
   echo "${disp} (${res}, Openbox, D-Bus, xclip/xsel ok, ${pw_info}, ${ja_fonts} ja fonts)"
 }
@@ -917,40 +967,44 @@ check_container_traces() {
     echo "/proc/1 exposed container entrypoint (${proc1_comm:-empty}: ${proc1_cmd:-empty})"
     return 1
   fi
-  node -e '
-    const fs = require("fs");
-    const os = require("os");
-    if (typeof fs.realpathSync.native !== "function") process.exit(2);
-    if (fs.existsSync("/.dockerenv") || fs.existsSync("/var/run/.containerenv")) process.exit(3);
-    const m = fs.readFileSync("/proc/self/mounts", "utf8");
-    if (/docker|containerd|overlay/i.test(m)) process.exit(4);
-    const ms = fs.readFileSync("/proc/self/mountstats", "utf8");
-    if (/docker|containerd|overlay|virtiofs/i.test(ms)) process.exit(8);
-    const miBypass = fs.readFileSync("/proc/self/root/../proc/self/mountinfo", "utf8");
-    if (/docker|containerd|overlay/i.test(miBypass)) process.exit(6);
-    const p1cmd = fs.readFileSync("/proc/1/cmdline", "utf8");
-    if (/entrypoint\.sh/i.test(p1cmd)) process.exit(7);
-    const fakeMac = (process.env.CAC_MAC || "").toLowerCase();
-    let expectedMac = fakeMac;
-    if (fakeMac && fs.existsSync("/sys/class/net/eth0/address")) {
-      const nics = os.networkInterfaces();
-      expectedMac = ((nics.eth0 && nics.eth0[0] && nics.eth0[0].mac) || fakeMac).toLowerCase();
-      const directMac = fs.readFileSync("/sys/class/net/eth0/address", "utf8").trim().toLowerCase();
-      const realMac = fs.readFileSync(fs.realpathSync("/sys/class/net/eth0/address"), "utf8").trim().toLowerCase();
-      const bypassMac = fs.readFileSync("/proc/self/root/../sys/class/net/eth0/address", "utf8").trim().toLowerCase();
-      if (directMac !== expectedMac || realMac !== expectedMac || bypassMac !== expectedMac) process.exit(5);
-    }
-    if (process.report && typeof process.report.getReport === "function") {
-      const hdr = (process.report.getReport() || {}).header || {};
-      if (hdr.osRelease !== os.release() || hdr.osVersion !== os.version() || hdr.osName !== os.type() || hdr.host !== os.hostname()) {
-        process.exit(9);
+  if [[ "${_NODE_ID_LOADED:-0}" -eq 1 && -n "${_NODE_ID_TRACE_RC:-}" ]]; then
+    [[ "$_NODE_ID_TRACE_RC" == "0" ]] || return 1
+  else
+    node -e '
+      const fs = require("fs");
+      const os = require("os");
+      if (typeof fs.realpathSync.native !== "function") process.exit(2);
+      if (fs.existsSync("/.dockerenv") || fs.existsSync("/var/run/.containerenv")) process.exit(3);
+      const m = fs.readFileSync("/proc/self/mounts", "utf8");
+      if (/docker|containerd|overlay/i.test(m)) process.exit(4);
+      const ms = fs.readFileSync("/proc/self/mountstats", "utf8");
+      if (/docker|containerd|overlay|virtiofs/i.test(ms)) process.exit(8);
+      const miBypass = fs.readFileSync("/proc/self/root/../proc/self/mountinfo", "utf8");
+      if (/docker|containerd|overlay/i.test(miBypass)) process.exit(6);
+      const p1cmd = fs.readFileSync("/proc/1/cmdline", "utf8");
+      if (/entrypoint\.sh/i.test(p1cmd)) process.exit(7);
+      const fakeMac = (process.env.CAC_MAC || "").toLowerCase();
+      let expectedMac = fakeMac;
+      if (fakeMac && fs.existsSync("/sys/class/net/eth0/address")) {
+        const nics = os.networkInterfaces();
+        expectedMac = ((nics.eth0 && nics.eth0[0] && nics.eth0[0].mac) || fakeMac).toLowerCase();
+        const directMac = fs.readFileSync("/sys/class/net/eth0/address", "utf8").trim().toLowerCase();
+        const realMac = fs.readFileSync(fs.realpathSync("/sys/class/net/eth0/address"), "utf8").trim().toLowerCase();
+        const bypassMac = fs.readFileSync("/proc/self/root/../sys/class/net/eth0/address", "utf8").trim().toLowerCase();
+        if (directMac !== expectedMac || realMac !== expectedMac || bypassMac !== expectedMac) process.exit(5);
       }
-      if (expectedMac && Array.isArray(hdr.networkInterfaces)) {
-        const eth = hdr.networkInterfaces.find(x => x && x.name === "eth0" && x.mac && x.mac !== "00:00:00:00:00:00");
-        if (eth && eth.mac.toLowerCase() !== expectedMac) process.exit(10);
+      if (process.report && typeof process.report.getReport === "function") {
+        const hdr = (process.report.getReport() || {}).header || {};
+        if (hdr.osRelease !== os.release() || hdr.osVersion !== os.version() || hdr.osName !== os.type() || hdr.host !== os.hostname()) {
+          process.exit(9);
+        }
+        if (expectedMac && Array.isArray(hdr.networkInterfaces)) {
+          const eth = hdr.networkInterfaces.find(x => x && x.name === "eth0" && x.mac && x.mac !== "00:00:00:00:00:00");
+          if (eth && eth.mac.toLowerCase() !== expectedMac) process.exit(10);
+        }
       }
-    }
-  ' 2>/dev/null || return 1
+    ' 2>/dev/null || return 1
+  fi
   raw_cgroup="$(/bin/cat /proc/1/cgroup 2>/dev/null || true)"
   raw_mountinfo="$(/bin/cat /proc/1/mountinfo 2>/dev/null || true)"
   if [[ "$raw_cgroup" != "$cgroup_text" || "$raw_mountinfo" != "$mountinfo_text" ]]; then

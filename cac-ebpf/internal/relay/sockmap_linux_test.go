@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -374,5 +375,107 @@ func TestV0241CodexReviewFixes_RLimitModeBudgetAndReactorClosedReject(t *testing
 	_, pCli, pUp, _ := tcpPair(t)
 	if _, _, _, rerr := reactor.registerSession(pCli, pUp, 1, 2); rerr == nil {
 		t.Fatal("expected registerSession to fail on closed/terminated reactor")
+	}
+}
+
+func TestSockmapReactorGlobalStatsGateSkipsSteadyStateScans(t *testing.T) {
+	var globalStat atomic.Uint64
+	var checkCalls atomic.Int64
+	var triggerCookie atomic.Uint64
+
+	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	if err != nil {
+		t.Fatalf("epoll_create1: %v", err)
+	}
+	evfd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		_ = unix.Close(epfd)
+		t.Fatalf("eventfd: %v", err)
+	}
+	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, evfd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: 0}); err != nil {
+		_ = unix.Close(evfd)
+		_ = unix.Close(epfd)
+		t.Fatalf("epoll_ctl: %v", err)
+	}
+
+	reactor := &sockmapReactor{
+		engine:   &SockmapEngine{},
+		epfd:     epfd,
+		evfd:     evfd,
+		nextID:   1,
+		entries:  make(map[int32]reactorFDEntry),
+		sessions: make(map[*reactorSession]struct{}),
+		done:     make(chan struct{}),
+		readGlobalFallbackHook: func() (uint64, bool) {
+			return globalStat.Load(), true
+		},
+		checkSessionHook: func(s *reactorSession) bool {
+			checkCalls.Add(1)
+			return triggerCookie.Load() != 0 && s.cCookie == triggerCookie.Load()
+		},
+	}
+	go reactor.run()
+	defer reactor.close()
+
+	const nSessions = 8
+	type reg struct {
+		sess   *reactorSession
+		cID    int32
+		uID    int32
+		pCli   *net.TCPConn
+		pUp    *net.TCPConn
+	}
+	regs := make([]reg, 0, nSessions)
+	for i := 0; i < nSessions; i++ {
+		_, pCli, pUp, _ := tcpPair(t)
+		sess, cID, uID, rerr := reactor.registerSession(pCli, pUp, uint64(100+i), uint64(200+i))
+		if rerr != nil {
+			t.Fatalf("registerSession(%d): %v", i, rerr)
+		}
+		regs = append(regs, reg{sess: sess, cID: cID, uID: uID, pCli: pCli, pUp: pUp})
+	}
+	defer func() {
+		for _, r := range regs {
+			reactor.unregisterSession(r.sess, r.cID, r.uID, r.pCli, r.pUp)
+		}
+	}()
+
+	// Wait for the initial sweep to settle (~60ms = 2+ ticks), then verify subsequent
+	// steady-state ticks make ZERO per-session checkSession calls when globalStat is unchanged.
+	time.Sleep(70 * time.Millisecond)
+	afterInitial := checkCalls.Load()
+	if afterInitial == 0 {
+		t.Fatalf("expected initial sweep to check registered sessions, got 0 calls")
+	}
+	time.Sleep(110 * time.Millisecond)
+	afterIdle := checkCalls.Load()
+	if afterIdle != afterInitial {
+		t.Fatalf("expected 0 steady-state checkSession calls while global stat unchanged (initial=%d, afterIdle=%d)", afterInitial, afterIdle)
+	}
+
+	// Registering 1 new session must check ONLY that new session (not all nSessions+1).
+	_, newCli, newUp, _ := tcpPair(t)
+	newSess, newCID, newUID, rerr := reactor.registerSession(newCli, newUp, 999, 1000)
+	if rerr != nil {
+		t.Fatalf("registerSession(new): %v", rerr)
+	}
+	defer reactor.unregisterSession(newSess, newCID, newUID, newCli, newUp)
+	time.Sleep(70 * time.Millisecond)
+	afterNew := checkCalls.Load()
+	if delta := afterNew - afterIdle; delta != 1 {
+		t.Fatalf("expected exactly 1 checkSession call for newly registered session, got %d", delta)
+	}
+
+	// Bumping globalStat must immediately trigger a full scan and notify the affected session.
+	target := regs[3].sess
+	triggerCookie.Store(target.cCookie)
+	globalStat.Add(1)
+	select {
+	case ev := <-target.ch:
+		if ev.side != reactorSideRedirectErr {
+			t.Fatalf("expected reactorSideRedirectErr, got side=%d", ev.side)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for reactorSideRedirectErr after global stat bump")
 	}
 }

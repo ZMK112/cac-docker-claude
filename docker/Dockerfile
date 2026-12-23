@@ -242,6 +242,7 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
     && install -m 0755 "${tmp_uv}/uv-${uv_arch}-unknown-linux-gnu/uvx" /usr/local/bin/uvx \
     && rm -rf "$tmp_uv" \
     && uv --version \
+    && rm -rf /tmp/node-compile-cache \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && ln -sf /usr/bin/batcat /usr/local/bin/bat
 
@@ -280,6 +281,9 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
       xvfb openbox x11-xserver-utils x11-utils xauth xclip xsel xdotool \
       dbus-x11 xdg-utils at-spi2-core libnss3 libgbm1 libvulkan1 libgl1-mesa-dri \
       fontconfig fonts-liberation fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
+    && mkdir -p /var/lib/openbox \
+    && printf '<?xml version="1.0" encoding="UTF-8"?>\n<openbox_menu/>\n' > /var/lib/openbox/debian-menu.xml \
+    && chmod 0644 /var/lib/openbox/debian-menu.xml \
     && fc-cache -f
 
 ARG OHMYZSH_COMMIT=8e3f188f0163b652e8c899bc47aae5ba66cfce45
@@ -365,7 +369,8 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
       ! -path '/usr/bin/bwrap' \
       ! -path '/usr/local/libexec/chrome-sandbox' \
       ! -path '/usr/sbin/unix_chkpwd' \
-      -exec chmod a-s {} +
+      -exec chmod a-s {} +; \
+    rm -rf /tmp/node-compile-cache
 
 # ── Optional C++ toolchain base stage (decoupled from volatile scripts & version) ──
 FROM base-system AS cpp-base
@@ -481,7 +486,8 @@ COPY --from=codex-seed /usr/local/lib/node_modules/@openai /usr/local/lib/node_m
 COPY --from=agy-seed /out/cac-agy-seed /usr/local/share/cac-agy-seed
 # Recreate symlink instead of single-file COPY --from (which dereferences symlinks and breaks codex ESM package resolution).
 RUN ln -sf ../lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex \
-    && codex --version
+    && codex --version \
+    && rm -rf /tmp/node-compile-cache
 
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_UID="${CAC_FAKE_UID}" \
@@ -548,7 +554,8 @@ COPY --from=codex-seed /usr/local/lib/node_modules/@openai /usr/local/lib/node_m
 COPY --from=agy-seed /out/cac-agy-seed /usr/local/share/cac-agy-seed
 # Recreate symlink instead of single-file COPY --from (which dereferences symlinks and breaks codex ESM package resolution).
 RUN ln -sf ../lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex \
-    && codex --version
+    && codex --version \
+    && rm -rf /tmp/node-compile-cache
 
 ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
     CAC_FAKE_UID="${CAC_FAKE_UID}" \

@@ -40,6 +40,9 @@ const (
 	reactorSideClient      uint8 = 1
 	reactorSideUpstream    uint8 = 2
 	reactorSideRedirectErr uint8 = 3
+
+	bpfStatNoPeer      uint32 = 1
+	bpfStatRedirectErr uint32 = 2
 )
 
 type reactorEvent struct {
@@ -69,13 +72,21 @@ type sockmapReactor struct {
 	epfd   int
 	evfd   int
 
-	mu       sync.Mutex
-	nextID   int32
-	entries  map[int32]reactorFDEntry
-	sessions map[*reactorSession]struct{}
-	fatalErr error
-	closed   atomic.Bool
-	done     chan struct{}
+	mu         sync.Mutex
+	nextID     int32
+	entries    map[int32]reactorFDEntry
+	sessions   map[*reactorSession]struct{}
+	pendingNew []*reactorSession
+	fatalErr   error
+	closed     atomic.Bool
+	done       chan struct{}
+
+	// Reusable per-CPU scratch buffer owned exclusively by the reactor goroutine.
+	statsScratch []uint64
+
+	// Optional unit-test hooks for deterministic O(1) sweep gating tests without CAP_BPF.
+	readGlobalFallbackHook func() (uint64, bool)
+	checkSessionHook       func(s *reactorSession) bool
 }
 
 func newSockmapReactor(engine *SockmapEngine) (*sockmapReactor, error) {
@@ -189,6 +200,7 @@ func (r *sockmapReactor) registerSession(client, upstream *net.TCPConn, cCookie,
 	}
 	wasEmpty := len(r.sessions) == 0
 	r.sessions[sess] = struct{}{}
+	r.pendingNew = append(r.pendingNew, sess)
 	r.mu.Unlock()
 
 	if wasEmpty {
@@ -226,11 +238,27 @@ func (r *sockmapReactor) unregisterSession(sess *reactorSession, cID, uID int32,
 	}
 }
 
+func (r *sockmapReactor) readGlobalFallback() (uint64, bool) {
+	if r.readGlobalFallbackHook != nil {
+		return r.readGlobalFallbackHook()
+	}
+	return r.engine.readGlobalFallbackStatSum(&r.statsScratch)
+}
+
+func (r *sockmapReactor) checkSession(s *reactorSession) bool {
+	if r.checkSessionHook != nil {
+		return r.checkSessionHook(s)
+	}
+	return r.engine.hasSKPassOrRedirectErr(s.cCookie, s.uCookie, !s.clientEOF.Load(), !s.upstreamEOF.Load())
+}
+
 func (r *sockmapReactor) run() {
 	defer close(r.done)
 	events := make([]unix.EpollEvent, 64)
 	var drainBuf [8]byte
 	var sessScratch []*reactorSession
+	var lastFallbackSum uint64
+	hasLastFallback := false
 	lastSweep := time.Now()
 
 	for {
@@ -286,10 +314,38 @@ func (r *sockmapReactor) run() {
 
 		if hasSessions && (n == 0 || time.Since(lastSweep) >= epollRedirectPoll*time.Millisecond) {
 			lastSweep = time.Now()
+
+			// O(1) gate: every BPF SK_PASS or redirect error also increments global
+			// stats_map[STAT_NO_PEER|STAT_REDIRECT_ERR] after updating meta_map.
+			// When the global sum is unchanged, skip scanning existing sessions and
+			// inspect only newly registered sessions (if any).
+			curFallbackSum, statOK := r.readGlobalFallback()
+			needFullScan := !statOK || !hasLastFallback || curFallbackSum != lastFallbackSum
+			if statOK {
+				lastFallbackSum = curFallbackSum
+				hasLastFallback = true
+			}
+
 			r.mu.Lock()
 			sessScratch = sessScratch[:0]
-			for s := range r.sessions {
-				sessScratch = append(sessScratch, s)
+			if needFullScan {
+				for s := range r.sessions {
+					sessScratch = append(sessScratch, s)
+				}
+			} else if len(r.pendingNew) > 0 {
+				for _, s := range r.pendingNew {
+					if _, active := r.sessions[s]; active {
+						sessScratch = append(sessScratch, s)
+					}
+				}
+			}
+			if len(r.pendingNew) > 0 {
+				clear(r.pendingNew)
+				if cap(r.pendingNew) > 256 {
+					r.pendingNew = nil
+				} else {
+					r.pendingNew = r.pendingNew[:0]
+				}
 			}
 			r.mu.Unlock()
 
@@ -297,7 +353,7 @@ func (r *sockmapReactor) run() {
 				if s.notifiedErr.Load() {
 					continue
 				}
-				if r.engine.hasSKPassOrRedirectErr(s.cCookie, s.uCookie, !s.clientEOF.Load(), !s.upstreamEOF.Load()) {
+				if r.checkSession(s) {
 					if s.notifiedErr.CompareAndSwap(false, true) {
 						select {
 						case s.ch <- reactorEvent{side: reactorSideRedirectErr}:
@@ -695,6 +751,30 @@ func (e *SockmapEngine) collectAndDetach(cCookie, uCookie uint64) {
 		}
 	}
 	e.detachPair(cCookie, uCookie)
+}
+
+func (e *SockmapEngine) readGlobalFallbackStatSum(scratch *[]uint64) (uint64, bool) {
+	if e == nil || e.objs.StatsMap == nil {
+		return 0, false
+	}
+	if len(*scratch) == 0 {
+		nCPU, err := ebpf.PossibleCPU()
+		if err != nil || nCPU <= 0 {
+			return 0, false
+		}
+		*scratch = make([]uint64, nCPU)
+	}
+	var total uint64
+	for _, key := range [2]uint32{bpfStatNoPeer, bpfStatRedirectErr} {
+		k := key
+		if err := e.objs.StatsMap.Lookup(&k, *scratch); err != nil {
+			return 0, false
+		}
+		for _, v := range *scratch {
+			total += v
+		}
+	}
+	return total, true
 }
 
 func (e *SockmapEngine) hasSKPassOrRedirectErr(cCookie, uCookie uint64, checkClient, checkUpstream bool) bool {

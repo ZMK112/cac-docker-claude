@@ -95,9 +95,16 @@ _dk_port_forward() {
     --memory 64m \
     --pids-limit 128 \
     -p "127.0.0.1:${port}:${helper_listen_port}" \
-    --entrypoint python3 \
+    --entrypoint /bin/sh \
     "$helper_image" \
     -c '
+host="$1"
+target_port="$2"
+listen_port="$3"
+if command -v socat >/dev/null 2>&1; then
+  exec socat -b 65536 "TCP4-LISTEN:${listen_port},reuseaddr,fork,max-children=32,nodelay,keepalive" "TCP4:${host}:${target_port},nodelay,keepalive"
+fi
+exec python3 -c '\''
 import signal, socket, sys, threading
 host, target_port, listen_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 sem = threading.Semaphore(32)
@@ -154,8 +161,9 @@ while True:
         c.close()
         continue
     threading.Thread(target=handle, args=(c,), daemon=True).start()
+'\'' "$host" "$target_port" "$listen_port"
 ' \
-    "$target_ip" "$port" "$helper_listen_port" >/dev/null; then
+    _ "$target_ip" "$port" "$helper_listen_port" >/dev/null; then
     _err "Failed to create helper container for port $port"
     return 1
   fi

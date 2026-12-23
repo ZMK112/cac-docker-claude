@@ -18,7 +18,7 @@ check_tool() {
   fi
   out="${raw%%$'\n'*}"
   out="${out//$'\r'/}"
-  if printf '%s\n' "$out" | grep -Eq "$pattern"; then
+  if grep -Eq "$pattern" <<<"$out"; then
     printf '[OK  ] %-13s %-8s (%s)\n' "$label" "$expected" "$out"
   else
     printf '[FAIL] %-13s expected=%-8s actual=%s\n' "$label" "$expected" "$out"
