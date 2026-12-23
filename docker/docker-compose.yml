@@ -154,7 +154,7 @@ services:
         max-size: "${CAC_LOG_MAX_SIZE:-20m}"
         max-file: "${CAC_LOG_MAX_FILE:-3}"
     healthcheck:
-      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; test -f /run/cac/runtime-ready && test \"$$(cat /run/cac/runtime-ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -F /run/sshd.pid -x sshd >/dev/null; } && { [ \"${CAC_ENABLE_DESKTOP:-1}\" != 1 ] || pgrep -x Xvfb >/dev/null; }"]
+      test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; test -f /run/cac/runtime-ready && test \"$$(cat /run/cac/runtime-ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -F /run/sshd.pid -x sshd >/dev/null; } && { [ \"${CAC_ENABLE_DESKTOP:-1}\" != 1 ] || { pgrep -x Xvfb >/dev/null && pgrep -x openbox >/dev/null && pgrep -x dbus-daemon >/dev/null && test -S \"/run/user/$$(id -u \"$$CAC_FAKE_USER\")/bus\"; }; }"]
       interval: ${CAC_NET_HEALTH_INTERVAL:-5s}
       timeout: 5s
       retries: 3

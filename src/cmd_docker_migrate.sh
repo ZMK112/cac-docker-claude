@@ -1729,7 +1729,6 @@ _dk_cmd_migrate() {
       else
         _err "Migrated container did not finish initialization"
         _dk_abort_startup
-        _info "Logs: \033[1mcac docker logs\033[0m"
         return 1
       fi
     fi

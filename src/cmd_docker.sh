@@ -1155,7 +1155,6 @@ _dk_cmd_start() {
     state="$(_dk_container_state)"
     _err "Container state: $state"
     _dk_abort_startup
-    _info "Logs: cac docker logs"
     return 1
   fi
 }
@@ -1695,7 +1694,6 @@ EOF
     else
       _err "Container did not finish initialization after rebuild"
       _dk_abort_startup
-      _info "Logs: \033[1mcac docker logs\033[0m"
       return 1
     fi
   else

@@ -4739,7 +4739,7 @@ MOCKIP
   grep -q 'CAC_FAKE_PROC_VERSION: "\${CAC_FAKE_PROC_VERSION:-}"' "$repo_root/docker/docker-compose.yml"
   ! grep -q 'CAC_FAKE_PROC_VERSION="Linux version 6.6.31-boris' "$repo_root/docker/Dockerfile"
   awk '/^start_desktop_openbox\(\)/,/^}/' "$repo_root/docker/entrypoint.sh" | grep -q 'Openbox failed to become ready'
-  grep -q 'if start_desktop_xvfb; then' "$repo_root/docker/entrypoint.sh"
+  grep -q 'start_desktop_xvfb || return 1' "$repo_root/docker/entrypoint.sh"
   grep -q 'cur_rootless_gid=' "$repo_root/docker/dind-entrypoint.sh"
   grep -q 'Refusing DNS_SERVER=local' "$repo_root/docker/net-entrypoint.sh"
 

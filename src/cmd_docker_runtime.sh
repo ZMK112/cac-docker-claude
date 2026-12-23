@@ -2400,7 +2400,39 @@ _dk_restart_net_only() {
   return 1
 }
 
+# Keep only known startup messages. The ERR trap can include commands with secrets.
+_dk_startup_diagnostics() {
+  local id ids
+  ids="$(_dk_compose ps -aq 2>/dev/null)" || return 1
+  [[ -n "$ids" ]] || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    _dk_host_docker inspect -f '{{.Name}} state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}{{if .State.Health}} health={{.State.Health.Status}} failures={{.State.Health.FailingStreak}}{{end}}' "$id" 2>/dev/null || continue
+    _dk_host_docker logs --tail 80 "$id" 2>&1 | LC_ALL=C awk '
+      { sub(/\r$/, "") }
+      /^CAC_ENABLE_(DESKTOP|SSH)=1 but (openbox|Xvfb|xauth|dbus-daemon|sshd) is not installed$/ ||
+      /^(Xvfb|Openbox|D-Bus session daemon) exited unexpectedly$/ ||
+      /^SSH service failed to start$/ { print; next }
+      /^\[entrypoint\] failed at line [0-9]+:/ { print substr($0, 1, index($0, ":") - 1); next }
+      /^(Xvfb|Openbox) failed to become ready on / { print $1 " failed to become ready"; next }
+      /^D-Bus session socket failed to appear at / { print "D-Bus session socket missing"; next }
+      {
+        if (match($0, /^(Preparing runtime user|Detecting exit geolocation|Writing runtime shims|Starting SSH service|Starting virtual desktop)/)) print substr($0, 1, RLENGTH)
+      }
+    ' || true
+  done <<<"$ids"
+}
+
 _dk_abort_startup() {
+  local report="" summary=""
+  summary="$(_dk_startup_diagnostics)" || true
+  if [[ -n "$summary" ]]; then
+    printf '%s\n' "$summary" >&2
+    if report="$(mktemp "${CAC_DIR:-$HOME/.cac}/startup-failure.XXXXXX" 2>/dev/null)" &&
+       printf '%s\n' "$summary" >"$report"; then
+      _info "Startup diagnostics: $report"
+    fi
+  fi
   _warn "Startup readiness timed out; stopping the Docker container to avoid a half-started state"
   _dk_compose down >/dev/null 2>&1 || true
 }

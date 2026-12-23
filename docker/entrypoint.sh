@@ -2104,6 +2104,32 @@ start_desktop_openbox() {
   return 1
 }
 
+recover_desktop() {
+  if [[ -z "$_XVFB_PID" ]] || ! kill -0 "$_XVFB_PID" 2>/dev/null; then
+    echo "Xvfb exited; restarting virtual desktop..." >&2
+    [[ -n "$_XVFB_PID" ]] && wait "$_XVFB_PID" 2>/dev/null || true
+    _XVFB_PID=""
+    if [[ -n "$_OPENBOX_PID" ]]; then
+      kill -TERM "$_OPENBOX_PID" 2>/dev/null || true
+      wait "$_OPENBOX_PID" 2>/dev/null || true
+      _OPENBOX_PID=""
+    fi
+    start_desktop_xvfb || return 1
+  fi
+  if [[ -z "$_DBUS_PID" ]] || ! kill -0 "$_DBUS_PID" 2>/dev/null; then
+    echo "D-Bus session exited; restarting..." >&2
+    [[ -n "$_DBUS_PID" ]] && wait "$_DBUS_PID" 2>/dev/null || true
+    _DBUS_PID=""
+    start_desktop_dbus || return 1
+  fi
+  if [[ -z "$_OPENBOX_PID" ]] || ! kill -0 "$_OPENBOX_PID" 2>/dev/null; then
+    echo "Openbox exited; restarting window manager..." >&2
+    [[ -n "$_OPENBOX_PID" ]] && wait "$_OPENBOX_PID" 2>/dev/null || true
+    _OPENBOX_PID=""
+    start_desktop_openbox || return 1
+  fi
+}
+
 start_desktop_session() {
   [[ "$CAC_ENABLE_DESKTOP" == "1" ]] || return 0
   [[ -n "$DESKTOP_XDG_RUNTIME_DIR" ]] || prepare_desktop_dirs
@@ -2887,38 +2913,23 @@ _shutdown() {
 }
 trap _shutdown EXIT INT TERM
 
+_desktop_delay=1
 echo "Runtime ready for ${CURRENT_RUNTIME_UID}:${CURRENT_RUNTIME_GID}."
 while true; do
   if [[ "$CAC_ENABLE_SSH" == "1" ]] && ! kill -0 "$_SSHD_PID" 2>/dev/null; then
     echo "SSH service exited; stopping container for automatic recovery" >&2
     exit 1
   fi
-  if [[ "$CAC_ENABLE_DESKTOP" == "1" ]]; then
-    if [[ -z "$_XVFB_PID" ]] || ! kill -0 "$_XVFB_PID" 2>/dev/null; then
-      echo "Xvfb exited; restarting virtual desktop..." >&2
-      [[ -n "$_XVFB_PID" ]] && wait "$_XVFB_PID" 2>/dev/null || true
-      _XVFB_PID=""
-      if [[ -n "$_OPENBOX_PID" ]]; then
-        kill -TERM "$_OPENBOX_PID" 2>/dev/null || true
-        wait "$_OPENBOX_PID" 2>/dev/null || true
-      fi
-      _OPENBOX_PID=""
-      if start_desktop_xvfb; then
-        start_desktop_openbox || true
-      fi
-    elif [[ -z "$_OPENBOX_PID" ]] || ! kill -0 "$_OPENBOX_PID" 2>/dev/null; then
-      echo "Openbox exited; restarting window manager..." >&2
-      [[ -n "$_OPENBOX_PID" ]] && wait "$_OPENBOX_PID" 2>/dev/null || true
-      _OPENBOX_PID=""
-      start_desktop_openbox || true
-    fi
-    if [[ -z "$_DBUS_PID" ]] || ! kill -0 "$_DBUS_PID" 2>/dev/null; then
-      echo "D-Bus session exited; restarting..." >&2
-      [[ -n "$_DBUS_PID" ]] && wait "$_DBUS_PID" 2>/dev/null || true
-      _DBUS_PID=""
-      start_desktop_dbus || true
-    fi
+  if [[ "$CAC_ENABLE_DESKTOP" == "1" ]] && ! recover_desktop; then
+    # A failed service has no child to wake wait -n. Retry without stopping user jobs.
+    sleep "$_desktop_delay" &
+    _KEEPALIVE_PID=$!
+    wait "$_KEEPALIVE_PID" || true
+    _KEEPALIVE_PID=""
+    _desktop_delay=$(( _desktop_delay < 16 ? _desktop_delay * 2 : 30 ))
+    continue
   fi
+  _desktop_delay=1
   # Block zero-fork on direct managed children (instant crash detection, 0 idle forks/min).
   _managed_pids=()
   [[ -n "$_SSHD_PID" ]] && _managed_pids+=("$_SSHD_PID")
