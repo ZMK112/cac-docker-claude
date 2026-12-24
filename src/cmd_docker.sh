@@ -1028,6 +1028,10 @@ _dk_cmd_start() {
     dind_state="$(_dk_dind_state)"
   fi
   if [[ "$current_state" == "running" && "$net_state" == "running" && ( "$dind_on" -eq 0 || "$dind_state" == "running" ) ]]; then
+    if ! _dk_wait_runtime_ready; then
+      _err "Existing containers are not ready. Check cac docker status and cac docker check."
+      return 1
+    fi
     running_workspace="$(_dk_workspace_host_current 2>/dev/null || echo "")"
     requested_workspace="$(_dk_workspace_host_abs 2>/dev/null || echo "")"
     ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
@@ -1749,11 +1753,13 @@ _dk_cmd_root() {
 }
 
 _dk_stats_alerts() {
-  local states stats
-  states="$(_dk_host_docker inspect -f '{{.Name}} {{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$@")" || return 1
+  local states stats require_dind=0
+  if _dk_dind_enabled; then require_dind=1; fi
+  states="$(_dk_host_docker inspect -f '{{.Name}} {{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{index .Config.Labels "com.docker.compose.service"}}' "$@")" || return 1
   stats="$(_dk_host_docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemPerc}} {{.PIDs}}' "$@")" || return 1
-  printf '%s\n' "$states" "$stats" | LC_ALL=C awk '
+  printf '%s\n' "$states" "$stats" | LC_ALL=C awk -v dind="$require_dind" '
     /^\// {
+      seen[$5]=1
       if ($2 != "running" || $3+0 >= 3 || $4 == "unhealthy") {
         print "WARN", $1, $2, "restarts=" $3, $4; alert=1
       }
@@ -1764,7 +1770,12 @@ _dk_stats_alerts() {
       if (high) alert=1
       print (high ? "WARN" : "OK"), $1, "cpu=" $2, "memory=" $3, "pids=" $4
     }
-    END { if (alert) exit 2 }'
+    END {
+      if (!seen["cac"]) { print "WARN missing workstation (cac)"; alert=1 }
+      if (!seen["net"]) { print "WARN missing gateway (net)"; alert=1 }
+      if (dind && !seen["dind"]) { print "WARN missing dind"; alert=1 }
+      if (alert) exit 2
+    }'
 }
 
 _dk_cmd_stats() {

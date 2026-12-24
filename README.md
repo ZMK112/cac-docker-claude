@@ -256,7 +256,9 @@ To configure Antigravity CLI (`agy`) execution mode and routine permission rules
 
 ## Maintenance and performance
 
-`cac docker stats --alerts` exits 2 when the stack is empty or a container is stopped, unhealthy, has at least three recorded restarts, or reaches 95% CPU, 85% memory or 512 PIDs. Add `--watch` for repeated checks at ten-second intervals. CPU is measured per core. Use `lazydocker` for interactive host management. For a browser log viewer, use an existing authenticated Dozzle instance. CAC does not start a log service or grant it Docker socket access.
+`cac docker stats --alerts` exits 2 when a required service (workstation, gateway, or enabled DinD) is missing or a container is stopped, unhealthy, has at least three recorded restarts, or reaches 95% CPU, 85% memory or 512 PIDs. Add `--watch` for repeated checks at ten-second intervals. CPU is measured per core. Use `lazydocker` for interactive host management. For a browser log viewer, use an existing authenticated Dozzle instance. CAC does not start a log service or grant it Docker socket access.
+
+`cac docker start` checks readiness even for running containers. Compose probes default to 10 seconds for the workstation and gateway and 15 seconds for DinD. Set `CAC_MAIN_HEALTH_INTERVAL`, `CAC_NET_HEALTH_INTERVAL` and `CAC_DIND_HEALTH_INTERVAL` independently in `docker/.env`. The gateway supervisor still checks firewall rules every two seconds. Under Compose, `/run/cac-net/status.json` points to a tmpfs snapshot. Its `updated_at` records initialization. Use the health check for liveness.
 
 Startup checks count new restarts of the same container during the wait. After three new restarts they stop early and report the failure. Restart, rebuild and migration can recover the previous healthy image IDs and workspace if the snapshot is complete, DinD mode is compatible and those images are still available. Recovery uses current settings, preserves data and returns failure to the caller. Keep configuration backups for incompatible changes.
 
@@ -290,7 +292,7 @@ bash scripts/release.sh "$tag"           # preview the next patch release
 bash scripts/release.sh "$tag" --prepare # test and build locally in dist/
 ```
 
-Review `docs/release-notes.md` and all local commits before running `--publish`. It pushes main and the new tag atomically, then uses GitHub CLI to publish the release. It rebuilds the assets, verifies SHA-256 digests on a draft and then marks it latest. After a failed push or interrupted upload, keep the release commit, local tag, `dist/<tag>/` and adjacent manifest intact. Run `bash scripts/release.sh "$tag" --resume` to retry and upload missing files. A digest mismatch requires manual inspection. Add `--deploy` to install locally, rebuild the stack and run diagnostics. Deployment disconnects existing sessions. GitHub Actions remain manual.
+Review `docs/release-notes.md` and all local commits before running `--publish`. Each configured origin push URL receives main and the tag atomically. Both refs are verified on every destination before publishing to GitHub. Check `git remote get-url --push --all origin` for the expected GitHub and Gitea destinations. A partial push can leave servers out of sync until you resume. It rebuilds the assets, verifies SHA-256 digests on a draft and then marks it latest. After a failed push or interrupted upload, keep the release commit, local tag, `dist/<tag>/` and adjacent manifest intact. Run `bash scripts/release.sh "$tag" --resume` to retry and upload missing files. A digest mismatch requires manual inspection. Add `--deploy` to install locally, rebuild the stack and run diagnostics. Deployment disconnects existing sessions. GitHub Actions remain manual.
 
 Build a source release asset:
 

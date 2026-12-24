@@ -2194,7 +2194,7 @@ _dk_timeout_seconds() {
 }
 
 _dk_wait_runtime_ready() {
-  local last_restart_id="" initial_restarts=0 restart_id="" restarts=""
+  local ps_health="" last_restart_id="" initial_restarts=0 restart_id="" restarts=""
   local net_state="" dind_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail="" dind_on=0
   local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
   local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind="" _dk_prepared_compose_project=""
@@ -2217,8 +2217,19 @@ _dk_wait_runtime_ready() {
     net_state=""
     state=""
     dind_state=""
-    ps_out="$(_dk_compose ps --all --format '{{.Service}} {{.State}}' 2>/dev/null || true)"
-    while read -r ps_svc ps_state _; do
+    ps_out="$(_dk_compose ps --all --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null || true)"
+    while read -r ps_svc ps_state ps_health _; do
+      case "$ps_svc" in
+        "$_dk_service"|"$_dk_net_service") ;;
+        dind) [[ "$dind_on" == 1 ]] || continue ;;
+        *) continue ;;
+      esac
+      if [[ "$ps_state" == running ]]; then
+        case "${ps_health%$'\r'}" in
+          unhealthy) _err "$ps_svc is running but unhealthy"; return 1 ;;
+          starting) ps_state=starting ;;
+        esac
+      fi
       ps_state="${ps_state%$'\r'}"
       case "$ps_svc" in
         "$_dk_net_service") [[ "$net_state" != "running" ]] && net_state="$ps_state" ;;

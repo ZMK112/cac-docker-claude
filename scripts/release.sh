@@ -23,6 +23,22 @@ check_publish_target() {
   esac
   gh auth status --hostname github.com >/dev/null
 }
+# Atomicity is per server. Retrying the same non-forced push repairs a partial
+# multi-URL push even when GitHub already has the tag.
+sync_release_refs() {
+  local urls url refs expected
+  urls=$(git remote get-url --push --all origin)
+  [[ -n "$urls" ]] || return 1
+  git push --atomic --no-follow-tags origin HEAD:refs/heads/main "refs/tags/$tag:refs/tags/$tag" || return 1
+  expected=$(printf '%s\trefs/heads/main\n%s\trefs/tags/%s' "$head" "$head" "$tag")
+  while IFS= read -r url; do
+    refs=$(git ls-remote --refs "$url" refs/heads/main "refs/tags/$tag") || return 1
+    if [[ "$refs" != "$expected" ]]; then
+      echo "Push target does not match main and $tag. Check remotes before resuming." >&2
+      return 1
+    fi
+  done <<<"$urls"
+}
 out="$PWD/dist/$tag"
 if [[ "$mode" == --resume ]]; then
   check_publish_target
@@ -30,10 +46,7 @@ if [[ "$mode" == --resume ]]; then
   [[ "v$old" == "$tag" && "$(git rev-parse "refs/tags/$tag")" == "$head" && -f "$out.manifest.json" ]] || exit 1
   [[ -z "$(git status --porcelain)" ]] || exit 1
   python3 scripts/publish-assets.py check "$tag" "$out" "$head"
-  remote=$(git ls-remote origin "refs/tags/$tag")
-  if [[ -z "$remote" ]]; then
-    git push --atomic --no-follow-tags origin HEAD:refs/heads/main "refs/tags/$tag:refs/tags/$tag"
-  fi
+  sync_release_refs
   python3 scripts/publish-assets.py publish "$tag" "$out" "$head"
   exit
 fi
@@ -132,7 +145,8 @@ for f in "${files[@]}"; do cp "$tmp/src/$f" "$f"; done
 git commit -m "chore(release): bump version to $tag [skip ci]" -- "${files[@]}"
 git tag "$tag"
 python3 scripts/publish-assets.py record "$tag" "$out" "$(git rev-parse HEAD)"
-git push --atomic --no-follow-tags origin HEAD:refs/heads/main "refs/tags/$tag:refs/tags/$tag"
+head=$(git rev-parse HEAD)
+sync_release_refs
 python3 scripts/publish-assets.py publish "$tag" "$out" "$(git rev-parse HEAD)"
 if [[ "$deploy" == --deploy ]]; then
   [[ "$(git rev-parse HEAD)" == "$(git rev-parse "$tag")" && -z "$(git status --porcelain)" ]] || exit 1

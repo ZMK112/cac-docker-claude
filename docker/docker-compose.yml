@@ -51,6 +51,8 @@ services:
       CAC_GATEWAY_IP: ${CAC_GATEWAY_IP:-192.168.188.2}
       CAC_MAIN_IP: ${CAC_MAIN_IP:-192.168.188.10}
       CAC_LAN_SUBNET: ${CAC_LAN_SUBNET:-192.168.188.0/24}
+    tmpfs:
+      - /run/cac-net/live:rw,noexec,nosuid,nodev,size=1m,mode=0755
     volumes:
       - ${CAC_DOCKER_SECRETS_DIR:-./.secrets}/net.env:/run/cac-secrets/net.env:ro
     ports:
@@ -74,7 +76,7 @@ services:
         max-file: "${CAC_LOG_MAX_FILE:-3}"
     healthcheck:
       test: ["CMD", "/usr/local/bin/net-entrypoint.sh", "--healthcheck"]
-      interval: ${CAC_NET_HEALTH_INTERVAL:-5s}
+      interval: ${CAC_NET_HEALTH_INTERVAL:-10s}
       timeout: 5s
       retries: 6
       start_period: 5s
@@ -155,7 +157,7 @@ services:
         max-file: "${CAC_LOG_MAX_FILE:-3}"
     healthcheck:
       test: ["CMD", "/bin/bash", "--noprofile", "--norc", "-c", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; test -f /run/cac/runtime-ready && test \"$$(cat /run/cac/runtime-ready)\" = \"$$(awk '{print $$22}' /proc/1/stat)\" && { [ \"${CAC_ENABLE_SSH:-1}\" != 1 ] || pgrep -F /run/sshd.pid -x sshd >/dev/null; } && { [ \"${CAC_ENABLE_DESKTOP:-1}\" != 1 ] || { pgrep -x Xvfb >/dev/null && pgrep -x openbox >/dev/null && pgrep -x dbus-daemon >/dev/null && test -S \"/run/user/$$(id -u \"$$CAC_FAKE_USER\")/bus\"; }; }"]
-      interval: ${CAC_NET_HEALTH_INTERVAL:-5s}
+      interval: ${CAC_MAIN_HEALTH_INTERVAL:-10s}
       timeout: 5s
       retries: 3
       start_period: 15s

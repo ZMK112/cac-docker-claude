@@ -275,6 +275,11 @@ fi
 mkdir -p /run/cac-net /etc/sing-box
 chmod 0700 /etc/sing-box
 rm -f "$CAC_NET_READY_FILE" "$CAC_NET_STATUS_FILE"
+# Keep DNS recovery files across restarts. Only the live status belongs on tmpfs.
+if [[ "$CAC_NET_STATUS_FILE" == /run/cac-net/status.json && -d /run/cac-net/live ]]; then
+  CAC_NET_STATUS_FILE=/run/cac-net/live/status.json
+  ln -s live/status.json /run/cac-net/status.json
+fi
 
 if ! command -v nft >/dev/null 2>&1; then
   echo "nftables binary is required in gateway container for fail-closed kill-switch" >&2
@@ -1405,9 +1410,9 @@ trap _shutdown EXIT INT TERM
 
 _verify_gateway_nft_rules() {
   # Single nft invocation per supervisor tick (cuts 3 forks/2s -> 1 fork/2s = ~3,600 forks/hr saved).
-  local ruleset=""
-  ruleset="$(nft list ruleset 2>/dev/null)" || return 1
-  awk -v check_v6="$([[ "$DISABLE_IPV6" == "1" && "$_NET_IPV6_KERNEL_DISABLED" != "1" ]] && echo 1 || echo 0)" '
+  local check_v6=0
+  if [[ "$DISABLE_IPV6" == 1 && "$_NET_IPV6_KERNEL_DISABLED" != 1 ]]; then check_v6=1; fi
+  nft list ruleset 2>/dev/null | awk -v check_v6="$check_v6" '
     /^table inet cac_killswitch[[:space:]]*\{/ { in_ks = 1; has_ks = 1; next }
     /^table ip6 cac_block_v6[[:space:]]*\{/    { in_ks = 0; has_v6 = 1; next }
     /^table /                                   { in_ks = 0; next }
@@ -1419,10 +1424,9 @@ _verify_gateway_nft_rules() {
       if (check_v6 == "1" && !has_v6) exit 3
       exit 0
     }
-  ' <<<"$ruleset"
+  '
 }
 
-_status_tick=0
 while true; do
   _nft_rc=0
   _verify_gateway_nft_rules || _nft_rc=$?
@@ -1440,11 +1444,6 @@ while true; do
   if [[ "$CAC_ENABLE_SSH" == "1" ]] && ! kill -0 "$_SOCAT_PID" 2>/dev/null; then
     echo "SSH forwarder exited; stopping gateway for automatic recovery" >&2
     exit 1
-  fi
-  _status_tick=$((_status_tick + 1))
-  if (( _status_tick >= 15 )); then
-    write_net_status 1 2>/dev/null || true
-    _status_tick=0
   fi
   sleep 2 &
   _KEEPALIVE_PID=$!

@@ -86,10 +86,11 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_resource_alerts(self):
         script = """
+        _dk_dind_enabled() { return 1; }
         _dk_compose() { echo main; }
         _dk_host_docker() {
           case "$1" in
-            inspect) echo '/main running 0 healthy' ;;
+            inspect) echo '/main running 0 healthy cac'; echo '/gw running 0 healthy net' ;;
             stats) echo 'main 0.5% 89% 32' ;;
           esac
         }
@@ -99,6 +100,16 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("WARN main", result.stdout)
         self.assertEqual(shell(script.replace("89%", "40%")).returncode, 0)
+
+        normal = script.replace("89%", "40%")
+        for change, expected in [
+            (normal.replace("healthy cac", "healthy other"), "missing workstation"),
+            (normal.replace("healthy net", "healthy other"), "missing gateway"),
+            (normal.replace("return 1", "return 0"), "missing dind"),
+        ]:
+            result = shell(change)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(expected, result.stdout)
 
     def test_resume_rejects_modified_assets(self):
         spec = importlib.util.spec_from_file_location("publisher", ROOT / "scripts/publish-assets.py")

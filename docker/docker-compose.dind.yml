@@ -55,7 +55,7 @@ services:
         max-file: "${CAC_LOG_MAX_FILE:-3}"
     healthcheck:
       test: ["CMD", "sh", "-c", "test -S /run/cac-dind/docker.sock && [ \"$$(stat -c %g /run/cac-dind/docker.sock 2>/dev/null)\" = \"${CAC_FAKE_GID:-1001}\" ] && DOCKER_HOST=unix:///run/cac-dind/docker.sock docker version --format '{{.Server.Version}}' >/dev/null 2>&1"]
-      interval: ${CAC_DIND_HEALTH_INTERVAL:-10s}
+      interval: ${CAC_DIND_HEALTH_INTERVAL:-15s}
       timeout: 5s
       retries: 12
       start_period: 5s

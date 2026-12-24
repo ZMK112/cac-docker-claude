@@ -77,3 +77,44 @@ setup() {
   run _dk_migrate_cleanup_after_check 0 1 0 1 1
   [ "$output" = removed ]
 }
+
+@test "existing unhealthy services cannot pass runtime readiness" {
+  _dk_service=cac _dk_net_service=net CAC_FAKE_HOME=/tmp
+  _dk_runtime_user_name() { echo user; }
+  _dk_compose_prepare_context() { :; }
+  _dk_dind_enabled() { return 0; }
+  _dk_compose() {
+    if [ "$1" = exec ]; then echo 0; return; fi
+    for svc in net cac dind; do
+      if [ "$svc" = "$bad" ]; then echo "$svc running unhealthy"
+      else echo "$svc running healthy"; fi
+    done
+  }
+  for bad in net cac dind; do
+    run _dk_wait_runtime_ready
+    [ "$status" -eq 1 ]
+  done
+  bad=none
+  run _dk_wait_runtime_ready
+  [ "$status" -eq 0 ]
+}
+
+@test "release resume fills a missing mirror even with the primary tag present" {
+  eval "$(sed -n '/^sync_release_refs() {/,/^}/p' scripts/release.sh)"
+  cd "$BATS_TEST_TMPDIR"
+  git init -q --bare primary
+  git init -q --bare mirror
+  git init -q work
+  cd work
+  git -c user.name=test -c user.email=test@example.org commit -qm initial --allow-empty
+  head=$(git rev-parse HEAD)
+  tag=v1.2.3
+  git tag "$tag"
+  git remote add origin ../primary
+  git push -q origin HEAD:main "$tag"
+  git remote set-url --add --push origin ../primary
+  git remote set-url --add --push origin ../mirror
+  sync_release_refs
+  [ "$(git --git-dir=../mirror rev-parse refs/heads/main)" = "$head" ]
+  [ "$(git --git-dir=../mirror rev-parse refs/tags/$tag)" = "$head" ]
+}
