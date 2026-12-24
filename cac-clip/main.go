@@ -1158,12 +1158,12 @@ Usage:
 
 Examples:
   # Remote client (Windows / Linux / macOS) connecting over SSH:
-  cac-clip --ssh cherny@192.168.31.100:2222
-  cac-clip --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v --remote-dir /tmp/cac-clip/files
+  cac-clip --ssh cherny@192.0.2.100:2222
+  cac-clip --ssh cherny@192.0.2.100:2222 --hotkey ctrl+alt+shift+v --remote-dir /tmp/cac-clip/files
 
   # Push current clipboard image or file(s) once (useful for Linux Wayland custom shortcuts):
-  cac-clip push --ssh cherny@192.168.31.100:2222
-  cac-clip push --ssh cherny@192.168.31.100:2222 --file report.pdf --file data.csv
+  cac-clip push --ssh cherny@192.0.2.100:2222
+  cac-clip push --ssh cherny@192.0.2.100:2222 --file report.pdf --file data.csv
 
   # Local host Docker workstation container:
   cac-clip --docker boris-main --docker-user cherny

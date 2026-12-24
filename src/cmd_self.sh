@@ -2,7 +2,10 @@
 
 _SELF_STABLE_REPO="${CAC_STABLE_REPO:-${CAC_RELEASE_REPO:-ZMK112/cac-docker-claude}}"
 _SELF_LAN_HTTPS_URL="${CAC_LAN_HTTPS_URL:-}"
-_SELF_LAN_SSH_REPO="${CAC_LAN_SSH_REPO:-ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git}"
+_SELF_LAN_SSH_REPO="${CAC_LAN_SSH_REPO:-}"
+if [[ -z "$_SELF_LAN_SSH_REPO" && -f "$HOME/.cac/lan-ssh-repo" ]]; then
+  IFS= read -r _SELF_LAN_SSH_REPO < "$HOME/.cac/lan-ssh-repo" || true
+fi
 
 _self_safe_rm_path() {
   local path="$1"
@@ -1337,7 +1340,11 @@ _self_fetch_lan_source() {
         arc_rc=$?
         [[ "$arc_rc" -eq 2 ]] && return 1
       fi
-      echo "  HTTPS archive unavailable; falling back to SSH: $(_cyan "${_SELF_LAN_SSH_REPO}")" >&2
+      echo "  HTTPS archive unavailable" >&2
+    fi
+    if [[ -z "$_SELF_LAN_SSH_REPO" ]]; then
+      echo "Provide --repo or configure CAC_LAN_REPO, CAC_LAN_HTTPS_URL or CAC_LAN_SSH_REPO" >&2
+      return 1
     fi
     echo "  LAN SSH source: $(_cyan "${_SELF_LAN_SSH_REPO}") ($(_cyan "$ref"))" >&2
     if resolved="$(_self_lan_fetch_git_archive "$_SELF_LAN_SSH_REPO" "$ref" "$src_dir" "$expected_sha256" "$verify_pubkey")"; then

@@ -163,7 +163,7 @@ func TestTriggerSocketPushAndPushPNG(t *testing.T) {
 }
 
 func TestParseFlagsNoHotkey(t *testing.T) {
-	opts, err := parseFlags("daemon", []string{"--ssh", "cherny@192.168.31.10:2222", "--no-hotkey", "--socket", "/tmp/c.sock"})
+	opts, err := parseFlags("daemon", []string{"--ssh", "cherny@192.0.2.10:2222", "--no-hotkey", "--socket", "/tmp/c.sock"})
 	if err != nil {
 		t.Fatalf("parseFlags(--no-hotkey): %v", err)
 	}
@@ -171,7 +171,7 @@ func TestParseFlagsNoHotkey(t *testing.T) {
 		t.Fatalf("expected opts.noHotkey=true")
 	}
 
-	opts2, err := parseFlags("daemon", []string{"--ssh", "cherny@192.168.31.10:2222", "--hotkey", "none", "--socket", "/tmp/c.sock"})
+	opts2, err := parseFlags("daemon", []string{"--ssh", "cherny@192.0.2.10:2222", "--hotkey", "none", "--socket", "/tmp/c.sock"})
 	if err != nil {
 		t.Fatalf("parseFlags(--hotkey none): %v", err)
 	}

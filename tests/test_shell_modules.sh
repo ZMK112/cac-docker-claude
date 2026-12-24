@@ -37,8 +37,9 @@ unset CAC_DATA
 _dk_load_env
 [[ "$CAC_DATA" == "$literal" ]]
 [[ "$(_dk_read_env CAC_DATA)" == "$literal" ]]
-_dk_write_env CAC_SSH_PASSWORD "-leading-hyphen-secret"
-[[ "$(_dk_read_env CAC_SSH_PASSWORD)" == "-leading-hyphen-secret" ]]
+fixture_password="fixture-${RANDOM}-${RANDOM}"
+_dk_write_env CAC_SSH_PASSWORD "$fixture_password"
+[[ "$(_dk_read_env CAC_SSH_PASSWORD)" == "$fixture_password" ]]
 
 compose_dir="$tmp_dir/source with spaces"
 touch "$compose_dir/docker-compose.yml" "$compose_dir/docker-compose.build.yml"
@@ -523,11 +524,11 @@ lan_pipe_head="${lan_pipe_body%%$'\n'*}"
 [[ "$lan_pipe_head" == "#!/usr/bin/env bash" ]]
 
 # Plaintext HTTP must be refused by both install-lan.sh and cac update --lan (with or without GITEA_TOKEN).
-if HOME="$lan_home" GITEA_TOKEN="secret-tok" bash "$repo_root/scripts/install-lan.sh" --repo "http://192.168.31.173:3300/zmk/cac-sandbox" --yes >/dev/null 2>&1; then
+if HOME="$lan_home" GITEA_TOKEN="secret-tok" bash "$repo_root/scripts/install-lan.sh" --repo "http://192.0.2.173:3300/team/project" --yes >/dev/null 2>&1; then
   echo "expected install-lan.sh to reject plaintext http:// source" >&2
   exit 1
 fi
-if HOME="$lan_home" GITEA_TOKEN="secret-tok" "$lan_home/.cac/bin/cac" update --lan --repo "http://192.168.31.173:3300/zmk/cac-sandbox" --force >/dev/null 2>&1; then
+if HOME="$lan_home" GITEA_TOKEN="secret-tok" "$lan_home/.cac/bin/cac" update --lan --repo "http://192.0.2.173:3300/team/project" --force >/dev/null 2>&1; then
   echo "expected cac update --lan to reject plaintext http:// source" >&2
   exit 1
 fi
@@ -596,12 +597,12 @@ class GiteaHTTPSHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         host_hdr = self.headers.get("Host", "")
-        if self.path.startswith("/api/v1/repos/zmk/redirect-evil/"):
+        if self.path.startswith("/api/v1/repos/team/redirect-evil/"):
             self.send_response(302)
             self.send_header("Location", f"https://127.0.0.1:{evil_port}/steal")
             self.end_headers()
             return
-        if self.path == "/api/v1/repos/zmk/cac-sandbox/releases/tags/v9.9.9":
+        if self.path == "/api/v1/repos/team/project/releases/tags/v9.9.9":
             base = f"https://{host_hdr}/downloads"
             payload = {
                 "tag_name": "v9.9.9",
@@ -652,21 +653,21 @@ touch "$https_home/.bashrc"
 
 # 20a. Untrusted TLS certificate (missing --ca-cert) stops installation.
 if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
-  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 --yes >/dev/null 2>&1; then
+  --repo "https://127.0.0.1:${https_port}/team/project" --ref v9.9.9 --yes >/dev/null 2>&1; then
   echo "expected untrusted TLS cert to stop install-lan.sh" >&2
   exit 1
 fi
 
 # 20b. Wrong token (401 auth failure) stops installation.
 if HOME="$https_home" GITEA_TOKEN="wrong-token" bash "$repo_root/scripts/install-lan.sh" \
-  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 --ca-cert "$lan_sign_dir/tls.crt" --yes >/dev/null 2>&1; then
+  --repo "https://127.0.0.1:${https_port}/team/project" --ref v9.9.9 --ca-cert "$lan_sign_dir/tls.crt" --yes >/dev/null 2>&1; then
   echo "expected 401 auth failure to stop install-lan.sh" >&2
   exit 1
 fi
 
 # 20c. Cross-origin redirect on authenticated request is blocked and NEVER leaks GITEA_TOKEN.
 if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
-  --repo "https://127.0.0.1:${https_port}/zmk/redirect-evil" --ref v9.9.9 --ca-cert "$lan_sign_dir/tls.crt" --yes >/dev/null 2>&1; then
+  --repo "https://127.0.0.1:${https_port}/team/redirect-evil" --ref v9.9.9 --ca-cert "$lan_sign_dir/tls.crt" --yes >/dev/null 2>&1; then
   echo "expected cross-origin redirect to stop install-lan.sh" >&2
   exit 1
 fi
@@ -675,7 +676,7 @@ fi
 # 20d. Wrong signing public key (--verify-pubkey mismatch) stops installation.
 ssh-keygen -q -t ed25519 -N '' -f "$lan_sign_dir/wrong_ed25519"
 if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
-  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --repo "https://127.0.0.1:${https_port}/team/project" --ref v9.9.9 \
   --ca-cert "$lan_sign_dir/tls.crt" --verify-pubkey "$lan_sign_dir/wrong_ed25519.pub" --yes >/dev/null 2>&1; then
   echo "expected mismatched --verify-pubkey to stop install-lan.sh" >&2
   exit 1
@@ -683,7 +684,7 @@ fi
 
 # 20e. Wrong --sha256 stops installation.
 if HOME="$https_home" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
-  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --repo "https://127.0.0.1:${https_port}/team/project" --ref v9.9.9 \
   --ca-cert "$lan_sign_dir/tls.crt" --sha256 "0000000000000000000000000000000000000000000000000000000000000000" --yes >/dev/null 2>&1; then
   echo "expected mismatched --sha256 to stop install-lan.sh" >&2
   exit 1
@@ -691,11 +692,11 @@ fi
 
 # 20f. Valid verified HTTPS + .sha256 + .sig signature succeeds for both install-lan.sh and cac update --lan!
 HOME="$https_home" SHELL="/bin/bash" GITEA_TOKEN="gitea-https-secret" bash "$repo_root/scripts/install-lan.sh" \
-  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --repo "https://127.0.0.1:${https_port}/team/project" --ref v9.9.9 \
   --ca-cert "$lan_sign_dir/tls.crt" --verify-pubkey "$lan_sign_dir/release_ed25519.pub" --yes >/dev/null
 [[ -x "$https_home/.cac/bin/cac" ]]
 HOME="$https_home" SHELL="/bin/bash" GITEA_TOKEN="gitea-https-secret" "$https_home/.cac/bin/cac" update --lan \
-  --repo "https://127.0.0.1:${https_port}/zmk/cac-sandbox" --ref v9.9.9 \
+  --repo "https://127.0.0.1:${https_port}/team/project" --ref v9.9.9 \
   --ca-cert "$lan_sign_dir/tls.crt" --verify-pubkey "$lan_sign_dir/release_ed25519.pub" --force >/dev/null
 
 kill "$https_srv_pid" 2>/dev/null || true
@@ -1291,9 +1292,9 @@ JSON
   [[ "$masked_q" == "hy2://198.51.100.10:443?auth=***&alpn=h3" ]]
 
   # Port 65439 is out of range -> fails parse; unused loopback UDP port 65432 (no TCP listener) -> passes UDP endpoint probe!
-  _dk_probe_proxy_uri "hysteria2://test-secret@127.0.0.1:65432?alpn=h3&insecure=1" >/dev/null
+  _dk_probe_proxy_uri "hysteria2://probe-example@127.0.0.1:65432?alpn=h3&insecure=1" >/dev/null
   ! _dk_probe_proxy_uri "socks5://127.0.0.1:65432" >/dev/null 2>&1
-  ! _dk_probe_proxy_uri "hysteria2://test-secret@nonexistent.invalid:33335?alpn=h3" >/dev/null 2>&1
+  ! _dk_probe_proxy_uri "hysteria2://probe-example@nonexistent.invalid:33335?alpn=h3" >/dev/null 2>&1
 )
 
 # 29. Security audit hardening: zero compose env secrets (N1), unprivileged gateway + no SYS_PTRACE + mem_limit (A2/M4),
@@ -3762,7 +3763,7 @@ for path in sys.argv[1:3]:
     txt = open(path, "r", encoding="utf-8").read()
     assert 'fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""' in txt, path
 
-sample_ipinfo = {"ip": "61.124.24.162", "city": "Tokyo", "country": "JP", "timezone": "Asia/Tokyo"}
+sample_ipinfo = {"ip": "203.0.113.42", "city": "Tokyo", "country": "JP", "timezone": "Asia/Tokyo"}
 raw_country = sample_ipinfo.get("country")
 fallback_cc = raw_country.strip() if isinstance(raw_country, str) and len(raw_country.strip()) == 2 else ""
 cc = str(sample_ipinfo.get("country_code") or fallback_cc).strip().upper()
@@ -4755,7 +4756,7 @@ CAC_CPP_IMAGE=ghcr.io/zmk112/cac-docker-claude-cpp:v0.2.30
 ENV54
     _dk_env_file="$env54"
     _dk_env_is_loaded() { return 1; }
-    CAC_IMAGE_REGISTRY="mirror.lan/zmk" _dk_refresh_image_ref
+    CAC_IMAGE_REGISTRY="mirror.lan/team" _dk_refresh_image_ref
     grep -q '^CAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.30$' "$env54"
     grep -q '^CAC_NET_IMAGE=ghcr.io/zmk112/cac-docker-claude-net:v0.2.30$' "$env54"
     grep -q '^CAC_DIND_IMAGE=ghcr.io/zmk112/cac-docker-claude-dind:v0.2.30$' "$env54"
@@ -5569,11 +5570,11 @@ EOF
     _dk_env_file="$env56e"
     _dk_env_is_loaded() { return 1; }
     unset CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE
-    got_base="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
-    got_net="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_net_image_ref)"
-    got_cpp="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_cpp_image_ref)"
-    [[ "$got_base" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
-    [[ "$got_net" == "lan.local/zmk/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
+    got_base="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_base_image_ref)"
+    got_net="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_net_image_ref)"
+    got_cpp="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_cpp_image_ref)"
+    [[ "$got_base" == "lan.local/team/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+    [[ "$got_net" == "lan.local/team/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
     [[ "$got_cpp" == "custom.corp/team/my-cpp:v1" ]]
     got_tag_base="$(_CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v9.9.9" _dk_resolved_base_image_ref)"
     got_tag_net="$(_CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v9.9.9" _dk_resolved_net_image_ref)"
@@ -5586,7 +5587,7 @@ EOF
     printf 'CAC_DOCKER_IMAGE=custom.corp/team/cac-docker-claude:patched\n' > "$env56custom"
     _dk_env_file="$env56custom"
     got_custom_tag="$(_CAC_CALLER_SET_IMAGE_TAG=1 CAC_DOCKER_IMAGE_TAG="v9.9.9" _dk_resolved_base_image_ref)"
-    got_custom_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
+    got_custom_reg="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_base_image_ref)"
     [[ "$got_custom_tag" == "custom.corp/team/cac-docker-claude:patched" ]]
     [[ "$got_custom_reg" == "custom.corp/team/cac-docker-claude:patched" ]]
 
@@ -5603,22 +5604,22 @@ EOF
     env56legacy="$tmp56/ephemeral56-legacy.env"
     printf 'CAC_DOCKER_IMAGE=ghcr.io/nmhjklnm/cac-docker:v1.4.4-zmk.9\n' > "$env56legacy"
     _dk_env_file="$env56legacy"
-    got_legacy_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
-    [[ "$got_legacy_reg" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+    got_legacy_reg="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_base_image_ref)"
+    [[ "$got_legacy_reg" == "lan.local/team/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
 
     env56savedreg="$tmp56/ephemeral56-savedreg.env"
-    printf 'CAC_IMAGE_REGISTRY=mirror-a.corp/zmk\nCAC_DOCKER_IMAGE=mirror-a.corp/zmk/cac-docker-claude:v0.2.30\n' > "$env56savedreg"
+    printf 'CAC_IMAGE_REGISTRY=mirror-a.corp/team\nCAC_DOCKER_IMAGE=mirror-a.corp/team/cac-docker-claude:v0.2.30\n' > "$env56savedreg"
     _dk_env_file="$env56savedreg"
-    got_savedreg_mig="$(CAC_IMAGE_REGISTRY="mirror-b.corp/zmk" _dk_resolved_base_image_ref)"
-    [[ "$got_savedreg_mig" == "mirror-b.corp/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+    got_savedreg_mig="$(CAC_IMAGE_REGISTRY="mirror-b.corp/team" _dk_resolved_base_image_ref)"
+    [[ "$got_savedreg_mig" == "mirror-b.corp/team/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
 
     # Saved CAC_DOCKER_IMAGE_TAG pinned in .env is NOT misclassified as legacy under an ephemeral registry override.
     env56pintag="$tmp56/ephemeral56-pintag.env"
     printf 'CAC_DOCKER_IMAGE_TAG=v0.2.30\nCAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:v0.2.30\n' > "$env56pintag"
     _dk_env_file="$env56pintag"
-    ! CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_is_legacy_default_image_ref "ghcr.io/zmk112/cac-docker-claude:v0.2.30"
-    got_pintag_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
-    [[ "$got_pintag_reg" == "lan.local/zmk/cac-docker-claude:v0.2.30" ]]
+    ! CAC_IMAGE_REGISTRY="lan.local/team" _dk_is_legacy_default_image_ref "ghcr.io/zmk112/cac-docker-claude:v0.2.30"
+    got_pintag_reg="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_base_image_ref)"
+    [[ "$got_pintag_reg" == "lan.local/team/cac-docker-claude:v0.2.30" ]]
 
     # After _dk_load_env populates CAC_DOCKER_IMAGE / CAC_NET_IMAGE in shell, _dk_resolve_effective_images_readonly
     # and _dk_refresh_image_ref still honor ephemeral CAC_IMAGE_REGISTRY overrides.
@@ -5628,12 +5629,12 @@ EOF
       unset CAC_DOCKER_IMAGE CAC_NET_IMAGE CAC_CPP_IMAGE CAC_DIND_IMAGE CAC_DIND_ROOTLESS_IMAGE
       _dk_env_is_loaded() { case "$_dk_loaded_env_keys" in *" ${1} "*) return 0 ;; *) return 1 ;; esac; }
       _dk_load_env
-      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolve_effective_images_readonly
-      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
-      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
-      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_refresh_image_ref
-      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
-      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
+      CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolve_effective_images_readonly
+      [[ "$_dk_image" == "lan.local/team/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+      [[ "$_dk_net_image" == "lan.local/team/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
+      CAC_IMAGE_REGISTRY="lan.local/team" _dk_refresh_image_ref
+      [[ "$_dk_image" == "lan.local/team/cac-docker-claude:${CAC_DOCKER_IMAGE_TAG}" ]]
+      [[ "$_dk_net_image" == "lan.local/team/cac-docker-claude-net:${CAC_DOCKER_IMAGE_TAG}" ]]
     )
 
     # Registry-only override on a managed repo preserves a custom pinned tag (e.g. :patched) consistently
@@ -5641,19 +5642,19 @@ EOF
     env56pinned="$tmp56/ephemeral56-pinned.env"
     printf 'CAC_DOCKER_IMAGE=ghcr.io/zmk112/cac-docker-claude:patched\nCAC_NET_IMAGE=ghcr.io/zmk112/cac-docker-claude-net:patched\n' > "$env56pinned"
     _dk_env_file="$env56pinned"
-    got_pinned_reg="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_base_image_ref)"
-    got_pinned_net="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolved_net_image_ref)"
-    got_pinned_res="$(CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolve_image_ref)"
-    [[ "$got_pinned_reg" == "lan.local/zmk/cac-docker-claude:patched" ]]
-    [[ "$got_pinned_net" == "lan.local/zmk/cac-docker-claude-net:patched" ]]
-    [[ "$got_pinned_res" == "lan.local/zmk/cac-docker-claude:patched" ]]
+    got_pinned_reg="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_base_image_ref)"
+    got_pinned_net="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolved_net_image_ref)"
+    got_pinned_res="$(CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolve_image_ref)"
+    [[ "$got_pinned_reg" == "lan.local/team/cac-docker-claude:patched" ]]
+    [[ "$got_pinned_net" == "lan.local/team/cac-docker-claude-net:patched" ]]
+    [[ "$got_pinned_res" == "lan.local/team/cac-docker-claude:patched" ]]
     (
-      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_resolve_effective_images_readonly
-      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:patched" ]]
-      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:patched" ]]
-      CAC_IMAGE_REGISTRY="lan.local/zmk" _dk_refresh_image_ref
-      [[ "$_dk_image" == "lan.local/zmk/cac-docker-claude:patched" ]]
-      [[ "$_dk_net_image" == "lan.local/zmk/cac-docker-claude-net:patched" ]]
+      CAC_IMAGE_REGISTRY="lan.local/team" _dk_resolve_effective_images_readonly
+      [[ "$_dk_image" == "lan.local/team/cac-docker-claude:patched" ]]
+      [[ "$_dk_net_image" == "lan.local/team/cac-docker-claude-net:patched" ]]
+      CAC_IMAGE_REGISTRY="lan.local/team" _dk_refresh_image_ref
+      [[ "$_dk_image" == "lan.local/team/cac-docker-claude:patched" ]]
+      [[ "$_dk_net_image" == "lan.local/team/cac-docker-claude-net:patched" ]]
     )
 
     # _dk_cmd_restart validates configuration (_dk_init) BEFORE calling _dk_cmd_stop so malformed state never tears down a running stack.
@@ -5718,8 +5719,8 @@ YAML
     # _dk_proxy_parse_tsv works via stdin & _self_lan_https_endpoints works without exposing token in argv.
     parsed_tsv="$(_dk_proxy_parse_tsv "socks5://user:s3cr3t@198.51.100.5:1080")"
     [[ "$parsed_tsv" == $'socks5\t198.51.100.5\t1080\tuser\ts3cr3t' ]]
-    ep_out="$(GITEA_TOKEN="super-secret-token" _self_lan_https_endpoints "https://gitea.local/zmk/repo.git" "v1.0.0")"
-    grep -q '/api/v1/repos/zmk/repo/archive/v1.0.0.tar.gz' <<<"$ep_out"
+    ep_out="$(GITEA_TOKEN="super-secret-token" _self_lan_https_endpoints "https://gitea.local/team/repo.git" "v1.0.0")"
+    grep -q '/api/v1/repos/team/repo/archive/v1.0.0.tar.gz' <<<"$ep_out"
     ! grep -q 'python3 .*GITEA_TOKEN' "$repo_root/src/cmd_self.sh"
     ! grep -q 'python3 .*GITEA_TOKEN' "$repo_root/scripts/install-lan.sh"
 

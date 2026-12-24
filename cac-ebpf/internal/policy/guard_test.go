@@ -6,7 +6,7 @@ import (
 )
 
 func TestGuardDenyListAndAntiLoop(t *testing.T) {
-	allowCIDRs, err := ParseCIDRList("192.168.31.0/24,100.64.0.0/10")
+	allowCIDRs, err := ParseCIDRList("10.77.42.0/24,100.64.0.0/10")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -18,11 +18,11 @@ func TestGuardDenyListAndAntiLoop(t *testing.T) {
 			netip.MustParseAddr("192.168.97.2"),
 		},
 		LocalBroadcasts: []netip.Addr{
-			netip.MustParseAddr("192.168.31.255"),
+			netip.MustParseAddr("10.77.42.255"),
 		},
 		UpstreamAddrs: []netip.AddrPort{
 			netip.MustParseAddrPort("203.0.113.50:1080"),
-			netip.MustParseAddrPort("192.168.31.10:1080"),
+			netip.MustParseAddrPort("10.77.42.10:1080"),
 		},
 		AllowPrivateCIDRs: allowCIDRs,
 	})
@@ -35,8 +35,8 @@ func TestGuardDenyListAndAntiLoop(t *testing.T) {
 		{"1.1.1.1:443", true, ""},
 		{"203.0.113.50:443", true, ""},
 		{"203.0.113.50:1080", false, RejectUpstreamLoop},
-		{"192.168.31.10:1080", false, RejectUpstreamLoop}, // blocked even though in AllowPrivateCIDRs
-		{"192.168.31.173:2222", true, ""},                 // allowed by AllowPrivateCIDRs
+		{"10.77.42.10:1080", false, RejectUpstreamLoop}, // blocked even though in AllowPrivateCIDRs
+		{"10.77.42.173:2222", true, ""},                 // allowed by AllowPrivateCIDRs
 		{"192.168.188.2:12345", false, RejectGatewaySelf},
 		{"192.168.189.2:80", false, RejectGatewaySelf},
 		{"127.0.0.1:80", false, RejectLoopback},
@@ -46,7 +46,7 @@ func TestGuardDenyListAndAntiLoop(t *testing.T) {
 		{"100.64.0.1:443", true, ""},                   // Tailscale/CGNAT allowed by AllowPrivateCIDRs
 		{"224.0.0.1:80", false, RejectMulticast},
 		{"255.255.255.255:80", false, RejectBroadcast},
-		{"192.168.31.255:80", false, RejectBroadcast}, // local subnet broadcast blocked even when 192.168.31.0/24 allowed
+		{"10.77.42.255:80", false, RejectBroadcast}, // local subnet broadcast blocked even when 10.77.42.0/24 allowed
 		{"240.0.0.1:80", false, RejectReserved},       // Class E reserved 240.0.0.0/4 blocked
 		{"10.0.0.5:443", false, RejectPrivateDisallowed},
 		{"172.16.0.5:443", false, RejectPrivateDisallowed},

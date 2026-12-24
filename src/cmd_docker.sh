@@ -2505,6 +2505,7 @@ Options:
 
 Environment overrides:
   CAC_UPDATE_SOURCE=lan   Default 'cac update' to internal Gitea
+  CAC_LAN_SSH_REPO        Private SSH mirror URL (or ~/.cac/lan-ssh-repo)
   CAC_LAN_HTTPS_URL       Optional verified HTTPS Gitea URL
   CAC_VERIFY_PUBKEY       SSH public key for signature verification
   CAC_HTTPS_CA_BUNDLE     Custom TLS CA bundle path for HTTPS

@@ -71,18 +71,17 @@ If the repository is **public**:
 curl -fsSL https://github.com/ZMK112/cac-docker-claude/releases/latest/download/install-stable.sh | bash
 ```
 
-Install from the **internal Gitea (LAN)** mirror over verified **Git SSH** (`ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git`) or verified **HTTPS**:
-
-Via SSH (verifies server host key via `~/.ssh/known_hosts`):
+For a private Gitea mirror, set the SSH URL locally. Replace the example with your own remote. The CLI also reads the first line of `~/.cac/lan-ssh-repo` when `CAC_LAN_SSH_REPO` is unset. Verify the server host key before installing.
 
 ```bash
-git archive --remote=ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git main scripts/install-lan.sh | tar -xO | bash
+export CAC_LAN_SSH_REPO=ssh://git@gitea.example.org/team/project.git
+git archive --remote="$CAC_LAN_SSH_REPO" main scripts/install-lan.sh | tar -xO | bash
 ```
 
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.lan.internal/zmk/cac-sandbox --ref v0.2.44
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.example.org/team/project --ref v0.2.44
 ```
 
 Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.44 --verify-pubkey /path/to/release_ed25519.pub`.
@@ -291,6 +290,8 @@ tag=$(awk -F'"' '/^CAC_VERSION=/{split($2,v,/[.]/); printf "v%d.%d.%d",v[1],v[2]
 bash scripts/release.sh "$tag"           # preview the next patch release
 bash scripts/release.sh "$tag" --prepare # test and build locally in dist/
 ```
+
+Use a GitHub noreply address for the release author and committer. The release script checks local identifiers in staged sources and assets before publication and rechecks the assets on resume. Store additional private strings such as exit IPs in `~/.cac/release-private-values`, one per line (at least five characters). Keep this file private and outside the checkout.
 
 Review `docs/release-notes.md` and all local commits before running `--publish`. Each configured origin push URL receives main and the tag atomically. Both refs are verified on every destination before publishing to GitHub. Check `git remote get-url --push --all origin` for the expected GitHub and Gitea destinations. A partial push can leave servers out of sync until you resume. It rebuilds the assets, verifies SHA-256 digests on a draft and then marks it latest. After a failed push or interrupted upload, keep the release commit, local tag, `dist/<tag>/` and adjacent manifest intact. Run `bash scripts/release.sh "$tag" --resume` to retry and upload missing files. A digest mismatch requires manual inspection. Add `--deploy` to install locally, rebuild the stack and run diagnostics. Deployment disconnects existing sessions. GitHub Actions remain manual.
 

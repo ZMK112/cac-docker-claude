@@ -23,10 +23,10 @@ On macOS and Linux clients, you can install `cac` directly (without installing D
 
 ```bash
 # Save remote target & start background hotkey daemon (prompts once for SSH password if needed)
-cac clip start --ssh cherny@192.168.31.100:2222
+cac clip start --ssh cherny@192.0.2.100:2222
 
 # Or run background persistent SSH session without grabbing a global hotkey
-cac clip start --ssh cherny@192.168.31.100:2222 --no-hotkey
+cac clip start --ssh cherny@192.0.2.100:2222 --no-hotkey
 
 # Subsequent commands automatically reuse the saved target (and active daemon socket):
 cac clip push
@@ -38,17 +38,17 @@ cac clip stop
 
 ```powershell
 # Connect via SSH (reads ~/.ssh/config aliases, ssh-agent, keys, or prompts once for password)
-cac-clip-windows-amd64.exe --ssh cherny@192.168.31.100:2222
+cac-clip-windows-amd64.exe --ssh cherny@192.0.2.100:2222
 
 # Custom hotkey
-cac-clip-windows-amd64.exe --ssh cherny@192.168.31.100:2222 --hotkey ctrl+alt+shift+v
+cac-clip-windows-amd64.exe --ssh cherny@192.0.2.100:2222 --hotkey ctrl+alt+shift+v
 
 # Check connectivity and remote xclip/X11 display
-cac-clip-windows-amd64.exe check --ssh cherny@192.168.31.100:2222
+cac-clip-windows-amd64.exe check --ssh cherny@192.0.2.100:2222
 
 # One-shot image or file push
-cac-clip-windows-amd64.exe push --ssh cherny@192.168.31.100:2222
-cac-clip-windows-amd64.exe push --ssh cherny@192.168.31.100:2222 --file report.pdf --file data.csv
+cac-clip-windows-amd64.exe push --ssh cherny@192.0.2.100:2222
+cac-clip-windows-amd64.exe push --ssh cherny@192.0.2.100:2222 --file report.pdf --file data.csv
 ```
 
 Workflow:

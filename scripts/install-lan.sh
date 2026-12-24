@@ -9,7 +9,7 @@ if [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/../src/utils.sh" ]]; then
   source "${SCRIPT_DIR}/../src/utils.sh"
 fi
 
-DEFAULT_SSH_REPO="ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git"
+DEFAULT_SSH_REPO="${CAC_LAN_SSH_REPO:-}"
 DEFAULT_HTTPS_URL="${CAC_LAN_HTTPS_URL:-}"
 DEFAULT_REF="main"
 
@@ -213,7 +213,6 @@ Plaintext HTTP sources are disabled by default to protect credentials and code i
 
 Options:
   --repo <url>            SSH or HTTPS repository URL
-                          (default: ssh://git@192.168.31.173:2222/zmk/cac-sandbox.git)
   --ref <ref>             Branch, tag, or commit to install (default: main)
   --sha256 <hex>          Expected SHA-256 digest of the downloaded release/archive
   --verify-pubkey <spec>  SSH signing public key (file path or inline key) to verify signature
@@ -223,6 +222,7 @@ Options:
 
 Environment overrides:
   CAC_LAN_REPO            Default repository URL (SSH or HTTPS)
+  CAC_LAN_SSH_REPO        Optional SSH mirror URL
   CAC_LAN_HTTPS_URL       Optional verified HTTPS Gitea repository URL
   CAC_LAN_REF             Default branch, tag, or commit
   CAC_LAN_SHA256          Expected SHA-256 digest for archive downloads
@@ -690,8 +690,9 @@ fetch_source_tree() {
         arc_rc=$?
         [[ "$arc_rc" -eq 2 ]] && die "artifact verification failed for ${DEFAULT_HTTPS_URL} (${REF})"
       fi
-      log "HTTPS archive unavailable; falling back to SSH: ${DEFAULT_SSH_REPO}"
+      log "HTTPS archive unavailable"
     fi
+    [[ -n "$DEFAULT_SSH_REPO" ]] || die "Provide --repo or configure CAC_LAN_REPO, CAC_LAN_HTTPS_URL or CAC_LAN_SSH_REPO"
     log "Fetching via verified Git SSH: ${DEFAULT_SSH_REPO} (${REF})"
     if resolved="$(fetch_via_git_archive "$DEFAULT_SSH_REPO" "$src_dir")"; then
       printf '%s\n' "$resolved"

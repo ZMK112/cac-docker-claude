@@ -208,7 +208,7 @@ rules:
             self.assertIn(cidr, direct_cidr_rules[0]["ip_cidr"])
 
     def test_no_default_lan_and_tailscale_cgnat_validation(self) -> None:
-        mcs.validate_internal_cidrs(["100.64.0.0/10", "100.100.100.100/32", "192.168.31.173/32"])
+        mcs.validate_internal_cidrs(["100.64.0.0/10", "100.100.100.100/32", "10.77.42.173/32"])
         for bad_cidr in ("8.8.8.8/32", "169.254.0.0/16", "169.254.169.254/32", "0.0.0.0/0"):
             with self.assertRaises(SystemExit):
                 mcs.validate_internal_cidrs([bad_cidr])
@@ -224,7 +224,7 @@ rules:
                     str(in_yaml),
                     "--no-default-lan",
                     "--internal-cidr",
-                    "192.168.31.173/32",
+                    "10.77.42.173/32",
                     "--verify-no-bypass",
                     "-o",
                     str(out_json),
@@ -233,7 +233,7 @@ rules:
             )
             cfg = json.loads(out_json.read_text(encoding="utf-8"))
         direct_cidr_rule = next(r for r in cfg["route"]["rules"] if r.get("outbound") == "internal-direct" and "ip_cidr" in r)
-        self.assertEqual(direct_cidr_rule["ip_cidr"], ["127.0.0.0/8", "192.168.31.173/32"])
+        self.assertEqual(direct_cidr_rule["ip_cidr"], ["127.0.0.0/8", "10.77.42.173/32"])
 
     def test_cmd_docker_mihomo_render_honors_allow_lan_cidrs(self) -> None:
         import base64
@@ -270,9 +270,9 @@ _dk_render_mihomo_chain_b64 '{yaml_path}' ''
             for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"):
                 self.assertIn(cidr, rule_default["ip_cidr"])
 
-            cfg_custom = render_via_shell("CAC_PROXY_CONFIG_KIND=mihomo-chain\nCAC_ALLOW_LAN_CIDRS=192.168.31.173/32\n")
+            cfg_custom = render_via_shell("CAC_PROXY_CONFIG_KIND=mihomo-chain\nCAC_ALLOW_LAN_CIDRS=10.77.42.173/32\n")
             rule_custom = next(r for r in cfg_custom["route"]["rules"] if r.get("outbound") == "internal-direct" and "ip_cidr" in r)
-            self.assertIn("192.168.31.173/32", rule_custom["ip_cidr"])
+            self.assertIn("10.77.42.173/32", rule_custom["ip_cidr"])
             self.assertNotIn("10.0.0.0/8", rule_custom["ip_cidr"])
 
             cfg_empty = render_via_shell('CAC_PROXY_CONFIG_KIND=mihomo-chain\nCAC_ALLOW_LAN_CIDRS=""\n')

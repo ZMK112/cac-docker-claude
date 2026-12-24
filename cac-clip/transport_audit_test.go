@@ -731,7 +731,7 @@ exit 1
 
 type fakeTimeoutNetErr struct{}
 
-func (fakeTimeoutNetErr) Error() string   { return "dial tcp 192.168.31.163:2222: i/o timeout" }
+func (fakeTimeoutNetErr) Error() string   { return "dial tcp 192.0.2.163:2222: i/o timeout" }
 func (fakeTimeoutNetErr) Timeout() bool   { return true }
 func (fakeTimeoutNetErr) Temporary() bool { return true }
 
@@ -742,7 +742,7 @@ func TestSSHInteractivePrompt_SkipsOnTCPDialFailureAndSurvivesSlowPasswordEntry(
 
 	// 1. TCP dial timeout MUST NOT trigger an interactive password prompt.
 	senderAny, err := NewSSHSender(SSHConfig{
-		Target:         "cherny@192.168.31.163:2222",
+		Target:         "cherny@192.0.2.163:2222",
 		SSHConfigPath:  "/dev/null",
 		KnownHostsPath: khPath,
 		HostKeyMode:    HostKeyAcceptNew,

@@ -313,10 +313,10 @@ class ProtocolsAndSingboxTests(unittest.TestCase):
             direct_domain_keywords=[],
             tun_address="172.19.0.1/30",
             tun_mtu=9000,
-            allow_private_cidrs=["192.168.31.173/32"],
+            allow_private_cidrs=["10.77.42.173/32"],
         )
         allow_rules = allow_cfg["route"]["rules"]
-        allow_idx = allow_rules.index({"ip_cidr": ["192.168.31.173/32"], "outbound": "direct"})
+        allow_idx = allow_rules.index({"ip_cidr": ["10.77.42.173/32"], "outbound": "direct"})
         reject_idx = allow_rules.index({"ip_is_private": True, "action": "reject"})
         self.assertLess(allow_idx, reject_idx)
 

@@ -22,6 +22,12 @@ check_publish_target() {
     *) echo 'Unexpected origin push URL' >&2; exit 1 ;;
   esac
   gh auth status --hostname github.com >/dev/null
+  for ident in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+    if ! git var "$ident" | grep -Eq '<[^<> ]+@users[.]noreply[.]github[.]com>'; then
+      echo "Use a GitHub noreply address before publishing." >&2
+      exit 1
+    fi
+  done
 }
 # Atomicity is per server. Retrying the same non-forced push repairs a partial
 # multi-URL push even when GitHub already has the tag.
@@ -45,6 +51,7 @@ if [[ "$mode" == --resume ]]; then
   head=$(git rev-parse HEAD)
   [[ "v$old" == "$tag" && "$(git rev-parse "refs/tags/$tag")" == "$head" && -f "$out.manifest.json" ]] || exit 1
   [[ -z "$(git status --porcelain)" ]] || exit 1
+  python3 scripts/check-release-privacy.py "$out"
   python3 scripts/publish-assets.py check "$tag" "$out" "$head"
   sync_release_refs
   python3 scripts/publish-assets.py publish "$tag" "$out" "$head"
@@ -98,6 +105,7 @@ for name in sys.argv[3:]:
     text = text.replace('v'+old, 'v'+new).replace(f'CAC_VERSION="{old}"', f'CAC_VERSION="{new}"')
     p.write_text(text)
 PY
+  python3 scripts/check-release-privacy.py .
   gitleaks dir --redact --no-banner .
   bats tests/maintenance.bats
   bash scripts/lint.sh
@@ -137,6 +145,7 @@ PY
   if [[ -n "${CAC_SIGNING_KEY:-}" ]]; then expected=16; fi
   [[ ${#assets[@]} == "$expected" ]] || { echo 'Unexpected asset count' >&2; exit 1; }
 )
+python3 scripts/check-release-privacy.py "$tmp/assets"
 mv "$tmp/assets" "$out"
 echo "Verified $out"
 [[ "$mode" == --publish ]] || exit 0

@@ -36,7 +36,7 @@ Host prod-ignore
   HostName 9.9.9.9
 
 Host cac-* !cac-skip
-  HostName 192.168.31.173
+  HostName 192.0.2.173
   User remoteuser
   Port 2222
   IdentityFile ~/.ssh/id_lan
@@ -66,7 +66,7 @@ Host *
 	if err != nil {
 		t.Fatalf("ResolveSSHTarget alias: %v", err)
 	}
-	if res.Host != "192.168.31.173" || res.Port != 2222 || res.User != "remoteuser" {
+	if res.Host != "192.0.2.173" || res.Port != 2222 || res.User != "remoteuser" {
 		t.Fatalf("unexpected resolved config: %+v", res)
 	}
 	if len(res.IdentityFiles) == 0 {
@@ -270,7 +270,7 @@ func TestResolveSSHConfig_StripsInlineCommentsPreservingQuotes(t *testing.T) {
 	cfgPath := filepath.Join(dir, "config")
 	content := strings.Join([]string{
 		"Host devbox # alias comment",
-		"  HostName 192.168.31.100 # LAN host",
+		"  HostName 192.0.2.100 # LAN host",
 		"  User cherny # container user",
 		"  Port 2222 # ssh port",
 		`  IdentityFile "/tmp/keys/my#key" # trailing comment`,
@@ -283,7 +283,7 @@ func TestResolveSSHConfig_StripsInlineCommentsPreservingQuotes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveSSHTarget failed: %v", err)
 	}
-	if res.Host != "192.168.31.100" || res.User != "cherny" || res.Port != 2222 {
+	if res.Host != "192.0.2.100" || res.User != "cherny" || res.Port != 2222 {
 		t.Fatalf("unexpected resolved target: host=%q user=%q port=%d", res.Host, res.User, res.Port)
 	}
 	if len(res.IdentityFiles) != 1 || res.IdentityFiles[0] != "/tmp/keys/my#key" {
