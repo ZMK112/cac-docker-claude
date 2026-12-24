@@ -148,6 +148,10 @@ cac migrate --lan      # Update CLI from internal Gitea first, then run full mig
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
 | `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, `[YTP]` YouTube Premium region availability, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、`[YTP]` YouTube Premium 地区可用性、单路径 `claude` 与 SSH。 |
+| `cac docker stats [--watch] [--alerts]` | Show CPU, memory, I/O and PID counts for this stack. | 查看当前项目容器资源，添加 `--watch` 持续监测。 |
+| `cac docker disk` | Show Docker host storage totals. | 查看 Docker 主机磁盘占用。 |
+| `cac docker clean [--dry-run]` | Preview unused release tags. Keep the newest two per repository and images referenced by containers. | 默认只预览，保留每个仓库最新两个正式版本及容器引用的镜像。 |
+| `cac docker clean --cache` | Show Docker host totals and the shared cache policy. | 显示整个 Docker 主机的缓存策略和占用。 |
 | `cac docker status` | Show platform, images, gateway/main state, clipboard sync, mounts, SSH, and ports. | 查看平台、镜像、双容器状态、剪贴板同步、挂载、SSH 与端口。 |
 | `cac clip` / `cac docker clip` | Manage host or remote-SSH image & file clipboard sync without requiring local Docker (`connect`/`start`/`stop`/`push`/`check`/`status`/`build`). | 管理宿主机或远程 SSH 客户端图片与文件剪贴板同步（无需本机安装 Docker，支持 `connect`/`start`/`stop`/`push`/`check`/`status`/`build`）。 |
 | `cac docker logs [main\|net\|dind]` | Follow workstation (default), gateway (`net`), or DinD (`dind`) logs. | 跟随主容器、网关容器（`net`）或 DinD（`dind`）日志。 |
@@ -250,7 +254,43 @@ To configure Antigravity CLI (`agy`) execution mode and routine permission rules
 - [`cac-clip` Image & File Clipboard Sync](cac-clip/README.md)
 - Audit Reports: [v0.2.31 Code & Runtime Audit](docs/audits/CODE_REVIEW_v0.2.31.md) · [SOCKS5 Gateway Design Audit](docs/audits/SOCKS5_GATEWAY_DESIGN_REVIEW.md) · [v0.2.22 Code Audit](docs/audits/CODE_REVIEW_v0.2.22.md) · [DinD Design Audit](docs/audits/DIND_DESIGN_REVIEW.md) · [v0.2.5 Security Audit](docs/audits/SECURITY_REVIEW.md) · [v0.2.3 Code Audit](docs/audits/CODEX_REVIEW.md)
 
+## Maintenance and performance
+
+`cac docker stats --alerts` exits 2 when the stack is empty or a container is stopped, unhealthy, has at least three recorded restarts, or reaches 95% CPU, 85% memory or 512 PIDs. Add `--watch` for repeated checks at ten-second intervals. CPU is measured per core. Use `lazydocker` for interactive host management. For a browser log viewer, use an existing authenticated Dozzle instance. CAC does not start a log service or grant it Docker socket access.
+
+Startup checks count new restarts of the same container during the wait. After three new restarts they stop early and report the failure. Restart, rebuild and migration can recover the previous healthy image IDs and workspace if the snapshot is complete, DinD mode is compatible and those images are still available. Recovery uses current settings, preserves data and returns failure to the caller. Keep configuration backups for incompatible changes.
+
+`cac docker clean` previews unused CAC release tags. Add `--apply` to remove eligible tags. The separate **`cac docker clean --cache --apply` affects all projects on the Docker host** and prunes builder cache unused for at least 14 days. The preview shows host totals, so actual reclaimed bytes may differ. Neither mode removes containers or volumes.
+
+Playwright downloads run in an independent Ubuntu stage with a locked BuildKit cache per architecture and Playwright version. A cold build still downloads Chromium. Keep BuildKit caches for routine builds. Local CAC builds also export Chromium under `~/.cac/cache/seeds/<arch>-playwright/<version>`. This directory is trusted like the existing agent cache. Use `--no-seed-cache` to bypass host seeds. A first build or a new browser version can download Chromium again.
+
+On macOS, install developer tools with `brew install shellcheck hadolint hyperfine dive trivy syft gitleaks bats-core lazydocker`. Run these commands in the checkout.
+
+```bash
+bash scripts/lint.sh
+bats tests/maintenance.bats
+image=$(docker inspect --format '{{.Config.Image}}' boris-main)
+python3 scripts/benchmark.py --image "$image" --output dist/baseline.json
+# After changes, update the image reference to match the new build.
+image=$(docker inspect --format '{{.Config.Image}}' boris-main)
+python3 scripts/benchmark.py --image "$image" --baseline dist/baseline.json
+dive "$image" --json dist/layers.json
+bash scripts/audit-image.sh "$image" # local CycloneDX SBOM and Trivy findings in dist/
+```
+
+ShellCheck and Hadolint run on the host. Hadolint errors block release preparation and warnings remain visible. Compare benchmarks on the same idle host. The script samples CLI startup 12 times after two warmups and flags median increases exceeding both 25% and 5 ms, or image size growth over 5%. Omit `--image` for a CLI-only baseline.
+
 ## Release
+
+Use a clean checkout with Git, Go, Python 3, Docker, ShellCheck, Hadolint, Bats, Gitleaks, ZIP utilities and `shasum`. Set `CAC_TEST_IMAGE` to a local CAC workstation image if the current C++ release image is unavailable. The test container runs on an internal network without the host Docker socket.
+
+```bash
+tag=$(awk -F'"' '/^CAC_VERSION=/{split($2,v,/[.]/); printf "v%d.%d.%d",v[1],v[2],v[3]+1}' src/utils.sh)
+bash scripts/release.sh "$tag"           # preview the next patch release
+bash scripts/release.sh "$tag" --prepare # test and build locally in dist/
+```
+
+Review `docs/release-notes.md` and all local commits before running `--publish`. It pushes main and the new tag atomically, then uses GitHub CLI to publish the release. It rebuilds the assets, verifies SHA-256 digests on a draft and then marks it latest. After a failed push or interrupted upload, keep the release commit, local tag, `dist/<tag>/` and adjacent manifest intact. Run `bash scripts/release.sh "$tag" --resume` to retry and upload missing files. A digest mismatch requires manual inspection. Add `--deploy` to install locally, rebuild the stack and run diagnostics. Deployment disconnects existing sessions. GitHub Actions remain manual.
 
 Build a source release asset:
 

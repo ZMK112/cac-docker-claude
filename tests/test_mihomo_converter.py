@@ -48,7 +48,7 @@ proxies:
     up: "100 Mbps"
     down: "200 Mbps"
     obfs: salamander
-    obfs-password: hy2-obfs-secret
+    obfs-password: test-obfs
     sni: sni.hy2.example.com
     skip-cert-verify: true
     alpn:
@@ -156,7 +156,7 @@ rules:
         self.assertEqual(outbounds["exit-hy2"]["server_ports"], ["20000:30000"])
         self.assertNotIn("server_port", outbounds["exit-hy2"])
         self.assertEqual(outbounds["exit-hy2"]["hop_interval"], "25s")
-        self.assertEqual(outbounds["exit-hy2"]["obfs"], {"type": "salamander", "password": "hy2-obfs-secret"})
+        self.assertEqual(outbounds["exit-hy2"]["obfs"], {"type": "salamander", "password": "test-obfs"})
         self.assertEqual((outbounds["exit-hy2"]["up_mbps"], outbounds["exit-hy2"]["down_mbps"]), (100, 200))
         self.assertEqual(outbounds["exit-hy2"]["tls"]["alpn"], ["h3"])
         self.assertTrue(outbounds["exit-hy2"]["tls"]["insecure"])

@@ -52,6 +52,9 @@ bash_syntax_files=(
   scripts/package-source.sh
   scripts/build-go-common.sh
   scripts/validate.sh
+  scripts/lint.sh
+  scripts/audit-image.sh
+  scripts/release.sh
   scripts/integration-docker.sh
   scripts/setup-agy-permissions.sh
   cac-clip/scripts/build.sh

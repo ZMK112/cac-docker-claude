@@ -13,6 +13,8 @@ cmd_help() {
     echo "    $(_green "cac docker enter")        Open a shell in the container"
     echo "    $(_green "cac docker root")         Run root shell/command from host (for apt/admin)"
     echo "    $(_green "cac docker check")        Validate network and identity"
+    echo "    $(_green "cac docker stats")        Monitor CPU, memory and I/O (--watch, --alerts)"
+    echo "    $(_green "cac docker disk")         Inspect Docker disk usage (clean previews old images)"
     echo "    $(_green "cac docker help")         Show all Docker commands"
     echo
 

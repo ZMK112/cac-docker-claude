@@ -1202,8 +1202,13 @@ _dk_cmd_restart() {
   _dk_preserve_existing_compose_project || return 1
   _dk_pinned_compose_project="$_dk_preserved_compose_project"
   _info "Restarting with workspace: \033[1m${workspace_host}\033[0m → /workspace"
+  local snapshot=""
+  snapshot="$(_dk_recovery_snapshot 2>/dev/null)" || snapshot=""
   _dk_cmd_stop || return $?
-  _dk_cmd_start "$workspace_host"
+  if ! _dk_cmd_start "$workspace_host"; then
+    _dk_recover_stack "$snapshot" || true
+    return 1
+  fi
 }
 
 _dk_net_set_proxy() {
@@ -1523,23 +1528,41 @@ _dk_project_image_cleanup_candidates() {
     ' >> "$images_file"
   fi
 
-  awk -F '\t' '
+  local rc=0
+  awk -F '\t' -v mode="${1:-all}" '
     FILENAME == ARGV[1] { if ($1 != "") protected[$1] = 1; next }
     {
-      id=$1; repo=$2; tag=$3; size=$4; created=$5
+      id=$1; repo=$2; tag=$3
       if (id == "" || seen[id "|" repo "|" tag]++) next
+      if (mode == "retain") {
+        if (repo == "<none>" || tag !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) next
+        split(substr(tag, 2), v, /\./)
+        ver=sprintf("v%012d.%012d.%012d", v[1], v[2], v[3])
+        if (ver > first[repo]) { second[repo]=first[repo]; first[repo]=ver }
+        else if (ver != first[repo] && ver > second[repo]) second[repo]=ver
+        version[NR]=ver
+      }
       if (id in protected) next
       ref = (repo == "<none>" || tag == "<none>") ? id : (repo ":" tag)
-      print ref "\t" repo "\t" tag "\t" size "\t" created
+      row[NR]=ref "\t" repo "\t" tag "\t" $4 "\t" $5
+      repos[NR]=repo
     }
-  ' "$protected_file" "$images_file"
+    END {
+      for (i=1; i<=NR; i++) if (i in row) {
+        if (mode == "retain" && version[i] >= second[repos[i]]) continue
+        print row[i]
+      }
+    }
+  ' "$protected_file" "$images_file" || rc=$?
 
   rm -f "$protected_file" "$images_file"
+  return "$rc"
 }
 
 _dk_cleanup_project_images_now() {
   local candidates ref _repo _tag _size _created removed=0 failed=0
-  if ! candidates="$(_dk_project_image_cleanup_candidates)"; then
+  local approved="${1:-}"
+  if ! candidates="$(_dk_project_image_cleanup_candidates retain)"; then
     _err "Aborted old project image cleanup because Docker image discovery failed."
     return 1
   fi
@@ -1547,6 +1570,7 @@ _dk_cleanup_project_images_now() {
 
   while IFS=$'\t' read -r ref _repo _tag _size _created; do
     [[ -n "$ref" ]] || continue
+    if [[ -n "$approved" ]] && ! cut -f1 <<<"$approved" | grep -Fxq -- "$ref"; then continue; fi
     if _dk_host_docker image rm "$ref"; then
       removed=$((removed + 1))
     else
@@ -1558,12 +1582,13 @@ _dk_cleanup_project_images_now() {
     _ok "Removed ${removed} old project image(s)"
   else
     _warn "Removed ${removed} old project image(s); ${failed} image(s) could not be removed"
+    return 1
   fi
 }
 
 _dk_prompt_cleanup_project_images() {
   local candidates ref _repo _tag size created
-  if ! candidates="$(_dk_project_image_cleanup_candidates)"; then
+  if ! candidates="$(_dk_project_image_cleanup_candidates retain)"; then
     _warn "Skipping old project image cleanup because Docker image discovery failed."
     return 1
   fi
@@ -1581,7 +1606,7 @@ _dk_prompt_cleanup_project_images() {
     return 0
   fi
 
-  _dk_cleanup_project_images_now
+  _dk_cleanup_project_images_now "$candidates"
 }
 
 _dk_cmd_rebuild() {
@@ -1647,6 +1672,8 @@ EOF
   fi
   state="$(_dk_container_state)"
   recreate_workspace="$(_dk_workspace_host_current 2>/dev/null || _dk_workspace_host_abs)"
+  local snapshot=""
+  if [[ "$state" == running ]]; then snapshot="$(_dk_recovery_snapshot 2>/dev/null)" || snapshot=""; fi
   bust_ts="$(date +%s)"
 
   local c_bust="${CAC_CLAUDE_CACHE_BUST:-0}" x_bust="${CAC_CODEX_CACHE_BUST:-0}" a_bust="${CAC_AGY_CACHE_BUST:-0}"
@@ -1683,8 +1710,8 @@ EOF
     else
       _info "Recreating existing container to use the refreshed prebuilt image..."
     fi
-    CAC_WORKSPACE_HOST="$recreate_workspace" _dk_compose up -d --force-recreate || return 1
-    if CAC_WORKSPACE_HOST="$recreate_workspace" _dk_wait_runtime_ready; then
+    if CAC_WORKSPACE_HOST="$recreate_workspace" _dk_compose up -d --force-recreate &&
+       CAC_WORKSPACE_HOST="$recreate_workspace" _dk_wait_runtime_ready; then
       if [[ "$built_locally" -eq 1 ]]; then
         _ok "Container recreated with rebuilt image"
       else
@@ -1694,6 +1721,7 @@ EOF
     else
       _err "Container did not finish initialization after rebuild"
       _dk_abort_startup
+      _dk_recover_stack "$snapshot" || true
       return 1
     fi
   else
@@ -1718,6 +1746,123 @@ _dk_cmd_root() {
   else
     _dk_compose exec -u root -e HOME=/root -e USER=root -e LOGNAME=root "$_dk_service" /bin/bash -l
   fi
+}
+
+_dk_stats_alerts() {
+  local states stats
+  states="$(_dk_host_docker inspect -f '{{.Name}} {{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$@")" || return 1
+  stats="$(_dk_host_docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemPerc}} {{.PIDs}}' "$@")" || return 1
+  printf '%s\n' "$states" "$stats" | LC_ALL=C awk '
+    /^\// {
+      if ($2 != "running" || $3+0 >= 3 || $4 == "unhealthy") {
+        print "WARN", $1, $2, "restarts=" $3, $4; alert=1
+      }
+      next
+    }
+    NF {
+      high = ($2+0 >= 95 || $3+0 >= 85 || $4+0 >= 512)
+      if (high) alert=1
+      print (high ? "WARN" : "OK"), $1, "cpu=" $2, "memory=" $3, "pids=" $4
+    }
+    END { if (alert) exit 2 }'
+}
+
+_dk_cmd_stats() {
+  local ids id arg watch=0 alerts=0 rc=0 usage="Usage: cac docker stats [--watch] [--alerts]"
+  local -a args=() targets=()
+  for arg in "$@"; do
+    case "$arg" in
+      --watch) watch=1 ;;
+      --alerts) alerts=1 ;;
+      -h|--help) echo "$usage"; return 0 ;;
+      *) _err "$usage"; return 1 ;;
+    esac
+  done
+  _dk_init_readonly || return 1
+  if (( ! watch )); then args+=(--no-stream); fi
+  while true; do
+    targets=()
+    if (( alerts )); then ids="$(_dk_compose ps -aq)" || return 1
+    else ids="$(_dk_compose ps -q)" || return 1
+    fi
+    while IFS= read -r id; do
+      [[ -n "$id" ]] && targets+=("$id")
+    done <<< "$ids"
+    if (( ! ${#targets[@]} )); then
+      _info "No running CAC containers"
+      if (( alerts )); then return 2; fi
+      return 0
+    fi
+    if (( ! alerts )); then
+      _dk_host_docker stats ${args[@]+"${args[@]}"} "${targets[@]}"
+      return
+    fi
+    rc=0
+    _dk_stats_alerts "${targets[@]}" || rc=$?
+    if (( ! watch || rc == 1 )); then return "$rc"; fi
+    sleep 10
+  done
+}
+
+_dk_cmd_clean() {
+  local apply=0 preview=0 cache=0 candidates="" ref rest failed=0
+  local usage="Usage: cac docker clean [--cache] [--dry-run | --apply]"
+  while (( $# )); do
+    case "$1" in
+      --cache) cache=1 ;;
+      --apply) apply=1 ;;
+      --dry-run) preview=1 ;;
+      -h|--help) echo "$usage"; return 0 ;;
+      *) _err "$usage"; return 1 ;;
+    esac
+    shift
+  done
+  if (( apply && preview )); then _err "$usage"; return 1; fi
+  if (( cache )); then
+    _warn "Shared Docker builder cache across ALL projects, unused for at least 14 days."
+    if (( apply )); then
+      _dk_host_docker builder prune --filter until=336h --force
+    else
+      _info "Preview only. The Build Cache row is the host total, not a deletion estimate."
+      _dk_host_docker system df
+    fi
+    return
+  fi
+  _dk_init_readonly || return 1
+  candidates="$(_dk_project_image_cleanup_candidates retain)" || return 1
+  _info "Unused CAC release images, excluding the two newest versions per repository"
+  if [[ -z "$candidates" ]]; then _info "No eligible images"; return 0; fi
+  if (( ! apply )); then
+    printf '%s\n' "$candidates" | cut -f1,4,5
+    _info "Preview only. Use --apply to remove these image tags."
+    return 0
+  fi
+  while IFS=$'\t' read -r ref rest; do
+    [[ -n "$ref" ]] || continue
+    _dk_host_docker image rm "$ref" || failed=1
+  done <<< "$candidates"
+  return "$failed"
+}
+
+_dk_valid_exit_ipv4() {
+  local octet
+  [[ "${1:-}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for octet in "${BASH_REMATCH[@]:1}"; do
+    [[ "$octet" != 0?* ]] && (( 10#$octet <= 255 )) || return 1
+  done
+}
+
+_dk_check_exit_ipv4() {
+  # Accept both current and legacy check output. Never parse durations or a failed probe.
+  LC_ALL=C awk '
+    { sub(/\r$/, ""); gsub(/\033\[[0-9;]*[A-Za-z]/, "") }
+    /^\[EXIT[[:space:]]*\][[:space:]]+(ok|PASS)[[:space:]]+/ {
+      sub(/^\[EXIT[[:space:]]*\][[:space:]]+(ok|PASS)[[:space:]]+/, "")
+      if (split($1, a, /\./) != 4) next
+      for (i=1; i<=4; i++) if (a[i] !~ /^[0-9]+$/ || a[i] ~ /^0[0-9]/ || length(a[i])>3 || a[i]+0>255) next
+      print $1
+      exit
+    }'
 }
 
 _dk_cmd_check() {
@@ -1783,7 +1928,7 @@ _dk_cmd_check() {
         _hi=""
         for _ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
           _hi="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$_ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-          if [[ "$_hi" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if _dk_valid_exit_ipv4 "$_hi"; then
             printf '%s\n' "$_hi" > "$_host_ip_tmp"
             break
           fi
@@ -1795,8 +1940,7 @@ _dk_cmd_check() {
   fi
 
   if [[ -n "$_cac_check_tmp" ]]; then
-    _dk_run_cac_check "$quick_arg" | tee "$_cac_check_tmp"
-    _cac_check_rc="${PIPESTATUS[0]:-1}"
+    _dk_run_cac_check "$quick_arg" | tee "$_cac_check_tmp" || _cac_check_rc=$?
     [[ "$_cac_check_rc" -eq 0 ]] || rc=1
   else
     _dk_run_cac_check "$quick_arg" || rc=1
@@ -1920,20 +2064,17 @@ _dk_cmd_check() {
   printf "\033[1mExit IP Comparison\033[0m\n"
   echo ""
 
-  local container_ip="" host_ip="" ip_url="" _exit_line=""
+  local container_ip="" host_ip="" ip_url=""
   if [[ -n "$_cac_check_tmp" && -f "$_cac_check_tmp" ]]; then
     # Reuse the validated IPv4 already obtained by cac-check's [EXIT ] probe instead of
     # spawning a duplicate container exec + external HTTP request.
-    _exit_line="$(sed -e $'s/\033\\[[0-9;]*[A-Za-z]//g' "$_cac_check_tmp" 2>/dev/null | awk '/^\[EXIT[[:space:]]*\][[:space:]]+PASS/{print; exit}' || true)"
+    container_ip="$(_dk_check_exit_ipv4 < "$_cac_check_tmp" || true)"
     rm -f "$_cac_check_tmp" 2>/dev/null || true
-    if [[ "$_exit_line" =~ ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}) ]]; then
-      container_ip="${BASH_REMATCH[1]}"
-    fi
   fi
   if [[ -z "$container_ip" ]]; then
     for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
       container_ip="$(_dk_compose exec -T -u "$runtime_user" "$_dk_service" timeout 8 curl -4 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-      if [[ "$container_ip" =~ ^[0-9.]+$ ]]; then
+      if _dk_valid_exit_ipv4 "$container_ip"; then
         break
       fi
       container_ip=""
@@ -1953,7 +2094,7 @@ _dk_cmd_check() {
   else
     for ip_url in https://ifconfig.me https://api.ipify.org https://icanhazip.com https://ipinfo.io/ip; do
       host_ip="$(curl -4 --connect-timeout 5 --max-time 8 -sf "$ip_url" 2>/dev/null | tr -d '[:space:]' || true)"
-      if [[ "$host_ip" =~ ^[0-9.]+$ ]]; then
+      if _dk_valid_exit_ipv4 "$host_ip"; then
         break
       fi
       host_ip=""
@@ -2446,6 +2587,15 @@ cmd_docker() {
     mount)    _dk_cmd_mount "$@" ;;
     direct)   _dk_cmd_direct "$@" ;;
     clip)     _dk_cmd_clip "$@" ;;
+    stats)    _dk_cmd_stats "$@" ;;
+    disk)
+      case "$*" in
+        "") _dk_host_docker system df ;;
+        -h|--help) echo "Usage: cac docker disk (Docker host totals)" ;;
+        *) _err "Usage: cac docker disk"; return 1 ;;
+      esac
+      ;;
+    clean)    _dk_cmd_clean "$@" ;;
     check)    _dk_cmd_check "$@" ;;
     port)     _dk_cmd_port "$@" ;;
     logs)     _dk_cmd_logs "$@" ;;
@@ -2474,6 +2624,9 @@ Usage: cac docker <subcommand>
   check      Diagnostics (network + identity)
   port       Forward a localhost port to the container
   status     Show current status
+  stats      Show CAC container resource use (--watch, --alerts)
+  disk       Show Docker host disk usage
+  clean      Preview old CAC images or shared --cache (requires --apply to delete)
   logs       Follow container logs
   update     Update from GitHub Release or internal Gitea (--lan) with rollback
   migrate    Migrate legacy/older config, layout, secrets, and containers to the current architecture

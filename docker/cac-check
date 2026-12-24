@@ -237,11 +237,19 @@ check_http() {
   fi
 }
 
+_valid_exit_ipv4() {
+  local octet
+  [[ "${1:-}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for octet in "${BASH_REMATCH[@]:1}"; do
+    [[ "$octet" != 0?* ]] && (( 10#$octet <= 255 )) || return 1
+  done
+}
+
 check_exit_ip() {
   local ip="" url=""
   for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com https://ipinfo.io/ip; do
     ip="$(timeout 8 curl -4 -sf --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ "$ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+    if _valid_exit_ipv4 "$ip"; then
       echo "$ip"
       return 0
     fi

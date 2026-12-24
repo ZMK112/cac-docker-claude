@@ -2,6 +2,7 @@ ARG UBUNTU_TAG=24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d
 ARG NODE_TAG=22.24.0-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
 ARG DOCKER_CLI_TAG=27.5.1-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
 
+ARG PLAYWRIGHT_VERSION=1.65.2
 ARG CAC_FAKE_USER=cherny
 ARG CAC_FAKE_UID=1001
 ARG CAC_FAKE_GID=1001
@@ -10,6 +11,7 @@ ARG CAC_FAKE_GID=1001
 # extra flags, while local rebuilds pass `--build-context seed-cache=<dir>` to
 # reuse pre-downloaded Claude Code / Agy binaries with zero external traffic.
 FROM scratch AS seed-cache
+FROM scratch AS browser-cache
 
 FROM node:${NODE_TAG} AS node-dist
 ARG TARGETARCH
@@ -176,6 +178,28 @@ RUN --mount=type=cache,id=npm-cache-codex,target=/root/.npm,sharing=locked \
     npm install -g @openai/codex; \
     codex --version
 
+# Browser downloads do not depend on desktop packages, user IDs or toolchains.
+FROM agent-downloader AS playwright-seed
+ARG TARGETARCH
+ARG PLAYWRIGHT_VERSION
+COPY --from=node-dist /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-dist /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN --mount=type=cache,id=npm-cache-pw-${TARGETARCH},target=/root/.npm,sharing=locked \
+    set -eu; \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    npm install -g playwright@"${PLAYWRIGHT_VERSION}"
+RUN --mount=type=bind,from=browser-cache,target=/browser-cache \
+    --mount=type=cache,id=cac-pw-${TARGETARCH}-${PLAYWRIGHT_VERSION},target=/ms-playwright,sharing=locked \
+    set -eu; \
+    export PLAYWRIGHT_BROWSERS_PATH=/ms-playwright; \
+    if [ -d "/browser-cache/$PLAYWRIGHT_VERSION" ] && [ ! -d /ms-playwright/.links ]; then \
+        cp -a "/browser-cache/$PLAYWRIGHT_VERSION/." /ms-playwright/; \
+    fi; \
+    playwright install chromium; \
+    cp -a /ms-playwright /browsers; \
+    chmod -R a+rX,go-w /browsers; \
+    find /browsers -type f -perm /6000 -exec chmod a-s {} +
+
 # ── Shared immutable base system (OS + Node + Docker CLI + Desktop + Playwright) ──
 FROM ubuntu:${UBUNTU_TAG} AS base-system
 
@@ -334,17 +358,17 @@ RUN set -eux; \
     passwd -l root >/dev/null 2>&1 || true
 
 # Playwright CLI + Chromium browser in shared path outside /home (pinned version)
-ARG PLAYWRIGHT_VERSION=1.65.2
+ARG PLAYWRIGHT_VERSION
+LABEL com.cac-docker-claude.playwright="${PLAYWRIGHT_VERSION}"
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     NODE_PATH=/usr/local/lib/node_modules \
     CHROME_DEVEL_SANDBOX=/usr/local/libexec/chrome-sandbox
+COPY --from=playwright-seed /usr/local/lib/node_modules/playwright /usr/local/lib/node_modules/playwright
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
-    --mount=type=cache,id=npm-cache-pw,target=/root/.npm,sharing=locked \
     set -eu; \
-    mkdir -p /ms-playwright /usr/local/libexec; \
-    npm install -g playwright@"${PLAYWRIGHT_VERSION}"; \
-    playwright install chromium; \
+    mkdir -p /usr/local/libexec; \
+    ln -s ../lib/node_modules/playwright/cli.js /usr/local/bin/playwright; \
     playwright install-deps chromium; \
     if dpkg-query -W -f='${Status}' fonts-wqy-zenhei 2>/dev/null | grep -q 'install ok installed'; then \
       apt-get purge -y fonts-wqy-zenhei; \
@@ -354,9 +378,10 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
     for cmd in Xvfb xauth dbus-daemon openbox; do \
       command -v "$cmd" >/dev/null || { echo "Missing desktop dependency: $cmd" >&2; exit 1; }; \
     done; \
-    openbox --version; \
-    chown -R "${CAC_FAKE_UID}:${CAC_FAKE_GID}" /ms-playwright; \
-    chmod -R a+rX /ms-playwright; \
+    openbox --version
+COPY --link --from=playwright-seed --chown=${CAC_FAKE_UID}:${CAC_FAKE_GID} /browsers/ /ms-playwright/
+RUN set -eu; \
+    node -e "require('fs').accessSync(require('playwright').chromium.executablePath(), 1)"; \
     chmod 4755 /usr/bin/bwrap; \
     SB_BIN="$(find /ms-playwright -maxdepth 4 -type f -name chrome_sandbox | head -n1)"; \
     if [ -n "$SB_BIN" ]; then \

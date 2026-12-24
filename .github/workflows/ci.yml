@@ -33,6 +33,9 @@ jobs:
             scripts/install-lan.sh \
             scripts/package-source.sh \
             scripts/build-go-common.sh \
+            scripts/lint.sh \
+            scripts/audit-image.sh \
+            scripts/release.sh \
             scripts/validate.sh \
             scripts/integration-docker.sh \
             scripts/setup-agy-permissions.sh \

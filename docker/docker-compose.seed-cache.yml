@@ -4,3 +4,4 @@ services:
     build:
       additional_contexts:
         seed-cache: ${CAC_SEED_CACHE_DIR}
+        browser-cache: ${CAC_SEED_CACHE_DIR}-playwright

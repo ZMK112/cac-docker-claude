@@ -1369,7 +1369,7 @@ _dk_cmd_migrate() {
         CAC_CPP_IMAGE="${target_cpp_image_env:-$target_ws_image}" \
         CAC_DIND_IMAGE="${target_dind_image_env:-$target_dind_img}" \
         CAC_DIND_ROOTLESS_IMAGE="${target_dind_rootless_env:-$target_dind_img}" \
-        _dk_project_image_cleanup_candidates
+        _dk_project_image_cleanup_candidates retain
       )"; then
         if [[ -n "$old_image_candidates" ]]; then
           old_image_count="$(printf '%s\n' "$old_image_candidates" | grep -c . || true)"
@@ -1704,6 +1704,8 @@ _dk_cmd_migrate() {
           _dk_pinned_compose_project="$pre_migrate_proj"
         fi
       fi
+      local snapshot=""
+      snapshot="$(_dk_recovery_snapshot 2>/dev/null)" || snapshot=""
       _dk_port_stop_all
       _dk_clip_stop --quiet || true
       _info "Stopping existing containers (preserving ${data_dir_abs})..."
@@ -1720,15 +1722,15 @@ _dk_cmd_migrate() {
 
       _dk_prepare_host_ports "" || return 1
       _info "Starting migrated stack with workspace: \033[1m${target_workspace}\033[0m -> /workspace"
-      CAC_WORKSPACE_HOST="$target_workspace" _dk_compose up -d --force-recreate --remove-orphans || return 1
-
-      if _dk_wait_runtime_ready; then
+      if CAC_WORKSPACE_HOST="$target_workspace" _dk_compose up -d --force-recreate --remove-orphans &&
+         CAC_WORKSPACE_HOST="$target_workspace" _dk_wait_runtime_ready; then
         recreated=1
         _ok "Migrated stack is up and healthy"
         _dk_clip_autostart_if_supported
       else
         _err "Migrated container did not finish initialization"
         _dk_abort_startup
+        _dk_recover_stack "$snapshot" || true
         return 1
       fi
     fi
@@ -1742,23 +1744,7 @@ _dk_cmd_migrate() {
     _dk_cmd_check || check_rc=$?
   fi
 
-  if [[ "$docker_ok" -eq 1 && "$no_cleanup" -eq 0 ]]; then
-    if [[ "$cleanup_images" -eq 1 ]]; then
-      _dk_cleanup_project_images_now
-    elif [[ "$assume_yes" -eq 0 && -t 0 ]]; then
-      _dk_prompt_cleanup_project_images
-    else
-      local rem_candidates="" rem_count=0
-      if rem_candidates="$(_dk_project_image_cleanup_candidates)"; then
-        if [[ -n "$rem_candidates" ]]; then
-          rem_count="$(printf '%s\n' "$rem_candidates" | grep -c . || true)"
-          _info "Found ${rem_count} unused old project Docker image(s). Run \033[1mcac migrate --cleanup-images\033[0m to remove them."
-        fi
-      else
-        _warn "Could not query local Docker images for post-migration cleanup summary."
-      fi
-    fi
-  fi
+  _dk_migrate_cleanup_after_check "$check_rc" "$docker_ok" "$no_cleanup" "$cleanup_images" "$assume_yes" || return 1
 
   # ── Summary ──────────────────────────────────────────────────────
   echo ""
@@ -1789,4 +1775,28 @@ _dk_cmd_migrate() {
     _info "Next:          run \033[1mcac docker setup\033[0m (Docker host) or \033[1mcac clip start --ssh ...\033[0m (remote client)"
   fi
   return "$check_rc"
+}
+
+_dk_migrate_cleanup_after_check() {
+  local docker_ok="$2" no_cleanup="$3" cleanup_images="$4" assume_yes="$5"
+  if (( $1 != 0 )); then
+    _warn "Verification failed. Keeping all prior images for recovery."
+    return 0
+  elif [[ "$docker_ok" -eq 1 && "$no_cleanup" -eq 0 ]]; then
+    if [[ "$cleanup_images" -eq 1 ]]; then
+      _dk_cleanup_project_images_now
+    elif [[ "$assume_yes" -eq 0 && -t 0 ]]; then
+      _dk_prompt_cleanup_project_images
+    else
+      local rem_candidates="" rem_count=0
+      if rem_candidates="$(_dk_project_image_cleanup_candidates retain)"; then
+        if [[ -n "$rem_candidates" ]]; then
+          rem_count="$(printf '%s\n' "$rem_candidates" | grep -c . || true)"
+          _info "Found ${rem_count} unused old project Docker image(s). Run \033[1mcac migrate --cleanup-images\033[0m to remove them."
+        fi
+      else
+        _warn "Could not query local Docker images for post-migration cleanup summary."
+      fi
+    fi
+  fi
 }

@@ -953,6 +953,7 @@ PY
   if [[ -n "$claude_ver" || -n "$agy_ver" ]]; then
     _info "Local seed cache (${arch}): claude=${claude_ver:-miss}, agy=${agy_ver:-miss} (${cache_dir})"
   fi
+  mkdir -p "${cache_dir}-playwright" || return 1
   CAC_SEED_CACHE_DIR="$cache_dir"
   return 0
 }
@@ -970,8 +971,11 @@ _dk_export_image_seeds_to_cache() {
   local cache_dir="" cid="" tmp_dir="" ver=""
   [[ "${CAC_SKIP_SEED_CACHE_EXPORT:-0}" == "1" ]] && return 0
   [[ -n "$image_ref" ]] || return 0
-  [[ "$skip_claude" == "1" && "$skip_agy" == "1" ]] && return 0
   cache_dir="$(_dk_seed_cache_dir_for_platform "$platform")"
+  local pw="" pw_dir="${cache_dir}-playwright"
+  pw="$(_dk_host_docker image inspect -f '{{index .Config.Labels "com.cac-docker-claude.playwright"}}' "$image_ref" 2>/dev/null || true)"
+  if [[ ! "$pw" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || -e "$pw_dir/$pw" ]]; then pw=""; fi
+  [[ "$skip_claude" == "1" && "$skip_agy" == "1" && -z "$pw" ]] && return 0
   mkdir -p "${cache_dir}/claude/versions" "${cache_dir}/agy" 2>/dev/null || return 0
   tmp_dir="$(mktemp -d 2>/dev/null || true)"
   [[ -n "$tmp_dir" ]] || return 0
@@ -979,6 +983,15 @@ _dk_export_image_seeds_to_cache() {
   if [[ -z "$cid" ]]; then
     rm -rf "$tmp_dir"
     return 0
+  fi
+  if [[ -n "$pw" ]] && mkdir -p "$pw_dir"; then
+    local stage_pw=""
+    if stage_pw="$(mktemp -d "$pw_dir/.export.XXXXXX")"; then
+      if _dk_host_docker cp "$cid:/ms-playwright/." "$stage_pw" >/dev/null 2>&1 && [[ ! -e "$pw_dir/$pw" ]]; then
+        mv "$stage_pw" "$pw_dir/$pw" || _warn "Browser cache export failed"
+      fi
+      [[ ! -d "$stage_pw" ]] || rm -rf "$stage_pw"
+    fi
   fi
   if [[ "$skip_claude" != "1" ]] && _dk_host_docker cp "${cid}:/usr/local/share/cac-claude-seed/." "${tmp_dir}/claude" >/dev/null 2>&1; then
     ver="$(tr -d ' \t\r\n' < "${tmp_dir}/claude/version" 2>/dev/null || true)"
@@ -2127,6 +2140,15 @@ _dk_compose() {
       mkdir -p "${data_dir_abs}/root" "${data_dir_abs}/home" 2>/dev/null || true
       ;;
   esac
+  if [[ "$subcmd" == up && -n "${_dk_restore_main:-}" ]]; then
+    resolved_base_img="$_dk_restore_main"
+    resolved_cpp_img="$_dk_restore_main"
+    resolved_net_img="$_dk_restore_net"
+    if [[ "$_dk_restore_dind" != - ]]; then
+      resolved_dind_img="$_dk_restore_dind"
+      resolved_dind_rl_img="$_dk_restore_dind"
+    fi
+  fi
   if [[ "$ssh_bind_raw" == "localhost" ]]; then
     compose_extra_env+=(CAC_HOST_SSH_BIND=127.0.0.1)
   fi
@@ -2162,7 +2184,17 @@ _dk_compose() {
     docker compose "${files[@]}" "$@"
 }
 
+_dk_timeout_seconds() {
+  local value="$1"
+  if [[ "$value" =~ ^[0-9]{1,9}$ ]] && (( 10#$value > 0 )); then
+    echo "$((10#$value))"
+  else
+    echo "$2"
+  fi
+}
+
 _dk_wait_runtime_ready() {
+  local last_restart_id="" initial_restarts=0 restart_id="" restarts=""
   local net_state="" dind_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail="" dind_on=0
   local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
   local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind="" _dk_prepared_compose_project=""
@@ -2178,8 +2210,7 @@ _dk_wait_runtime_ready() {
   fi
   _dk_compose_prepare_context || return 1
 
-  timeout_sec="${CAC_RUNTIME_READY_TIMEOUT:-90}"
-  [[ "$timeout_sec" =~ ^[0-9]+$ && "$timeout_sec" -gt 0 ]] || timeout_sec=90
+  timeout_sec="$(_dk_timeout_seconds "${CAC_RUNTIME_READY_TIMEOUT:-}" 90)"
   deadline=$((SECONDS + timeout_sec))
 
   while true; do
@@ -2222,14 +2253,31 @@ _dk_wait_runtime_ready() {
       detail="${runtime_rc:-waiting}"
     fi
 
-    if [[ "$detail" != "$last_detail" ]]; then
+    if [[ "$detail" == restarting ]]; then
+      local service="$_dk_service" cid=""
+      case "$phase" in gateway) service="$_dk_net_service" ;; dind) service=dind ;; esac
+      cid="$(_dk_compose ps -aq "$service" 2>/dev/null || true)"
+      if [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]]; then
+        read -r restart_id restarts <<<"$(_dk_host_docker inspect -f '{{.Id}} {{.RestartCount}}' "$cid" 2>/dev/null || true)"
+        if [[ -n "$restart_id" && "$restarts" =~ ^[0-9]+$ ]]; then
+          if [[ "$restart_id" != "$last_restart_id" ]]; then
+            initial_restarts="$restarts"
+            last_restart_id="$restart_id"
+          elif (( restarts - initial_restarts >= 3 )); then
+            _err "$service restarted repeatedly during startup (restart count $restarts)"
+            return 1
+          fi
+        fi
+      fi
+    fi
+    if [[ "$phase:$detail" != "$last_detail" ]]; then
       case "$phase" in
         gateway) _info "Waiting for network gateway state: \033[1m${detail}\033[0m" ;;
         dind)    _info "Waiting for isolated DinD sidecar state: \033[1m${detail}\033[0m" ;;
         state)   _info "Waiting for main container state: \033[1m${detail}\033[0m" ;;
         runtime) _info "Container running; waiting for workstation runtime environment..." ;;
       esac
-      last_detail="$detail"
+      last_detail="$phase:$detail"
     fi
     (( SECONDS >= deadline )) && break
     sleep 0.5
@@ -2252,8 +2300,7 @@ _dk_wait_net_ready() {
   }
   _dk_compose_prepare_context || return 1
 
-  timeout_sec="${CAC_NET_READY_TIMEOUT:-60}"
-  [[ "$timeout_sec" =~ ^[0-9]+$ && "$timeout_sec" -gt 0 ]] || timeout_sec=60
+  timeout_sec="$(_dk_timeout_seconds "${CAC_NET_READY_TIMEOUT:-}" 60)"
   deadline=$((SECONDS + timeout_sec))
 
   while true; do
@@ -2433,6 +2480,58 @@ _dk_abort_startup() {
       _info "Startup diagnostics: $report"
     fi
   fi
-  _warn "Startup readiness timed out; stopping the Docker container to avoid a half-started state"
+  _warn "Startup readiness failed; stopping the Docker container to avoid a half-started state"
   _dk_compose down >/dev/null 2>&1 || true
+}
+
+# Capture only healthy members of this Compose project, before replacing images.
+_dk_recovery_snapshot() {
+  local id ids rows svc image health privileged main="" net="" dind="-" workspace
+  workspace="$(_dk_workspace_host_mounted)" || return 1
+  [[ -d "$workspace" && "$workspace" != *$'\n'* ]] || return 1
+  ids="$(_dk_compose ps -q)" || return 1
+  local -a targets=()
+  while IFS= read -r id; do
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || return 1
+    targets+=("$id")
+  done <<<"$ids"
+  rows="$(_dk_host_docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.Image}} {{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}} {{.HostConfig.Privileged}}' "${targets[@]}")" || return 1
+  while read -r svc image health privileged; do
+    [[ "$health" == healthy && "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    case "$svc" in
+      "$_dk_service") main="$image" ;;
+      "$_dk_net_service") net="$image" ;;
+      dind)
+        if [[ "$(_dk_dind_mode)" == privileged ]]; then
+          [[ "$privileged" == true ]] || return 1
+        else
+          [[ "$privileged" == false ]] || return 1
+        fi
+        dind="$image" ;;
+      *) return 1 ;;
+    esac
+  done <<<"$rows"
+  [[ -n "$main" && -n "$net" ]] || return 1
+  if _dk_dind_enabled; then [[ "$dind" != - ]] || return 1
+  else [[ "$dind" == - ]] || return 1
+  fi
+  printf '%s %s %s %s\n' "$main" "$net" "$dind" "$workspace"
+}
+
+_dk_recover_stack() {
+  [[ -n "${1:-}" ]] || return 0
+  local _dk_restore_main _dk_restore_net _dk_restore_dind workspace
+  read -r _dk_restore_main _dk_restore_net _dk_restore_dind workspace <<<"$1"
+  [[ -d "$workspace" ]] || return 1
+  _warn "Trying the previous healthy images and workspace with current settings."
+  if CAC_WORKSPACE_HOST="$workspace" \
+       _dk_compose up -d --no-build --pull never --force-recreate &&
+     CAC_WORKSPACE_HOST="$workspace" _dk_wait_runtime_ready; then
+    _warn "Previous images restored. The requested change failed."
+    _dk_clip_autostart_if_supported
+    return 0
+  fi
+  _err "Recovery failed. Inspect startup diagnostics before retrying."
+  _dk_abort_startup
+  return 1
 }
