@@ -22,8 +22,10 @@ check_publish_target() {
     *) echo 'Unexpected origin push URL' >&2; exit 1 ;;
   esac
   gh auth status --hostname github.com >/dev/null
+  local ident identity
   for ident in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
-    if ! git var "$ident" | grep -Eq '<[^<> ]+@users[.]noreply[.]github[.]com>'; then
+    identity=$(git var "$ident")
+    if ! grep -Eq '<[^<> ]+@users[.]noreply[.]github[.]com>' <<<"$identity"; then
       echo "Use a GitHub noreply address before publishing." >&2
       exit 1
     fi
