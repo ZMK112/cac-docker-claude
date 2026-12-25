@@ -1287,9 +1287,14 @@ JSON
 # 28. Hysteria2 CLI probe avoids false TCP connect failure on UDP-only ports and redacts query secrets.
 (
   masked="$(_dk_mask_proxy_display "hysteria2://my-pass@198.51.100.10:33335?obfs=salamander&obfs-password=my-obfs#node")"
-  [[ "$masked" == "hysteria2://***@198.51.100.10:33335?obfs=salamander&obfs-password=***#node" ]]
+  [[ "$masked" == "hysteria2://***@198.51.100.10:33335" ]]
   masked_q="$(_dk_mask_proxy_display "hy2://198.51.100.10:443?auth=query-secret&alpn=h3")"
-  [[ "$masked_q" == "hy2://198.51.100.10:443?auth=***&alpn=h3" ]]
+  [[ "$masked_q" == "hy2://198.51.100.10:443" ]]
+
+  [[ "$(_dk_mask_proxy_display 'https://user:pw@proxy.test:443/private?token=secret#label')" == 'https://***@proxy.test:443' ]]
+  [[ "$(_dk_mask_proxy_display 'socks://opaque-private-data')" == 'socks://***' ]]
+  [[ "$(_dk_mask_proxy_display 'invalid-secret')" == '***' ]]
+  [[ "$(_dk_mask_proxy_display 'proxy.test:1080:user:secret')" == 'proxy.test:1080:***' ]]
 
   # Port 65439 is out of range -> fails parse; unused loopback UDP port 65432 (no TCP listener) -> passes UDP endpoint probe!
   _dk_probe_proxy_uri "hysteria2://probe-example@127.0.0.1:65432?alpn=h3&insecure=1" >/dev/null
@@ -1316,6 +1321,9 @@ JSON
   _dk_write_env PROXY_URI "socks5://u:p\$w@198.51.100.8:1080"
   _dk_write_env CAC_SSH_PASSWORD "ssh\$secret\"pw"
   _dk_write_env CAC_ROOT_PASSWORD "root\$secret"
+  _dk_write_env CAC_ROOT_PASSWORD_HASH 'fixture-hash'
+  _dk_load_env
+  python3 -c 'import os; assert not set(os.environ).intersection({"PROXY_URI","CAC_SSH_PASSWORD","CAC_ROOT_PASSWORD","CAC_ROOT_PASSWORD_HASH"})'
   _dk_sync_secret_files
 
   [[ -f "$sec_test_dir/.secrets/net.env" && -f "$sec_test_dir/.secrets/cac.env" ]]
@@ -5922,6 +5930,10 @@ EOF
     [[ "$(_dk_read_env UNRELATED_KEY)" == "concurrent-edit" ]]
     [[ -z "$(find "$d57" -name '.env.bak.*' -print)" ]]
     [[ "$sync_calls" -ge 1 ]]
+    _dk_cmd_net proxy --stdin <<< 'socks5://user:private@198.51.100.20:1080' >"$d57/output"
+    [[ "$(_dk_read_env PROXY_URI)" == 'socks5://user:private@198.51.100.20:1080' ]]
+    if grep -q private "$d57/output"; then exit 1; fi
+    if _dk_cmd_net proxy --stdin </dev/null; then exit 1; fi
   )
 
   # 57c (M-02): _dk_migrate_backup_config fails if cp fails after creating a truncated file.
@@ -6589,6 +6601,9 @@ EOF
     # Warm in parent shell via _dk_env_cache_ensure and verify _dk_env_stat_flavor persists.
     _dk_env_cache_ensure "$_dk_env_file"
     [[ -n "$_dk_env_stat_flavor" ]]
+    [[ -n "$_dk_env_cache_sig" ]]
+    # A warm read must work without invoking the parser again.
+    ( _dk_env_tool_into() { return 1; }; [[ "$(_dk_read_env CAC_TEST_VAL)" == "first-target" ]] )
     # Retarget symlink to env-b -> stat -L detects target change and invalidates cache.
     ln -sfn "$v41_dir/env-b" "$v41_dir/docker/.env"
     _dk_env_cache_ensure "$_dk_env_file"
@@ -6666,6 +6681,7 @@ PY
 
   # (c) apply_lan_mac sends a non-empty UDP byte so kernel emits ARP/UDP packet
   _lan_mac_fn="$(awk '/^apply_lan_mac\(\)/,/^}/' "$repo_root/docker/entrypoint.sh")"
+  grep -Fq '/dev/udp/${CAC_GATEWAY_IP}/9"' <<<"$_lan_mac_fn"
   grep -Fq "printf '\\0' >&3" <<<"$_lan_mac_fn"
 
   # (d) NODE_COMPILE_CACHE prefers XDG_RUNTIME_DIR over HOME/.cache

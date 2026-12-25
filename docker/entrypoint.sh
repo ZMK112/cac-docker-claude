@@ -2733,7 +2733,8 @@ apply_lan_mac() {
   # immediately updates its ARP cache to the new MAC without waiting for stale timeout.
   ip neigh flush dev "$lan_dev" 2>/dev/null || true
   if [[ -n "${CAC_GATEWAY_IP:-}" ]]; then
-    ( exec 3<>"/dev/udp/${CAC_GATEWAY_IP}/53" && printf '\0' >&3 ) 2>/dev/null || true
+    # ARP resolution happens before the gateway drops UDP discard traffic.
+    ( exec 3<>"/dev/udp/${CAC_GATEWAY_IP}/9" && printf '\0' >&3 ) 2>/dev/null || true
   fi
 }
 apply_lan_mac

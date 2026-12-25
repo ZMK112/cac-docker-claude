@@ -223,8 +223,7 @@ _dk_prepare_ssh_password_env() {
   ssh_password="${CAC_SSH_PASSWORD:-$(_dk_read_env CAC_SSH_PASSWORD)}"
   if [[ -z "$ssh_password" || "$ssh_password" == "cherny" ]]; then
     ssh_password="$(_dk_random_secret)"
-    _dk_write_env CAC_SSH_PASSWORD "$ssh_password"
-    export CAC_SSH_PASSWORD="$ssh_password"
+    _dk_write_env CAC_SSH_PASSWORD "$ssh_password" || return 1
     _info "Replaced the missing or legacy SSH password and saved it in Docker .env."
   fi
 }
@@ -766,13 +765,14 @@ PY
 }
 
 _dk_yaml_file_abs() {
-  python3 - "$1" <<'PY'
+  [[ "$1" != *://* ]] || return 1
+  printf '%s' "$1" | python3 -c '
 import os, sys
-path = os.path.realpath(os.path.expanduser(sys.argv[1]))
+path = os.path.realpath(os.path.expanduser(sys.stdin.read()))
 if not os.path.isfile(path) or not path.lower().endswith((".yaml", ".yml")):
     raise SystemExit(1)
 print(path)
-PY
+'
 }
 
 _dk_chain_converter_script() {
@@ -939,48 +939,40 @@ _dk_prepare_host_ports() {
 }
 
 _dk_mask_proxy_display() {
-  local proxy="${1:-}" masked="" scheme=""
+  local proxy="${1:-}" scheme="" authority="" auth=""
+  local endpoint_re='^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?$'
+  local compact_re='^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):[0-9]+(:.*)?$'
   [[ -n "$proxy" ]] || return 0
-  if [[ "$proxy" == *"://"* ]]; then
+  # Only display known endpoint shapes. Paths, queries and fragments may
+  # all contain credentials, and opaque share links may encode the entire URI.
+  if [[ "$proxy" == *://* ]]; then
     scheme="${proxy%%://*}"
+    authority="${proxy#*://}"
+    authority="${authority%%[/?#]*}"
     case "$scheme" in
-      vmess)
-        printf 'vmess://***\n'
-        return 0
-        ;;
-      ss)
-        if [[ "$proxy" != *"://"*"@"* ]]; then
-          printf 'ss://***\n'
-          return 0
-        fi
-        ;;
+      vmess|socks) printf '%s://***\n' "$scheme"; return 0 ;;
+      ss) [[ "$authority" == *@* ]] || { printf 'ss://***\n'; return 0; } ;;
+      http|https|socks5|socks5h|vless|trojan|hy2|hysteria2|mihomo-chain) ;;
+      *) printf '***\n'; return 0 ;;
     esac
-    masked="$proxy"
-    if [[ "$masked" == *"://"*"@"* ]]; then
-      # Greedy match up to the last '@' so passwords containing '@' are never leaked.
-      masked="$(printf '%s\n' "$masked" | sed 's|://.*@|://***@|')"
+    if [[ "$authority" == *@* ]]; then
+      auth='***@'
+      authority="${authority##*@}"
     fi
-    masked="$(printf '%s\n' "$masked" | sed -E 's/([?&](obfs-password|obfs_password|obfsParam|auth|password)=)[^&#]*/\1***/g')"
-    printf '%s\n' "$masked"
-    return 0
-  fi
-  if [[ "$proxy" == \[*\]* ]]; then
-    local host_part="${proxy%%]*}]" rest="${proxy#*]:}" port=""
-    if [[ "$rest" == *:* ]]; then
-      port="${rest%%:*}"
-      printf '%s:%s:***\n' "$host_part" "$port"
+    if [[ "$authority" =~ $endpoint_re ]]; then
+      printf '%s://%s%s\n' "$scheme" "$auth" "$authority"
+    else
+      printf '%s://***\n' "$scheme"
+    fi
+  elif [[ "$proxy" =~ $compact_re ]]; then
+    if [[ -n "${BASH_REMATCH[2]}" ]]; then
+      printf '%s:***\n' "${proxy%"${BASH_REMATCH[2]}"}"
     else
       printf '%s\n' "$proxy"
     fi
-    return 0
+  else
+    printf '***\n'
   fi
-  if [[ "$proxy" == *:*:*:* ]]; then
-    local host="" port=""
-    IFS=: read -r host port _ _ <<< "$proxy"
-    printf '%s:%s:***\n' "$host" "$port"
-    return 0
-  fi
-  printf '%s\n' "$proxy"
 }
 
 _dk_is_localhost_bind() {

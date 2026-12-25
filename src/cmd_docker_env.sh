@@ -16,7 +16,7 @@ _dk_env_file_sig_into() {
   if [[ -z "$_dk_env_stat_flavor" ]]; then
     if stat -L -c '%d:%i:%s:%Y:%Z:%y' "$target" >/dev/null 2>&1; then
       _dk_env_stat_flavor="gnu"
-    elif stat -L -f '%d:%i:%z:%m:%c' "$target" >/dev/null 2>&1; then
+    elif stat -L -f '%d:%i:%z:%.9Fm:%.9Fc' "$target" >/dev/null 2>&1; then
       _dk_env_stat_flavor="bsd"
     else
       _dk_env_stat_flavor="py"
@@ -24,7 +24,7 @@ _dk_env_file_sig_into() {
   fi
   case "$_dk_env_stat_flavor" in
     gnu) sig="$(stat -L -c '%d:%i:%s:%Y:%Z:%y' "$target" 2>/dev/null || true)" ;;
-    bsd) sig="$(stat -L -f '%d:%i:%z:%m:%c' "$target" 2>/dev/null || true)" ;;
+    bsd) sig="$(stat -L -f '%d:%i:%z:%.9Fm:%.9Fc' "$target" 2>/dev/null || true)" ;;
     py)
       sig="$(python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}:{s.st_ctime_ns}")' "$target" 2>/dev/null || true)"
       ;;
@@ -52,13 +52,13 @@ _dk_env_cache_clear() {
 }
 
 _dk_env_cache_ensure() {
-  local file="${1:-$_dk_env_file}" sig="" tool="" parsed="" key="" value=""
+  local file="${1:-$_dk_env_file}" file_sig="" tool="" parsed="" key="" value=""
   [[ -n "$file" && -f "$file" ]] || {
     _dk_env_cache_clear
     return 1
   }
-  _dk_env_file_sig_into sig "$file" 2>/dev/null || sig=""
-  if [[ -n "$sig" && "$file" == "$_dk_env_cache_file" && "$sig" == "$_dk_env_cache_sig" ]]; then
+  _dk_env_file_sig_into file_sig "$file" 2>/dev/null || file_sig=""
+  if [[ -n "$file_sig" && "$file" == "$_dk_env_cache_file" && "$file_sig" == "$_dk_env_cache_sig" ]]; then
     return 0
   fi
   _dk_env_tool_into tool || return 1
@@ -76,7 +76,7 @@ _dk_env_cache_ensure() {
   done < "$parsed"
   rm -f "$parsed"
   _dk_env_cache_file="$file"
-  _dk_env_cache_sig="$sig"
+  _dk_env_cache_sig="$file_sig"
   return 0
 }
 
@@ -162,7 +162,7 @@ _dk_env_key_allowed() {
 
 _dk_env_key_no_export() {
   case "${1:-}" in
-    CAC_SINGBOX_CONFIG_B64)
+    PROXY_URI|CAC_SINGBOX_CONFIG_B64|CAC_SSH_PASSWORD|CAC_ROOT_PASSWORD|CAC_ROOT_PASSWORD_HASH)
       return 0
       ;;
     *)
@@ -171,8 +171,8 @@ _dk_env_key_no_export() {
   esac
 }
 
-# Assign a shell variable from .env without exporting large payloads (e.g. CAC_SINGBOX_CONFIG_B64)
-# to child process environments, avoiding Linux MAX_ARG_STRLEN (128 KiB) E2BIG failures.
+# Secret sync reads .env directly. Keep credentials and oversized payloads
+# out of unrelated child processes and avoid Linux MAX_ARG_STRLEN failures.
 _dk_env_assign_shell_var() {
   local key="$1" value="$2"
   if _dk_env_key_no_export "$key" || (( ${#value} > 65536 )); then

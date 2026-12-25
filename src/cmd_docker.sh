@@ -530,7 +530,14 @@ _dk_cmd_setup() {
   fi
   allow_unverified_hy2_pin="${CAC_ALLOW_UNVERIFIED_HY2_PIN:-$(_dk_read_env CAC_ALLOW_UNVERIFIED_HY2_PIN)}"
   allow_unverified_hy2_pin="${allow_unverified_hy2_pin:-0}"
-  proxy=$(_dk_prompt_value "Proxy URI (host:port, http:// / socks5h://, YAML path, or share links socks:// / ss:// / vmess:// / vless:// / trojan:// / hysteria2://)" "$prompt_proxy_default" 1) || return 1
+  local proxy_label="Proxy URI or Mihomo YAML path (input hidden)"
+  [[ -z "$prompt_proxy_default" ]] || proxy_label+=" [Enter to keep current]"
+  while true; do
+    proxy="$(_dk_prompt_secret "$proxy_label")" || return 1
+    proxy="${proxy:-$prompt_proxy_default}"
+    [[ -z "$proxy" ]] || break
+    _warn "Proxy URI or YAML path is required" >&2
+  done
   raw_proxy_input="$proxy"
 
   if proxy_chain_yaml="$(_dk_yaml_file_abs "$proxy" 2>/dev/null)"; then
@@ -985,7 +992,7 @@ _dk_cmd_create() {
     _dk_cmd_setup || return 1
   fi
   _dk_load_env
-  _dk_prepare_ssh_password_env
+  _dk_prepare_ssh_password_env || return 1
   echo ""
   if _dk_should_build_local; then
     _dk_build_runtime_image_locally || return 1
@@ -1019,7 +1026,7 @@ _dk_cmd_start() {
     _dk_preserve_existing_compose_project || return 1
     _dk_pinned_compose_project="$_dk_preserved_compose_project"
   fi
-  _dk_prepare_ssh_password_env
+  _dk_prepare_ssh_password_env || return 1
   current_state="$(_dk_container_state)"
   net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
   local dind_on=0 dind_state="running"
@@ -1221,8 +1228,17 @@ _dk_net_set_proxy() {
   local had_prev_env=0 prev_had_proxy=0 k=""
   local -a env_ops=() rollback_ops=()
   local saved_msg=""
+  if [[ "$raw_proxy" == --stdin ]]; then
+    raw_proxy=""
+    if [[ -t 0 ]]; then
+      raw_proxy="$(_dk_prompt_secret "Proxy URI or Mihomo YAML path (input hidden)")" || return 1
+    else
+      IFS= read -r raw_proxy || [[ -n "$raw_proxy" ]] || return 1
+      raw_proxy="${raw_proxy%$'\r'}"
+    fi
+  fi
   if [[ -z "$raw_proxy" ]]; then
-    _err "Usage: cac docker net proxy <proxy_uri|mihomo.yaml>"
+    _err "Usage: cac docker net proxy <proxy_uri|mihomo.yaml|--stdin>"
     return 1
   fi
   _dk_init || return 1
@@ -1426,6 +1442,7 @@ Usage: cac docker net <subcommand>
 
   restart [proxy|yaml]  Hot-restart ONLY the network gateway (main container stays running)
   proxy <proxy|yaml>    Update proxy URI or Mihomo YAML and hot-restart ONLY the gateway
+  proxy --stdin         Read one URI or YAML path privately from stdin or a hidden prompt
   status                Show gateway container, TUN, kill-switch, IPv6, and SSH forwarding state
   logs                  Follow network gateway container logs
 EOF

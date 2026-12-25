@@ -531,7 +531,7 @@ playwright_headed_probe() {
 cd "$repo_root"
 
 # Verify published docker-compose.yml rendered JSON matches hardened baseline (no drift between compose and integration).
-compose_json="$(CAC_WORKSPACE_HOST="$repo_root" docker compose -f docker/docker-compose.yml config --format json)"
+compose_json="$(CAC_MEM_LIMIT="" CAC_WORKSPACE_HOST="$repo_root" docker compose -f docker/docker-compose.yml config --format json)"
 python3 - "$compose_json" <<'PY'
 import json, sys
 
@@ -545,7 +545,8 @@ for secret_key in ("PROXY_URI", "CAC_SINGBOX_CONFIG_B64"):
     assert secret_key not in (net.get("environment") or {}), f"{secret_key} leaked in net compose environment"
 for secret_key in ("CAC_SSH_PASSWORD", "CAC_ROOT_PASSWORD", "CAC_ROOT_PASSWORD_HASH"):
     assert secret_key not in (cac.get("environment") or {}), f"{secret_key} leaked in cac compose environment"
-assert net.get("mem_limit") and cac.get("mem_limit"), "mem_limit must be configured on both services"
+assert net.get("mem_limit"), "net must have a memory limit"
+assert int(cac["mem_limit"]) == 16 * 1024**3, "workstation must default to 16 GiB"
 assert net.get("pids_limit") and cac.get("pids_limit"), "pids_limit must be configured on both services"
 assert "systempaths=unconfined" in (cac.get("security_opt") or []), "cac must set security_opt: systempaths=unconfined"
 PY

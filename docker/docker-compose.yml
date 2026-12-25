@@ -89,7 +89,7 @@ services:
     depends_on:
       net:
         condition: service_healthy
-    mem_limit: ${CAC_MEM_LIMIT:-8g}
+    mem_limit: ${CAC_MEM_LIMIT:-16g}
     shm_size: ${CAC_SHM_SIZE:-2g}
     pids_limit: ${CAC_PIDS_LIMIT:-2048}
     cap_drop:
