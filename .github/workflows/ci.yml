@@ -40,6 +40,12 @@ jobs:
             scripts/integration-docker.sh \
             scripts/setup-agy-permissions.sh \
             tests/test_shell_modules.sh \
+            tests/shell/_common.sh \
+            tests/shell/01_config.sh \
+            tests/shell/02_lifecycle.sh \
+            tests/shell/03_mounts_runtime.sh \
+            tests/shell/04_migrate_install.sh \
+            tests/shell/05_clipboard.sh \
             src/utils.sh \
             src/cmd_self.sh \
             src/cmd_docker_common.sh \

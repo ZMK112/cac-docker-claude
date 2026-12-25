@@ -79,6 +79,12 @@ bash_syntax_files=(
   docker/cac-check
   docker/cac-cpp-check
   tests/test_shell_modules.sh
+  tests/shell/_common.sh
+  tests/shell/01_config.sh
+  tests/shell/02_lifecycle.sh
+  tests/shell/03_mounts_runtime.sh
+  tests/shell/04_migrate_install.sh
+  tests/shell/05_clipboard.sh
 )
 for syntax_file in "${bash_syntax_files[@]}"; do
   if ! bash -n "$syntax_file"; then
