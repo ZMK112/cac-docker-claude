@@ -64,6 +64,9 @@ bash_syntax_files=(
   src/cmd_self.sh
   src/cmd_docker_common.sh
   src/cmd_docker_env.sh
+  src/cmd_docker_runtime_images.sh
+  src/cmd_docker_runtime_compose.sh
+  src/cmd_docker_runtime_ready.sh
   src/cmd_docker_runtime.sh
   src/cmd_docker_ports.sh
   src/cmd_docker_clip.sh

@@ -290,7 +290,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
   ! grep -q 'chmod -R u+rwX,g+rwX' "$repo_root/docker/entrypoint.sh"
   grep -q 'append_runtime_export HOSTNAME "\$CAC_HOSTNAME"' "$repo_root/docker/entrypoint.sh"
   grep -q 'CAC_FAKE_USER' "$repo_root/docker/entrypoint.sh"
-  grep -q 'CAC_AGENT_CACHE_BUST' "$repo_root/src/cmd_docker_runtime.sh"
+  grep -q 'CAC_AGENT_CACHE_BUST' "$repo_root/src/cmd_docker_runtime_images.sh"
   grep -q 'helper_listen_port=18080' "$repo_root/src/cmd_docker_ports.sh"
   grep -q 'systempaths=unconfined' "$repo_root/docker/docker-compose.yml"
 )
