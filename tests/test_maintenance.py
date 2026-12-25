@@ -1,5 +1,6 @@
 import importlib.util
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -76,6 +77,44 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(len(bench.regressions(base, bad)), 2)
         with self.assertRaises(ValueError):
             bench.regressions(base, dict(base, host="Darwin"))
+
+        sc_base = {
+            "host": "Linux",
+            "scenarios": {
+                "status_dind_on": {"warmed_median_ms": 100.0, "docker_calls_total": 4},
+            },
+        }
+        self.assertFalse(bench.regressions(sc_base, sc_base))
+        sc_slow = {
+            "host": "Linux",
+            "scenarios": {
+                "status_dind_on": {"warmed_median_ms": 130.0, "docker_calls_total": 4},
+            },
+        }
+        self.assertEqual(len(bench.regressions(sc_base, sc_slow)), 1)
+        sc_more_calls = {
+            "host": "Linux",
+            "scenarios": {
+                "status_dind_on": {"warmed_median_ms": 100.0, "docker_calls_total": 5},
+            },
+        }
+        self.assertEqual(len(bench.regressions(sc_base, sc_more_calls)), 1)
+
+    def test_benchmark_cache_suite_and_call_log_parser(self):
+        cache_res = bench.run_cache_suite()
+        cases = cache_res["cases"]
+        for prefix in ("env", "clip"):
+            self.assertTrue(cases[f"{prefix}:consecutive_30"]["ok"])
+            self.assertEqual(cases[f"{prefix}:consecutive_30"]["python_parses"], 1)
+            for name in ("same_length_overwrite", "atomic_replace", "symlink_switch"):
+                self.assertTrue(cases[f"{prefix}:{name}"]["ok"], f"{prefix}:{name}")
+                self.assertGreaterEqual(cases[f"{prefix}:{name}"]["python_parses"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "calls.log"
+            log_path.write_text("compose ps\ninspect\ncompose ps\nimage inspect\n", encoding="utf-8")
+            total, comp, by_cmd = bench.parse_docker_call_log(log_path)
+            self.assertEqual((total, comp), (4, 2))
+            self.assertEqual(by_cmd, {"compose ps": 2, "image inspect": 1, "inspect": 1})
 
     def test_release_preview(self):
         for args, expected in [(["v99.0.0"], 0), (["v99.0.0", "--deploy"], 2),
