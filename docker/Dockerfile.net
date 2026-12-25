@@ -59,6 +59,7 @@ COPY --chmod=0755 --from=singbox-fetch /out/sing-box /usr/local/bin/sing-box
 COPY docker/lib/__init__.py \
      docker/lib/__main__.py \
      docker/lib/config.py \
+     docker/lib/dns_probe.py \
      docker/lib/dotenv.py \
      docker/lib/protocols.py \
      docker/lib/singbox.py \

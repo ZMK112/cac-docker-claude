@@ -1419,5 +1419,71 @@ EOF
   # (d) Bash 3.2 compatibility guard on cmd_docker_env.sh and cmd_docker_clip*.sh
   ! grep -En 'declare[[:space:]]+-A|mapfile|readarray|\$\{[A-Za-z_][A-Za-z0-9_]*,,|\$\{[A-Za-z_][A-Za-z0-9_]*\^\^' \
     "$repo_root/src/cmd_docker_env.sh" "$repo_root/src/cmd_docker_clip.sh" \
-    "$repo_root/src/cmd_docker_clip_install.sh" "$repo_root/src/cmd_docker_clip_daemon.sh"
+    "$repo_root/src/cmd_docker_clip_install.sh" "$repo_root/src/cmd_docker_clip_daemon.sh" \
+    "$repo_root/src/cmd_docker_net.sh" "$repo_root/src/cmd_docker_setup.sh" "$repo_root/src/cmd_docker_diag.sh"
+)
+
+# 63. `cac docker net dns` & `cac docker direct dns` subcommands + FakeIP warning + check --verbose help.
+(
+  t63="$tmp_dir/dns_cli"
+  mkdir -p "$t63/docker/lib"
+  cp "$repo_root/docker/docker-compose.yml" "$repo_root/docker/docker-compose.no-ipv6-sysctls.yml" "$t63/docker/"
+  cp "$repo_root/docker/lib/dotenv.py" "$t63/docker/lib/dotenv.py"
+  cat > "$t63/docker/.env" <<'EOF'
+PROXY_URI=socks5h://host.docker.internal:17891
+CAC_PROXY_CONFIG_KIND=uri
+CAC_CONTAINER_NAME=cac-dns-cli-missing
+CAC_NET_CONTAINER_NAME=cac-dns-net-missing
+EOF
+
+  export CAC_DOCKER_DIR="$t63/docker"
+  export CAC_ROOT="$repo_root"
+  export CAC_DOCKER_BUILD_LOCAL=0
+  export CAC_SKIP_FAKEIP_PROBE=1
+
+  # (a) `cac docker net dns` mode switches + validation
+  "$repo_root/cac" docker net dns hijack >/dev/null
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get CAC_PROXY_DNS_MODE)" == "hijack" ]]
+  ! python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get DNS_SERVER >/dev/null 2>&1
+
+  "$repo_root/cac" docker net dns doh >/dev/null
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get CAC_PROXY_DNS_MODE)" == "doh" ]]
+
+  "$repo_root/cac" docker net dns https://dns.google/dns-query >/dev/null
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get DNS_SERVER)" == "https://dns.google/dns-query" ]]
+
+  "$repo_root/cac" docker net dns auto >/dev/null
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get CAC_PROXY_DNS_MODE)" == "auto" ]]
+  ! python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get DNS_SERVER >/dev/null 2>&1
+
+  # Refuses local or query-string DoH for remote-dns
+  ! "$repo_root/cac" docker net dns local >/dev/null 2>&1
+  ! "$repo_root/cac" docker net dns "https://dns.example/dns-query?foo=1" >/dev/null 2>&1
+
+  # (b) `cac docker direct dns` sets DoH, resets cleanly, and rejects local
+  "$repo_root/cac" docker direct dns https://223.5.5.5/dns-query >/dev/null
+  [[ "$(python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get CAC_DIRECT_DNS_SERVER)" == "https://223.5.5.5/dns-query" ]]
+  ! "$repo_root/cac" docker direct dns local >/dev/null 2>&1
+  "$repo_root/cac" docker direct dns reset >/dev/null
+  ! python3 "$repo_root/docker/lib/dotenv.py" "$t63/docker/.env" get CAC_DIRECT_DNS_SERVER >/dev/null 2>&1
+
+  # (c) FakeIP notice triggers actionable warning when probe reports 198.18.0.0/15
+  fakeip_out="$(
+    CAC_SKIP_FAKEIP_PROBE=0 bash -euo pipefail -c '
+      export CAC_ROOT="$1" CAC_DOCKER_DIR="$2"
+      source "$1/src/utils.sh"
+      source "$1/src/cmd_docker_common.sh"
+      source "$1/src/cmd_docker_env.sh"
+      source "$1/src/cmd_docker_setup.sh"
+      _dk_probe_direct_dns_fakeip_tsv() { printf "1\t0\tdirect-dns (127.0.0.11:53) returned FakeIP 198.18.0.42 for example.com\n"; }
+      rc=0
+      _dk_direct_check_fakeip_notice "127.0.0.11" 0 || rc=$?
+      [[ "$rc" -eq 2 ]]
+    ' _ "$repo_root" "$t63/docker" 2>&1
+  )"
+  grep -q 'FakeIP (198.18.0.0/15) detected' <<<"$fakeip_out"
+  grep -q 'cac docker direct dns https://223.5.5.5/dns-query' <<<"$fakeip_out"
+
+  # (d) `cac docker check --help` exposes --verbose|-v
+  "$repo_root/cac" docker check --help | grep -q -- '--verbose|-v'
 )

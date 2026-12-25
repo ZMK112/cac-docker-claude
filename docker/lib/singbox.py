@@ -16,7 +16,9 @@ LINK_LOCAL_V4_NET = ipaddress.ip_network("169.254.0.0/16")
 LINK_LOCAL_V6_NET = ipaddress.ip_network("fe80::/10")
 V4_MAPPED_LINK_LOCAL_V6_NET = ipaddress.ip_network("::ffff:169.254.0.0/112")
 V4_MAPPED_ALIBABA_IMDS_V6_NET = ipaddress.ip_network("::ffff:100.100.100.200/128")
+ALIBABA_IMDS_V4_ADDR = ipaddress.ip_address("100.100.100.200")
 TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+LOCAL_HOST_ALIASES: frozenset[str] = frozenset({"localhost", "host.docker.internal"})
 ALLOWED_INTERNAL_V4_NETS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -108,6 +110,44 @@ def is_ip_address(value: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _is_local_lan_proxy_ip(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip == ALIBABA_IMDS_V4_ADDR or ip in LINK_LOCAL_V4_NET or ip.is_unspecified:
+            return False
+        return any(ip in net for net in ALLOWED_INTERNAL_V4_NETS)
+    if ip in LINK_LOCAL_V6_NET or ip.is_unspecified:
+        return False
+    if ip.ipv4_mapped is not None:
+        return _is_local_lan_proxy_ip(str(ip.ipv4_mapped))
+    return any(ip in net for net in ALLOWED_INTERNAL_V6_NETS)
+
+
+def is_local_or_lan_proxy_host(raw_host: str, resolved_host: str = "") -> bool:
+    """Return True if proxy host is a local alias (localhost / host.docker.internal) or safe local/LAN IP."""
+    for candidate in (raw_host, resolved_host):
+        host = (candidate or "").strip().rstrip(".").lower()
+        if not host:
+            continue
+        if host in LOCAL_HOST_ALIASES:
+            return True
+        if _is_local_lan_proxy_ip(host):
+            return True
+    return False
+
+
+def is_local_smart_proxy_candidate(proxy: ProxyConfig, *, raw_server: str = "") -> bool:
+    """Return True if *proxy* is a plaintext local/LAN SOCKS5 or HTTP proxy suitable for port-53 hijack."""
+    if proxy.type not in {"socks5", "http"}:
+        return False
+    if proxy.tls:
+        return False
+    return is_local_or_lan_proxy_host(raw_server or proxy.server, proxy.server)
 
 
 def dns_server(
@@ -500,7 +540,13 @@ def build_outbound(
         raise ValueError(f"Unsupported proxy type for sing-box: {proxy.type}")
     out = builder(proxy, tag)
     if "connect_timeout" not in out:
-        out["connect_timeout"] = os.environ.get("CAC_OUTBOUND_CONNECT_TIMEOUT", "").strip() or "5s"
+        env_timeout = os.environ.get("CAC_OUTBOUND_CONNECT_TIMEOUT", "").strip()
+        if env_timeout:
+            out["connect_timeout"] = env_timeout
+        elif is_local_smart_proxy_candidate(proxy):
+            out["connect_timeout"] = "2s"
+        else:
+            out["connect_timeout"] = "5s"
     if proxy.type != "hysteria2" and (
         bool(proxy.extra.get("tfo")) or os.environ.get("CAC_OUTBOUND_TFO", "").strip() == "1"
     ):

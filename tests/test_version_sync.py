@@ -75,6 +75,7 @@ class VersionSyncTests(unittest.TestCase):
             "docker/lib/sync_tree.py",
             "docker/lib/protocols.py",
             "docker/lib/singbox.py",
+            "docker/lib/dns_probe.py",
             "docker/lib/config.py",
             "docker/lib/mihomo.py",
             "src/fingerprint-hook.js",

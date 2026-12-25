@@ -142,12 +142,12 @@ cac migrate --lan      # Update CLI from internal Gitea first, then run full mig
 | `cac docker stop` | Stop containers without deleting data. | 停止容器，不删除数据。 |
 | `cac docker restart [net]` | Restart stack & remount `/workspace`, or pass `net` to restart ONLY the gateway without stopping the workstation. | 重启栈并重挂 `/workspace`；加 `net` 只重启网关容器，主容器不断会话自动重连。 |
 | `cac docker net proxy --stdin` | Read one URI or YAML path from stdin. Interactive input is hidden. Use this for credentials to keep them out of shell history and command arguments. | 从标准输入读取一行代理链接或 YAML 路径，交互输入不回显。含密码的链接建议用此方式，避免进入命令历史和进程参数。 |
-| `cac docker net <restart\|proxy\|status\|logs>` | Hot-restart ONLY the network gateway (auto-reloading Mihomo YAML), switch proxy URI/YAML on the fly, or inspect gateway TUN/kill-switch/logs without stopping the main container. | 独立管理/热重启网络网关容器（支持直接 `net restart`、`net proxy <代理\|YAML>` 热切换代理、`net status` 与 `net logs`），主容器不断会话。 |
+| `cac docker net <restart\|proxy\|dns\|status\|logs>` | Hot-restart ONLY the network gateway (auto-reloading Mihomo YAML), switch proxy URI/YAML or remote DNS mode (`auto`/`hijack`/`doh`/`<url>`) on the fly, or inspect gateway TUN/DNS/kill-switch/logs without stopping the main container. | 独立管理/热重启网络网关容器（支持 `net restart`、`net proxy <代理\|YAML>`、`net dns <auto\|hijack\|doh\|URL>`、`net status` 与 `net logs`），主容器不断会话。 |
 | `cac docker dind <on\|off\|status\|logs\|prune>` | Manage isolated Docker-in-Docker sidecar (enabled by default: `privileged` on macOS VM, `rootless` on native Linux; dedicated `cac_dind_lan` + Unix socket volume, `/workspace`-only mount, zero host `docker.sock`). | 管理隔离 Docker-in-Docker 侧车容器（默认开启：macOS 为 `privileged`，原生 Linux 为 `rootless`；独立 `cac_dind_lan` 内网与专用 Unix socket 卷、仅挂 `/workspace`，不暴露宿主机 `docker.sock`）。 |
 | `cac docker cpp <on\|off\|status>` | Toggle the optional pinned C++ development toolchain image (`GCC 13.3.0`, `CMake 4.3.5`, `Ninja 1.11.1`, `Conan 2.32.0`, `clangd`/`clang-format`/`clang-tidy 19.1.1`, `gdb 15.1`, `perf 6.8.x`, `Valgrind 3.22.0`, `hyperfine 1.18.0`, `heaptrack 1.5.0`, `strace 6.8`, `nvim 0.12.7`, etc.; off by default). | 按需开启/关闭可选 C++ 开发工具链镜像（含固定版本 `GCC 13.3.0`、`CMake 4.3.5`、`Ninja 1.11.1`、`Conan 2.32.0`、`clangd`/`clang-format`/`clang-tidy 19.1.1`、`gdb 15.1`、`perf 6.8.x`、`Valgrind 3.22.0`、`hyperfine 1.18.0`、`heaptrack 1.5.0`、`strace 6.8`、`nvim 0.12.7` 等，默认关闭）。 |
 | `cac docker enter` | Open a shell inside the clean workstation container. | 进入干净主容器 Shell。 |
 | `cac docker root [cmd]` | Open a root shell or run an admin command inside the workstation from the host. | 从宿主机以 root 进入主容器或执行管理命令（如 `apt-get`）。 |
-| `cac docker check` | Verify gateway TUN, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, exit IP, `[YTP]` YouTube Premium region availability, single `claude`, SSH, and traces. | 诊断网关 TUN、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、出口 IP、`[YTP]` YouTube Premium 地区可用性、单路径 `claude` 与 SSH。 |
+| `cac docker check [--quick] [--verbose]` | Verify gateway TUN, active DNS mode & FakeIP checks, workstation `[ISOL]` cleanliness, `[DESK]` virtual desktop/clipboard, `[SUDO]` password protection, DNS, per-phase `[HTTP]`/`[EXIT]` latency (`dns`/`tcp`/`tls`/`ttfb`), `[YTP]` YouTube Premium region availability, single `claude`, SSH, and traces. | 诊断网关 TUN、DNS 模式与 FakeIP 冲突检测、主容器 `[ISOL]` 无代理痕迹、`[DESK]` 虚拟桌面/剪贴板、`[SUDO]` 密码保护、DNS、分阶段耗时（`dns`/`tcp`/`tls`/`ttfb`）、出口 IP、`[YTP]` YouTube Premium 地区可用性、单路径 `claude` 与 SSH。 |
 | `cac docker stats [--watch] [--alerts]` | Show CPU, memory, I/O and PID counts for this stack. | 查看当前项目容器资源，添加 `--watch` 持续监测。 |
 | `cac docker disk` | Show Docker host storage totals. | 查看 Docker 主机磁盘占用。 |
 | `cac docker clean [--dry-run]` | Preview unused release tags. Keep the newest two per repository and images referenced by containers. | 默认只预览，保留每个仓库最新两个正式版本及容器引用的镜像。 |
@@ -156,7 +156,7 @@ cac migrate --lan      # Update CLI from internal Gitea first, then run full mig
 | `cac clip` / `cac docker clip` | Manage host or remote-SSH image & file clipboard sync without requiring local Docker (`connect`/`start`/`stop`/`push`/`check`/`status`/`build`). | 管理宿主机或远程 SSH 客户端图片与文件剪贴板同步（无需本机安装 Docker，支持 `connect`/`start`/`stop`/`push`/`check`/`status`/`build`）。 |
 | `cac docker logs [main\|net\|dind]` | Follow workstation (default), gateway (`net`), or DinD (`dind`) logs. | 跟随主容器、网关容器（`net`）或 DinD（`dind`）日志。 |
 | `cac docker mount` | Manage extra host-directory mounts (`add` / `ls` / `rm`). | 管理额外挂载目录。 |
-| `cac docker direct` | Manage domain keywords using direct DNS and direct route (`add` / `ls` / `rm`). | 管理直连 DNS 与直连路由的域名关键词。 |
+| `cac docker direct` | Manage domain keywords and direct DNS server (`add` / `ls` / `rm` / `dns`). | 管理直连域名关键词与直连 DNS（含 FakeIP 冲突检测与一键切换 DoH）。 |
 | `cac docker port` | Forward a localhost port to the workstation container (`<port>` / `list` / `stop`). | 把本机端口转发到主容器。 |
 | `cac update [--lan]` / `cac docker update` | Update from GitHub Release or internal Gitea (`--lan`) with rollback on failure. | 从 GitHub Release 或内网 Gitea（`--lan`）原子更新，失败自动回滚。 |
 | `cac migrate [--dry-run] [--update\|--lan]` | Audit and migrate older `v0.1.x` / `v0.2.x` layouts, `.env`, `.secrets`, and containers with automatic config backup while preserving `data/`. | 一键检测并迁移旧版（`v0.1.x` / 旧 `v0.2.x`）安装目录、`.env`、`.secrets` 与容器栈（自动备份配置并保留 `data/` 登录态，支持 `--dry-run` 预览与 `--lan` 联更迁移）。 |
@@ -181,12 +181,24 @@ hysteria2://...   (or hy2://...)
 
 Loopback addresses (`127.0.0.1` / `localhost`) are rewritten to `host.docker.internal` automatically (mapped via `extra_hosts: host-gateway` inside the `net` gateway). On Linux hosts, ensure the host proxy listens on `0.0.0.0` (or the Docker bridge interface) so `host.docker.internal` can reach it.
 
-### Direct Domains (EAA / Internal)
+### Low-Latency Local/LAN Proxy DNS (`CAC_PROXY_DNS_MODE`)
 
-Manage domains that bypass the proxy and resolve via direct DNS (`127.0.0.11` on the gateway by default):
+When `PROXY_URI` points to a local/LAN smart proxy (`host.docker.internal` or RFC1918 `socks5`/`http` with `port 53 -> hijack-dns`), the gateway defaults to `CAC_PROXY_DNS_MODE=auto`: at startup it probes `tcp://1.1.1.1:53` **strictly through the upstream proxy** (`detour: "proxy"`, zero direct WAN leak), rejects FakeIP (`198.18.0.0/15`) or slow/non-hijacked responses, and automatically switches to `tcp://1.1.1.1:53` via proxy when local DNS hijack + cache is confirmed (falling back seamlessly to `https://1.1.1.1/dns-query` for bare/remote proxies). Container `/etc/resolv.conf` uses `options ndots:0 timeout:2 attempts:2` to avoid 5-second stalls during upstream node reloads.
+
+```bash
+cac docker net dns status        # inspect active gateway DNS mode & probe/fallback status
+cac docker net dns auto          # auto-detect local/LAN port-53 hijack (default)
+cac docker net dns hijack        # force port-53 hijack via proxy (still falls back on FakeIP/error)
+cac docker net dns doh           # force remote DoH (https://1.1.1.1/dns-query) via proxy
+```
+
+### Direct Domains (EAA / Internal) & FakeIP Guard
+
+Manage domains that bypass the proxy and resolve via direct DNS (`127.0.0.11` on the gateway by default). If the host runs a transparent FakeIP proxy (e.g. Clash Verge / Mihomo TUN returning `198.18.0.0/15`), `cac docker direct add`, gateway startup, and `cac docker check` detect the conflict and recommend switching direct DNS to an IP-literal DoH server (strictly scoped to direct keywords; non-direct domains still resolve 100% via proxy):
 
 ```bash
 cac docker direct add akamai-access.com timeresearch rockbund
+cac docker direct dns https://223.5.5.5/dns-query
 cac docker direct ls
 cac docker direct rm timeresearch
 ```

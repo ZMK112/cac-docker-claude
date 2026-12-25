@@ -2,10 +2,10 @@
 # shellcheck disable=SC2154  # globals are defined in sibling src/cmd_docker_*.sh modules
 
 _dk_run_cac_check() {
-  local quick_flag="${1:-}" runtime_user
+  local runtime_user
   runtime_user="$(_dk_runtime_user_name)"
   _dk_compose exec -T -u "$runtime_user" "$_dk_service" \
-    timeout 90 sh -c 'unset CAC_GATEWAY_IP; exec /usr/local/bin/cac-check "$@"' _ ${quick_flag:+"$quick_flag"}
+    timeout 90 sh -c 'unset CAC_GATEWAY_IP; exec /usr/local/bin/cac-check "$@"' _ "$@"
 }
 
 _dk_stats_alerts() {
@@ -133,12 +133,13 @@ _dk_check_exit_ipv4() {
 }
 
 _dk_cmd_check() {
-  local quick_arg=""
+  local quick_arg="" verbose_arg=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --quick) quick_arg="--quick"; shift ;;
+      -v|--verbose) verbose_arg="--verbose"; shift ;;
       -h|--help)
-        echo "Usage: cac docker check [--quick]"
+        echo "Usage: cac docker check [--quick] [--verbose|-v]"
         return 0
         ;;
       *)
@@ -173,8 +174,54 @@ _dk_cmd_check() {
   net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
   if [[ "$net_state" == "running" ]]; then
     if [[ "$singbox_enabled" == "1" ]]; then
-      if _dk_compose exec -T "$_dk_net_service" sh -c 'if [ -x /usr/local/bin/net-entrypoint.sh ] && grep -q -- "--healthcheck" /usr/local/bin/net-entrypoint.sh 2>/dev/null; then /usr/local/bin/net-entrypoint.sh --healthcheck; else ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; fi' 2>/dev/null; then
+      local _gw_check_out="" _gw_check_rc=0 _gw_dns_line="" _gw_fakeip="0" _gw_fakeip_detail="" _gw_direct_dns="" _gw_line=""
+      _gw_check_out="$(_dk_compose exec -T "$_dk_net_service" sh -c '
+        if [ -x /usr/local/bin/net-entrypoint.sh ] && grep -q -- "--healthcheck" /usr/local/bin/net-entrypoint.sh 2>/dev/null; then
+          /usr/local/bin/net-entrypoint.sh --healthcheck || exit 1
+        else
+          ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1 || exit 1
+        fi
+        if [ -r /run/cac-net/status.json ]; then
+          python3 -c '\''
+import json
+d = json.load(open("/run/cac-net/status.json"))
+rd_cfg = d.get("remote_dns_configured_mode", "")
+rd_mode = d.get("remote_dns_mode", "")
+rd_srv = d.get("remote_dns_server", "")
+rd_fb = d.get("remote_dns_fallback_reason", "")
+rd_ms = d.get("remote_dns_probe_ms", "")
+if rd_mode and rd_mode != "none":
+    lbl = ("%s -> %s" % (rd_cfg, rd_mode)) if (rd_cfg and rd_cfg != rd_mode) else rd_mode
+    parts = [rd_srv + " via proxy"] if rd_srv else []
+    if rd_ms:
+        parts.append("probe " + str(rd_ms) + "ms")
+    if rd_fb:
+        parts.append("fallback: " + rd_fb)
+    print("DNS=" + lbl + ((" (" + ", ".join(parts) + ")") if parts else ""))
+dd_srv = d.get("direct_dns_server", "")
+if dd_srv:
+    print("DIRECT_DNS=" + dd_srv)
+if d.get("direct_dns_fakeip") is True:
+    print("DIRECT_FAKEIP=1")
+    print("DIRECT_FAKEIP_DETAIL=" + str(d.get("direct_dns_fakeip_detail", "")))
+'\'' 2>/dev/null || true
+        fi
+      ' 2>/dev/null | tr -d '\r')" || _gw_check_rc=$?
+      if [[ "$_gw_check_rc" -eq 0 ]]; then
         _ok "Gateway running and healthy in ${_dk_net_service} (${net_actual_platform:-unknown})"
+        while IFS= read -r _gw_line; do
+          case "$_gw_line" in
+            DNS=*) _gw_dns_line="${_gw_line#DNS=}" ;;
+            DIRECT_DNS=*) _gw_direct_dns="${_gw_line#DIRECT_DNS=}" ;;
+            DIRECT_FAKEIP=*) _gw_fakeip="${_gw_line#DIRECT_FAKEIP=}" ;;
+            DIRECT_FAKEIP_DETAIL=*) _gw_fakeip_detail="${_gw_line#DIRECT_FAKEIP_DETAIL=}" ;;
+          esac
+        done <<<"$_gw_check_out"
+        [[ -n "$_gw_dns_line" ]] && _info "Gateway DNS: ${_gw_dns_line}"
+        if [[ "$_gw_fakeip" == "1" ]]; then
+          _warn "Direct DNS (${_gw_direct_dns:-127.0.0.11}) returned FakeIP (198.18.0.0/15): ${_gw_fakeip_detail:-direct keywords will be blocked by ip_is_private: reject}"
+          _info "Fix without leaking non-direct DNS: \033[1mcac docker direct dns https://223.5.5.5/dns-query\033[0m"
+        fi
       else
         _err "Gateway running, but healthcheck failed (backend/kill-switch not active)"
         rc=1
@@ -211,11 +258,15 @@ _dk_cmd_check() {
     _cac_check_tmp="$(mktemp 2>/dev/null || true)"
   fi
 
+  local -a _cac_check_args=()
+  [[ -n "$quick_arg" ]] && _cac_check_args+=("$quick_arg")
+  [[ -n "$verbose_arg" ]] && _cac_check_args+=("$verbose_arg")
+
   if [[ -n "$_cac_check_tmp" ]]; then
-    _dk_run_cac_check "$quick_arg" | tee "$_cac_check_tmp" || _cac_check_rc=$?
+    _dk_run_cac_check ${_cac_check_args[@]+"${_cac_check_args[@]}"} | tee "$_cac_check_tmp" || _cac_check_rc=$?
     [[ "$_cac_check_rc" -eq 0 ]] || rc=1
   else
-    _dk_run_cac_check "$quick_arg" || rc=1
+    _dk_run_cac_check ${_cac_check_args[@]+"${_cac_check_args[@]}"} || rc=1
   fi
 
   ws_state="$(_dk_container_state 2>/dev/null || true)"

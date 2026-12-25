@@ -555,6 +555,71 @@ else:
 PY
 }
 
+_dk_docker_lib_root() {
+  local candidate="" docker_dir="" script_dir=""
+  docker_dir="$(_docker_dir 2>/dev/null || true)"
+  script_dir="$(_dk_script_dir 2>/dev/null || true)"
+  for candidate in \
+    "${docker_dir:-}" \
+    "${CAC_ROOT:+${CAC_ROOT}/docker}" \
+    "${script_dir:+${script_dir}/../docker}"
+  do
+    if [[ -n "$candidate" && -f "${candidate}/lib/singbox.py" && -f "${candidate}/lib/dns_probe.py" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_dk_validate_dns_server() {
+  local tag="$1" server="$2" detour="${3:-}" lib_root=""
+  lib_root="$(_dk_docker_lib_root 2>/dev/null || true)"
+  if [[ -z "$lib_root" ]]; then
+    _err "Cannot find Docker DNS validator library (docker/lib/dns_probe.py)"
+    return 1
+  fi
+  PYTHONPATH="$lib_root" python3 -m lib.dns_probe validate-dns --tag "$tag" --detour "$detour" -- "$server"
+}
+
+_dk_is_local_smart_proxy_uri() {
+  local proxy_uri="${1:-}" lib_root=""
+  [[ -n "$proxy_uri" ]] || return 1
+  lib_root="$(_dk_docker_lib_root 2>/dev/null || true)"
+  [[ -n "$lib_root" ]] || return 1
+  PROXY_URI="$proxy_uri" PYTHONPATH="$lib_root" python3 -m lib.dns_probe is-local-proxy >/dev/null 2>&1
+}
+
+_dk_probe_direct_dns_fakeip_tsv() {
+  local direct_dns="${1:-127.0.0.11}" lib_root="" probe_json="" net_state=""
+  [[ "${CAC_SKIP_FAKEIP_PROBE:-0}" == "1" ]] && return 1
+  lib_root="$(_dk_docker_lib_root 2>/dev/null || true)"
+  if declare -F _dk_compose >/dev/null 2>&1; then
+    net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  fi
+  if [[ "$net_state" == "running" ]]; then
+    probe_json="$(_dk_compose exec -T "$_dk_net_service" \
+      python3 -m ccimage.dns_probe check-fakeip --direct-dns "$direct_dns" --bootstrap-dns 127.0.0.11 --timeout 0.5 2>/dev/null || true)"
+  fi
+  if [[ -z "$probe_json" && -n "$lib_root" ]]; then
+    probe_json="$(PYTHONPATH="$lib_root" python3 -m lib.dns_probe check-fakeip --direct-dns "$direct_dns" --host-resolver --timeout 0.5 2>/dev/null || true)"
+  fi
+  [[ -n "$probe_json" ]] || return 1
+  python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+except Exception:
+    raise SystemExit(1)
+if not isinstance(d, dict):
+    raise SystemExit(1)
+fake = "1" if d.get("fakeip") else "0"
+bs_fake = "1" if d.get("bootstrap_fakeip") else "0"
+reason = str(d.get("reason") or "").replace("\t", " ").replace("\n", " ")
+print(f"{fake}\t{bs_fake}\t{reason}")
+' <<<"$probe_json" 2>/dev/null
+}
+
 _dk_mounts_tool() {
   local candidate="" docker_dir="" script_dir=""
   docker_dir="$(_docker_dir 2>/dev/null || true)"

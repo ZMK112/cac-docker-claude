@@ -7,9 +7,11 @@ FAIL="\033[31mFAIL\033[0m"
 INFO="\033[36minfo\033[0m"
 errors=0
 CAC_CHECK_QUICK=0
+CAC_CHECK_VERBOSE=0
 for _arg in "$@"; do
   case "$_arg" in
     --quick) CAC_CHECK_QUICK=1 ;;
+    -v|--verbose) CAC_CHECK_VERBOSE=1 ;;
   esac
 done
 
@@ -227,11 +229,41 @@ raise SystemExit(1)
 PY
 }
 
+_cac_fmt_curl_timing() {
+  local raw="${1:-}"
+  LC_ALL=C awk -F'|' -v s="$raw" '
+    BEGIN {
+      n = split(s, a, "|")
+      if (n < 5) exit 1
+      for (i = 1; i <= 5; i++) {
+        gsub(/,/, ".", a[i])
+        if (a[i] !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+      }
+      dns = int(a[1] * 1000 + 0.5)
+      tcp = int((a[2] - a[1]) * 1000 + 0.5)
+      if (tcp < 0) tcp = 0
+      tls = (a[3] + 0 > 0) ? int((a[3] - a[2]) * 1000 + 0.5) : 0
+      if (tls < 0) tls = 0
+      ttfb = int(a[4] * 1000 + 0.5)
+      tot = int(a[5] * 1000 + 0.5)
+      printf "dns=%dms tcp=%dms tls=%dms ttfb=%dms total=%dms", dns, tcp, tls, ttfb, tot
+    }
+  '
+}
+
 check_http() {
-  local code
-  code=$(timeout 10 curl -sL -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null)
-  if [ -n "$code" ] && [ "$code" -ge 200 ] && [ "$code" -lt 500 ]; then
-    echo "https://www.google.com → $code"
+  local url="${CAC_CHECK_HTTP_URL:-https://www.google.com}"
+  local meta="" code="" timing_raw="" timing=""
+  meta="$(timeout 10 curl -sL -o /dev/null -w '%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}' "$url" 2>/dev/null || true)"
+  code="${meta%%|*}"
+  timing_raw="${meta#*|}"
+  if [ -n "$code" ] && [[ "$code" =~ ^[0-9]+$ ]] && [ "$code" -ge 200 ] && [ "$code" -lt 500 ]; then
+    timing="$(_cac_fmt_curl_timing "$timing_raw" 2>/dev/null || true)"
+    if [ -n "$timing" ]; then
+      echo "${url} → ${code} [${timing}]"
+    else
+      echo "${url} → ${code}"
+    fi
   else
     return 1
   fi
@@ -246,15 +278,42 @@ _valid_exit_ipv4() {
 }
 
 check_exit_ip() {
-  local ip="" url=""
-  for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com https://ipinfo.io/ip; do
-    ip="$(timeout 8 curl -4 -sf --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+  local raw="" ip="" timing_raw="" timing="" url=""
+  local -a urls=(https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com https://ipinfo.io/ip)
+  if [[ -n "${CAC_CHECK_EXIT_URLS:-}" ]]; then
+    read -ra urls <<<"$CAC_CHECK_EXIT_URLS"
+  fi
+  for url in "${urls[@]}"; do
+    raw="$(timeout 8 curl -4 -sf --max-time 6 -w $'\n%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}' "$url" 2>/dev/null || true)"
+    [[ -n "$raw" ]] || continue
+    ip="$(printf '%s\n' "$raw" | head -n1 | tr -d '[:space:]')"
+    timing_raw="$(printf '%s\n' "$raw" | tail -n1 | tr -d '\r\n')"
     if _valid_exit_ipv4 "$ip"; then
-      echo "$ip"
+      timing="$(_cac_fmt_curl_timing "$timing_raw" 2>/dev/null || true)"
+      if [ -n "$timing" ]; then
+        echo "${ip} [${timing}]"
+      else
+        echo "$ip"
+      fi
       return 0
     fi
   done
   return 1
+}
+
+check_rtt_breakdown() {
+  local url="${CAC_CHECK_RTT_URL:-https://www.google.com/generate_204}"
+  local m1="" m2="" c1="" c2="" t1="" t2=""
+  m1="$(timeout 8 curl -4 -s -o /dev/null -w '%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}' "$url" 2>/dev/null || true)"
+  m2="$(timeout 8 curl -4 -s -o /dev/null -w '%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}' "$url" 2>/dev/null || true)"
+  c1="${m1%%|*}"
+  c2="${m2%%|*}"
+  [[ "$c1" =~ ^[0-9]+$ && "$c1" -ge 200 && "$c1" -lt 500 ]] || return 1
+  [[ "$c2" =~ ^[0-9]+$ && "$c2" -ge 200 && "$c2" -lt 500 ]] || return 1
+  t1="$(_cac_fmt_curl_timing "${m1#*|}" 2>/dev/null || true)"
+  t2="$(_cac_fmt_curl_timing "${m2#*|}" 2>/dev/null || true)"
+  [[ -n "$t1" && -n "$t2" ]] || return 1
+  echo "1st=[${t1}] 2nd(cached-dns)=[${t2}]"
 }
 
 check_geo() {
@@ -1108,6 +1167,9 @@ run_check "GEO"   "Exit geolocation check failed" _cac_par_read geo check_geo
 if [ "$CAC_CHECK_QUICK" -eq 0 ]; then
   run_check "YTP"   "YouTube Premium is not available in your country" _cac_par_read ytp check_youtube_premium
   run_info_check "SPD" "proxy speed unavailable" _cac_par_read spd check_proxy_speed
+fi
+if [ "$CAC_CHECK_VERBOSE" -eq 1 ]; then
+  run_info_check "RTT" "cold/warm latency probe unavailable" check_rtt_breakdown
 fi
 run_check "WS"    "Workspace is not writable by runtime user" check_workspace_write
 

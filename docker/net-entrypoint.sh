@@ -5,6 +5,7 @@ set -euo pipefail
 
 CAC_NET_READY_FILE="${CAC_NET_READY_FILE:-/run/cac-net/ready}"
 CAC_NET_STATUS_FILE="${CAC_NET_STATUS_FILE:-/run/cac-net/status.json}"
+CAC_NET_DNS_META_FILE="${CAC_NET_DNS_META_FILE:-/run/cac-net/dns-meta.json}"
 
 _net_pid1_starttime() {
   local stat_line="" rest=""
@@ -233,6 +234,7 @@ fi
 
 SINGBOX_ENABLE="${SINGBOX_ENABLE:-1}"
 DISABLE_IPV6="${DISABLE_IPV6:-1}"
+CAC_PROXY_DNS_MODE="${CAC_PROXY_DNS_MODE:-auto}"
 CAC_ENABLE_SSH="${CAC_ENABLE_SSH:-1}"
 CAC_SSH_CONTAINER_PORT="${CAC_SSH_CONTAINER_PORT:-22}"
 CAC_SSH_MAX_CONN="${CAC_SSH_MAX_CONN:-64}"
@@ -252,6 +254,14 @@ _NET_EFFECTIVE_BACKEND="none"
 _NET_BACKEND_PID=""
 _NET_TUN_DEV=""
 _NET_FALLBACK_REASON=""
+_NET_REMOTE_DNS_CONFIGURED_MODE="$CAC_PROXY_DNS_MODE"
+_NET_REMOTE_DNS_MODE="none"
+_NET_REMOTE_DNS_SERVER=""
+_NET_REMOTE_DNS_FALLBACK_REASON=""
+_NET_REMOTE_DNS_PROBE_MS=""
+_NET_DIRECT_DNS_SERVER=""
+_NET_DIRECT_DNS_FAKEIP="0"
+_NET_DIRECT_DNS_FAKEIP_DETAIL=""
 
 _SINGBOX_PID=""
 _SOCAT_PID=""
@@ -281,6 +291,13 @@ _net_valid_cidr() {
 
 [[ "$SINGBOX_ENABLE" == "0" || "$SINGBOX_ENABLE" == "1" ]] || { echo "SINGBOX_ENABLE must be 0 or 1" >&2; exit 1; }
 [[ "$DISABLE_IPV6" == "0" || "$DISABLE_IPV6" == "1" ]] || { echo "DISABLE_IPV6 must be 0 or 1" >&2; exit 1; }
+CAC_PROXY_DNS_MODE="$(printf '%s' "$CAC_PROXY_DNS_MODE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+[[ -n "$CAC_PROXY_DNS_MODE" ]] || CAC_PROXY_DNS_MODE="auto"
+case "$CAC_PROXY_DNS_MODE" in
+  auto|hijack|doh) ;;
+  *) echo "Invalid CAC_PROXY_DNS_MODE: ${CAC_PROXY_DNS_MODE} (expected auto, hijack, or doh)" >&2; exit 1 ;;
+esac
+_NET_REMOTE_DNS_CONFIGURED_MODE="$CAC_PROXY_DNS_MODE"
 [[ "$CAC_ENABLE_SSH" == "0" || "$CAC_ENABLE_SSH" == "1" ]] || { echo "CAC_ENABLE_SSH must be 0 or 1" >&2; exit 1; }
 [[ "$CAC_ENABLE_DIND" == "0" || "$CAC_ENABLE_DIND" == "1" ]] || { echo "CAC_ENABLE_DIND must be 0 or 1" >&2; exit 1; }
 [[ "$CAC_SSH_CONTAINER_PORT" =~ ^[1-9][0-9]*$ ]] && (( 10#$CAC_SSH_CONTAINER_PORT <= 65535 )) || {
@@ -298,7 +315,7 @@ fi
 
 mkdir -p /run/cac-net /etc/sing-box
 chmod 0700 /etc/sing-box
-rm -f "$CAC_NET_READY_FILE" "$CAC_NET_STATUS_FILE"
+rm -f "$CAC_NET_READY_FILE" "$CAC_NET_STATUS_FILE" "$CAC_NET_DNS_META_FILE"
 # Keep DNS recovery files across restarts. Only the live status belongs on tmpfs.
 if [[ "$CAC_NET_STATUS_FILE" == /run/cac-net/status.json && -d /run/cac-net/live ]]; then
   CAC_NET_STATUS_FILE=/run/cac-net/live/status.json
@@ -963,14 +980,23 @@ strip_pinned_proxy_hosts() {
 patch_gateway_singbox_config() {
   # Delegate to shared singbox.patch_gateway_config so URI mode and base64 Mihomo mode stay aligned.
   local cfg_path="$1" explicit_direct_dns="${2:-}" patch_tun_addr="${3:-}"
-  python3 - "$cfg_path" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" "$explicit_direct_dns" "$patch_tun_addr" <<'PY'
-import os, sys
+  python3 - "$cfg_path" "$CAC_GATEWAY_IP" "$CAC_LAN_SUBNET" "${CAC_ENABLE_DIND:-0}" "${CAC_DIND_GATEWAY_IP:-}" "${CAC_DIND_LAN_SUBNET:-}" "${CAC_DIND_IP:-}" "$explicit_direct_dns" "$patch_tun_addr" "${CAC_NET_DNS_META_FILE:-}" <<'PY'
+import json, os, sys, tempfile
 try:
     from ccimage.singbox import patch_gateway_config
 except ImportError:
     from lib.singbox import patch_gateway_config
+try:
+    from ccimage.dns_probe import probe_direct_dns_fakeip, sanitize_dns_display
+except ImportError:
+    try:
+        from lib.dns_probe import probe_direct_dns_fakeip, sanitize_dns_display
+    except ImportError:
+        probe_direct_dns_fakeip = None
+        def sanitize_dns_display(s: str) -> str:
+            return (s or "").strip()
 
-path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip, direct_dns, tun_addr = sys.argv[1:10]
+path, gw_ip, lan_subnet, dind_enabled_raw, dind_gw_ip, dind_lan_subnet, dind_ip, direct_dns, tun_addr, meta_out = sys.argv[1:11]
 allow_raw = os.environ["CAC_ALLOW_LAN_CIDRS"] if "CAC_ALLOW_LAN_CIDRS" in os.environ else None
 direct_kw_raw = os.environ["CAC_DIRECT_DOMAIN_KEYWORDS"] if "CAC_DIRECT_DOMAIN_KEYWORDS" in os.environ else None
 bootstrap_dns = os.environ.get("CAC_BOOTSTRAP_DNS_SERVER", "")
@@ -988,7 +1014,124 @@ patch_gateway_config(
     bootstrap_dns_server=bootstrap_dns,
     tun_address=tun_addr,
 )
+
+def _fmt_srv(entry: dict | None) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    stype = str(entry.get("type") or "").strip().lower()
+    host = str(entry.get("server") or "").strip()
+    port = entry.get("server_port")
+    path_s = str(entry.get("path") or "").strip()
+    if not stype:
+        return ""
+    if stype == "local" or not host:
+        return stype
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    default_ports = {"udp": 53, "tcp": 53, "tls": 853, "quic": 853, "https": 443, "h3": 443}
+    port_part = f":{port}" if port is not None and port != default_ports.get(stype) else ""
+    if stype in {"https", "h3"}:
+        return sanitize_dns_display(f"{stype}://{host_fmt}{port_part}{path_s or '/dns-query'}")
+    return sanitize_dns_display(f"{stype}://{host_fmt}{port_part}")
+
+with open(path, "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+dns_cfg = cfg.get("dns") or {}
+servers = dns_cfg.get("servers") or []
+remote_entry = next((s for s in servers if isinstance(s, dict) and s.get("tag") == "remote-dns"), None)
+direct_entry = next((s for s in servers if isinstance(s, dict) and s.get("tag") == "direct-dns"), None)
+remote_disp = _fmt_srv(remote_entry)
+direct_disp = _fmt_srv(direct_entry)
+has_direct_kw = any(
+    isinstance(r, dict) and bool(r.get("domain_keyword"))
+    for r in (dns_cfg.get("rules") or [])
+) or any(
+    isinstance(r, dict) and bool(r.get("domain_keyword")) and r.get("outbound") in {"direct", "internal-direct"}
+    for r in ((cfg.get("route") or {}).get("rules") or [])
+)
+
+direct_fakeip = False
+direct_fakeip_detail = ""
+if probe_direct_dns_fakeip is not None and os.environ.get("CAC_PROXY_DNS_PROBE", "0").strip() == "1" and has_direct_kw and direct_disp:
+    res = probe_direct_dns_fakeip(direct_disp, bootstrap_dns_server=bootstrap_dns, timeout=0.5)
+    if res.get("fakeip"):
+        direct_fakeip = True
+        direct_fakeip_detail = str(res.get("reason") or "direct-dns returned 198.18.0.0/15 FakeIP")
+        print(
+            f"Warning: {direct_fakeip_detail}; direct domain keywords will fail under ip_is_private: reject. "
+            "Fix: cac docker direct dns https://223.5.5.5/dns-query",
+            file=sys.stderr,
+        )
+
+if meta_out:
+    meta = {
+        "remote_dns_configured_mode": os.environ.get("CAC_PROXY_DNS_MODE", "auto").strip() or "auto",
+        "remote_dns_mode": "mihomo",
+        "remote_dns_server": remote_disp,
+        "remote_dns_fallback_reason": "",
+        "remote_dns_probe_ms": "",
+        "direct_dns_server": direct_disp,
+        "direct_dns_fakeip": direct_fakeip,
+        "direct_dns_fakeip_detail": direct_fakeip_detail,
+    }
+    parent = os.path.dirname(os.path.abspath(meta_out))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".dns-meta.", dir=parent)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp_path, meta_out)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 PY
+}
+
+load_dns_meta() {
+  local meta_file="${1:-$CAC_NET_DNS_META_FILE}" k="" v=""
+  [[ -r "$meta_file" ]] || return 0
+  while IFS= read -r -d '' k && IFS= read -r -d '' v; do
+    case "$k" in
+      remote_dns_configured_mode) _NET_REMOTE_DNS_CONFIGURED_MODE="$v" ;;
+      remote_dns_mode)            _NET_REMOTE_DNS_MODE="$v" ;;
+      remote_dns_server)          _NET_REMOTE_DNS_SERVER="$v" ;;
+      remote_dns_fallback_reason) _NET_REMOTE_DNS_FALLBACK_REASON="$v" ;;
+      remote_dns_probe_ms)        _NET_REMOTE_DNS_PROBE_MS="$v" ;;
+      direct_dns_server)          _NET_DIRECT_DNS_SERVER="$v" ;;
+      direct_dns_fakeip)          _NET_DIRECT_DNS_FAKEIP="$v" ;;
+      direct_dns_fakeip_detail)   _NET_DIRECT_DNS_FAKEIP_DETAIL="$v" ;;
+    esac
+  done < <(
+    python3 - "$meta_file" <<'PY' 2>/dev/null || true
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if isinstance(data, dict):
+    for key in (
+        "remote_dns_configured_mode",
+        "remote_dns_mode",
+        "remote_dns_server",
+        "remote_dns_fallback_reason",
+        "remote_dns_probe_ms",
+        "direct_dns_server",
+        "direct_dns_fakeip",
+        "direct_dns_fakeip_detail",
+    ):
+        val = data.get(key)
+        if key == "direct_dns_fakeip":
+            s = "1" if val is True else "0"
+        elif val is None:
+            s = ""
+        else:
+            s = str(val)
+        sys.stdout.write(f"{key}\0{s}\0")
+PY
+  )
 }
 
 compute_tun_dns() {
@@ -1032,7 +1175,7 @@ restore_pre_tun_resolv_conf() {
   if [[ -z "$orig_ns" || "$orig_ns" == "$tun_dns" || ( -n "$prev_tun_ns" && "$orig_ns" == "$prev_tun_ns" ) ]] || ! _net_valid_ipv4 "$orig_ns"; then
     orig_ns="127.0.0.11"
   fi
-  printf 'nameserver %s\noptions ndots:0\n' "$orig_ns" > "$resolv_file"
+  printf 'nameserver %s\noptions ndots:0 timeout:2 attempts:2\n' "$orig_ns" > "$resolv_file"
 }
 
 extract_b64_tun_v4_cidr() {
@@ -1236,13 +1379,19 @@ except Exception as exc:
     print(f"Failed to decode CAC_SINGBOX_CONFIG_B64: {exc}", file=sys.stderr)
     raise SystemExit(1)
 ' <<<"$_NET_SINGBOX_B64" > /etc/sing-box/config.json
-    patch_gateway_singbox_config /etc/sing-box/config.json "$_explicit_b64_direct_dns" "$_patch_b64_tun_cidr"
+    CAC_PROXY_DNS_MODE="$CAC_PROXY_DNS_MODE" CAC_PROXY_DNS_PROBE=1 \
+      patch_gateway_singbox_config /etc/sing-box/config.json "$_explicit_b64_direct_dns" "$_patch_b64_tun_cidr"
   else
     export CAC_GATEWAY_IP CAC_LAN_SUBNET CAC_ENABLE_DIND CAC_DIND_GATEWAY_IP CAC_DIND_LAN_SUBNET CAC_DIND_IP
-    PROXY_URI="$_NET_PROXY_URI" python3 -m ccimage > /etc/sing-box/config.json \
+    PROXY_URI="$_NET_PROXY_URI" \
+    CAC_PROXY_DNS_MODE="$CAC_PROXY_DNS_MODE" \
+    CAC_PROXY_DNS_PROBE=1 \
+    CAC_DNS_META_OUT="$CAC_NET_DNS_META_FILE" \
+    python3 -m ccimage > /etc/sing-box/config.json \
       || { echo "Failed to generate sing-box config" >&2; exit 1; }
   fi
   chmod 0600 /etc/sing-box/config.json
+  load_dns_meta "$CAC_NET_DNS_META_FILE"
   _NET_PROXY_URI=""
   _NET_SINGBOX_B64=""
   umask 022
@@ -1296,7 +1445,7 @@ except Exception as exc:
   _NET_TUN_DEV="tun0"
 
   printf '%s\n' "$TUN_DNS" > /run/cac-net/tun-nameserver
-  printf 'nameserver %s\noptions ndots:0\n' "$TUN_DNS" > /etc/resolv.conf
+  printf 'nameserver %s\noptions ndots:0 timeout:2 attempts:2\n' "$TUN_DNS" > /etc/resolv.conf
 
   for _spec in "${_PROXY_ROUTE_SPECS[@]}"; do
     pin_named_route "$_spec"
@@ -1378,26 +1527,35 @@ announce_gateway_arp() {
 
 write_net_status() {
   local ready_flag="${1:-1}" tmp_status="" now_ts=""
-  local ready_json="false" ssh_json="false" v6_blk_json="false" v6_kdis_json="false"
+  local ready_json="false" ssh_json="false" v6_blk_json="false" v6_kdis_json="false" direct_fakeip_json="false"
   local bpid="${_NET_BACKEND_PID:-0}" spid="${_SOCAT_PID:-0}"
   [[ "$ready_flag" == "1" ]] && ready_json="true"
   [[ "$CAC_ENABLE_SSH" == "1" ]] && ssh_json="true"
   [[ "$DISABLE_IPV6" == "1" ]] && v6_blk_json="true"
   [[ "$_NET_IPV6_KERNEL_DISABLED" == "1" ]] && v6_kdis_json="true"
+  [[ "$_NET_DIRECT_DNS_FAKEIP" == "1" ]] && direct_fakeip_json="true"
   [[ "$bpid" =~ ^[0-9]+$ ]] || bpid=0
   [[ "$spid" =~ ^[0-9]+$ ]] || spid=0
   printf -v now_ts '%(%s)T' -1
   tmp_status="${CAC_NET_STATUS_FILE}.tmp.$$"
-  printf '{"backend":"%s","backend_pid":%s,"configured_mode":"%s","effective_mode":"%s","fallback_reason":"%s","instance_id":"%s","ipv6_blocked":%s,"ipv6_kernel_disabled":%s,"killswitch_active":true,"ready":%s,"schema_version":1,"ssh_enabled":%s,"ssh_pid":%s,"tun_dev":"%s","updated_at":%s}\n' \
+  printf '{"backend":"%s","backend_pid":%s,"configured_mode":"%s","direct_dns_fakeip":%s,"direct_dns_fakeip_detail":"%s","direct_dns_server":"%s","effective_mode":"%s","fallback_reason":"%s","instance_id":"%s","ipv6_blocked":%s,"ipv6_kernel_disabled":%s,"killswitch_active":true,"ready":%s,"remote_dns_configured_mode":"%s","remote_dns_fallback_reason":"%s","remote_dns_mode":"%s","remote_dns_probe_ms":"%s","remote_dns_server":"%s","schema_version":1,"ssh_enabled":%s,"ssh_pid":%s,"tun_dev":"%s","updated_at":%s}\n' \
     "$(_net_json_escape "$_NET_EFFECTIVE_BACKEND")" \
     "$bpid" \
     "$(_net_json_escape "$_NET_CONFIGURED_MODE")" \
+    "$direct_fakeip_json" \
+    "$(_net_json_escape "$_NET_DIRECT_DNS_FAKEIP_DETAIL")" \
+    "$(_net_json_escape "$_NET_DIRECT_DNS_SERVER")" \
     "$(_net_json_escape "$_NET_EFFECTIVE_MODE")" \
     "$(_net_json_escape "$_NET_FALLBACK_REASON")" \
     "$(_net_json_escape "$CAC_NET_INSTANCE_ID")" \
     "$v6_blk_json" \
     "$v6_kdis_json" \
     "$ready_json" \
+    "$(_net_json_escape "$_NET_REMOTE_DNS_CONFIGURED_MODE")" \
+    "$(_net_json_escape "$_NET_REMOTE_DNS_FALLBACK_REASON")" \
+    "$(_net_json_escape "$_NET_REMOTE_DNS_MODE")" \
+    "$(_net_json_escape "$_NET_REMOTE_DNS_PROBE_MS")" \
+    "$(_net_json_escape "$_NET_REMOTE_DNS_SERVER")" \
     "$ssh_json" \
     "$spid" \
     "$(_net_json_escape "$_NET_TUN_DEV")" \

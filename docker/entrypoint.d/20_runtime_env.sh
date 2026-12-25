@@ -54,7 +54,7 @@ configure_lan_gateway() {
       ip -4 route replace unreachable "${bridge_ip}/32" 2>/dev/null || true
     fi
   fi
-  printf 'nameserver %s\noptions ndots:0\n' "$gw" > /etc/resolv.conf
+  printf 'nameserver %s\noptions ndots:0 timeout:2 attempts:2\n' "$gw" > /etc/resolv.conf
 }
 
 detect_exit_geo() {

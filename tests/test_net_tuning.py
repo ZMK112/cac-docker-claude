@@ -699,6 +699,65 @@ grep -q '^nameserver 127\\.0\\.0\\.11$' "$CAC_NET_RESOLV_CONF"
             res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
+    def test_resolv_conf_timeout_and_dns_status_fields_compatibility(self) -> None:
+        # 1) All three container entrypoints write timeout:2 attempts:2 to eliminate 5s glibc retry stalls.
+        for rel in (
+            "docker/entrypoint.d/20_runtime_env.sh",
+            "docker/dind-entrypoint.sh",
+            "docker/net-entrypoint.sh",
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("options ndots:0 timeout:2 attempts:2", text, rel)
+
+        # 2) docker-compose.yml passes CAC_PROXY_DNS_MODE and leaves DNS_SERVER / CAC_OUTBOUND_CONNECT_TIMEOUT
+        #    empty-defaulted so config.py distinguishes unset defaults from explicit overrides.
+        compose = (ROOT / "docker/docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("CAC_PROXY_DNS_MODE: ${CAC_PROXY_DNS_MODE:-auto}", compose)
+        self.assertIn("DNS_SERVER: ${DNS_SERVER:-}", compose)
+        self.assertIn("CAC_OUTBOUND_CONNECT_TIMEOUT: ${CAC_OUTBOUND_CONNECT_TIMEOUT:-}", compose)
+
+        # 3) net-entrypoint.sh --healthcheck accepts status.json containing the new DNS & FakeIP scalar fields
+        #    with zero python3 invocations.
+        ep = ROOT / "docker/net-entrypoint.sh"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mock_bin = td_path / "bin"
+            mock_bin.mkdir()
+            (mock_bin / "nft").write_text(
+                "#!/usr/bin/env bash\n"
+                "cat <<'NFT'\n"
+                "table inet cac_killswitch {\n"
+                "  chain forward { type filter hook forward priority filter; policy drop; }\n"
+                "  chain input { type filter hook input priority filter; policy accept; }\n"
+                "}\n"
+                "NFT\n",
+                encoding="utf-8",
+            )
+            (mock_bin / "nft").chmod(0o755)
+            (mock_bin / "python3").write_text("#!/usr/bin/env bash\nexit 99\n", encoding="utf-8")
+            (mock_bin / "python3").chmod(0o755)
+            ready_file = td_path / "ready"
+            status_file = td_path / "status.json"
+            ready_file.write_text("88888\n", encoding="utf-8")
+            status_file.write_text(
+                '{"backend":"none","backend_pid":0,"configured_mode":"ssh-only",'
+                '"direct_dns_fakeip":true,"direct_dns_fakeip_detail":"198.18.0.5 returned",'
+                '"direct_dns_server":"127.0.0.11","effective_mode":"ssh-only","fallback_reason":"",'
+                '"instance_id":"88888","ipv6_blocked":false,"ipv6_kernel_disabled":false,'
+                '"killswitch_active":true,"ready":true,"remote_dns_configured_mode":"auto",'
+                '"remote_dns_fallback_reason":"","remote_dns_mode":"hijack",'
+                '"remote_dns_probe_ms":"2.1","remote_dns_server":"tcp://1.1.1.1:53",'
+                '"schema_version":1,"ssh_enabled":false,"ssh_pid":0,"tun_dev":"","updated_at":1}\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+            env["CAC_NET_READY_FILE"] = str(ready_file)
+            env["CAC_NET_STATUS_FILE"] = str(status_file)
+            env["CAC_NET_TEST_INSTANCE_ID"] = "88888"
+            res = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

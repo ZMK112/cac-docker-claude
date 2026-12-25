@@ -154,7 +154,7 @@ if [ -n "$CAC_DIND_GATEWAY_IP" ]; then
       exit 1
     }
   fi
-  printf 'nameserver %s\noptions ndots:0\n' "$CAC_DIND_GATEWAY_IP" > /etc/resolv.conf
+  printf 'nameserver %s\noptions ndots:0 timeout:2 attempts:2\n' "$CAC_DIND_GATEWAY_IP" > /etc/resolv.conf
 fi
 
 write_daemon_json() {

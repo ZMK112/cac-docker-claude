@@ -383,6 +383,29 @@ EOF
   esac
 }
 
+_dk_direct_check_fakeip_notice() {
+  local dns_server="${1:-127.0.0.11}" allow_prompt="${2:-0}"
+  local probe_tsv="" is_fake="0" is_bs_fake="0" reason=""
+  probe_tsv="$(_dk_probe_direct_dns_fakeip_tsv "$dns_server" 2>/dev/null || true)"
+  [[ -n "$probe_tsv" ]] || return 1
+  IFS=$'\t' read -r is_fake is_bs_fake reason <<<"$probe_tsv"
+  [[ "$is_fake" == "1" ]] || return 1
+  echo ""
+  _warn "FakeIP (198.18.0.0/15) detected on direct DNS (${dns_server}): ${reason:-198.18.0.0/15 returned}"
+  if [[ "$is_bs_fake" == "1" ]]; then
+    _warn "A domain-based direct DoH URL relies on bootstrap DNS (127.0.0.11), which is returning FakeIP."
+  else
+    _warn "Host transparent proxy FakeIP conflicts with gateway ip_is_private: reject and causes direct domains to fail (SSL_ERROR_SYSCALL)."
+  fi
+  _info "Recommended fix (IP-literal encrypted DoH, scoped strictly to direct keywords): \033[1mcac docker direct dns https://223.5.5.5/dns-query\033[0m"
+  if [[ "$allow_prompt" == "1" && -t 0 && -t 1 ]]; then
+    if _dk_prompt_yes_no "Switch CAC_DIRECT_DNS_SERVER to https://223.5.5.5/dns-query now?" "Y"; then
+      return 0
+    fi
+  fi
+  return 2
+}
+
 _dk_cmd_direct() {
   local action="${1:-}" current="" updated="" dns_server="" state="" changed=0 had_key=0
   shift 2>/dev/null || true
@@ -428,6 +451,74 @@ _dk_cmd_direct() {
         _ok "Direct domain keyword(s) ${verb}"
         changed=1
       fi
+      if [[ "$op" == "add" && -n "$updated" ]]; then
+        dns_server="$(_dk_read_env CAC_DIRECT_DNS_SERVER)"
+        dns_server="${dns_server:-127.0.0.11}"
+        local fakeip_rc=0
+        _dk_direct_check_fakeip_notice "$dns_server" 1 || fakeip_rc=$?
+        if [[ "$fakeip_rc" -eq 0 ]]; then
+          local switch_ops=(set CAC_DIRECT_DNS_SERVER "https://223.5.5.5/dns-query")
+          _dk_write_env_batch "${switch_ops[@]}" || return 1
+          if [[ "${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}" == "mihomo-chain" ]]; then
+            local cs_src=""
+            cs_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+            [[ -n "$cs_src" && -f "$cs_src" ]] && _dk_refresh_mihomo_chain_configs "$cs_src" "$updated" || true
+          fi
+          _ok "Switched CAC_DIRECT_DNS_SERVER to https://223.5.5.5/dns-query (strictly scoped to direct keywords; non-direct domains still use remote-dns via proxy)"
+          changed=1
+        fi
+      fi
+      ;;
+    dns)
+      local dns_arg="${1:-}"
+      if [[ -z "$dns_arg" || "$dns_arg" == "status" ]]; then
+        _dk_init_readonly || return 1
+        _dk_load_env
+        dns_server="$(_dk_read_env CAC_DIRECT_DNS_SERVER)"
+        dns_server="${dns_server:-127.0.0.11}"
+        _info "Direct DNS: \033[1m${dns_server}\033[0m"
+        _dk_direct_check_fakeip_notice "$dns_server" 0 || true
+        return 0
+      fi
+      _dk_init || return 1
+      _dk_load_env
+      local -a dns_ops=()
+      local dns_msg="" val_meta="" dns_host="" dns_is_ip=""
+      case "$dns_arg" in
+        reset|default)
+          dns_ops=(del CAC_DIRECT_DNS_SERVER)
+          dns_msg="Reset CAC_DIRECT_DNS_SERVER to default (127.0.0.11)"
+          ;;
+        *)
+          val_meta="$(_dk_validate_dns_server "direct-dns" "$dns_arg")" || {
+            _err "Invalid direct DNS server: ${dns_arg}"
+            return 1
+          }
+          IFS='|' read -r _ dns_host _ dns_is_ip <<<"$val_meta"
+          if [[ "$dns_is_ip" == "0" ]]; then
+            local bs_fake_rc=0
+            _dk_direct_check_fakeip_notice "$dns_arg" 0 || bs_fake_rc=$?
+            if [[ "$bs_fake_rc" -ne 2 ]]; then
+              _info "Note: domain-based direct DNS (${dns_host}) resolves via bootstrap DNS (127.0.0.11); on FakeIP hosts prefer an IP-literal DoH URL like https://223.5.5.5/dns-query."
+            fi
+          fi
+          dns_ops=(set CAC_DIRECT_DNS_SERVER "$dns_arg")
+          dns_msg="Saved CAC_DIRECT_DNS_SERVER=${dns_arg} (scoped strictly to direct domain keywords; non-direct domains still resolve 100% via proxy)"
+          ;;
+      esac
+      _dk_write_env_batch "${dns_ops[@]}" || return 1
+      local d_proxy_kind="" d_chain_src=""
+      d_proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
+      if [[ "$d_proxy_kind" == "mihomo-chain" ]]; then
+        d_chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+        if [[ -n "$d_chain_src" && -f "$d_chain_src" ]]; then
+          _dk_refresh_mihomo_chain_configs "$d_chain_src" || return 1
+        elif [[ -n "$(_dk_read_env CAC_SINGBOX_CONFIG_B64)" ]]; then
+          _warn "Original Mihomo YAML (${d_chain_src:-unset}) not found; gateway startup will patch cached sing-box direct-dns."
+        fi
+      fi
+      _ok "$dns_msg"
+      changed=1
       ;;
     ls|list)
       _dk_init_readonly || return 1
@@ -452,11 +543,13 @@ _dk_cmd_direct() {
 Usage: cac docker direct <subcommand>
 
   add <keyword> [keyword...]   Add domain keywords that use direct DNS and direct route
-  ls                           List direct domain keywords
+  ls                           List direct domain keywords and direct DNS server
   rm <keyword> [keyword...]    Remove direct domain keywords
+  dns [<url>|reset|status]     Set or inspect direct DNS server (e.g. https://223.5.5.5/dns-query for FakeIP hosts)
 
 Examples:
   cac docker direct add akamai-access.com timeresearch rockbund
+  cac docker direct dns https://223.5.5.5/dns-query
   cac docker direct ls
   cac docker direct rm timeresearch
 EOF
@@ -839,6 +932,9 @@ PY
     _info "Proxy: \033[1mMihomo YAML chain\033[0m"
   else
     _info "Proxy: \033[1m$(_dk_mask_proxy_display "$proxy")\033[0m"
+    if _dk_is_local_smart_proxy_uri "$proxy"; then
+      _info "Remote DNS: \033[1m${CAC_PROXY_DNS_MODE:-auto}\033[0m (auto-detects local/LAN proxy port-53 hijack with DoH fallback; configure via \033[1mcac docker net dns\033[0m)"
+    fi
   fi
   _info "Base data dir: \033[1m${data_dir_display}\033[0m (persists container /home & /root login, config, and session data)"
   _info "Claude state: \033[1m${data_state_summary}\033[0m"

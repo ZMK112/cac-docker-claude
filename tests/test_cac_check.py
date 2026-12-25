@@ -317,6 +317,110 @@ printf 'ERRORS=%d\\n' "$errors"
         self.assertIn('.replace(/\\r?\\n+$/, "")', node_probe_fn)
         self.assertIn('node_release_text="${node_release_text%$\'\\n\'}"', distro_fn)
 
+    def test_http_exit_and_verbose_rtt_timing_breakdown(self) -> None:
+        text = CAC_CHECK.read_text(encoding="utf-8")
+        fmt_fn = extract_function(text, "_cac_fmt_curl_timing")
+        http_fn = extract_function(text, "check_http")
+        valid_fn = extract_function(text, "_valid_exit_ipv4")
+        exit_fn = extract_function(text, "check_exit_ip")
+        rtt_fn = extract_function(text, "check_rtt_breakdown")
+
+        class _TimingHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/ip":
+                    body = b"203.0.113.42\n"
+                    self.send_response(200)
+                elif self.path == "/204":
+                    body = b""
+                    self.send_response(204)
+                elif self.path == "/fail":
+                    body = b"err"
+                    self.send_response(503)
+                else:
+                    body = b"ok"
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _TimingHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1) Pure formatting helper converts seconds to phase ms cleanly.
+            res_fmt = subprocess.run(
+                ["bash", "-c", f"set -uo pipefail\n{fmt_fn}\n_cac_fmt_curl_timing '0.003|0.015|0.105|0.155|0.160'\n"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(res_fmt.stdout.strip(), "dns=3ms tcp=12ms tls=90ms ttfb=155ms total=160ms")
+
+            # 2) check_http prints status code plus [dns=... tcp=... tls=... ttfb=... total=...].
+            res_http = subprocess.run(
+                ["bash", "-c", f"set -uo pipefail\n{fmt_fn}\n{http_fn}\ncheck_http\n"],
+                env={**os.environ, "CAC_CHECK_HTTP_URL": f"http://127.0.0.1:{port}/ok"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertRegex(
+                res_http.stdout.strip(),
+                r"^http://127\.0\.0\.1:\d+/ok → 200 \[dns=\d+ms tcp=\d+ms tls=\d+ms ttfb=\d+ms total=\d+ms\]$",
+            )
+
+            # 3) check_exit_ip keeps bare IPv4 as first token AND remains parseable by _dk_check_exit_ipv4.
+            res_exit = subprocess.run(
+                ["bash", "-c", f"set -uo pipefail\n{fmt_fn}\n{valid_fn}\n{exit_fn}\ncheck_exit_ip\n"],
+                env={**os.environ, "CAC_CHECK_EXIT_URLS": f"http://127.0.0.1:{port}/ip"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            exit_line = res_exit.stdout.strip()
+            self.assertRegex(
+                exit_line,
+                r"^203\.0\.113\.42 \[dns=\d+ms tcp=\d+ms tls=\d+ms ttfb=\d+ms total=\d+ms\]$",
+            )
+            parsed_ip = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"source '{ROOT}/src/cmd_docker_diag.sh'\n_dk_check_exit_ipv4\n",
+                ],
+                input=f"[EXIT ] ok  {exit_line} (25ms)\n",
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(parsed_ip.stdout.strip(), "203.0.113.42")
+
+            # 4) check_rtt_breakdown succeeds on 204 and fails on 503.
+            res_rtt = subprocess.run(
+                ["bash", "-c", f"set -uo pipefail\n{fmt_fn}\n{rtt_fn}\ncheck_rtt_breakdown\n"],
+                env={**os.environ, "CAC_CHECK_RTT_URL": f"http://127.0.0.1:{port}/204"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("1st=[dns=", res_rtt.stdout)
+            self.assertIn("2nd(cached-dns)=[dns=", res_rtt.stdout)
+
+            res_rtt_fail = subprocess.run(
+                ["bash", "-c", f"set -uo pipefail\n{fmt_fn}\n{rtt_fn}\ncheck_rtt_breakdown\n"],
+                env={**os.environ, "CAC_CHECK_RTT_URL": f"http://127.0.0.1:{port}/fail"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_rtt_fail.returncode, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -116,6 +116,8 @@ _dk_cmd_net_status() {
   _dk_load_env
   local net_state net_health net_platform main_state proxy_kind proxy _h _p _rest
   local ssh_enabled ssh_bind ssh_port tun_status="inactive" ks_status="inactive" v6_status="unknown"
+  local cfg_dns_mode="" cfg_dns_server="" cfg_direct_dns=""
+  local active_dns_line="" active_direct_dns_line="" active_direct_fakeip="0" active_direct_fakeip_detail=""
   _dk_inspect_stack_containers 0
   net_state="$_dk_insp_net_state"
   net_health="$_dk_insp_net_health"
@@ -126,6 +128,11 @@ _dk_cmd_net_status() {
   _dk_image_platform_into net_platform "$_dk_net_image"
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
   proxy="$(_dk_read_env PROXY_URI)"
+  cfg_dns_mode="${CAC_PROXY_DNS_MODE:-$(_dk_read_env CAC_PROXY_DNS_MODE)}"
+  cfg_dns_mode="${cfg_dns_mode:-auto}"
+  cfg_dns_server="${DNS_SERVER:-$(_dk_read_env DNS_SERVER)}"
+  cfg_direct_dns="${CAC_DIRECT_DNS_SERVER:-$(_dk_read_env CAC_DIRECT_DNS_SERVER)}"
+  cfg_direct_dns="${cfg_direct_dns:-127.0.0.11}"
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
   ssh_enabled="${ssh_enabled:-1}"
   ssh_bind="${CAC_HOST_SSH_BIND:-$(_dk_read_env CAC_HOST_SSH_BIND)}"
@@ -158,8 +165,40 @@ _dk_cmd_net_status() {
     _net_probe_out="$(_dk_compose exec -T "$_dk_net_service" sh -c '
       backend_line="inactive"
       if [ -r /run/cac-net/status.json ]; then
-        parsed="$(python3 -c '\''import json; d=json.load(open("/run/cac-net/status.json")); b=d.get("backend","none"); t=d.get("tun_dev",""); m=d.get("effective_mode",b); r=d.get("ready",False); print(("active (%s%s)" % (m, (" + " + t) if t else "")) if r else ("not ready (%s)" % m))'\'' 2>/dev/null || true)"
-        [ -n "$parsed" ] && backend_line="$parsed"
+        eval_out="$(python3 -c '\''
+import json
+d = json.load(open("/run/cac-net/status.json"))
+b = d.get("backend", "none")
+t = d.get("tun_dev", "")
+m = d.get("effective_mode", b)
+r = d.get("ready", False)
+print("BACKEND=" + (("active (%s%s)" % (m, (" + " + t) if t else "")) if r else ("not ready (%s)" % m)))
+rd_cfg = d.get("remote_dns_configured_mode", "")
+rd_mode = d.get("remote_dns_mode", "")
+rd_srv = d.get("remote_dns_server", "")
+rd_fb = d.get("remote_dns_fallback_reason", "")
+rd_ms = d.get("remote_dns_probe_ms", "")
+if rd_mode and rd_mode != "none":
+    parts = []
+    if rd_srv:
+        parts.append(rd_srv + " via proxy")
+    if rd_ms:
+        parts.append("probe " + str(rd_ms) + "ms")
+    if rd_fb:
+        parts.append("fallback: " + rd_fb)
+    lbl = ("%s -> %s" % (rd_cfg, rd_mode)) if (rd_cfg and rd_cfg != rd_mode) else rd_mode
+    print("DNS=" + lbl + ((" (" + ", ".join(parts) + ")") if parts else ""))
+dd_srv = d.get("direct_dns_server", "")
+if dd_srv:
+    print("DIRECT_DNS=" + dd_srv)
+if d.get("direct_dns_fakeip") is True:
+    print("DIRECT_FAKEIP=1")
+    print("DIRECT_FAKEIP_DETAIL=" + str(d.get("direct_dns_fakeip_detail", "")))
+'\'' 2>/dev/null || true)"
+        if [ -n "$eval_out" ]; then
+          printf "%s\n" "$eval_out"
+          backend_line=""
+        fi
       elif [ -d /sys/class/net/tun0 ] && pgrep -x sing-box >/dev/null 2>&1; then
         backend_line="active (sing-box + tun0)"
       elif ip -o link show tun0 >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; then
@@ -173,22 +212,176 @@ _dk_cmd_net_status() {
       elif [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" ] && nft list table ip6 cac_block_v6 2>/dev/null | grep -q "policy drop"; then
         v6_line="blocked"
       fi
-      printf "BACKEND=%s\nKS=%s\nV6=%s\n" "$backend_line" "$ks_line" "$v6_line"
+      [ -n "$backend_line" ] && printf "BACKEND=%s\n" "$backend_line"
+      printf "KS=%s\nV6=%s\n" "$ks_line" "$v6_line"
     ' 2>/dev/null | tr -d '\r' || true)"
     while IFS= read -r _net_probe_line; do
       case "$_net_probe_line" in
         BACKEND=*) tun_status="${_net_probe_line#BACKEND=}" ;;
         KS=*)      ks_status="${_net_probe_line#KS=}" ;;
         V6=*)      v6_status="${_net_probe_line#V6=}" ;;
+        DNS=*)     active_dns_line="${_net_probe_line#DNS=}" ;;
+        DIRECT_DNS=*) active_direct_dns_line="${_net_probe_line#DIRECT_DNS=}" ;;
+        DIRECT_FAKEIP=*) active_direct_fakeip="${_net_probe_line#DIRECT_FAKEIP=}" ;;
+        DIRECT_FAKEIP_DETAIL=*) active_direct_fakeip_detail="${_net_probe_line#DIRECT_FAKEIP_DETAIL=}" ;;
       esac
     done <<<"$_net_probe_out"
     [[ -n "$v6_status" ]] || v6_status="unknown"
     printf "  Backend:    %s\n" "$tun_status"
+    if [[ -n "$active_dns_line" ]]; then
+      printf "  Remote DNS: %s\n" "$active_dns_line"
+    else
+      printf "  Remote DNS: mode=%s (%s)\n" "$cfg_dns_mode" "${cfg_dns_server:-https://1.1.1.1/dns-query}"
+    fi
+    if [[ "$active_direct_fakeip" == "1" ]]; then
+      printf "  Direct DNS: \033[33m%s (FakeIP warning: %s)\033[0m\n" "${active_direct_dns_line:-$cfg_direct_dns}" "${active_direct_fakeip_detail:-198.18.0.0/15 detected}"
+    else
+      printf "  Direct DNS: %s\n" "${active_direct_dns_line:-$cfg_direct_dns}"
+    fi
     printf "  KillSwitch: %s\n" "$ks_status"
     printf "  IPv6:       %s\n" "$v6_status"
+  else
+    printf "  Remote DNS: mode=%s (%s)\n" "$cfg_dns_mode" "${cfg_dns_server:-https://1.1.1.1/dns-query}"
+    printf "  Direct DNS: %s\n" "$cfg_direct_dns"
   fi
   printf "  Main state: %s\n" "${main_state:-not created}"
   echo ""
+}
+
+_dk_cmd_net_dns() {
+  local arg="${1:-}"
+  case "$arg" in
+    ""|status)
+      _dk_init_readonly || return 1
+      _dk_load_env
+      local cfg_mode="" cfg_dns="" net_state=""
+      cfg_mode="${CAC_PROXY_DNS_MODE:-$(_dk_read_env CAC_PROXY_DNS_MODE)}"
+      cfg_mode="${cfg_mode:-auto}"
+      cfg_dns="${DNS_SERVER:-$(_dk_read_env DNS_SERVER)}"
+      net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+      echo ""
+      printf "\033[1mcac docker net dns\033[0m\n"
+      echo ""
+      printf "  Configured mode:   %s\n" "$cfg_mode"
+      printf "  Configured server: %s\n" "${cfg_dns:-https://1.1.1.1/dns-query (default)}"
+      if [[ "$net_state" == "running" ]]; then
+        local active_info=""
+        active_info="$(_dk_compose exec -T "$_dk_net_service" python3 -c '
+import json
+try:
+    d = json.load(open("/run/cac-net/status.json"))
+except Exception:
+    raise SystemExit(0)
+rd_cfg = d.get("remote_dns_configured_mode", "")
+rd_mode = d.get("remote_dns_mode", "")
+rd_srv = d.get("remote_dns_server", "")
+rd_fb = d.get("remote_dns_fallback_reason", "")
+rd_ms = d.get("remote_dns_probe_ms", "")
+if rd_mode and rd_mode != "none":
+    lbl = ("%s -> %s" % (rd_cfg, rd_mode)) if (rd_cfg and rd_cfg != rd_mode) else rd_mode
+    parts = [rd_srv + " via proxy"] if rd_srv else []
+    if rd_ms:
+        parts.append("probe " + str(rd_ms) + "ms")
+    if rd_fb:
+        parts.append("fallback: " + rd_fb)
+    print(lbl + ((" (" + ", ".join(parts) + ")") if parts else ""))
+' 2>/dev/null | tr -d '\r' || true)"
+        [[ -n "$active_info" ]] && printf "  Active gateway:    %s\n" "$active_info"
+      fi
+      echo ""
+      return 0
+      ;;
+    help|-h|--help)
+      cat <<'EOF'
+Usage: cac docker net dns <mode|url|status>
+
+  status        Show configured and active gateway remote DNS mode
+  auto          Auto-detect local/LAN smart proxy port-53 hijack (safe fallback to DoH)
+  hijack        Use upstream proxy port-53 hijack (tcp://1.1.1.1:53 via proxy; safe fallback to DoH)
+  doh           Force remote DoH over proxy (https://1.1.1.1/dns-query)
+  <dns_url>     Use a custom remote DNS server strictly via proxy (detour: proxy)
+
+Security:
+  - Remote DNS NEVER bypasses the proxy (detour: "proxy" is always enforced; 'local' is rejected).
+  - Upstream port-53 answers returning FakeIP (198.18.0.0/15) or errors automatically fall back to DoH.
+EOF
+      return 0
+      ;;
+  esac
+
+  _dk_init || return 1
+  _dk_load_env
+  local -a env_ops=() rollback_ops=()
+  local had_prev_env=0 k="" saved_msg="" net_state="" proxy_kind=""
+  local lower_arg=""
+  lower_arg="$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')"
+  case "$lower_arg" in
+    auto)
+      env_ops=(set CAC_PROXY_DNS_MODE "auto" del DNS_SERVER)
+      saved_msg="Saved remote DNS mode: auto (local/LAN proxy port-53 hijack with automatic DoH fallback)"
+      ;;
+    hijack)
+      env_ops=(set CAC_PROXY_DNS_MODE "hijack" del DNS_SERVER)
+      saved_msg="Saved remote DNS mode: hijack (tcp://1.1.1.1:53 via proxy with automatic DoH fallback)"
+      ;;
+    doh)
+      env_ops=(set CAC_PROXY_DNS_MODE "doh" del DNS_SERVER)
+      saved_msg="Saved remote DNS mode: doh (https://1.1.1.1/dns-query via proxy)"
+      ;;
+    *)
+      if ! _dk_validate_dns_server "remote-dns" "$arg" "proxy" >/dev/null; then
+        _err "Invalid remote DNS server: ${arg}"
+        return 1
+      fi
+      if [[ "$arg" == "https://1.1.1.1/dns-query" ]]; then
+        env_ops=(set CAC_PROXY_DNS_MODE "doh" set DNS_SERVER "$arg")
+      else
+        env_ops=(set CAC_PROXY_DNS_MODE "auto" set DNS_SERVER "$arg")
+      fi
+      saved_msg="Saved custom remote DNS server (via proxy): ${arg}"
+      ;;
+  esac
+
+  if [[ -f "$_dk_env_file" && ! -L "$_dk_env_file" ]]; then
+    had_prev_env=1
+  fi
+  for k in CAC_PROXY_DNS_MODE DNS_SERVER CAC_SINGBOX_CONFIG_B64; do
+    if [[ "$had_prev_env" -eq 1 ]] && _dk_has_env "$k"; then
+      rollback_ops+=(set "$k" "$(_dk_read_env "$k")")
+    else
+      rollback_ops+=(del "$k")
+    fi
+  done
+
+  proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
+  _dk_write_env_batch "${env_ops[@]}" || return 1
+  if [[ "$proxy_kind" == "mihomo-chain" ]]; then
+    local chain_src=""
+    chain_src="${CAC_PROXY_CHAIN_SOURCE:-$(_dk_read_env CAC_PROXY_CHAIN_SOURCE)}"
+    if [[ -n "$chain_src" && -f "$chain_src" ]]; then
+      if ! _dk_refresh_mihomo_chain_configs "$chain_src"; then
+        _dk_write_env_batch "${rollback_ops[@]}" >/dev/null 2>&1 || true
+        return 1
+      fi
+    fi
+  fi
+  _ok "$saved_msg"
+
+  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  if [[ "$net_state" == "running" ]]; then
+    if _dk_skip_mihomo_refresh=1 _dk_restart_net_only; then
+      _dk_cmd_net_dns status
+      return 0
+    fi
+    _warn "Gateway failed to become ready with updated DNS setting; rolling back..."
+    if _dk_write_env_batch "${rollback_ops[@]}"; then
+      _dk_env_reset_loaded
+      _dk_load_env || true
+      _dk_skip_mihomo_refresh=1 _dk_restart_net_only || true
+    fi
+    return 1
+  fi
+  _info "Changes will apply on the next gateway start."
 }
 
 _dk_cmd_net() {
@@ -205,6 +398,9 @@ _dk_cmd_net() {
     proxy|set-proxy)
       _dk_net_set_proxy "${1:-}"
       ;;
+    dns)
+      _dk_cmd_net_dns "${1:-}"
+      ;;
     status)
       _dk_cmd_net_status
       ;;
@@ -219,7 +415,9 @@ Usage: cac docker net <subcommand>
   restart [proxy|yaml]  Hot-restart ONLY the network gateway (main container stays running)
   proxy <proxy|yaml>    Update proxy URI or Mihomo YAML and hot-restart ONLY the gateway
   proxy --stdin         Read one URI or YAML path privately from stdin or a hidden prompt
-  status                Show gateway container, TUN, kill-switch, IPv6, and SSH forwarding state
+  dns [auto|hijack|doh|<url>|status]
+                        Inspect or configure gateway remote DNS mode (via proxy)
+  status                Show gateway container, TUN, DNS, kill-switch, IPv6, and SSH forwarding state
   logs                  Follow network gateway container logs
 EOF
       ;;
