@@ -81,10 +81,10 @@ git archive --remote="$CAC_LAN_SSH_REPO" main scripts/install-lan.sh | tar -xO |
 Or via verified HTTPS (when internal Gitea serves TLS; supports `--ca-cert`, `--sha256`, and `--verify-pubkey`, and never sends `GITEA_TOKEN` over plaintext HTTP or cross-origin redirects):
 
 ```bash
-GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.example.org/team/project --ref v0.2.45
+GITEA_TOKEN=<your_token> CAC_HTTPS_CA_BUNDLE=/path/to/lan-ca.pem bash scripts/install-lan.sh --repo https://gitea.example.org/team/project --ref v0.2.46
 ```
 
-Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.45 --verify-pubkey /path/to/release_ed25519.pub`.
+Pin a specific tag/branch or verify release SSH signature on LAN by appending `| bash -s -- --ref v0.2.46 --verify-pubkey /path/to/release_ed25519.pub`.
 
 Or install from a local checkout:
 
@@ -300,7 +300,7 @@ Review `docs/release-notes.md` and all local commits before running `--publish`.
 Build a source release asset:
 
 ```bash
-PKG_VERSION=v0.2.45 bash scripts/package-source.sh
+PKG_VERSION=v0.2.46 bash scripts/package-source.sh
 ```
 
-Upload `dist/cac-docker-claude-source-v0.2.45.zip`, `dist/cac-docker-claude-source-v0.2.45.sha256`, and `scripts/install-stable.sh` to the GitHub release.
+Upload `dist/cac-docker-claude-source-v0.2.46.zip`, `dist/cac-docker-claude-source-v0.2.46.sha256`, and `scripts/install-stable.sh` to the GitHub release.
