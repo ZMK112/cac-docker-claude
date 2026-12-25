@@ -161,3 +161,88 @@ class MaintenanceTests(unittest.TestCase):
             publisher.missing(local, uploaded * 2)
         with self.assertRaises(ValueError):
             publisher.missing(local, [{"name": "first", "digest": "sha256:wrong"}])
+
+    def test_gateway_observer_segments_resets_and_drift_analysis(self):
+        spec = importlib.util.spec_from_file_location("observe_gateway", ROOT / "scripts/observe-gateway.py")
+        obs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(obs)
+
+        # 1) Counter-reset and restart segmentation must start new segments with zero negative deltas.
+        raw_seq = [
+            {
+                "epoch": 100.0, "phase": "idle", "container_id": "aaa", "restart_count": 0,
+                "started_at": "t1", "pid1_starttime": "50", "cpu_total_sec": 1.0,
+                "cpu_user_sec": 0.4, "cpu_system_sec": 0.6, "mem_current_bytes": 20 * 1024 * 1024,
+                "mem_peak_bytes": 22 * 1024 * 1024, "blk_read_bytes": 1000, "blk_write_bytes": 2000,
+                "pids": 4, "fd_total": 30,
+            },
+            {
+                "epoch": 160.0, "phase": "idle", "container_id": "aaa", "restart_count": 0,
+                "started_at": "t1", "pid1_starttime": "50", "cpu_total_sec": 1.6,
+                "cpu_user_sec": 0.6, "cpu_system_sec": 1.0, "mem_current_bytes": 21 * 1024 * 1024,
+                "mem_peak_bytes": 22 * 1024 * 1024, "blk_read_bytes": 1500, "blk_write_bytes": 2500,
+                "pids": 4, "fd_total": 31,
+            },
+            # Simulate container restart (restart_count & pid1_starttime changed, counters reset)
+            {
+                "epoch": 220.0, "phase": "idle", "container_id": "aaa", "restart_count": 1,
+                "started_at": "t2", "pid1_starttime": "99", "cpu_total_sec": 0.2,
+                "cpu_user_sec": 0.1, "cpu_system_sec": 0.1, "mem_current_bytes": 18 * 1024 * 1024,
+                "mem_peak_bytes": 18 * 1024 * 1024, "blk_read_bytes": 100, "blk_write_bytes": 100,
+                "pids": 4, "fd_total": 28,
+            },
+        ]
+        prev = None
+        seg_id = 1
+        seg_peak = 0
+        out = []
+        for row in raw_seq:
+            rec, seg_id, seg_peak = obs.compute_sample_deltas(prev, row, seg_id, seg_peak)
+            out.append(rec)
+            prev = rec
+        self.assertEqual([r["segment_id"] for r in out], [1, 1, 2])
+        self.assertAlmostEqual(out[1]["cpu_total_delta_sec"], 0.6, places=4)
+        self.assertEqual(out[1]["blk_write_delta_bytes"], 500)
+        self.assertEqual(out[2]["cpu_total_delta_sec"], 0.0)
+        self.assertEqual(out[2]["blk_write_delta_bytes"], 0)
+        self.assertIn("changed", out[2]["segment_reset_reason"])
+
+        # 2) Single peak during burst that returns to steady-state is NOT flagged as leak drift.
+        mib = 1024 * 1024
+        stable_rows = [
+            {"epoch": 0, "segment_id": 1, "phase": "idle", "interval_sec": 60, "cpu_total_delta_sec": 0.2, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 0, "mem_current_bytes": 20 * mib, "mem_peak_bytes": 20 * mib, "pids": 4, "fd_total": 30},
+            {"epoch": 60, "segment_id": 1, "phase": "burst", "interval_sec": 60, "cpu_total_delta_sec": 4.0, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 4096, "mem_current_bytes": 60 * mib, "mem_peak_bytes": 65 * mib, "pids": 8, "fd_total": 90},
+            {"epoch": 120, "segment_id": 1, "phase": "recovery", "interval_sec": 60, "cpu_total_delta_sec": 0.2, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 0, "mem_current_bytes": 21 * mib, "mem_peak_bytes": 65 * mib, "pids": 4, "fd_total": 31},
+        ]
+        an_stable = obs.analyze_records(stable_rows)
+        self.assertEqual(an_stable["segments"][0]["assessment"], "single_peak_recovered")
+
+        # 3) Multi-round monotonic post-load memory & FD growth IS flagged as drift_suspected.
+        drift_rows = [
+            {"epoch": 0, "segment_id": 1, "phase": "idle", "interval_sec": 60, "cpu_total_delta_sec": 0.2, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 0, "mem_current_bytes": 20 * mib, "mem_peak_bytes": 20 * mib, "pids": 4, "fd_total": 30},
+            {"epoch": 60, "segment_id": 1, "phase": "sustained", "interval_sec": 60, "cpu_total_delta_sec": 3.0, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 0, "mem_current_bytes": 40 * mib, "mem_peak_bytes": 40 * mib, "pids": 5, "fd_total": 55},
+            {"epoch": 120, "segment_id": 1, "phase": "recovery", "interval_sec": 60, "cpu_total_delta_sec": 0.2, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 0, "mem_current_bytes": 32 * mib, "mem_peak_bytes": 40 * mib, "pids": 4, "fd_total": 48},
+            {"epoch": 180, "segment_id": 1, "phase": "burst", "interval_sec": 60, "cpu_total_delta_sec": 4.0, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 0, "mem_current_bytes": 55 * mib, "mem_peak_bytes": 55 * mib, "pids": 6, "fd_total": 80},
+            {"epoch": 240, "segment_id": 1, "phase": "recovery", "interval_sec": 60, "cpu_total_delta_sec": 0.2, "blk_read_delta_bytes": 0, "blk_write_delta_bytes": 0, "mem_current_bytes": 45 * mib, "mem_peak_bytes": 55 * mib, "pids": 4, "fd_total": 66},
+        ]
+        an_drift = obs.analyze_records(drift_rows)
+        self.assertEqual(an_drift["segments"][0]["assessment"], "drift_suspected")
+
+        # 4) Idle sampler output attributes supervisor, healthcheck, backend, and ssh_forwarder cleanly.
+        idle_raw = "\n".join([
+            "META start_ms=1000 forks_start=100",
+            "PROC\t0\t1\t0\tnet-entrypoint.\t10\t1\tbash /usr/local/bin/net-entrypoint.sh",
+            "PROC\t0\t12\t1\tsing-box\t50\t2\t/usr/local/bin/sing-box run -c /etc/sing-box/config.json",
+            "PROC\t0\t15\t1\tsocat\t5\t0\tsocat TCP-LISTEN:22 TCP:192.168.188.10:22",
+            "PROC\t1\t1\t0\tnet-entrypoint.\t14\t1\tbash /usr/local/bin/net-entrypoint.sh",
+            "PROC\t1\t12\t1\tsing-box\t58\t2\t/usr/local/bin/sing-box run -c /etc/sing-box/config.json",
+            "PROC\t1\t200\t0\tnet-entrypoint.\t3\t0\tbash /usr/local/bin/net-entrypoint.sh --healthcheck",
+            "PROC\t1\t201\t200\tnft\t2\t0\tnft list ruleset",
+            "META end_ms=11000 forks_end=115 samples=2",
+        ])
+        parsed_idle = obs.parse_idle_sampler_output(idle_raw)
+        self.assertEqual(parsed_idle["kernel_forks_delta"], 15)
+        self.assertEqual(parsed_idle["roles"]["supervisor"]["voluntary_ctxt_delta"], 4)
+        self.assertEqual(parsed_idle["roles"]["backend"]["voluntary_ctxt_delta"], 8)
+        self.assertEqual(parsed_idle["roles"]["healthcheck"]["transient_spawns"], 2)
+        self.assertEqual(parsed_idle["roles"]["healthcheck"]["commands"].get("nft"), 1)

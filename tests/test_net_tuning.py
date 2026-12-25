@@ -405,7 +405,25 @@ install_ssh_bypass_routes
             tmp_path = Path(tmp)
             mock_bin = tmp_path / "bin"
             mock_bin.mkdir()
-            (mock_bin / "nft").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            nft_log = tmp_path / "nft.calls"
+            (mock_bin / "nft").write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> {str(nft_log)!r}\n"
+                "if [[ \"$1 $2\" == \"list ruleset\" ]]; then\n"
+                "  cat <<'NFT'\n"
+                "table inet cac_killswitch {\n"
+                "  chain forward { type filter hook forward priority filter; policy drop; }\n"
+                "  chain input { type filter hook input priority filter; policy accept; }\n"
+                "}\n"
+                "table ip6 cac_block_v6 {\n"
+                "  chain output { type filter hook output priority filter; policy drop; }\n"
+                "}\n"
+                "NFT\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
             (mock_bin / "nft").chmod(0o755)
             (mock_bin / "ip").write_text(
                 "#!/usr/bin/env bash\n"
@@ -434,6 +452,27 @@ install_ssh_bypass_routes
             )
             res_ebpf = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
             self.assertEqual(res_ebpf.returncode, 0, res_ebpf.stderr)
+            # Single deduplicated nft invocation per healthcheck (was 3 separate nft forks).
+            self.assertEqual(nft_log.read_text(encoding="utf-8").splitlines(), ["list ruleset"])
+
+            # 1b) Missing forward chain, input chain, or ip6 block table must fail closed.
+            for bad_label, ruleset_body in (
+                ("missing_forward", "table inet cac_killswitch {\n  chain input { }\n}\ntable ip6 cac_block_v6 {\n}\n"),
+                ("missing_input", "table inet cac_killswitch {\n  chain forward { }\n}\ntable ip6 cac_block_v6 {\n}\n"),
+                ("missing_ipv6", "table inet cac_killswitch {\n  chain forward { }\n  chain input { }\n}\n"),
+            ):
+                bad_bin = tmp_path / f"bin-{bad_label}"
+                bad_bin.mkdir()
+                (bad_bin / "nft").write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s' {ruleset_body!r}\n",
+                    encoding="utf-8",
+                )
+                (bad_bin / "nft").chmod(0o755)
+                bad_env = env.copy()
+                bad_env["PATH"] = f"{bad_bin}:{env['PATH']}"
+                res_missing = subprocess.run(["bash", str(ep), "--healthcheck"], env=bad_env, capture_output=True, text=True)
+                self.assertNotEqual(res_missing.returncode, 0, f"expected healthcheck failure for {bad_label}")
 
             # 2) Stale instance_id fails healthcheck.
             env_stale = env.copy()
@@ -574,13 +613,23 @@ install_ssh_bypass_routes
             self.assertIn('_config_from_b64=1', ep_text)
             self.assertIn('validate_tun_address_no_overlap /etc/sing-box/config.json "$_config_from_b64"', ep_text)
 
-            # Healthcheck with ipv6_kernel_disabled=true succeeds even when `nft list table ip6 cac_block_v6` fails.
+            # Healthcheck with ipv6_kernel_disabled=true succeeds even when table ip6 cac_block_v6 is absent.
             mock_bin = td_path / "bin"
             mock_bin.mkdir()
+            nft_log = td_path / "nft.calls"
             (mock_bin / "nft").write_text(
                 "#!/usr/bin/env bash\n"
-                "[[ \"$*\" == *\"ip6 cac_block_v6\"* ]] && exit 1\n"
-                "exit 0\n",
+                f"printf '%s\\n' \"$*\" >> {str(nft_log)!r}\n"
+                "if [[ \"$1 $2\" == \"list ruleset\" ]]; then\n"
+                "  cat <<'NFT'\n"
+                "table inet cac_killswitch {\n"
+                "  chain forward { type filter hook forward priority filter; policy drop; }\n"
+                "  chain input { type filter hook input priority filter; policy accept; }\n"
+                "}\n"
+                "NFT\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
                 encoding="utf-8",
             )
             (mock_bin / "nft").chmod(0o755)
@@ -600,6 +649,7 @@ install_ssh_bypass_routes
             env["CAC_NET_TEST_INSTANCE_ID"] = "77777"
             res_hc = subprocess.run(["bash", str(ep), "--healthcheck"], env=env, capture_output=True, text=True)
             self.assertEqual(res_hc.returncode, 0, res_hc.stderr)
+            self.assertEqual(nft_log.read_text(encoding="utf-8").splitlines(), ["list ruleset"])
 
     def test_restore_pre_tun_resolv_conf_handles_custom_b64_and_changed_tun_subnet(self) -> None:
         import base64

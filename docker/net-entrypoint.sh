@@ -27,6 +27,30 @@ _net_json_escape() {
   printf '%s' "$s"
 }
 
+_verify_gateway_nft_rules() {
+  # Single nft invocation per healthcheck or supervisor tick (replaces 3 separate nft forks).
+  local check_v6="${1:-}"
+  if [[ -z "$check_v6" ]]; then
+    check_v6=0
+    if [[ "${DISABLE_IPV6:-0}" == "1" && "${_NET_IPV6_KERNEL_DISABLED:-0}" != "1" ]]; then
+      check_v6=1
+    fi
+  fi
+  nft list ruleset 2>/dev/null | awk -v check_v6="$check_v6" '
+    /^table inet cac_killswitch[[:space:]]*\{/ { in_ks = 1; has_ks = 1; next }
+    /^table ip6 cac_block_v6[[:space:]]*\{/    { in_ks = 0; has_v6 = 1; next }
+    /^table /                                   { in_ks = 0; next }
+    /^\}/                                       { in_ks = 0; next }
+    in_ks && /^[[:space:]]*chain forward[[:space:]]*\{/ { has_fwd = 1 }
+    in_ks && /^[[:space:]]*chain input[[:space:]]*\{/   { has_in  = 1 }
+    END {
+      if (!has_ks || !has_fwd || !has_in) exit 2
+      if (check_v6 == "1" && !has_v6) exit 3
+      exit 0
+    }
+  '
+}
+
 check_net_health() {
   local expected_id="${CAC_NET_TEST_INSTANCE_ID:-$(_net_pid1_starttime 2>/dev/null || true)}"
   [[ -n "$expected_id" && -r "$CAC_NET_STATUS_FILE" && -r "$CAC_NET_READY_FILE" ]] || return 1
@@ -167,11 +191,11 @@ check_net_health() {
   local backend="" backend_pid="" tun_dev="" ssh_enabled="" ssh_pid="" ipv6_blocked="" ipv6_kernel_disabled=""
   IFS='|' read -r backend backend_pid tun_dev ssh_enabled ssh_pid ipv6_blocked ipv6_kernel_disabled <<<"$parsed"
 
-  nft list chain inet cac_killswitch forward >/dev/null 2>&1 || return 1
-  nft list chain inet cac_killswitch input >/dev/null 2>&1 || return 1
+  local check_v6=0
   if [[ "$ipv6_blocked" == "1" && "$ipv6_kernel_disabled" != "1" ]]; then
-    nft list table ip6 cac_block_v6 >/dev/null 2>&1 || return 1
+    check_v6=1
   fi
+  _verify_gateway_nft_rules "$check_v6" || return 1
   if [[ "$backend" != "none" ]]; then
     [[ "$backend_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$backend_pid" 2>/dev/null || return 1
     if [[ -n "$tun_dev" ]]; then
@@ -1407,25 +1431,6 @@ _shutdown() {
   exit "$status"
 }
 trap _shutdown EXIT INT TERM
-
-_verify_gateway_nft_rules() {
-  # Single nft invocation per supervisor tick (cuts 3 forks/2s -> 1 fork/2s = ~3,600 forks/hr saved).
-  local check_v6=0
-  if [[ "$DISABLE_IPV6" == 1 && "$_NET_IPV6_KERNEL_DISABLED" != 1 ]]; then check_v6=1; fi
-  nft list ruleset 2>/dev/null | awk -v check_v6="$check_v6" '
-    /^table inet cac_killswitch[[:space:]]*\{/ { in_ks = 1; has_ks = 1; next }
-    /^table ip6 cac_block_v6[[:space:]]*\{/    { in_ks = 0; has_v6 = 1; next }
-    /^table /                                   { in_ks = 0; next }
-    /^\}/                                       { in_ks = 0; next }
-    in_ks && /^[[:space:]]*chain forward[[:space:]]*\{/ { has_fwd = 1 }
-    in_ks && /^[[:space:]]*chain input[[:space:]]*\{/   { has_in  = 1 }
-    END {
-      if (!has_ks || !has_fwd || !has_in) exit 2
-      if (check_v6 == "1" && !has_v6) exit 3
-      exit 0
-    }
-  '
-}
 
 while true; do
   _nft_rc=0
