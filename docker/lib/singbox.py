@@ -69,6 +69,7 @@ def render(
     dind_lan_subnet: str = "",
     dind_ip: str = "",
     bootstrap_dns_server: str = "127.0.0.11",
+    raw_proxy_server: str = "",
 ) -> dict[str, Any]:
     """Build a complete sing-box TUN (+ optional LAN DNS gateway) config dict."""
     extra_excludes = [dind_lan_subnet] if dind_lan_subnet else []
@@ -89,7 +90,7 @@ def render(
             bootstrap_dns_server=bootstrap_dns_server,
         ),
         "inbounds": inbounds,
-        "outbounds": [build_outbound(proxy), {"type": "direct", "tag": "direct"}],
+        "outbounds": [build_outbound(proxy, raw_server=raw_proxy_server), {"type": "direct", "tag": "direct"}],
         "route": _route_section(
             direct_domain_keywords,
             has_dns_inbound=bool(dns_inbound_tags),
@@ -534,6 +535,7 @@ def build_outbound(
     *,
     tag: str = "proxy",
     detour: str | None = None,
+    raw_server: str = "",
 ) -> dict[str, Any]:
     builder = _OUTBOUND_BUILDERS.get(proxy.type)
     if not builder:
@@ -543,7 +545,7 @@ def build_outbound(
         env_timeout = os.environ.get("CAC_OUTBOUND_CONNECT_TIMEOUT", "").strip()
         if env_timeout:
             out["connect_timeout"] = env_timeout
-        elif is_local_smart_proxy_candidate(proxy):
+        elif not detour and is_local_smart_proxy_candidate(proxy, raw_server=raw_server):
             out["connect_timeout"] = "2s"
         else:
             out["connect_timeout"] = "5s"

@@ -432,6 +432,93 @@ class DnsOptimizationAndFakeIPTests(unittest.TestCase):
             else:
                 os.environ.pop("CAC_OUTBOUND_CONNECT_TIMEOUT", None)
 
+    def test_orbstack_resolved_host_docker_internal_keeps_2s_connect_timeout(self) -> None:
+        from unittest import mock
+        import io
+        from lib import mihomo as cc_mihomo
+        from lib.singbox import patch_gateway_config
+
+        old_ct = os.environ.pop("CAC_OUTBOUND_CONNECT_TIMEOUT", None)
+        try:
+            # 1) build_outbound() and render() honor raw_server/raw_proxy_server even when
+            #    host.docker.internal resolves to OrbStack's 0.250.250.254 (outside RFC1918).
+            orb_proxy = parse("socks5h://host.docker.internal:17891")
+            orb_proxy.server = "0.250.250.254"
+            self.assertEqual(
+                build_outbound(orb_proxy, raw_server="host.docker.internal")["connect_timeout"],
+                "2s",
+            )
+            rendered = render(
+                orb_proxy,
+                dns_server=DEFAULT_HIJACK_DNS_SERVER,
+                direct_dns_server="127.0.0.11",
+                direct_domain_keywords=[],
+                tun_address="198.18.0.1/30",
+                tun_mtu=9000,
+                raw_proxy_server="host.docker.internal",
+            )
+            proxy_out = next(o for o in rendered["outbounds"] if o.get("tag") == "proxy")
+            self.assertEqual(proxy_out["server"], "0.250.250.254")
+            self.assertEqual(proxy_out["connect_timeout"], "2s")
+
+            # 2) Detoured chain hops never inherit local 2s timeout even if server looks local.
+            self.assertEqual(
+                build_outbound(parse("socks5://127.0.0.1:1080"), detour="upstream")["connect_timeout"],
+                "5s",
+            )
+
+            # 3) config.main() forwards raw_server through render_json() when resolve_local_proxy_host
+            #    rewrites host.docker.internal -> 0.250.250.254.
+            buf = io.StringIO()
+            fake_env = {
+                "PROXY_URI": "socks5h://host.docker.internal:17891",
+                "CAC_PROXY_DNS_MODE": "auto",
+                "CAC_PROXY_DNS_PROBE": "0",
+            }
+            with (
+                mock.patch.dict(os.environ, fake_env, clear=True),
+                mock.patch.object(cc_config, "resolve_local_proxy_host", return_value="0.250.250.254"),
+                mock.patch("sys.stdout", buf),
+            ):
+                cc_config.main()
+            cfg = json.loads(buf.getvalue())
+            cli_out = next(o for o in cfg["outbounds"] if o.get("tag") == "proxy")
+            self.assertEqual(cli_out["server"], "0.250.250.254")
+            self.assertEqual(cli_out["connect_timeout"], "2s")
+
+            # 4) Mihomo-chain path sets 2s for a local entry hop at host render time and keeps 2s
+            #    after container-side patch_gateway_config resolves host.docker.internal -> 0.250.250.254.
+            mihomo_out = cc_mihomo.proxy_to_outbound({
+                "name": "local-smart",
+                "type": "socks5",
+                "server": "host.docker.internal",
+                "port": 17891,
+            })
+            self.assertEqual(mihomo_out["connect_timeout"], "2s")
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "mihomo.json"
+                cfg_path.write_text(json.dumps({
+                    "dns": {"servers": [{"tag": "remote-dns", "type": "https", "server": "1.1.1.1", "detour": "local-smart"}]},
+                    "inbounds": [{"type": "tun", "tag": "tun-in", "interface_name": "tun0", "address": ["198.18.0.1/30"], "mtu": 9000}],
+                    "outbounds": [mihomo_out, {"type": "direct", "tag": "internal-direct"}],
+                    "route": {"rules": [], "final": "local-smart"},
+                }), encoding="utf-8")
+                with mock.patch("lib.singbox._resolve_etc_hosts_server", return_value="0.250.250.254"):
+                    patch_gateway_config(
+                        str(cfg_path),
+                        gateway_ip="192.168.188.2",
+                        lan_subnet="192.168.188.0/24",
+                    )
+                patched = json.loads(cfg_path.read_text(encoding="utf-8"))
+                patched_out = next(o for o in patched["outbounds"] if o.get("tag") == "local-smart")
+                self.assertEqual(patched_out["server"], "0.250.250.254")
+                self.assertEqual(patched_out["connect_timeout"], "2s")
+        finally:
+            if old_ct is not None:
+                os.environ["CAC_OUTBOUND_CONNECT_TIMEOUT"] = old_ct
+            else:
+                os.environ.pop("CAC_OUTBOUND_CONNECT_TIMEOUT", None)
+
     def test_direct_dns_fakeip_detection_udp_and_domain_bootstrap(self) -> None:
         fake_udp = _MockUdpDnsServer(["198.18.0.77"])
         clean_udp = _MockUdpDnsServer(["93.184.215.14"])

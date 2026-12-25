@@ -337,6 +337,7 @@ def main() -> None:
         dind_lan_subnet=dind_lan_subnet,
         dind_ip=dind_ip,
         bootstrap_dns_server=bootstrap_dns,
+        raw_proxy_server=raw_server,
     ))
 
 

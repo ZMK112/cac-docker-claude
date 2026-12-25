@@ -302,7 +302,7 @@ check_exit_ip() {
 }
 
 check_rtt_breakdown() {
-  local url="${CAC_CHECK_RTT_URL:-https://www.google.com/generate_204}"
+  local url="${CAC_CHECK_RTT_URL:-https://connectivitycheck.gstatic.com/generate_204}"
   local m1="" m2="" c1="" c2="" t1="" t2=""
   m1="$(timeout 8 curl -4 -s -o /dev/null -w '%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}' "$url" 2>/dev/null || true)"
   m2="$(timeout 8 curl -4 -s -o /dev/null -w '%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}' "$url" 2>/dev/null || true)"

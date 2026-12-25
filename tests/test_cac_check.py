@@ -399,7 +399,15 @@ printf 'ERRORS=%d\\n' "$errors"
             )
             self.assertEqual(parsed_ip.stdout.strip(), "203.0.113.42")
 
-            # 4) check_rtt_breakdown succeeds on 204 and fails on 503.
+            # 4) Default CAC_CHECK_RTT_URL uses an uncached host distinct from check_http (www.google.com)
+            #    so [HTTP ] does not pre-warm [RTT ] cold-vs-cached DNS comparison; env override still works.
+            self.assertIn(
+                'CAC_CHECK_RTT_URL:-https://connectivitycheck.gstatic.com/generate_204',
+                rtt_fn,
+            )
+            self.assertNotIn("www.google.com", rtt_fn)
+
+            # 5) check_rtt_breakdown succeeds on 204 and fails on 503.
             res_rtt = subprocess.run(
                 ["bash", "-c", f"set -uo pipefail\n{fmt_fn}\n{rtt_fn}\ncheck_rtt_breakdown\n"],
                 env={**os.environ, "CAC_CHECK_RTT_URL": f"http://127.0.0.1:{port}/204"},
