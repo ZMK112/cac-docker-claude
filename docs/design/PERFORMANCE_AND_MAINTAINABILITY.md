@@ -1,6 +1,6 @@
 # 性能与可维护性优化计划
 
-状态为待评估。本文以 `01dc559` 为基线，记录后续方案和验收方法。各项可以独立立项、验证和回退。
+状态为已实施（网关 24 小时持续观测已提供采集与分析工具，需在目标宿主机长期运行复核）。本文以 `01dc559` 为基线，在 `v0.2.46` 中按顺序完成全部 1–4 项改造、基准对比与回归测试。各项均以独立原子提交落地，可按需独立验证或回退。
 
 建议先测量常用命令，再合并重复的 Docker 查询。维护性方面先拆测试，再拆业务模块。网关长期观测可以同期进行，等数据表明存在持续开销后再决定是否调整。
 
@@ -57,3 +57,44 @@
 ## 5. 交付与回退
 
 每个变更单独提交，附上对应场景的前后对比、测试命令和已知限制。基础检查沿用 [静态检查](../../scripts/lint.sh) 和 [快速验证](../../scripts/validate.sh)。涉及镜像、启动顺序或服务恢复的改动，再在独立 Docker 项目中运行完整验证，并用安装包复测。若行为出现差异，先回退对应提交，保留基准和回归测试。
+
+## 6. `v0.2.46` 实施结果与前后对比
+
+以下数据在同一 Linux/arm64 宿主机、Docker 27.5.1 与 Compose v2.33.0、隔离 Alpine 夹具上按 5 轮测量采集（首次与预热后分开记录，均通过 `scripts/benchmark.py --suite all --runs 5` 无回归阈值校验）。
+
+| 场景 | 基线中位数 / 调用数 | 实施后中位数 / 调用数 | 变化 |
+| --- | --- | --- | --- |
+| `./cac docker help` | 14.56 ms | 14.43 ms | -0.9% |
+| `cac docker status`（DinD 开启） | 623.90 ms / 11 次 | 94.64 ms / 2 次 | -84.8%（-9 次调用） |
+| `cac docker status`（DinD 关闭） | 610.28 ms / 9 次 | 89.79 ms / 2 次 | -85.3%（-7 次调用） |
+| `cac docker net status` | 577.47 ms / 7 次 | 171.54 ms / 4 次 | -70.3%（-3 次调用） |
+| `cac docker start`（已运行，DinD 开启） | 1152.57 ms / 11 次 | 337.72 ms / 6 次 | -70.7%（-5 次调用） |
+| `cac docker start`（已运行，DinD 关闭） | 1134.58 ms / 10 次 | 338.10 ms / 6 次 | -70.2%（-4 次调用） |
+| 从停止状态启动（DinD 开启） | 4258.93 ms / 17 次（准备 1135.15 ms） | 3428.47 ms / 9 次（准备 318.40 ms） | -19.5%（准备阶段 -72.0%） |
+| 缓存测试（`.env` / `clip.env` 30 次连读） | 1 次解析（53.01 ms clip） | 1 次解析（49.50 ms clip），含等长/原子/软链失效 | 共享 KV 缓存引擎，补齐子进程缓存失效修复 |
+| Shell 回归测试（5 组） | 115.7 s（串行） | 63–64 s（`--parallel`），串行模式保留 | -45%，连续多轮 0 失败 |
+| 网关健康检查（`check_net_health`） | 3 次 `nft` / 10s | 1 次 `nft` / 10s（复用 `_verify_gateway_nft_rules`） | 节省 720 次 fork/小时，检查频率不变 |
+
+### 模块拆分落地清单
+
+1. **Shell 回归测试**：`tests/test_shell_modules.sh` 保留为统一入口（默认串行，`--parallel` / `--group` / `--list`），拆分出 `tests/shell/_common.sh` 及 `01_config.sh`、`02_lifecycle.sh`、`03_mounts_runtime.sh`、`04_migrate_install.sh`、`05_clipboard.sh` 5 组独立套件。
+2. **配置与剪贴板缓存**：在 `src/cmd_docker_env.sh` 统一共享命名空间 KV 缓存引擎与延迟工具解析，供 `.env` 与 `clip.env` 独立复用；兼容 macOS Bash 3.2 与 Linux Bash。
+3. **Docker 命令**：`src/cmd_docker.sh` 拆分为 `cmd_docker_setup.sh`、`cmd_docker_lifecycle.sh`、`cmd_docker_net.sh`、`cmd_docker_diag.sh` 及薄调度入口。
+4. **Docker 运行时**：`src/cmd_docker_runtime.sh` 拆分为 `cmd_docker_runtime_images.sh`、`cmd_docker_runtime_compose.sh`、`cmd_docker_runtime_ready.sh` 及薄入口。
+5. **剪贴板**：`src/cmd_docker_clip.sh` 拆分为 `cmd_docker_clip_install.sh`、`cmd_docker_clip_daemon.sh` 及传输主入口。
+6. **主容器入口**：`docker/entrypoint.sh`（3019 行 -> 709 行）拆分为 `docker/entrypoint.d/{10_user_init,20_runtime_env,30_desktop_supervise}.sh`，并同步纳入 `docker/Dockerfile`、安装包校验、`preserved_state.py` 与全量 SC2154 拼接检查。
+
+### 网关 24 小时长期观测运行方式
+
+日常 24 小时观测与负载后漂移核查可通过 [网关观测脚本](../../scripts/observe-gateway.py) 在目标宿主机执行：
+
+```bash
+# 持续记录 24 小时（每 60s 采样一次，支持通过 --phase-file 动态切换 idle/sustained/burst/recovery）
+python3 scripts/observe-gateway.py record --container boris-net --interval 60 --duration 86400 --output /tmp/gw-24h.jsonl
+
+# 空闲短时唤醒与子进程采样（区分 supervisor / healthcheck / backend / ssh_forwarder）
+python3 scripts/observe-gateway.py idle-sample --container boris-net --duration 60 --poll-ms 250
+
+# 按重启动/计数器重置自动分段并对比负载前后稳态内存与 FD 漂移
+python3 scripts/observe-gateway.py analyze /tmp/gw-24h.jsonl
+```
