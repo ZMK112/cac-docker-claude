@@ -1,6 +1,15 @@
 # ── cac clip — local Docker & remote SSH image & file clipboard sync ──────────
 # shellcheck disable=SC2154  # globals are defined in cmd_docker_common.sh before sourcing
 
+if ! declare -F _dk_kv_cache_ensure >/dev/null 2>&1; then
+  _dk_clip_env_helper="${BASH_SOURCE[0]%/*}/cmd_docker_env.sh"
+  if [[ -f "$_dk_clip_env_helper" ]]; then
+    # shellcheck disable=SC1090
+    source "$_dk_clip_env_helper"
+  fi
+  unset _dk_clip_env_helper
+fi
+
 _dk_clip_base_dir() {
   printf '%s\n' "${CAC_DIR:-$HOME/.cac}"
 }
@@ -35,36 +44,37 @@ _dk_clip_target_file() {
 
 _dk_clip_dotenv_tool_cache_key=""
 _dk_clip_dotenv_tool_cache_val=""
+# shellcheck disable=SC2034  # managed via indirect names in _dk_kv_cache_*
 _dk_clip_conf_cache_file=""
+# shellcheck disable=SC2034
 _dk_clip_conf_cache_sig=""
+# shellcheck disable=SC2034
 _dk_clip_conf_cache_keys=""
 
 _dk_clip_conf_cache_clear() {
-  local k=""
-  for k in $_dk_clip_conf_cache_keys; do
-    [[ -n "$k" ]] || continue
-    unset "_DK_CLIP_CONF_HAS_${k}" "_DK_CLIP_CONF_VAL_${k}" 2>/dev/null || true
-  done
-  _dk_clip_conf_cache_file=""
-  _dk_clip_conf_cache_sig=""
-  _dk_clip_conf_cache_keys=""
+  _dk_kv_cache_clear "_dk_clip_conf_cache" "_DK_CLIP_CONF"
 }
 
-_dk_clip_dotenv_tool() {
-  local base candidate script_dir cache_key
+_dk_clip_dotenv_tool_into() {
+  local _out_var="$1" base="" candidate="" script_dir="" cache_key=""
+  printf -v "$_out_var" '%s' ""
   base="$(_dk_clip_base_dir)"
   cache_key="${CAC_ROOT:-}|${base}"
   if [[ -n "$_dk_clip_dotenv_tool_cache_val" && "$cache_key" == "$_dk_clip_dotenv_tool_cache_key" && -f "$_dk_clip_dotenv_tool_cache_val" ]]; then
-    printf '%s\n' "$_dk_clip_dotenv_tool_cache_val"
+    printf -v "$_out_var" '%s' "$_dk_clip_dotenv_tool_cache_val"
     return 0
   fi
   if [[ -n "${CAC_ROOT:-}" && -f "${CAC_ROOT}/docker/lib/dotenv.py" ]]; then
     _dk_clip_dotenv_tool_cache_key="$cache_key"
     _dk_clip_dotenv_tool_cache_val="${CAC_ROOT}/docker/lib/dotenv.py"
-    printf '%s\n' "$_dk_clip_dotenv_tool_cache_val"
+    printf -v "$_out_var" '%s' "$_dk_clip_dotenv_tool_cache_val"
     return 0
   fi
-  script_dir="$(_dk_script_dir 2>/dev/null || true)"
+  if declare -F _dk_script_dir_into >/dev/null 2>&1; then
+    _dk_script_dir_into script_dir 2>/dev/null || script_dir=""
+  else
+    script_dir="$(_dk_script_dir 2>/dev/null || true)"
+  fi
   for candidate in \
     "${script_dir:+${script_dir}/docker/lib/dotenv.py}" \
     "${script_dir:+${script_dir}/../docker/lib/dotenv.py}" \
@@ -74,61 +84,51 @@ _dk_clip_dotenv_tool() {
     if [[ -n "$candidate" && -f "$candidate" ]]; then
       _dk_clip_dotenv_tool_cache_key="$cache_key"
       _dk_clip_dotenv_tool_cache_val="$candidate"
-      printf '%s\n' "$candidate"
+      printf -v "$_out_var" '%s' "$candidate"
       return 0
     fi
   done
   return 1
 }
 
-_dk_clip_conf_cache_ensure() {
-  local conf="$1" sig="" tool="" parsed="" key="" value=""
-  [[ -f "$conf" ]] || {
-    _dk_clip_conf_cache_clear
-    return 1
-  }
-  if declare -F _dk_env_file_sig >/dev/null 2>&1; then
-    sig="$(_dk_env_file_sig "$conf" 2>/dev/null || true)"
-  fi
-  if [[ -n "$sig" && "$conf" == "$_dk_clip_conf_cache_file" && "$sig" == "$_dk_clip_conf_cache_sig" ]]; then
-    return 0
-  fi
-  tool="$(_dk_clip_dotenv_tool)" || return 1
-  parsed="$(umask 077 && mktemp)" || return 1
-  if ! python3 "$tool" "$conf" export0 > "$parsed" 2>/dev/null; then
-    rm -f "$parsed"
-    return 1
-  fi
-  _dk_clip_conf_cache_clear
-  while IFS= read -r -d '' key && IFS= read -r -d '' value; do
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    printf -v "_DK_CLIP_CONF_HAS_${key}" '%s' "1"
-    printf -v "_DK_CLIP_CONF_VAL_${key}" '%s' "$value"
-    _dk_clip_conf_cache_keys="${_dk_clip_conf_cache_keys}${key} "
-  done < "$parsed"
-  rm -f "$parsed"
-  _dk_clip_conf_cache_file="$conf"
-  _dk_clip_conf_cache_sig="$sig"
-  return 0
+_dk_clip_dotenv_tool() {
+  local _tool=""
+  _dk_clip_dotenv_tool_into _tool || return 1
+  printf '%s\n' "$_tool"
 }
 
-_dk_clip_conf_get() {
-  local key="$1" conf="" has_var="" val_var=""
+_dk_clip_conf_cache_ensure() {
+  local conf="${1:-$(_dk_clip_conf_file)}"
+  _dk_kv_cache_ensure "_dk_clip_conf_cache" "_DK_CLIP_CONF" "$conf" "_dk_clip_dotenv_tool_into" 1
+}
+
+_dk_clip_conf_get_into() {
+  local key="$1" _out_var="$2" conf=""
+  printf -v "$_out_var" '%s' ""
   [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
   conf="$(_dk_clip_conf_file)"
   [[ -f "$conf" ]] || return 0
   _dk_clip_conf_cache_ensure "$conf" || return 0
-  has_var="_DK_CLIP_CONF_HAS_${key}"
-  [[ "${!has_var:-}" == "1" ]] || return 0
-  val_var="_DK_CLIP_CONF_VAL_${key}"
-  printf '%s\n' "${!val_var-}"
+  _dk_kv_cache_get_into "_DK_CLIP_CONF" "$key" "$_out_var" || true
+}
+
+_dk_clip_conf_get() {
+  local key="$1" val=""
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
+  local conf=""
+  conf="$(_dk_clip_conf_file)"
+  [[ -f "$conf" ]] || return 0
+  _dk_clip_conf_cache_ensure "$conf" || return 0
+  if _dk_kv_cache_get_into "_DK_CLIP_CONF" "$key" val; then
+    printf '%s\n' "$val"
+  fi
 }
 
 _dk_clip_conf_set() {
   local key="$1" val="$2" base="" conf="" tool=""
   base="$(_dk_clip_base_dir)"
   conf="$(_dk_clip_conf_file)"
-  tool="$(_dk_clip_dotenv_tool)" || {
+  _dk_clip_dotenv_tool_into tool || {
     _err "Cannot find dotenv helper to save ${conf}"
     return 1
   }
@@ -143,7 +143,7 @@ _dk_clip_conf_batch() {
   (( n > 0 )) || return 0
   base="$(_dk_clip_base_dir)"
   conf="$(_dk_clip_conf_file)"
-  tool="$(_dk_clip_dotenv_tool)" || {
+  _dk_clip_dotenv_tool_into tool || {
     _err "Cannot find dotenv helper to save ${conf}"
     return 1
   }
@@ -168,7 +168,7 @@ _dk_clip_conf_delete() {
   local conf="" tool=""
   conf="$(_dk_clip_conf_file)"
   [[ -f "$conf" ]] || return 0
-  tool="$(_dk_clip_dotenv_tool)" || return 1
+  _dk_clip_dotenv_tool_into tool || return 1
   python3 "$tool" "$conf" delete --mode 0600 -- "$@" || return 1
   _dk_clip_conf_cache_clear
 }
@@ -1349,8 +1349,9 @@ _dk_clip_resolve_effective_config() {
   local quiet="${1:-0}" require_running_local="${2:-1}"
   local saved_mode="" saved_ssh="" switching_ssh_target=0
 
-  saved_mode="$(_dk_clip_conf_get CAC_CLIP_MODE)"
-  saved_ssh="$(_dk_clip_conf_get CAC_CLIP_SSH)"
+  _dk_clip_conf_cache_ensure "$(_dk_clip_conf_file)" >/dev/null 2>&1 || true
+  _dk_clip_conf_get_into CAC_CLIP_MODE saved_mode
+  _dk_clip_conf_get_into CAC_CLIP_SSH saved_ssh
 
   _clip_eff_mode=""
   _clip_eff_should_save_ssh=0
@@ -1797,7 +1798,8 @@ _dk_clip_autostart_if_supported() {
   [[ "$desktop_enabled" == "1" ]] || return 0
 
   # Do not clobber an explicit remote-SSH client configuration on the same user account.
-  saved_mode="$(_dk_clip_conf_get CAC_CLIP_MODE)"
+  _dk_clip_conf_cache_ensure "$(_dk_clip_conf_file)" >/dev/null 2>&1 || true
+  _dk_clip_conf_get_into CAC_CLIP_MODE saved_mode
   if [[ "$saved_mode" == "ssh" ]]; then
     return 0
   fi
@@ -1926,6 +1928,7 @@ _dk_clip_cmd_status() {
   local saved_mode="" saved_ssh="" active_target="" mode_summary=""
   bin_path="$(_dk_clip_bin_path)"
   conf_file="$(_dk_clip_conf_file)"
+  _dk_clip_conf_cache_ensure "$conf_file" >/dev/null 2>&1 || true
   mode="$(_dk_clip_autostart_mode)"
   hotkey="$(_dk_clip_effective_hotkey)"
   compress_th="$(_dk_clip_effective_compress_threshold)"

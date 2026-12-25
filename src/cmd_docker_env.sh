@@ -40,44 +40,81 @@ _dk_env_file_sig() {
   printf '%s\n' "$_sig"
 }
 
-_dk_env_cache_clear() {
-  local k=""
-  for k in $_dk_env_cache_keys; do
+_dk_kv_cache_clear() {
+  local meta_prefix="$1" item_prefix="$2" keys_var="${1}_keys" k=""
+  for k in ${!keys_var:-}; do
     [[ -n "$k" ]] || continue
-    unset "_DK_ENV_CACHE_HAS_${k}" "_DK_ENV_CACHE_VAL_${k}" 2>/dev/null || true
+    unset "${item_prefix}_HAS_${k}" "${item_prefix}_VAL_${k}" 2>/dev/null || true
   done
-  _dk_env_cache_file=""
-  _dk_env_cache_sig=""
-  _dk_env_cache_keys=""
+  printf -v "${meta_prefix}_file" '%s' ""
+  printf -v "${meta_prefix}_sig" '%s' ""
+  printf -v "${meta_prefix}_keys" '%s' ""
 }
 
-_dk_env_cache_ensure() {
-  local file="${1:-$_dk_env_file}" file_sig="" tool="" parsed="" key="" value=""
+_dk_kv_cache_ensure() {
+  local meta_prefix="$1" item_prefix="$2" file="$3" tool_fn="$4" quiet="${5:-0}"
+  local file_var="${meta_prefix}_file" sig_var="${meta_prefix}_sig" keys_var="${meta_prefix}_keys"
+  local file_sig="" tool="" parsed="" key="" value="" new_keys="" rc=0
   [[ -n "$file" && -f "$file" ]] || {
-    _dk_env_cache_clear
+    _dk_kv_cache_clear "$meta_prefix" "$item_prefix"
     return 1
   }
   _dk_env_file_sig_into file_sig "$file" 2>/dev/null || file_sig=""
-  if [[ -n "$file_sig" && "$file" == "$_dk_env_cache_file" && "$file_sig" == "$_dk_env_cache_sig" ]]; then
+  if [[ -n "$file_sig" && "$file" == "${!file_var:-}" && "$file_sig" == "${!sig_var:-}" ]]; then
     return 0
   fi
-  _dk_env_tool_into tool || return 1
+  "$tool_fn" tool || return 1
+  [[ -n "$tool" && -f "$tool" ]] || return 1
   parsed="$(umask 077 && mktemp)" || return 1
-  if ! python3 "$tool" "$file" export0 > "$parsed"; then
+  if [[ "$quiet" == "1" ]]; then
+    python3 "$tool" "$file" export0 > "$parsed" 2>/dev/null || rc=$?
+  else
+    python3 "$tool" "$file" export0 > "$parsed" || rc=$?
+  fi
+  if [[ "$rc" -ne 0 ]]; then
     rm -f "$parsed"
+    _dk_kv_cache_clear "$meta_prefix" "$item_prefix"
     return 1
   fi
-  _dk_env_cache_clear
+  _dk_kv_cache_clear "$meta_prefix" "$item_prefix"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    printf -v "_DK_ENV_CACHE_HAS_${key}" '%s' "1"
-    printf -v "_DK_ENV_CACHE_VAL_${key}" '%s' "$value"
-    _dk_env_cache_keys="${_dk_env_cache_keys}${key} "
+    printf -v "${item_prefix}_HAS_${key}" '%s' "1"
+    printf -v "${item_prefix}_VAL_${key}" '%s' "$value"
+    new_keys="${new_keys}${key} "
   done < "$parsed"
   rm -f "$parsed"
-  _dk_env_cache_file="$file"
-  _dk_env_cache_sig="$file_sig"
+  printf -v "$file_var" '%s' "$file"
+  printf -v "$sig_var" '%s' "$file_sig"
+  printf -v "$keys_var" '%s' "$new_keys"
   return 0
+}
+
+_dk_kv_cache_has() {
+  local item_prefix="$1" key="$2" has_var=""
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  has_var="${item_prefix}_HAS_${key}"
+  [[ "${!has_var:-}" == "1" ]]
+}
+
+_dk_kv_cache_get_into() {
+  local item_prefix="$1" key="$2" _out_var="$3" has_var="" val_var=""
+  printf -v "$_out_var" '%s' ""
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  has_var="${item_prefix}_HAS_${key}"
+  [[ "${!has_var:-}" == "1" ]] || return 1
+  val_var="${item_prefix}_VAL_${key}"
+  printf -v "$_out_var" '%s' "${!val_var-}"
+  return 0
+}
+
+_dk_env_cache_clear() {
+  _dk_kv_cache_clear "_dk_env_cache" "_DK_ENV_CACHE"
+}
+
+_dk_env_cache_ensure() {
+  local file="${1:-$_dk_env_file}"
+  _dk_kv_cache_ensure "_dk_env_cache" "_DK_ENV_CACHE" "$file" "_dk_env_tool_into" 0
 }
 
 _dk_env_tool_into() {
@@ -208,21 +245,27 @@ _dk_load_env() {
 }
 
 _dk_has_env() {
-  local key="${1:-}" has_var=""
+  local key="${1:-}"
   [[ -f "$_dk_env_file" && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
   _dk_env_cache_ensure "$_dk_env_file" || return 1
-  has_var="_DK_ENV_CACHE_HAS_${key}"
-  [[ "${!has_var:-}" == "1" ]]
+  _dk_kv_cache_has "_DK_ENV_CACHE" "$key"
+}
+
+_dk_read_env_into() {
+  local key="${1:-}" _out_var="$2"
+  printf -v "$_out_var" '%s' ""
+  [[ -f "$_dk_env_file" && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
+  _dk_env_cache_ensure "$_dk_env_file" || return 0
+  _dk_kv_cache_get_into "_DK_ENV_CACHE" "$key" "$_out_var" || true
 }
 
 _dk_read_env() {
-  local key="${1:-}" has_var="" val_var=""
+  local key="${1:-}" val=""
   [[ -f "$_dk_env_file" && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 0
   _dk_env_cache_ensure "$_dk_env_file" || return 0
-  has_var="_DK_ENV_CACHE_HAS_${key}"
-  [[ "${!has_var:-}" == "1" ]] || return 0
-  val_var="_DK_ENV_CACHE_VAL_${key}"
-  printf '%s\n' "${!val_var-}"
+  if _dk_kv_cache_get_into "_DK_ENV_CACHE" "$key" val; then
+    printf '%s\n' "$val"
+  fi
 }
 
 _dk_write_env() {

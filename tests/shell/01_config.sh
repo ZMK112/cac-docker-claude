@@ -1307,3 +1307,89 @@ EOF
     [[ -z "$(_dk_existing_compose_project)" ]]
   )
 )
+
+# 62. Unified dotenv & clip KV cache isolation, parse-failure retry, subshell-free warming, and Bash 3.2 safety.
+(
+  set -euo pipefail
+  t62="$tmp_dir/unified-kv-62"
+  mkdir -p "$t62/docker/lib" "$t62/cac" "$t62/bin"
+  cp "$repo_root/docker/lib/dotenv.py" "$t62/docker/lib/dotenv.py"
+  real_py="$(command -v python3)"
+  parse_log="$t62/parses.log"
+  cat > "$t62/bin/python3" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    *dotenv.py) printf 'parse\\n' >> "$parse_log"; break ;;
+  esac
+done
+exec "$real_py" "\$@"
+EOF
+  chmod +x "$t62/bin/python3"
+
+  # (a) Alternating .env and clip.env reads never cross-contaminate and parse once each.
+  (
+    export PATH="$t62/bin:$PATH"
+    export CAC_DIR="$t62/cac"
+    _dk_env_file="$t62/docker/.env"
+    clip_file="$t62/cac/clip.env"
+    printf 'SHARED_KEY=from_docker_env\nCAC_SSH_PORT=2222\n' > "$_dk_env_file"
+    printf 'SHARED_KEY=from_clip_env\nCAC_CLIP_MODE=ssh\nCAC_CLIP_SSH=alice@10.0.0.1:2222\nCAC_CLIP_HOTKEY=ctrl+alt+v\n' > "$clip_file"
+
+    _dk_env_cache_clear
+    _dk_clip_conf_cache_clear
+    : > "$parse_log"
+
+    _dk_env_cache_ensure "$_dk_env_file"
+    _dk_clip_conf_cache_ensure "$clip_file"
+    [[ "$(wc -l < "$parse_log" | tr -d '[:space:]')" == "2" ]]
+
+    v_env="" v_clip=""
+    for _ in 1 2 3 4 5; do
+      _dk_read_env_into SHARED_KEY v_env
+      _dk_clip_conf_get_into SHARED_KEY v_clip
+      [[ "$v_env" == "from_docker_env" ]]
+      [[ "$v_clip" == "from_clip_env" ]]
+    done
+    # Zero additional parses during alternating reads
+    [[ "$(wc -l < "$parse_log" | tr -d '[:space:]')" == "2" ]]
+    # Verify _dk_clip_dotenv_tool_cache_val persisted in parent shell
+    [[ -n "$_dk_clip_dotenv_tool_cache_val" ]]
+
+    # (b) Parse failure clears stale cache and recovers cleanly once file is fixed
+    printf 'BROKEN="unterminated\n' > "$clip_file"
+    if _dk_clip_conf_cache_ensure "$clip_file" 2>/dev/null; then
+      echo "FAIL: corrupt clip.env should fail parse" >&2
+      exit 1
+    fi
+    _dk_clip_conf_get_into SHARED_KEY v_clip
+    [[ -z "$v_clip" ]]
+    printf 'SHARED_KEY=recovered_clip\n' > "$clip_file"
+    _dk_clip_conf_get_into SHARED_KEY v_clip
+    [[ "$v_clip" == "recovered_clip" ]]
+
+    printf 'BROKEN="unterminated\n' > "$_dk_env_file"
+    if _dk_env_cache_ensure "$_dk_env_file" 2>/dev/null; then
+      echo "FAIL: corrupt .env should fail parse" >&2
+      exit 1
+    fi
+    ! _dk_has_env SHARED_KEY 2>/dev/null
+    printf 'SHARED_KEY=recovered_env\n' > "$_dk_env_file"
+    _dk_read_env_into SHARED_KEY v_env
+    [[ "$v_env" == "recovered_env" ]]
+  )
+
+  # (c) Standalone sourcing of cmd_docker_common.sh + cmd_docker_clip.sh works without sourcing cmd_docker_env.sh
+  bash -euo pipefail -c '
+    export CAC_ROOT="$1" CAC_DIR="$2/cac"
+    source "$1/src/utils.sh"
+    source "$1/src/cmd_docker_common.sh"
+    source "$1/src/cmd_docker_clip.sh"
+    printf "CAC_CLIP_HOTKEY=ctrl+alt+p\n" > "$CAC_DIR/clip.env"
+    [[ "$(_dk_clip_conf_get CAC_CLIP_HOTKEY)" == "ctrl+alt+p" ]]
+  ' _ "$repo_root" "$t62"
+
+  # (d) Bash 3.2 compatibility guard on cmd_docker_env.sh and cmd_docker_clip.sh
+  ! grep -En 'declare[[:space:]]+-A|mapfile|readarray|\$\{[A-Za-z_][A-Za-z0-9_]*,,|\$\{[A-Za-z_][A-Za-z0-9_]*\^\^' \
+    "$repo_root/src/cmd_docker_env.sh" "$repo_root/src/cmd_docker_clip.sh"
+)
