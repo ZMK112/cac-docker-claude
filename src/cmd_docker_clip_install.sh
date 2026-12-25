@@ -32,7 +32,7 @@ _dk_clip_install_binary_atomic() {
   [[ -f "$src_bin" ]] || return 1
   mkdir -p "$(dirname "$dst_bin")" || return 1
   tmp_bin="${dst_bin}.tmp.$$"
-  if cp "$src_bin" "$tmp_bin" && chmod 0755 "$tmp_bin" && env -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$tmp_bin" version --short >/dev/null 2>&1 && mv -f "$tmp_bin" "$dst_bin"; then
+  if cp "$src_bin" "$tmp_bin" && chmod 0755 "$tmp_bin" && env -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_TARGET_OS -u CAC_CLIP_NO_TEXT -u CAC_CLIP_MAX_TEXT_BYTES "$tmp_bin" version --short >/dev/null 2>&1 && mv -f "$tmp_bin" "$dst_bin"; then
     return 0
   fi
   rm -f "$tmp_bin"

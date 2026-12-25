@@ -51,6 +51,8 @@ type SSHConfig struct {
 	SystemSSHBinary     string
 	MaxBytes            int
 	MaxFileBytes        int64
+	MaxTextBytes        int
+	TargetOS            TargetOS
 }
 
 type sshExecStage int
@@ -72,6 +74,8 @@ type PersistentSSHSender struct {
 	dialMu         sync.Mutex
 	mu             sync.Mutex
 	client              *ssh.Client
+	connGen             atomic.Uint64
+	activeConnID        atomic.Uint64
 	keepaliveStop       chan struct{}
 	lastActivity        atomic.Int64
 	detectedDisplay     string
@@ -113,8 +117,22 @@ func NewSSHSender(cfg SSHConfig) (Sender, error) {
 		return nil, fmt.Errorf("invalid --known-hosts path %q", cfg.KnownHostsPath)
 	}
 
+	targetOS := cfg.TargetOS
+	if targetOS != "" {
+		parsedOS, err := ParseTargetOS(string(targetOS))
+		if err != nil {
+			return nil, err
+		}
+		targetOS = parsedOS
+	}
+	cfg.TargetOS = targetOS
+
 	if cfg.UseSystemSSH {
-		return newSystemSSHSender(cfg, resolved), nil
+		sys := newSystemSSHSender(cfg, resolved)
+		if targetOS == TargetOSAuto || targetOS == TargetOSMacOS {
+			return NewAdaptiveSSHSender(sys, sys, cfg), nil
+		}
+		return sys, nil
 	}
 
 	pw := cfg.Password
@@ -140,7 +158,7 @@ func NewSSHSender(cfg SSHConfig) (Sender, error) {
 	}
 
 	senderCtx, closeCancel := context.WithCancel(context.Background())
-	return &PersistentSSHSender{
+	ps := &PersistentSSHSender{
 		cfg:               cfg,
 		resolved:          resolved,
 		senderCtx:         senderCtx,
@@ -148,7 +166,11 @@ func NewSSHSender(cfg SSHConfig) (Sender, error) {
 		cachedPassword:    pw,
 		defaultHandshakeD: 15 * time.Second,
 		defaultExecD:      25 * time.Second,
-	}, nil
+	}
+	if targetOS == TargetOSAuto || targetOS == TargetOSMacOS {
+		return NewAdaptiveSSHSender(ps, ps, cfg), nil
+	}
+	return ps, nil
 }
 
 func (s *PersistentSSHSender) Name() string {
@@ -461,6 +483,7 @@ func (s *PersistentSSHSender) Close() error {
 }
 
 func (s *PersistentSSHSender) closeClientLocked() {
+	s.activeConnID.Store(0)
 	if s.keepaliveStop != nil {
 		close(s.keepaliveStop)
 		s.keepaliveStop = nil
@@ -557,6 +580,171 @@ func (s *PersistentSSHSender) runRemoteScriptReaderWithTimeout(ctx context.Conte
 		}
 	}
 	return "", lastStage, lastErr
+}
+
+func (s *PersistentSSHSender) CurrentConnID() uint64 {
+	return s.activeConnID.Load()
+}
+
+func (s *PersistentSSHSender) ExecRawCommand(
+	ctx context.Context,
+	command string,
+	stdinFactory func() io.Reader,
+	maxStdout int,
+	maxStderr int,
+	allowIdempotentRetry bool,
+	customExecTimeout time.Duration,
+) (RawExecResult, error) {
+	opCtx, cancel := s.effectiveContext(ctx)
+	defer cancel()
+
+	var (
+		lastRes RawExecResult
+		lastErr error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := opCtx.Err(); err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return lastRes, ctx.Err()
+			}
+			return lastRes, err
+		}
+
+		client, wasPooled, err := s.getOrDial(opCtx)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return RawExecResult{Stage: sshStageChannelOpen}, ctx.Err()
+			}
+			return RawExecResult{Stage: sshStageChannelOpen}, err
+		}
+		connID := s.activeConnID.Load()
+
+		execTimeout := customExecTimeout
+		if execTimeout <= 0 {
+			execTimeout = s.defaultExecD
+		}
+		if execTimeout <= 0 {
+			execTimeout = 25 * time.Second
+		}
+		var stdin io.Reader
+		if stdinFactory != nil {
+			stdin = stdinFactory()
+		}
+		execCtx, cancelExec := context.WithTimeout(opCtx, execTimeout)
+		stdout, stderr, stage, err := execRawSSHSession(execCtx, client, command, stdin, maxStdout, maxStderr)
+		cancelExec()
+
+		res := RawExecResult{
+			Stdout: stdout,
+			Stderr: stderr,
+			Stage:  stage,
+			ConnID: connID,
+		}
+		if err == nil {
+			s.lastActivity.Store(time.Now().UnixNano())
+			return res, nil
+		}
+		lastRes = res
+		lastErr = err
+
+		var exitErr *ssh.ExitError
+		if errors.As(err, &exitErr) {
+			s.lastActivity.Store(time.Now().UnixNano())
+			return res, err
+		}
+
+		s.evictClient(client)
+		if ctx != nil && ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		if opCtx.Err() != nil {
+			return res, lastErr
+		}
+		if !wasPooled || (stage != sshStageChannelOpen && !allowIdempotentRetry) {
+			return res, lastErr
+		}
+		if !allowIdempotentRetry {
+			// For non-idempotent commands (such as macOS commit), do not silently dial a fresh
+			// SSH connection without letting the caller re-verify target capabilities first.
+			return res, lastErr
+		}
+	}
+	return lastRes, lastErr
+}
+
+func execRawSSHSession(
+	ctx context.Context,
+	client *ssh.Client,
+	command string,
+	stdin io.Reader,
+	maxStdout int,
+	maxStderr int,
+) ([]byte, []byte, sshExecStage, error) {
+	if maxStdout <= 0 {
+		maxStdout = MaxRemoteOutputBytes
+	}
+	if maxStderr <= 0 {
+		maxStderr = MaxRemoteOutputBytes
+	}
+	type openResult struct {
+		session *ssh.Session
+		err     error
+	}
+	openCh := make(chan openResult, 1)
+	go func() {
+		sess, err := client.NewSession()
+		openCh <- openResult{session: sess, err: err}
+	}()
+
+	var session *ssh.Session
+	select {
+	case <-ctx.Done():
+		_ = client.Close()
+		go func() {
+			if res := <-openCh; res.session != nil {
+				_ = res.session.Close()
+			}
+		}()
+		return nil, nil, sshStageChannelOpen, ctx.Err()
+	case res := <-openCh:
+		if res.err != nil {
+			return nil, nil, sshStageChannelOpen, res.err
+		}
+		session = res.session
+	}
+	defer session.Close()
+
+	if stdin != nil {
+		session.Stdin = stdin
+	}
+	stdout := newLimitedBuffer(maxStdout, func() {
+		_ = session.Close()
+		_ = client.Close()
+	})
+	stderr := newLimitedBuffer(maxStderr, func() {
+		_ = session.Close()
+		_ = client.Close()
+	})
+	session.Stdout = stdout
+	session.Stderr = stderr
+
+	done := make(chan error, 1)
+	go func() {
+		done <- session.Run(command)
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = session.Close()
+		_ = client.Close()
+		return nil, stderr.Bytes(), sshStageRemoteRunning, ctx.Err()
+	case err := <-done:
+		if stdout.Overflowed() || stderr.Overflowed() {
+			_ = client.Close()
+			return nil, stderr.Bytes(), sshStageRemoteRunning, fmt.Errorf("%w (SSH output exceeded limit)", ErrOutputOverflow)
+		}
+		return stdout.TakeBytes(), stderr.TakeBytes(), sshStageRemoteRunning, err
+	}
 }
 
 func execSSHSession(ctx context.Context, client *ssh.Client, command string, stdin io.Reader) (string, sshExecStage, error) {
@@ -741,6 +929,8 @@ func (s *PersistentSSHSender) getOrDial(ctx context.Context) (*ssh.Client, bool,
 		return nil, false, errors.New("SSH sender closed")
 	}
 	s.client = client
+	newID := s.connGen.Add(1)
+	s.activeConnID.Store(newID)
 	s.lastActivity.Store(time.Now().UnixNano())
 	stopCh := make(chan struct{})
 	s.keepaliveStop = stopCh
@@ -1600,13 +1790,80 @@ type SystemSSHSender struct {
 	controlDir        string
 	controlPath     string
 	controlInit     bool
+	connGen         atomic.Uint64
 }
 
 func newSystemSSHSender(cfg SSHConfig, resolved ResolvedSSH) *SystemSSHSender {
 	if cfg.SystemSSHBinary == "" {
 		cfg.SystemSSHBinary = "ssh"
 	}
-	return &SystemSSHSender{cfg: cfg, resolved: resolved}
+	s := &SystemSSHSender{cfg: cfg, resolved: resolved}
+	s.connGen.Store(1)
+	return s
+}
+
+func (s *SystemSSHSender) CurrentConnID() uint64 {
+	return s.connGen.Load()
+}
+
+func (s *SystemSSHSender) ExecRawCommand(
+	ctx context.Context,
+	command string,
+	stdinFactory func() io.Reader,
+	maxStdout int,
+	maxStderr int,
+	_ bool,
+	customExecTimeout time.Duration,
+) (RawExecResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx := ctx
+	var cancelTimeout context.CancelFunc
+	if customExecTimeout > 0 {
+		runCtx, cancelTimeout = context.WithTimeout(ctx, customExecTimeout)
+		defer cancelTimeout()
+	}
+	runCtx, cancelRun := context.WithCancel(runCtx)
+	defer cancelRun()
+
+	if maxStdout <= 0 {
+		maxStdout = MaxRemoteOutputBytes
+	}
+	if maxStderr <= 0 {
+		maxStderr = MaxRemoteOutputBytes
+	}
+
+	_ = s.ensureControlPath()
+	args := s.sshArgs(command)
+	cmd := exec.CommandContext(runCtx, s.cfg.SystemSSHBinary, args...)
+	if stdinFactory != nil {
+		cmd.Stdin = stdinFactory()
+	}
+	stdout := newLimitedBuffer(maxStdout, cancelRun)
+	stderr := newLimitedBuffer(maxStderr, cancelRun)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	connID := s.connGen.Load()
+	err := cmd.Run()
+	if stdout.Overflowed() || stderr.Overflowed() {
+		s.connGen.Add(1)
+		return RawExecResult{Stderr: stderr.Bytes(), Stage: sshStageRemoteRunning, ConnID: connID},
+			fmt.Errorf("system ssh failed: %w", ErrOutputOverflow)
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() == 255 {
+			// Transport drop or OpenSSH error 255: bump connGen so next call re-verifies capabilities.
+			s.connGen.Add(1)
+		}
+		if ctx.Err() != nil {
+			return RawExecResult{Stderr: stderr.Bytes(), Stage: sshStageRemoteRunning, ConnID: connID}, ctx.Err()
+		}
+		return RawExecResult{Stdout: stdout.TakeBytes(), Stderr: stderr.Bytes(), Stage: sshStageRemoteRunning, ConnID: connID}, err
+	}
+	return RawExecResult{Stdout: stdout.TakeBytes(), Stderr: stderr.Bytes(), Stage: sshStageRemoteRunning, ConnID: connID}, nil
 }
 
 func (s *SystemSSHSender) effectiveDisplay() string {
@@ -1850,6 +2107,7 @@ func (s *SystemSSHSender) SetFilesClipboard(ctx context.Context, remotePaths []s
 }
 
 func (s *SystemSSHSender) Close() error {
+	s.connGen.Add(1)
 	s.mu.Lock()
 	cp := s.controlPath
 	dir := s.controlDir

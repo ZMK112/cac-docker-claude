@@ -18,10 +18,24 @@ import (
 	"time"
 )
 
-const ipcSocketTimeout = 185 * time.Second
+const (
+	ipcSocketTimeout          = 185 * time.Second
+	CurrentIPCProtocolVersion = 2
+)
+
+var ErrLegacyDaemonIPC = errors.New("running cac-clip daemon uses an older IPC protocol that does not support macOS target options; restart or upgrade the daemon")
+
+// ipcDaemonInfo reports the active daemon's target identity and clipboard policy over the local Unix socket.
+type ipcDaemonInfo struct {
+	IPCVersion int      `json:"ipc_version"`
+	Target     string   `json:"target"`
+	TargetOS   TargetOS `json:"target_os"`
+	AllowText  bool     `json:"allow_text"`
+	NoText     bool     `json:"no_text"`
+}
 
 // ipcPushFilesRequest is sent over the local 0600 same-UID Unix socket to ask the
-// running daemon to sync local file path(s) (or local clipboard with a remote-dir override)
+// running daemon to sync local file path(s) (or local clipboard with overrides)
 // over its persistent SSH/Docker transport.
 type ipcPushFilesRequest struct {
 	Paths         []string `json:"paths,omitempty"`
@@ -29,6 +43,8 @@ type ipcPushFilesRequest struct {
 	MaxFileBytes  int64    `json:"max_file_bytes,omitempty"`
 	Force         bool     `json:"force,omitempty"`
 	FromClipboard bool     `json:"from_clipboard,omitempty"`
+	TargetOS      string   `json:"target_os,omitempty"`
+	NoText        *bool    `json:"no_text,omitempty"`
 }
 
 func sanitizeSocketReply(s string) string {
@@ -68,6 +84,18 @@ func handleTriggerConnWithFiles(
 	onPushPNG func([]byte, bool, bool) string,
 	onPushFiles func(ipcPushFilesRequest) string,
 ) {
+	handleTriggerConnWithInfo(c, maxBytes, payloadQuota, onTrigger, onPushPNG, onPushFiles, nil)
+}
+
+func handleTriggerConnWithInfo(
+	c net.Conn,
+	maxBytes int,
+	payloadQuota chan struct{},
+	onTrigger func(bool) string,
+	onPushPNG func([]byte, bool, bool) string,
+	onPushFiles func(ipcPushFilesRequest) string,
+	onInfo func() ipcDaemonInfo,
+) {
 	defer c.Close()
 	if err := verifyUnixPeerUID(c); err != nil {
 		_, _ = fmt.Fprintf(c, "ERR %s\n", sanitizeSocketReply(err.Error()))
@@ -97,6 +125,21 @@ func handleTriggerConnWithFiles(
 		_, _ = fmt.Fprintln(c, reply)
 	case cmd == "ping":
 		_, _ = fmt.Fprintln(c, "OK pong")
+	case cmd == "info":
+		if onInfo == nil {
+			_, _ = fmt.Fprintln(c, "ERR unknown command")
+			return
+		}
+		info := onInfo()
+		if info.IPCVersion <= 0 {
+			info.IPCVersion = CurrentIPCProtocolVersion
+		}
+		rawInfo, merr := json.Marshal(info)
+		if merr != nil {
+			_, _ = fmt.Fprintln(c, "ERR failed encoding daemon info")
+			return
+		}
+		_, _ = fmt.Fprintf(c, "OK %s\n", sanitizeSocketReply(string(rawInfo)))
 	case strings.HasPrefix(cmd, "push-png "), strings.HasPrefix(cmd, "push-png-exact "):
 		if onPushPNG == nil {
 			_, _ = fmt.Fprintln(c, "ERR raw PNG socket push unsupported")
@@ -287,6 +330,18 @@ func startTriggerSocketWithFiles(
 	onPushPNG func([]byte, bool, bool) string,
 	onPushFiles func(ipcPushFilesRequest) string,
 ) (func(), error) {
+	return startTriggerSocketWithInfo(ctx, sockPath, maxBytes, onTrigger, onPushPNG, onPushFiles, nil)
+}
+
+func startTriggerSocketWithInfo(
+	ctx context.Context,
+	sockPath string,
+	maxBytes int,
+	onTrigger func(bool) string,
+	onPushPNG func([]byte, bool, bool) string,
+	onPushFiles func(ipcPushFilesRequest) string,
+	onInfo func() ipcDaemonInfo,
+) (func(), error) {
 	if sockPath == "" || runtime.GOOS == "windows" {
 		return func() {}, nil
 	}
@@ -359,7 +414,7 @@ func startTriggerSocketWithFiles(
 			case connSem <- struct{}{}:
 				go func(c net.Conn) {
 					defer func() { <-connSem }()
-					handleTriggerConnWithFiles(c, effMax, payloadQuota, onTrigger, onPushPNG, onPushFiles)
+					handleTriggerConnWithInfo(c, effMax, payloadQuota, onTrigger, onPushPNG, onPushFiles, onInfo)
 				}(conn)
 			default:
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -506,6 +561,40 @@ func tryPushFilesViaSocket(sockPath string, req ipcPushFilesRequest) (string, bo
 		return "", false, nil
 	}
 	return sendPushFilesOnConn(conn, req)
+}
+
+func sendQueryInfoOnConn(conn net.Conn) (ipcDaemonInfo, bool, bool, error) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintln(conn, "info"); err != nil {
+		return ipcDaemonInfo{}, true, false, err
+	}
+	reply, used, err := readSocketReply(conn)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unknown command") {
+			return ipcDaemonInfo{}, used, true, ErrLegacyDaemonIPC
+		}
+		return ipcDaemonInfo{}, used, false, err
+	}
+	if !strings.HasPrefix(reply, "OK ") {
+		return ipcDaemonInfo{}, used, false, fmt.Errorf("unexpected info reply: %q", reply)
+	}
+	var info ipcDaemonInfo
+	if jerr := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(reply, "OK "))), &info); jerr != nil {
+		return ipcDaemonInfo{}, used, false, fmt.Errorf("invalid daemon info JSON: %w", jerr)
+	}
+	return info, true, false, nil
+}
+
+func tryQueryDaemonInfoViaSocket(sockPath string) (ipcDaemonInfo, bool, bool, error) {
+	if sockPath == "" || runtime.GOOS == "windows" {
+		return ipcDaemonInfo{}, false, false, nil
+	}
+	conn, err := net.DialTimeout("unix", sockPath, 800*time.Millisecond)
+	if err != nil {
+		return ipcDaemonInfo{}, false, false, nil
+	}
+	return sendQueryInfoOnConn(conn)
 }
 
 func readSocketReply(conn net.Conn) (string, bool, error) {

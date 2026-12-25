@@ -47,6 +47,83 @@ _dk_clip_default_max_file_bytes() {
   printf '50MB\n'
 }
 
+_dk_clip_validate_target_os() {
+  case "${1:-}" in
+    ""|auto|linux|macos) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_dk_clip_effective_target_os() {
+  local tos=""
+  tos="$(_dk_clip_caller_env CAC_CLIP_TARGET_OS)"
+  [[ -n "$tos" ]] || tos="$(_dk_clip_conf_get CAC_CLIP_TARGET_OS)"
+  printf '%s\n' "${tos:-auto}"
+}
+
+_dk_clip_running_target_os() {
+  local tf="" line5=""
+  tf="$(_dk_clip_target_file)"
+  if [[ -s "$tf" ]]; then
+    line5="$(sed -n '5p' "$tf" 2>/dev/null | tr -d '\r\n')"
+    if [[ -n "$line5" ]]; then
+      printf '%s\n' "$line5"
+      return 0
+    fi
+  fi
+  _dk_clip_effective_target_os
+}
+
+_dk_clip_effective_no_text() {
+  local nt=""
+  nt="$(_dk_clip_caller_env CAC_CLIP_NO_TEXT)"
+  [[ -n "$nt" ]] || nt="$(_dk_clip_conf_get CAC_CLIP_NO_TEXT)"
+  case "$nt" in
+    1|true|TRUE|True) printf '1\n' ;;
+    *) printf '0\n' ;;
+  esac
+}
+
+_dk_clip_running_no_text() {
+  local tf="" line6=""
+  tf="$(_dk_clip_target_file)"
+  if [[ -s "$tf" ]]; then
+    line6="$(sed -n '6p' "$tf" 2>/dev/null | tr -d '\r\n')"
+    if [[ -n "$line6" ]]; then
+      printf '%s\n' "$line6"
+      return 0
+    fi
+  fi
+  _dk_clip_effective_no_text
+}
+
+_dk_clip_parse_check_target_os() {
+  local out="${1:-}"
+  if [[ "$out" == *"target_os=macos"* ]]; then
+    printf 'macos\n'
+  elif [[ "$out" == *"display="* ]]; then
+    printf 'linux\n'
+  fi
+}
+
+_dk_clip_print_target_summary() {
+  local acct="${_clip_eff_user:-<from-target/ssh-config>}"
+  local port="${_clip_eff_port:-<from-target/ssh-config>}"
+  _info "Target summary: ssh=${_clip_eff_ssh}, user=${acct}, port=${port}, target-os=${_clip_eff_target_os}"
+}
+
+_dk_clip_notice_macos_text_policy() {
+  if [[ "$_clip_eff_no_text" == "1" ]]; then
+    _info "Remote macOS target: plain-text pushing is disabled (--no-text); screenshots and Finder files remain enabled."
+  else
+    _info "Remote macOS target supports plain text (up to 1MB), screenshots, and Finder files. Saving enables hotkey text push (use --no-text to disable)."
+  fi
+}
+
+_dk_clip_refresh_ssh_target_key() {
+  _clip_eff_target_key="ssh:${_clip_eff_ssh}|u=${_clip_eff_user}|p=${_clip_eff_port}|i=${_clip_eff_identity}|c=${_clip_eff_ssh_config}|k=${_clip_eff_known_hosts}|m=${_clip_eff_host_key_mode}|cmd=${_clip_eff_ssh_cmd}|d=${_clip_eff_display}|os=${_clip_eff_target_os}|notext=${_clip_eff_no_text}"
+}
+
 _dk_clip_validate_remote_dir() {
   local raw="${1:-}"
   python3 - "$raw" <<'PY'
@@ -169,7 +246,7 @@ _dk_clip_validate_effective_compress_threshold() {
     return 1
   fi
   if [[ -n "$bin_path" && -x "$bin_path" ]]; then
-    err_out="$(env -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_COMPRESS_THRESHOLD "$bin_path" validate --compress-threshold "$spec" 2>&1 >/dev/null)" || rc=$?
+    err_out="$(env -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_TARGET_OS -u CAC_CLIP_NO_TEXT -u CAC_CLIP_MAX_TEXT_BYTES "$bin_path" validate --compress-threshold "$spec" 2>&1 >/dev/null)" || rc=$?
     if [[ "$rc" -ne 0 ]]; then
       case "$err_out" in
         *"unknown subcommand"*)
@@ -497,6 +574,8 @@ _dk_clip_reset_parsed_opts() {
   _clip_opt_compress_threshold=""
   _clip_opt_remote_dir=""
   _clip_opt_max_file_bytes=""
+  _clip_opt_target_os=""
+  _clip_opt_no_text=""
   _clip_opt_no_save=0
   _clip_opt_no_check=0
   _clip_opt_quiet=0
@@ -643,6 +722,30 @@ _dk_clip_parse_opts() {
         ;;
       --no-ssh-cmd)
         _clip_opt_ssh_cmd="0"
+        shift
+        ;;
+      --target-os)
+        shift
+        case "${1:-}" in
+          auto|linux|macos) _clip_opt_target_os="$1" ;;
+          *) _err "--target-os must be auto, linux, or macos"; return 1 ;;
+        esac
+        shift
+        ;;
+      --target-os=*)
+        _clip_opt_target_os="${1#--target-os=}"
+        case "$_clip_opt_target_os" in
+          auto|linux|macos) ;;
+          *) _err "--target-os must be auto, linux, or macos"; return 1 ;;
+        esac
+        shift
+        ;;
+      --no-text)
+        _clip_opt_no_text="1"
+        shift
+        ;;
+      --allow-text)
+        _clip_opt_no_text="0"
         shift
         ;;
       --password-stdin)
@@ -804,6 +907,14 @@ _dk_clip_parse_opts() {
     _err "Specify either --ssh or --local/--docker, not both"
     return 1
   fi
+  if [[ "$_clip_opt_has_docker" -eq 1 && "$_clip_opt_target_os" == "macos" ]]; then
+    _err "--target-os macos cannot be used with --local/--docker (Docker targets are always Linux)"
+    return 1
+  fi
+  if [[ "$_clip_opt_target_os" == "macos" && -n "$_clip_opt_remote_dir" ]]; then
+    _err "--remote-dir is only supported for Linux targets; macOS receives files into ~/Library/Application Support/cac-clip/inbox/"
+    return 1
+  fi
   if [[ ${#_clip_opt_files[@]} -gt 0 && "$_clip_opt_stdin" -eq 1 ]]; then
     _err "Specify either --file or --stdin, not both"
     return 1
@@ -899,6 +1010,8 @@ _dk_clip_resolve_effective_config() {
       _clip_eff_ssh_cmd="${_clip_opt_ssh_cmd:-${CAC_CLIP_SSH_CMD:-0}}"
       _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-}}"
       _clip_eff_remote_dir="${_clip_opt_remote_dir:-${CAC_CLIP_REMOTE_DIR:-$(_dk_clip_default_remote_dir)}}"
+      _clip_eff_target_os="${_clip_opt_target_os:-${CAC_CLIP_TARGET_OS:-auto}}"
+      _clip_eff_no_text="${_clip_opt_no_text:-${CAC_CLIP_NO_TEXT:-0}}"
     else
       _clip_eff_user="${_clip_opt_user:-${CAC_CLIP_SSH_USER:-$(_dk_clip_conf_get CAC_CLIP_SSH_USER)}}"
       _clip_eff_port="${_clip_opt_port:-${CAC_CLIP_SSH_PORT:-$(_dk_clip_conf_get CAC_CLIP_SSH_PORT)}}"
@@ -909,6 +1022,21 @@ _dk_clip_resolve_effective_config() {
       _clip_eff_ssh_cmd="${_clip_opt_ssh_cmd:-${CAC_CLIP_SSH_CMD:-$(_dk_clip_conf_get CAC_CLIP_SSH_CMD)}}"
       _clip_eff_display="${_clip_opt_display:-${CAC_CLIP_DISPLAY:-$(_dk_clip_conf_get CAC_CLIP_DISPLAY)}}"
       _clip_eff_remote_dir="${_clip_opt_remote_dir:-$(_dk_clip_effective_remote_dir)}"
+      _clip_eff_target_os="${_clip_opt_target_os:-$(_dk_clip_effective_target_os)}"
+      _clip_eff_no_text="${_clip_opt_no_text:-$(_dk_clip_effective_no_text)}"
+    fi
+    _clip_eff_target_os="${_clip_eff_target_os:-auto}"
+    if ! _dk_clip_validate_target_os "$_clip_eff_target_os"; then
+      [[ "$quiet" != "1" ]] && _err "Invalid CAC_CLIP_TARGET_OS '${_clip_eff_target_os}' (expected auto, linux, or macos)"
+      return 1
+    fi
+    case "$_clip_eff_no_text" in
+      1|true|TRUE|True) _clip_eff_no_text="1" ;;
+      *) _clip_eff_no_text="0" ;;
+    esac
+    if [[ "$_clip_eff_target_os" == "macos" && -n "$_clip_opt_remote_dir" ]]; then
+      [[ "$quiet" != "1" ]] && _err "--remote-dir is only supported for Linux targets; macOS receives files into ~/Library/Application Support/cac-clip/inbox/"
+      return 1
     fi
     _clip_eff_ssh_cmd="${_clip_eff_ssh_cmd:-0}"
     _clip_eff_no_hotkey="${_clip_opt_no_hotkey:-${CAC_CLIP_NO_HOTKEY:-$(_dk_clip_conf_get CAC_CLIP_NO_HOTKEY)}}"
@@ -921,7 +1049,7 @@ _dk_clip_resolve_effective_config() {
     _clip_eff_max_file_bytes="${_clip_opt_max_file_bytes:-$(_dk_clip_effective_max_file_bytes)}"
     _clip_eff_container=""
     _clip_eff_docker_user=""
-    _clip_eff_target_key="ssh:${_clip_eff_ssh}|u=${_clip_eff_user}|p=${_clip_eff_port}|i=${_clip_eff_identity}|c=${_clip_eff_ssh_config}|k=${_clip_eff_known_hosts}|m=${_clip_eff_host_key_mode}|cmd=${_clip_eff_ssh_cmd}|d=${_clip_eff_display}"
+    _dk_clip_refresh_ssh_target_key
     return 0
   fi
 
@@ -965,6 +1093,8 @@ _dk_clip_resolve_effective_config() {
     _clip_eff_compress_threshold="${_clip_opt_compress_threshold:-$(_dk_clip_effective_compress_threshold)}"
     _clip_eff_remote_dir="${_clip_opt_remote_dir:-$(_dk_clip_effective_remote_dir)}"
     _clip_eff_max_file_bytes="${_clip_opt_max_file_bytes:-$(_dk_clip_effective_max_file_bytes)}"
+    _clip_eff_target_os="linux"
+    _clip_eff_no_text="0"
     _clip_eff_target_key="docker:${_clip_eff_container}|u=${_clip_eff_docker_user}|d=${_clip_eff_display}"
     return 0
   fi
@@ -996,7 +1126,13 @@ _dk_clip_build_target_args() {
     [[ -n "$_clip_eff_known_hosts" ]] && _clip_target_args+=(--known-hosts "$_clip_eff_known_hosts")
     [[ -n "$_clip_eff_host_key_mode" ]] && _clip_target_args+=(--host-key-mode "$_clip_eff_host_key_mode")
     [[ "$_clip_eff_ssh_cmd" == "1" ]] && _clip_target_args+=(--ssh-cmd)
-    [[ -n "$_clip_eff_display" ]] && _clip_target_args+=(--display "$_clip_eff_display")
+    if [[ "$_clip_eff_target_os" == "linux" || "$_clip_eff_target_os" == "macos" ]]; then
+      _clip_target_args+=(--target-os "$_clip_eff_target_os")
+    fi
+    [[ "$_clip_eff_no_text" == "1" ]] && _clip_target_args+=(--no-text)
+    if [[ "$_clip_eff_target_os" != "macos" && -n "$_clip_eff_display" ]]; then
+      _clip_target_args+=(--display "$_clip_eff_display")
+    fi
   else
     _clip_target_args+=(--docker "$_clip_eff_container" --docker-user "$_clip_eff_docker_user" --clean-docker-env)
     [[ -n "$_clip_eff_display" ]] && _clip_target_args+=(--display "$_clip_eff_display")
@@ -1034,6 +1170,17 @@ _dk_clip_persist_ssh_config() {
     batch_ops+=(del CAC_CLIP_SSH_CMD)
   fi
 
+  if [[ "$_clip_eff_target_os" == "macos" || "$_clip_eff_target_os" == "linux" ]]; then
+    batch_ops+=(set CAC_CLIP_TARGET_OS "$_clip_eff_target_os")
+  else
+    batch_ops+=(del CAC_CLIP_TARGET_OS)
+  fi
+  if [[ "$_clip_eff_no_text" == "1" ]]; then
+    batch_ops+=(set CAC_CLIP_NO_TEXT "1")
+  else
+    batch_ops+=(del CAC_CLIP_NO_TEXT)
+  fi
+
   if [[ -n "$_clip_opt_hotkey" ]]; then
     batch_ops+=(set CAC_CLIP_HOTKEY "$_clip_opt_hotkey")
   fi
@@ -1050,7 +1197,9 @@ _dk_clip_persist_ssh_config() {
   if [[ -n "$_clip_opt_compress_threshold" ]]; then
     batch_ops+=(set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold")
   fi
-  if [[ -n "$_clip_opt_remote_dir" ]]; then
+  if [[ "$_clip_eff_target_os" == "macos" ]]; then
+    batch_ops+=(del CAC_CLIP_REMOTE_DIR del CAC_CLIP_DISPLAY)
+  elif [[ -n "$_clip_opt_remote_dir" ]]; then
     default_rd="$(_dk_clip_default_remote_dir)"
     if [[ "$_clip_opt_remote_dir" != "$default_rd" ]]; then
       batch_ops+=(set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir")
@@ -1090,9 +1239,11 @@ _dk_clip_start() {
   _cac_host_arch >/dev/null || return 1
   _dk_clip_resolve_effective_config "$quiet" 1 || return 1
   _dk_clip_validate_effective_compress_threshold "" "$_clip_eff_compress_threshold" "$quiet" || return 1
-  if ! _dk_clip_validate_remote_dir "$_clip_eff_remote_dir"; then
-    [[ "$quiet" != "1" ]] && _err "Invalid remote directory '${_clip_eff_remote_dir}' (must be an absolute Unix path without '..' and not '/')"
-    return 1
+  if [[ "$_clip_eff_target_os" != "macos" ]]; then
+    if ! _dk_clip_validate_remote_dir "$_clip_eff_remote_dir"; then
+      [[ "$quiet" != "1" ]] && _err "Invalid remote directory '${_clip_eff_remote_dir}' (must be an absolute Unix path without '..' and not '/')"
+      return 1
+    fi
   fi
   if ! _dk_clip_validate_max_file_bytes "$_clip_eff_max_file_bytes"; then
     [[ "$quiet" != "1" ]] && _err "Invalid max file bytes '${_clip_eff_max_file_bytes}' (use e.g. 50MB, 10MB, up to 128MiB)"
@@ -1116,8 +1267,11 @@ _dk_clip_start() {
   target_file="$(_dk_clip_target_file)"
   _dk_clip_build_target_args
 
-  local has_pw=0 ssh_pw="" probe_err_file="" probe_err="" check_ok=0
+  local has_pw=0 ssh_pw="" probe_err_file="" probe_out_file="" probe_err="" probe_out="" detected_os="" check_ok=0
   if [[ "$_clip_eff_mode" == "ssh" ]]; then
+    if [[ "$quiet" != "1" && ( "$_clip_eff_switching_ssh_target" -eq 1 || "$_clip_eff_target_os" == "macos" ) ]]; then
+      _dk_clip_print_target_summary
+    fi
     if [[ "$_clip_opt_password_stdin" -eq 1 ]]; then
       IFS= read -r ssh_pw || true
       ssh_pw="${ssh_pw%$'\r'}"
@@ -1128,18 +1282,19 @@ _dk_clip_start() {
     fi
 
     probe_err_file="$(mktemp "${TMPDIR:-/tmp}/cac-clip-probe.XXXXXX")" || return 1
+    probe_out_file="$(mktemp "${TMPDIR:-/tmp}/cac-clip-probe-out.XXXXXX")" || { rm -f "$probe_err_file"; return 1; }
     if [[ "$has_pw" -eq 1 ]]; then
-      if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
+      if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_TARGET_OS -u CAC_CLIP_NO_TEXT -u CAC_CLIP_MAX_TEXT_BYTES "$bin_path" check "${_clip_target_args[@]}" --password-stdin >"$probe_out_file" 2>"$probe_err_file"; then
         check_ok=1
       fi
     else
-      if env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${_clip_target_args[@]}" </dev/null >/dev/null 2>"$probe_err_file"; then
+      if env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_TARGET_OS -u CAC_CLIP_NO_TEXT -u CAC_CLIP_MAX_TEXT_BYTES "$bin_path" check "${_clip_target_args[@]}" </dev/null >"$probe_out_file" 2>"$probe_err_file"; then
         check_ok=1
       else
         probe_err="$(cat "$probe_err_file" 2>/dev/null || true)"
         if _dk_clip_is_auth_prompt_error "$probe_err"; then
           if [[ "$_clip_eff_ssh_cmd" == "1" ]]; then
-            rm -f "$probe_err_file"
+            rm -f "$probe_err_file" "$probe_out_file"
             [[ "$quiet" != "1" ]] && {
               _err "Background --ssh-cmd mode requires non-interactive SSH key, ssh-agent, or ControlMaster auth."
               _info "Omit --ssh-cmd (or pass --no-ssh-cmd) to use built-in persistent SSH password auth."
@@ -1151,12 +1306,12 @@ _dk_clip_start() {
             IFS= read -r -s ssh_pw || true
             printf '\n' >&2
             if [[ -z "$ssh_pw" ]]; then
-              rm -f "$probe_err_file"
+              rm -f "$probe_err_file" "$probe_out_file"
               _err "Empty SSH password; aborted."
               return 1
             fi
             has_pw=1
-            if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" check "${_clip_target_args[@]}" --password-stdin >/dev/null 2>"$probe_err_file"; then
+            if printf '%s\n' "$ssh_pw" | env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_TARGET_OS -u CAC_CLIP_NO_TEXT -u CAC_CLIP_MAX_TEXT_BYTES "$bin_path" check "${_clip_target_args[@]}" --password-stdin >"$probe_out_file" 2>"$probe_err_file"; then
               check_ok=1
             fi
           fi
@@ -1166,7 +1321,7 @@ _dk_clip_start() {
 
     if [[ "$check_ok" -ne 1 ]]; then
       probe_err="$(cat "$probe_err_file" 2>/dev/null || true)"
-      rm -f "$probe_err_file"
+      rm -f "$probe_err_file" "$probe_out_file"
       ssh_pw=""
       unset ssh_pw
       if [[ "$quiet" != "1" ]]; then
@@ -1175,7 +1330,21 @@ _dk_clip_start() {
       fi
       return 1
     fi
-    rm -f "$probe_err_file"
+    probe_out="$(cat "$probe_out_file" 2>/dev/null || true)"
+    rm -f "$probe_err_file" "$probe_out_file"
+
+    detected_os="$(_dk_clip_parse_check_target_os "$probe_out")"
+    if [[ "$detected_os" == "macos" ]]; then
+      if [[ "$quiet" != "1" ]]; then
+        _dk_clip_notice_macos_text_policy
+      fi
+      # Promote auto -> macos when persisting (or when explicitly requested) so daemon enables text after save.
+      if [[ "$_clip_opt_no_save" -eq 0 || "$_clip_opt_target_os" == "macos" ]]; then
+        _clip_eff_target_os="macos"
+        _dk_clip_refresh_ssh_target_key
+        _dk_clip_build_target_args
+      fi
+    fi
 
     if [[ "$_clip_eff_should_save_ssh" -eq 1 ]]; then
       _dk_clip_persist_ssh_config || {
@@ -1184,6 +1353,20 @@ _dk_clip_start() {
         return 1
       }
     elif [[ "$_clip_opt_no_save" -eq 0 ]]; then
+      if [[ -n "$_clip_opt_target_os" || "$detected_os" == "macos" ]]; then
+        if [[ "$_clip_eff_target_os" == "macos" || "$_clip_eff_target_os" == "linux" ]]; then
+          _dk_clip_conf_set CAC_CLIP_TARGET_OS "$_clip_eff_target_os" || { ssh_pw=""; unset ssh_pw; return 1; }
+        else
+          _dk_clip_conf_delete CAC_CLIP_TARGET_OS || { ssh_pw=""; unset ssh_pw; return 1; }
+        fi
+      fi
+      if [[ -n "$_clip_opt_no_text" ]]; then
+        if [[ "$_clip_opt_no_text" == "1" ]]; then
+          _dk_clip_conf_set CAC_CLIP_NO_TEXT "1" || { ssh_pw=""; unset ssh_pw; return 1; }
+        else
+          _dk_clip_conf_delete CAC_CLIP_NO_TEXT || { ssh_pw=""; unset ssh_pw; return 1; }
+        fi
+      fi
       if [[ -n "$_clip_opt_hotkey" ]]; then
         _dk_clip_conf_set CAC_CLIP_HOTKEY "$_clip_opt_hotkey" || { ssh_pw=""; unset ssh_pw; return 1; }
       fi
@@ -1200,7 +1383,7 @@ _dk_clip_start() {
       if [[ -n "$_clip_opt_compress_threshold" ]]; then
         _dk_clip_conf_set CAC_CLIP_COMPRESS_THRESHOLD "$_clip_opt_compress_threshold" || { ssh_pw=""; unset ssh_pw; return 1; }
       fi
-      if [[ -n "$_clip_opt_remote_dir" ]]; then
+      if [[ -n "$_clip_opt_remote_dir" && "$_clip_eff_target_os" != "macos" ]]; then
         _dk_clip_conf_set CAC_CLIP_REMOTE_DIR "$_clip_opt_remote_dir" || { ssh_pw=""; unset ssh_pw; return 1; }
       fi
       if [[ -n "$_clip_opt_max_file_bytes" ]]; then
@@ -1231,7 +1414,11 @@ _dk_clip_start() {
     fi
   fi
 
-  local -a daemon_args=("${_clip_target_args[@]}" --socket "$sock_file" --compress-threshold "$_clip_eff_compress_threshold" --remote-dir "$_clip_eff_remote_dir" --max-file-bytes "$_clip_eff_max_file_bytes")
+  local -a daemon_args=("${_clip_target_args[@]}" --socket "$sock_file" --compress-threshold "$_clip_eff_compress_threshold")
+  if [[ "$_clip_eff_target_os" != "macos" ]]; then
+    daemon_args+=(--remote-dir "$_clip_eff_remote_dir")
+  fi
+  daemon_args+=(--max-file-bytes "$_clip_eff_max_file_bytes")
   local hk_label="$_clip_eff_hotkey"
   if [[ "$_clip_eff_no_hotkey" == "1" ]]; then
     daemon_args+=(--no-hotkey)
@@ -1247,12 +1434,12 @@ _dk_clip_start() {
   chmod 600 "$log_file" 2>/dev/null || true
 
   if [[ "$has_pw" -eq 1 ]]; then
-    printf '%s\n' "$ssh_pw" | nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" daemon "${daemon_args[@]}" --password-stdin >>"$log_file" 2>&1 &
+    printf '%s\n' "$ssh_pw" | nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_TARGET_OS -u CAC_CLIP_NO_TEXT -u CAC_CLIP_MAX_TEXT_BYTES "$bin_path" daemon "${daemon_args[@]}" --password-stdin >>"$log_file" 2>&1 &
     pid=$!
     ssh_pw=""
     unset ssh_pw
   else
-    nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES "$bin_path" daemon "${daemon_args[@]}" >>"$log_file" 2>&1 </dev/null &
+    nohup env -u CAC_CLIP_SSH_PASSWORD -u CAC_CLIP_SSH -u CAC_CLIP_DOCKER -u CAC_CLIP_COMPRESS_THRESHOLD -u CAC_CLIP_REMOTE_DIR -u CAC_CLIP_MAX_FILE_BYTES -u CAC_CLIP_TARGET_OS -u CAC_CLIP_NO_TEXT -u CAC_CLIP_MAX_TEXT_BYTES "$bin_path" daemon "${daemon_args[@]}" >>"$log_file" 2>&1 </dev/null &
     pid=$!
   fi
 
@@ -1275,12 +1462,20 @@ _dk_clip_start() {
       hk_label="disabled"
     fi
     printf '%s\n' "$hk_label" > "$hk_file"
-    printf '%s\n%s\n%s\n%s\n' "$_clip_eff_target_key" "$_clip_eff_compress_threshold" "$_clip_eff_remote_dir" "$_clip_eff_max_file_bytes" > "$target_file"
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$_clip_eff_target_key" "$_clip_eff_compress_threshold" "$_clip_eff_remote_dir" "$_clip_eff_max_file_bytes" "$_clip_eff_target_os" "$_clip_eff_no_text" > "$target_file"
     if [[ "$quiet" != "1" ]]; then
+      local mode_label="image+file"
+      if [[ "$_clip_eff_target_os" == "macos" ]]; then
+        if [[ "$_clip_eff_no_text" == "1" ]]; then
+          mode_label="macos image+file (text disabled)"
+        else
+          mode_label="macos text+image+file"
+        fi
+      fi
       if [[ "$hk_label" == "disabled" ]]; then
-        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, command mode: \033[1mcac clip push\033[0m)"
+        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, command mode: \033[1mcac clip push\033[0m, ${mode_label})"
       else
-        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, hotkey: \033[1m${hk_label}\033[0m, image+file)"
+        _ok "Clipboard sync running (pid ${pid}, target: \033[1m${_clip_eff_target_key%%|*}\033[0m, hotkey: \033[1m${hk_label}\033[0m, ${mode_label})"
       fi
     fi
     return 0

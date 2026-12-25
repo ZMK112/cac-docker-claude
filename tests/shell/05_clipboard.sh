@@ -592,3 +592,137 @@ STUB52
   [[ -z "$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)" ]]
   [[ -z "$(_dk_clip_conf_get CAC_CLIP_MAX_FILE_BYTES)" ]]
 )
+
+# 53. Remote macOS target support (--target-os auto|linux|macos, --no-text, status, --remote-dir guard, target isolation).
+(
+  m_home="$(mktemp -d /tmp/cac-cmac.XXXXXX)"
+  trap 'rm -rf "$m_home"' EXIT
+  mkdir -p "$m_home/.cac/bin"
+  export HOME="$m_home" CAC_DIR="$m_home/.cac" CAC_ROOT="$repo_root"
+
+  # Reject invalid --target-os, --target-os macos with --local/--docker, and --remote-dir with --target-os macos.
+  ! _dk_clip_parse_opts start --ssh dev@mac-mini.local:22 --target-os windows 2>/dev/null
+  ! _dk_clip_parse_opts start --local --target-os macos 2>/dev/null
+  ! _dk_clip_parse_opts start --docker boris-main --target-os macos 2>/dev/null
+  ! _dk_clip_parse_opts start --ssh dev@mac-mini.local:22 --target-os macos --remote-dir /tmp/bad 2>/dev/null
+
+  m_log="$m_home/mac-calls.log"
+  : > "$m_log"
+  cat > "$m_home/.cac/bin/cac-clip" <<STUBMAC
+#!/usr/bin/env bash
+set -euo pipefail
+sub="daemon"
+if [[ \$# -gt 0 && "\$1" != -* ]]; then
+  sub="\$1"
+  shift
+fi
+if [[ "\$sub" == "version" ]]; then
+  printf '%s\n' "${CAC_VERSION}"
+  exit 0
+fi
+if [[ "\$sub" == "validate" ]]; then
+  exit 0
+fi
+if [[ -n "\${CAC_CLIP_TARGET_OS:-}" || -n "\${CAC_CLIP_NO_TEXT:-}" || -n "\${CAC_CLIP_MAX_TEXT_BYTES:-}" ]]; then
+  echo "MAC_ENV_LEAK sub=\${sub}" >&2
+  exit 98
+fi
+printf 'SUB=%s ARGS=%s\n' "\$sub" "\$*" >> "${m_log}"
+if [[ "\$sub" == "check" ]]; then
+  if [[ "\$*" == *"mac-mini"* ]]; then
+    echo "READY target=ssh:dev@mac-mini.local:22 target_os=macos platform=darwin arch=arm64 receiver=${CAC_VERSION} session=available path=agent kinds=text,image,files"
+  else
+    echo "READY target=ssh:cherny@linux-host:2222 display=:99"
+  fi
+  exit 0
+fi
+if [[ "\$sub" == "push" ]]; then
+  echo "OK target=ssh:dev@mac-mini.local:22 target_os=macos type=text count=1 bytes=12"
+  exit 0
+fi
+sock=""
+args=("\$@")
+i=0
+while [[ \$i -lt \${#args[@]} ]]; do
+  if [[ "\${args[\$i]}" == "--socket" ]]; then
+    i=\$((i + 1))
+    sock="\${args[\$i]:-}"
+  fi
+  i=\$((i + 1))
+done
+child=""
+cleanup_m() {
+  [[ -n "\$child" ]] && kill -TERM "\$child" 2>/dev/null || true
+  wait "\$child" 2>/dev/null || true
+  rm -f "\$sock"
+  exit 0
+}
+trap cleanup_m TERM INT
+python3 - "\$sock" <<'PY' &
+import os, signal, socket, sys, time
+sock_path = sys.argv[1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try: os.unlink(sock_path)
+except FileNotFoundError: pass
+srv.bind(sock_path)
+srv.listen(2)
+print("[00:00:00] connected target=ssh:dev@mac-mini.local:22 display=macos:agent hotkey=disabled (target_os=macos)", flush=True)
+def stop(_s, _f):
+    try: os.unlink(sock_path)
+    except FileNotFoundError: pass
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while True: time.sleep(1)
+PY
+child=\$!
+wait "\$child"
+STUBMAC
+  chmod 0755 "$m_home/.cac/bin/cac-clip"
+
+  # 1. Start on auto-detected Mac host: saves CAC_CLIP_TARGET_OS=macos, omits --remote-dir, scrubs ambient env.
+  CAC_CLIP_TARGET_OS="linux" CAC_CLIP_NO_TEXT="1" \
+    _dk_clip_start --ssh dev@mac-mini.local:22 --target-os auto --no-hotkey --allow-text >/dev/null
+  [[ "$(_dk_clip_conf_get CAC_CLIP_TARGET_OS)" == "macos" ]]
+  [[ -z "$(_dk_clip_conf_get CAC_CLIP_REMOTE_DIR)" ]]
+  [[ -z "$(_dk_clip_conf_get CAC_CLIP_NO_TEXT)" ]]
+  grep -q 'SUB=daemon ARGS=--ssh dev@mac-mini.local:22 --target-os macos ' "$m_log"
+  ! grep -q -- '--remote-dir' "$m_log"
+
+  # 2. Status displays macOS target info (no remote Xvfb / no Linux remote_dir).
+  st_mac="$(_dk_clip_cmd_status)"
+  grep -q 'Target OS:[[:space:]]*macos' <<<"$st_mac"
+  grep -q 'Plain text:[[:space:]]*enabled' <<<"$st_mac"
+  grep -q 'Library/Application Support/cac-clip/inbox/' <<<"$st_mac"
+  ! grep -q 'remote Xvfb' <<<"$st_mac"
+
+  # 3. Push without --ssh reuses active macOS daemon socket with --target-os macos.
+  : > "$m_log"
+  _dk_clip_cmd_push >/dev/null
+  grep -q -- '--socket ' "$m_log"
+  grep -q -- '--target-os macos' "$m_log"
+
+  # 4. Push with --no-text mismatches active text-enabled daemon -> bypasses daemon socket cleanly!
+  : > "$m_log"
+  _dk_clip_cmd_push --no-text --no-save >/dev/null
+  ! grep -q -- '--socket ' "$m_log"
+  grep -q -- '--no-text' "$m_log"
+
+  # 5. Explicit push to a Linux target bypasses running macOS daemon and leaves clip.env targeting Mac.
+  : > "$m_log"
+  _dk_clip_cmd_push --ssh cherny@linux-host:2222 --target-os linux --no-save >/dev/null
+  ! grep -q -- '--socket ' "$m_log"
+  grep -q -- '--ssh cherny@linux-host:2222 --target-os linux' "$m_log"
+  [[ "$(_dk_clip_conf_get CAC_CLIP_TARGET_OS)" == "macos" ]]
+
+  # 6. Restart with --no-text saves CAC_CLIP_NO_TEXT=1 and status reports disabled.
+  _dk_clip_start --no-text --no-hotkey >/dev/null
+  [[ "$(_dk_clip_conf_get CAC_CLIP_NO_TEXT)" == "1" ]]
+  st_mac_nt="$(_dk_clip_cmd_status)"
+  grep -q 'Plain text:[[:space:]]*disabled' <<<"$st_mac_nt"
+
+  # 7. Disconnect stops daemon and clears CAC_CLIP_TARGET_OS and CAC_CLIP_NO_TEXT.
+  _dk_clip_cmd_disconnect >/dev/null
+  [[ -z "$(_dk_clip_conf_get CAC_CLIP_TARGET_OS)" ]]
+  [[ -z "$(_dk_clip_conf_get CAC_CLIP_NO_TEXT)" ]]
+)

@@ -44,6 +44,8 @@ var (
 	ErrTooManyFiles       = errors.New("too many files selected for clipboard sync")
 	ErrOnlyDirectories    = errors.New("clipboard contains only directories (directories are not supported)")
 	ErrNetworkPathBlocked = errors.New("network or device path is blocked (use --allow-network-files to opt in)")
+	ErrClipboardChanged   = errors.New("local clipboard changed while reading; canceled")
+	ErrTextTooLarge       = errors.New("clipboard text exceeds maximum allowed size")
 )
 
 var allowNetworkFilesGlobal atomic.Bool
@@ -128,7 +130,19 @@ const (
 	ClipboardKindNone ClipboardKind = iota
 	ClipboardKindImage
 	ClipboardKindFiles
+	ClipboardKindText
 )
+
+// ClipboardReadOptions controls how local clipboard content is classified and bounded
+// according to the resolved destination target policy.
+type ClipboardReadOptions struct {
+	MaxImageBytes     int
+	MaxFileBytes      int64
+	MaxTextBytes      int
+	SingleImageAsFile bool
+	AllowText         bool
+	AllowNetworkPaths bool
+}
 
 // PreparedFile describes a verified local regular file ready for dedup check or upload.
 type PreparedFile struct {
@@ -139,16 +153,45 @@ type PreparedFile struct {
 	ModTimeUnixNano int64
 }
 
-// ClipboardPayload holds either a normalized PNG image or one or more prepared regular files.
+// ClipboardPayload holds a normalized PNG image, one or more prepared regular files, or plain UTF-8 text.
 type ClipboardPayload struct {
 	Kind        ClipboardKind
 	PNGData     []byte
 	Files       []PreparedFile
+	Text        string
 	SkippedDirs []string
 }
 
 func isSkippableClipboardError(err error) bool {
-	return errors.Is(err, ErrNoImage) || errors.Is(err, ErrOnlyDirectories)
+	return errors.Is(err, ErrNoImage) || errors.Is(err, ErrOnlyDirectories) || errors.Is(err, ErrClipboardChanged)
+}
+
+// decodeUTF16LEText decodes a Win32 CF_UNICODETEXT UTF-16LE byte slice into UTF-8,
+// terminating at the first NUL code unit while preserving newlines, whitespace, CJK, and Emoji.
+func decodeUTF16LEText(raw []byte, maxUTF8Bytes int) (string, error) {
+	if len(raw) < 2 {
+		return "", ErrNoImage
+	}
+	effMax := effectiveMaxTextBytes(maxUTF8Bytes)
+	units := make([]uint16, 0, len(raw)/2)
+	for off := 0; off+2 <= len(raw); off += 2 {
+		u := binary.LittleEndian.Uint16(raw[off : off+2])
+		if u == 0 {
+			break
+		}
+		units = append(units, u)
+	}
+	if len(units) == 0 {
+		return "", ErrNoImage
+	}
+	decoded := string(utf16.Decode(units))
+	if decoded == "" {
+		return "", ErrNoImage
+	}
+	if len(decoded) > effMax {
+		return "", fmt.Errorf("%w (%d > %d bytes)", ErrTextTooLarge, len(decoded), effMax)
+	}
+	return decoded, nil
 }
 
 func effectiveMaxFileBytes(maxFileBytes int64) int64 {
@@ -526,15 +569,29 @@ func readRegularFileBounded(localPath string, maxFileBytes int64) ([]byte, strin
 	return data, sha256Hex(data), nil
 }
 
-// preparePayloadFromPaths classifies local file paths according to the unified policy:
+// preparePayloadFromPaths classifies local file paths according to the Linux default policy:
 //   - Directories are skipped and reported in SkippedDirs.
 //   - If exactly one regular image file remains, it is normalized to PNG (image mode).
 //   - Non-image files or multiple files are prepared for file upload & remote text/uri-list sync.
 func preparePayloadFromPaths(paths []string, maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
-	return preparePayloadFromPathsWithPolicy(paths, maxImageBytes, maxFileBytes, allowNetworkFilePaths())
+	return preparePayloadFromPathsWithOptions(paths, ClipboardReadOptions{
+		MaxImageBytes:     maxImageBytes,
+		MaxFileBytes:      maxFileBytes,
+		SingleImageAsFile: false,
+		AllowNetworkPaths: allowNetworkFilePaths(),
+	})
 }
 
 func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFileBytes int64, allowNetworkPaths bool) (ClipboardPayload, error) {
+	return preparePayloadFromPathsWithOptions(paths, ClipboardReadOptions{
+		MaxImageBytes:     maxImageBytes,
+		MaxFileBytes:      maxFileBytes,
+		SingleImageAsFile: false,
+		AllowNetworkPaths: allowNetworkPaths,
+	})
+}
+
+func preparePayloadFromPathsWithOptions(paths []string, opts ClipboardReadOptions) (ClipboardPayload, error) {
 	var (
 		regPaths    []string
 		skippedDirs []string
@@ -550,7 +607,7 @@ func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFil
 		}
 		seenLocal[p] = struct{}{}
 
-		if err := validateLocalFilePathForOS(p, allowNetworkPaths); err != nil {
+		if err := validateLocalFilePathForOS(p, opts.AllowNetworkPaths); err != nil {
 			return ClipboardPayload{}, err
 		}
 
@@ -575,13 +632,14 @@ func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFil
 		return ClipboardPayload{}, ErrNoImage
 	}
 
-	// Single image file -> normalize to PNG so agents can paste it directly as image/png.
-	if len(regPaths) == 1 && hasSupportedImageExt(regPaths[0]) {
-		raw, rerr := readFileBounded(regPaths[0], rawInputCapBytes(maxImageBytes))
+	// Single image file -> normalize to PNG on Linux X11 targets, but keep as original file
+	// on macOS targets (SingleImageAsFile=true) so Finder paste preserves original bytes & extension.
+	if !opts.SingleImageAsFile && len(regPaths) == 1 && hasSupportedImageExt(regPaths[0]) {
+		raw, rerr := readFileBounded(regPaths[0], rawInputCapBytes(opts.MaxImageBytes))
 		if rerr != nil {
 			return ClipboardPayload{}, rerr
 		}
-		pngBytes, perr := NormalizeToPNGWithLimit(raw, maxImageBytes)
+		pngBytes, perr := NormalizeToPNGWithLimit(raw, opts.MaxImageBytes)
 		if perr == nil {
 			return ClipboardPayload{
 				Kind:        ClipboardKindImage,
@@ -599,7 +657,7 @@ func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFil
 		return ClipboardPayload{}, fmt.Errorf("%w (%d > %d)", ErrTooManyFiles, len(regPaths), MaxFilesPerSync)
 	}
 
-	effMaxFile := effectiveMaxFileBytes(maxFileBytes)
+	effMaxFile := effectiveMaxFileBytes(opts.MaxFileBytes)
 	var (
 		prepared    []PreparedFile
 		totalBytes  int64
@@ -611,11 +669,13 @@ func preparePayloadFromPathsWithPolicy(paths []string, maxImageBytes int, maxFil
 			return ClipboardPayload{}, err
 		}
 		safeName := sanitizeRemoteFilename(p)
-		key := sha[:16] + "/" + safeName
-		if _, dup := seenContent[key]; dup {
-			continue
+		if !opts.SingleImageAsFile {
+			key := sha[:16] + "/" + safeName
+			if _, dup := seenContent[key]; dup {
+				continue
+			}
+			seenContent[key] = struct{}{}
 		}
-		seenContent[key] = struct{}{}
 
 		totalBytes += sz
 		if totalBytes > MaxTotalFileSyncBytes {

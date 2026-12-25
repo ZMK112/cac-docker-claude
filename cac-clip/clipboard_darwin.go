@@ -177,6 +177,52 @@ static int cac_read_pasteboard_files(
         return 1;
     }
 }
+static int cac_read_pasteboard_change_count(long long *outCount) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) {
+            return 0;
+        }
+        *outCount = (long long)[pb changeCount];
+        return 1;
+    }
+}
+
+static int cac_read_pasteboard_text(
+    size_t maxTextBytes,
+    void **outBuf,
+    size_t *outLen
+) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) {
+            return 0;
+        }
+        if (![pb availableTypeFromArray:@[NSPasteboardTypeString]]) {
+            return 0;
+        }
+        NSString *str = [pb stringForType:NSPasteboardTypeString];
+        if (!str || [str length] == 0) {
+            return 0;
+        }
+        NSData *utf8Data = [str dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8Data || [utf8Data length] == 0) {
+            return 0;
+        }
+        NSUInteger n = [utf8Data length];
+        if ((size_t)n > maxTextBytes || (uint64_t)n > (uint64_t)INT_MAX) {
+            return -2;
+        }
+        void *buf = malloc((size_t)n);
+        if (!buf) {
+            return -1;
+        }
+        memcpy(buf, [utf8Data bytes], (size_t)n);
+        *outBuf = buf;
+        *outLen = (size_t)n;
+        return 1;
+    }
+}
 */
 import "C"
 import (
@@ -221,24 +267,112 @@ func readDarwinClipboardFilePaths() ([]string, error) {
 	return parseNullSeparatedPaths(raw), nil
 }
 
+func readDarwinPasteboardChangeCount() (int64, bool) {
+	var cc C.longlong
+	if C.cac_read_pasteboard_change_count(&cc) != 1 {
+		return 0, false
+	}
+	return int64(cc), true
+}
+
+func readDarwinClipboardText(maxTextBytes int) (string, error) {
+	effMax := effectiveMaxTextBytes(maxTextBytes)
+	var ptr unsafe.Pointer
+	var length C.size_t
+	rc := C.cac_read_pasteboard_text(C.size_t(effMax), &ptr, &length)
+	if ptr != nil {
+		defer C.free(ptr)
+	}
+	switch rc {
+	case 0:
+		return "", ErrNoImage
+	case -2:
+		return "", fmt.Errorf("%w (> %d bytes)", ErrTextTooLarge, effMax)
+	}
+	if rc < 0 {
+		return "", errors.New("failed to allocate memory reading macOS pasteboard text")
+	}
+	uLen := uint64(length)
+	if uLen == 0 {
+		return "", ErrNoImage
+	}
+	if uLen > uint64(effMax) || uLen > math.MaxInt32 {
+		return "", fmt.Errorf("%w (%d > %d bytes)", ErrTextTooLarge, uLen, effMax)
+	}
+	return string(C.GoBytes(ptr, C.int(uLen))), nil
+}
+
 func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
-	// Check file URLs before TIFF/PNG because macOS Finder also places a file-type
-	// TIFF icon on the pasteboard when copying regular files.
+	return ReadClipboardPayloadWithOptions(ClipboardReadOptions{
+		MaxImageBytes:     maxImageBytes,
+		MaxFileBytes:      maxFileBytes,
+		SingleImageAsFile: false,
+		AllowText:         false,
+		AllowNetworkPaths: allowNetworkFilePaths(),
+	})
+}
+
+func ReadClipboardPayloadWithOptions(opts ClipboardReadOptions) (ClipboardPayload, error) {
+	beforeCC, hasCC := readDarwinPasteboardChangeCount()
+	checkChanged := func() error {
+		if !hasCC {
+			return nil
+		}
+		if afterCC, ok := readDarwinPasteboardChangeCount(); ok && afterCC != beforeCC {
+			return ErrClipboardChanged
+		}
+		return nil
+	}
+
+	// Check file URLs before TIFF/PNG/text because macOS Finder also places a file-type
+	// TIFF icon and filename string on the pasteboard when copying regular files.
 	paths, err := readDarwinClipboardFilePaths()
 	if err != nil {
+		// Never fall back to plain text when file-list reading fails.
 		return ClipboardPayload{}, err
 	}
 	if len(paths) > 0 {
-		return preparePayloadFromPaths(paths, maxImageBytes, maxFileBytes)
+		if cerr := checkChanged(); cerr != nil {
+			return ClipboardPayload{}, cerr
+		}
+		payload, perr := preparePayloadFromPathsWithOptions(paths, opts)
+		if perr != nil {
+			return payload, perr
+		}
+		if cerr := checkChanged(); cerr != nil {
+			return ClipboardPayload{}, cerr
+		}
+		return payload, nil
 	}
-	pngBytes, err := ReadClipboardImagePNG(maxImageBytes)
-	if err != nil {
+
+	pngBytes, err := ReadClipboardImagePNG(opts.MaxImageBytes)
+	if err == nil {
+		if cerr := checkChanged(); cerr != nil {
+			return ClipboardPayload{}, cerr
+		}
+		return ClipboardPayload{
+			Kind:    ClipboardKindImage,
+			PNGData: pngBytes,
+		}, nil
+	}
+	if !errors.Is(err, ErrNoImage) {
 		return ClipboardPayload{}, err
 	}
-	return ClipboardPayload{
-		Kind:    ClipboardKindImage,
-		PNGData: pngBytes,
-	}, nil
+
+	if opts.AllowText {
+		text, terr := readDarwinClipboardText(opts.MaxTextBytes)
+		if terr != nil {
+			return ClipboardPayload{}, terr
+		}
+		if cerr := checkChanged(); cerr != nil {
+			return ClipboardPayload{}, cerr
+		}
+		return ClipboardPayload{
+			Kind: ClipboardKindText,
+			Text: text,
+		}, nil
+	}
+	return ClipboardPayload{}, ErrNoImage
 }
 
 func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {

@@ -17,6 +17,7 @@ import (
 
 const (
 	cfDIB             = 8
+	cfUnicodeText     = 13
 	cfHDrop           = 15
 	cpACP             = 0
 	mbErrInvalidChars = 0x00000008
@@ -31,6 +32,7 @@ var (
 	procOpenClipboard            = user32.NewProc("OpenClipboard")
 	procCloseClipboard           = user32.NewProc("CloseClipboard")
 	procGetClipboardData         = user32.NewProc("GetClipboardData")
+	procGetClipboardSeqNumber    = user32.NewProc("GetClipboardSequenceNumber")
 	procIsClipboardFormatAvail   = user32.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipboardFormatW = user32.NewProc("RegisterClipboardFormatW")
 	procGlobalLock               = kernel32.NewProc("GlobalLock")
@@ -219,54 +221,86 @@ func readClipboardFormatBytes(format uint32, maxRead int) ([]byte, error) {
 	return out, nil
 }
 
+func getWindowsClipboardSeqNumber() uint32 {
+	r, _, _ := procGetClipboardSeqNumber.Call()
+	return uint32(r)
+}
+
 // readWindowsClipboardSnapshot copies raw clipboard payloads while holding the
 // Win32 clipboard lock on a single pinned OS thread, releasing CloseClipboard
 // immediately before any CPU-intensive PNG/DIB decoding runs.
-func readWindowsClipboardSnapshot(rawLimit int, includeFiles bool) (hdropPaths []string, hdropRaw []byte, rawPNG []byte, rawDIB []byte, err error) {
+func readWindowsClipboardSnapshot(rawLimit int, includeFiles bool, allowText bool, maxTextBytes int) (hdropPaths []string, hdropRaw []byte, rawPNG []byte, rawDIB []byte, rawUTF16 []byte, seqBefore uint32, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	seqBefore = getWindowsClipboardSeqNumber()
 	if err := openClipboardWithRetry(); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, seqBefore, err
 	}
 	defer procCloseClipboard.Call()
+	seqOpen := getWindowsClipboardSeqNumber()
+	if seqBefore != 0 && seqOpen != 0 && seqOpen != seqBefore {
+		return nil, nil, nil, nil, nil, seqOpen, ErrClipboardChanged
+	}
+	seqBefore = seqOpen
 
 	if includeFiles {
 		// Prefer Shell32 DragQueryFileW which natively converts both Unicode and ANSI CF_HDROP
 		// payloads using Windows' active system code page.
-		if paths, perr := readWindowsHDropPathsUnicode(); perr == nil && len(paths) > 0 {
-			return paths, nil, nil, nil, nil
-		} else if errors.Is(perr, ErrFileTooLarge) {
-			return nil, nil, nil, nil, perr
-		}
+		avail, _, _ := procIsClipboardFormatAvail.Call(uintptr(cfHDrop))
+		if avail != 0 {
+			if paths, perr := readWindowsHDropPathsUnicode(); perr == nil && len(paths) > 0 {
+				return paths, nil, nil, nil, nil, seqBefore, nil
+			} else if errors.Is(perr, ErrFileTooLarge) {
+				return nil, nil, nil, nil, nil, seqBefore, perr
+			}
 
-		hdrop, herr := readClipboardFormatBytes(cfHDrop, MaxFileListClipboardBytes)
-		if herr == nil && len(hdrop) > 0 {
-			return nil, hdrop, nil, nil, nil
-		}
-		if errors.Is(herr, ErrImageTooLarge) {
-			return nil, nil, nil, nil, fmt.Errorf("%w (CF_HDROP list)", ErrFileTooLarge)
+			hdrop, herr := readClipboardFormatBytes(cfHDrop, MaxFileListClipboardBytes)
+			if herr == nil && len(hdrop) > 0 {
+				return nil, hdrop, nil, nil, nil, seqBefore, nil
+			}
+			if errors.Is(herr, ErrImageTooLarge) {
+				return nil, nil, nil, nil, nil, seqBefore, fmt.Errorf("%w (CF_HDROP list)", ErrFileTooLarge)
+			}
+			// CF_HDROP was advertised but failed to read: never fall back to text.
+			return nil, nil, nil, nil, nil, seqBefore, fmt.Errorf("failed reading CF_HDROP file list: %w", herr)
 		}
 	}
 
 	for _, fmtID := range getWindowsPNGFormatIDs() {
 		raw, rerr := readClipboardFormatBytes(fmtID, rawLimit)
 		if rerr == nil {
-			return nil, nil, raw, nil, nil
+			return nil, nil, raw, nil, nil, seqBefore, nil
 		}
 		if errors.Is(rerr, ErrImageTooLarge) {
-			return nil, nil, nil, nil, rerr
+			return nil, nil, nil, nil, nil, seqBefore, rerr
 		}
 	}
 
 	dib, derr := readClipboardFormatBytes(cfDIB, rawLimit)
-	if derr != nil {
-		if errors.Is(derr, ErrImageTooLarge) {
-			return nil, nil, nil, nil, derr
-		}
-		return nil, nil, nil, nil, ErrNoImage
+	if derr == nil {
+		return nil, nil, nil, dib, nil, seqBefore, nil
 	}
-	return nil, nil, nil, dib, nil
+	if errors.Is(derr, ErrImageTooLarge) {
+		return nil, nil, nil, nil, nil, seqBefore, derr
+	}
+
+	if allowText {
+		effTextMax := effectiveMaxTextBytes(maxTextBytes)
+		// UTF-16LE can require up to 2 bytes per ASCII char (<= 4 bytes per code point + NUL).
+		maxRawUTF16 := effTextMax*2 + 4
+		if maxRawUTF16 > MaxHardRawInputBytes {
+			maxRawUTF16 = MaxHardRawInputBytes
+		}
+		txtRaw, terr := readClipboardFormatBytes(cfUnicodeText, maxRawUTF16)
+		if terr == nil {
+			return nil, nil, nil, nil, txtRaw, seqBefore, nil
+		}
+		if errors.Is(terr, ErrImageTooLarge) {
+			return nil, nil, nil, nil, nil, seqBefore, fmt.Errorf("%w (> %d bytes)", ErrTextTooLarge, effTextMax)
+		}
+	}
+	return nil, nil, nil, nil, nil, seqBefore, ErrNoImage
 }
 
 func decodeWindowsClipboardImage(rawPNG, rawDIB []byte, effMax int) ([]byte, error) {
@@ -279,28 +313,42 @@ func decodeWindowsClipboardImage(rawPNG, rawDIB []byte, effMax int) ([]byte, err
 	return nil, ErrNoImage
 }
 
-func readWindowsClipboardRaw(maxBytes int) (hdropPaths []string, hdropRaw []byte, pngBytes []byte, err error) {
-	effMax := effectiveMaxPNGBytes(maxBytes)
-	rawLimit := int(rawInputCapBytes(effMax))
-
-	hdropPaths, hdropRaw, rawPNG, rawDIB, err := readWindowsClipboardSnapshot(rawLimit, true)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if len(hdropPaths) > 0 || len(hdropRaw) > 0 {
-		return hdropPaths, hdropRaw, nil, nil
-	}
-	norm, nerr := decodeWindowsClipboardImage(rawPNG, rawDIB, effMax)
-	return nil, nil, norm, nerr
+func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
+	return ReadClipboardPayloadWithOptions(ClipboardReadOptions{
+		MaxImageBytes:     maxImageBytes,
+		MaxFileBytes:      maxFileBytes,
+		SingleImageAsFile: false,
+		AllowText:         false,
+		AllowNetworkPaths: allowNetworkFilePaths(),
+	})
 }
 
-func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPayload, error) {
-	hdropPaths, hdrop, pngBytes, err := readWindowsClipboardRaw(maxImageBytes)
+func ReadClipboardPayloadWithOptions(opts ClipboardReadOptions) (ClipboardPayload, error) {
+	effMax := effectiveMaxPNGBytes(opts.MaxImageBytes)
+	rawLimit := int(rawInputCapBytes(effMax))
+
+	hdropPaths, hdrop, rawPNG, rawDIB, rawUTF16, seqBefore, err := readWindowsClipboardSnapshot(rawLimit, true, opts.AllowText, opts.MaxTextBytes)
 	if err != nil {
 		return ClipboardPayload{}, err
 	}
+	checkSeq := func() error {
+		if seqBefore != 0 {
+			if cur := getWindowsClipboardSeqNumber(); cur != 0 && cur != seqBefore {
+				return ErrClipboardChanged
+			}
+		}
+		return nil
+	}
+
 	if len(hdropPaths) > 0 {
-		return preparePayloadFromPaths(hdropPaths, maxImageBytes, maxFileBytes)
+		payload, perr := preparePayloadFromPathsWithOptions(hdropPaths, opts)
+		if perr != nil {
+			return payload, perr
+		}
+		if cerr := checkSeq(); cerr != nil {
+			return ClipboardPayload{}, cerr
+		}
+		return payload, nil
 	}
 	if len(hdrop) > 0 {
 		paths, perr := parseWindowsHDrop(hdrop)
@@ -308,14 +356,41 @@ func ReadClipboardPayload(maxImageBytes int, maxFileBytes int64) (ClipboardPaylo
 			return ClipboardPayload{}, perr
 		}
 		if len(paths) > 0 {
-			return preparePayloadFromPaths(paths, maxImageBytes, maxFileBytes)
+			payload, ferr := preparePayloadFromPathsWithOptions(paths, opts)
+			if ferr != nil {
+				return payload, ferr
+			}
+			if cerr := checkSeq(); cerr != nil {
+				return ClipboardPayload{}, cerr
+			}
+			return payload, nil
 		}
 		return ClipboardPayload{}, ErrNoImage
 	}
-	if len(pngBytes) > 0 {
+	if rawPNG != nil || rawDIB != nil {
+		pngBytes, nerr := decodeWindowsClipboardImage(rawPNG, rawDIB, effMax)
+		if nerr != nil {
+			return ClipboardPayload{}, nerr
+		}
+		if cerr := checkSeq(); cerr != nil {
+			return ClipboardPayload{}, cerr
+		}
 		return ClipboardPayload{
 			Kind:    ClipboardKindImage,
 			PNGData: pngBytes,
+		}, nil
+	}
+	if rawUTF16 != nil && opts.AllowText {
+		text, terr := decodeUTF16LEText(rawUTF16, opts.MaxTextBytes)
+		if terr != nil {
+			return ClipboardPayload{}, terr
+		}
+		if cerr := checkSeq(); cerr != nil {
+			return ClipboardPayload{}, cerr
+		}
+		return ClipboardPayload{
+			Kind: ClipboardKindText,
+			Text: text,
 		}, nil
 	}
 	return ClipboardPayload{}, ErrNoImage
@@ -325,7 +400,7 @@ func ReadClipboardImagePNG(maxBytes int) ([]byte, error) {
 	effMax := effectiveMaxPNGBytes(maxBytes)
 	rawLimit := int(rawInputCapBytes(effMax))
 
-	_, _, rawPNG, rawDIB, err := readWindowsClipboardSnapshot(rawLimit, false)
+	_, _, rawPNG, rawDIB, _, _, err := readWindowsClipboardSnapshot(rawLimit, false, false, 0)
 	if err != nil {
 		return nil, err
 	}

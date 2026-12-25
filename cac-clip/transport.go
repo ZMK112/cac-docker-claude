@@ -99,6 +99,55 @@ type BatchFileSender interface {
 	PushFilesBatch(ctx context.Context, remoteDir string, maxFileBytes int64, uploads []BatchFileUpload) ([]FilePushResult, error)
 }
 
+// RawExecResult captures bounded raw stdout/stderr bytes and connection metadata
+// from a fixed remote SSH command execution.
+type RawExecResult struct {
+	Stdout []byte
+	Stderr []byte
+	Stage  sshExecStage
+	ConnID uint64
+}
+
+// RawSSHExecutor provides fixed-command SSH execution with exact stdin streaming,
+// bounded stdout/stderr, timeout, and cancellation for both Go SSH and system SSH.
+type RawSSHExecutor interface {
+	ExecRawCommand(
+		ctx context.Context,
+		command string,
+		stdinFactory func() io.Reader,
+		maxStdout int,
+		maxStderr int,
+		allowIdempotentRetry bool,
+		timeout time.Duration,
+	) (RawExecResult, error)
+	CurrentConnID() uint64
+}
+
+// TargetInfo summarizes the verified remote OS, display/session status, and limits.
+type TargetInfo struct {
+	TargetOS       TargetOS
+	Platform       string
+	Arch           string
+	Display        string
+	ReceiverVer    string
+	SessionState   string
+	SessionPath    string
+	SessionHint    string
+	SupportedKinds []string
+	Limits         MacLimits
+}
+
+// MacClipboardSender is an optional Sender capability for SSH transports that can
+// probe target OS and push text, PNG images, or Finder files to a remote macOS host.
+type MacClipboardSender interface {
+	ConfiguredTargetOS() TargetOS
+	CheckTarget(ctx context.Context) (TargetInfo, error)
+	EnsureTargetResolved(ctx context.Context) (TargetInfo, error)
+	PushText(ctx context.Context, text string) (MacReceipt, error)
+	PushMacPNG(ctx context.Context, pngData []byte, expectedSHA string) (MacReceipt, error)
+	PushMacFiles(ctx context.Context, files []PreparedFile, maxFileBytes int64, force bool) (MacReceipt, error)
+}
+
 // strictExactReader yields exactly want bytes from r; if r hits EOF early it returns
 // io.ErrUnexpectedEOF so concatenated batch streams never shift into adjacent files.
 type strictExactReader struct {
