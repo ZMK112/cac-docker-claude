@@ -1389,7 +1389,8 @@ EOF
     [[ "$(_dk_clip_conf_get CAC_CLIP_HOTKEY)" == "ctrl+alt+p" ]]
   ' _ "$repo_root" "$t62"
 
-  # (d) Bash 3.2 compatibility guard on cmd_docker_env.sh and cmd_docker_clip.sh
+  # (d) Bash 3.2 compatibility guard on cmd_docker_env.sh and cmd_docker_clip*.sh
   ! grep -En 'declare[[:space:]]+-A|mapfile|readarray|\$\{[A-Za-z_][A-Za-z0-9_]*,,|\$\{[A-Za-z_][A-Za-z0-9_]*\^\^' \
-    "$repo_root/src/cmd_docker_env.sh" "$repo_root/src/cmd_docker_clip.sh"
+    "$repo_root/src/cmd_docker_env.sh" "$repo_root/src/cmd_docker_clip.sh" \
+    "$repo_root/src/cmd_docker_clip_install.sh" "$repo_root/src/cmd_docker_clip_daemon.sh"
 )
