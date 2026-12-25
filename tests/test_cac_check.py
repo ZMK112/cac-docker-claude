@@ -22,6 +22,30 @@ def extract_function(script_text: str, name: str) -> str:
     return match.group(0)
 
 
+class ClaudeLoginTests(unittest.TestCase):
+    def test_login_summary(self):
+        fn = extract_function(CAC_CHECK.read_text(), "check_claude_login")
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "claude"
+            cli.write_text("#!/bin/sh\necho private >&2\necho \"$REPLY_JSON\"\nexit \"$RC\"\n")
+            cli.chmod(0o700)
+            for reply, rc, expected in [
+                ('{"loggedIn":true,"email":"private"}', 0, "Claude logged in"),
+                ('{"loggedIn":false}', 1, "Claude not logged in"),
+                ('{"loggedIn":"false"}', 0, ""),
+                ("private", 1, ""),
+            ]:
+                with self.subTest(reply=reply):
+                    result = subprocess.run(
+                        ["bash", "-c", fn + "\ncheck_claude_login"],
+                        env={**os.environ, "PATH": tmp + ":" + os.environ["PATH"],
+                             "REPLY_JSON": reply, "RC": str(rc)},
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if expected else 1)
+                    self.assertEqual(result.stdout.strip(), expected)
+                    self.assertEqual(result.stderr, "")
+
+
 class YouTubePremiumCheckTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

@@ -23,7 +23,7 @@ inode_before="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "
 HOME="$reinstall_home" bash "$repo_root/install.sh" --local --yes >"$tmp_dir/reinstall.out"
 inode_after="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$reinstall_home/.cac/docker/data")"
 [[ "$inode_before" == "$inode_after" ]]
-grep -q "Existing Claude login/session data detected and will be preserved" "$tmp_dir/reinstall.out"
+grep -q "Existing Claude files will be preserved. Login status has not been checked." "$tmp_dir/reinstall.out"
 
 # Pre-existing legacy ~/bin/cac and ~/.cac-dist stay updated when already present, and symlinked .zshrc is preserved.
 legacy_home="$tmp_dir/legacy-home"
@@ -526,7 +526,7 @@ JSON
     grep -q 'gateway container missing' <<<"$ins_legacy"
     grep -q 'isolated DinD sidecar' <<<"$ins_legacy"
 
-    _dk_host_docker() {
+    _clean_docker_fixture() {
       if [[ "$1" == "inspect" && "$2" == "boris-main" ]]; then
         cat <<'JSON'
 [{"Image":"sha256:maincur","State":{"Status":"running"},"HostConfig":{"Devices":[],"SecurityOpt":["seccomp:unconfined","apparmor:unconfined","systempaths=unconfined"],"CapAdd":["NET_ADMIN","SYS_ADMIN","SYS_PTRACE"]},"Config":{"Env":["DOCKER_HOST=unix:///run/cac-dind/docker.sock"]},"Mounts":[{"Destination":"/workspace","Source":"/tmp/ws1"},{"Destination":"/var/lib/cac-root/data","Source":"/s/root"},{"Destination":"/run/cac-secrets/cac.env","Source":"/s/cac.env"},{"Destination":"/run/cac-dind","Source":"v"}],"NetworkSettings":{"Networks":{"docker_cac_lan":{}}}}]
@@ -549,9 +549,23 @@ JSON
         return 1
       fi
     }
+    _dk_host_docker() { _clean_docker_fixture "$@"; }
     ins_clean="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 rootless main:v2 net:v2 dind:v2 linux/arm64)"
     grep -q '^EXISTS=1$' <<<"$ins_clean"
     ! grep -q '^REASON=' <<<"$ins_clean"
+
+    # Engines may consume the option and return only the effective path lists.
+    _dk_host_docker() {
+      _clean_docker_fixture "$@" | sed 's/,"systempaths=unconfined"\]/],"MaskedPaths":[],"ReadonlyPaths":'"$readonly_paths"'/'
+    }
+    readonly_paths='[]'
+    ins_clean="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 rootless main:v2 net:v2 dind:v2 linux/arm64)"
+    [[ "$ins_clean" == *"EXISTS=1"* && "$ins_clean" != *"REASON="* ]]
+    for readonly_paths in 'null' '["restricted"]'; do
+      ins_restricted="$(_dk_migrate_inspect_stack boris-main boris-net boris-dind 1 rootless main:v2 net:v2 dind:v2 linux/arm64)"
+      [[ "$ins_restricted" == *"workstation missing security_opt"* ]]
+      [[ "$ins_restricted" == *"rootless DinD sidecar missing security_opt"* ]]
+    done
 
     # Legacy /root or /root/.cac-auth.secret mount on boris-main must trigger recreate (Item 1).
     _dk_host_docker() {

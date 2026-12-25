@@ -484,6 +484,12 @@ def load_first(raw: str):
         return parsed[0]
     return None
 
+def systempaths_unconfined(host_config):
+    # Some engines consume the option and expose only the effective path lists.
+    opts = host_config.get("SecurityOpt") or []
+    return ("systempaths=unconfined" in opts or "systempaths:unconfined" in opts
+            or (host_config.get("MaskedPaths") == [] and host_config.get("ReadonlyPaths") == []))
+
 dind_on = dind_on_s == "1"
 main = load_first(main_raw)
 net = load_first(net_raw)
@@ -537,8 +543,7 @@ else:
     if "/dev/net/tun" in devices:
         reasons.append("workstation container has /dev/net/tun (legacy single-container v0.1.x architecture)")
 
-    sec_opts = hc.get("SecurityOpt") or []
-    if "systempaths=unconfined" not in sec_opts and "systempaths:unconfined" not in sec_opts:
+    if not systempaths_unconfined(hc):
         reasons.append("workstation missing security_opt systempaths=unconfined (needed for agy auto mode)")
 
     cap_add = set(hc.get("CapAdd") or [])
@@ -606,8 +611,7 @@ if dind_on:
         if dind_mode == "rootless":
             if bool(hc.get("Privileged")):
                 reasons.append("DinD sidecar is privileged while configured mode is rootless")
-            dind_sec = hc.get("SecurityOpt") or []
-            if "systempaths=unconfined" not in dind_sec and "systempaths:unconfined" not in dind_sec:
+            if not systempaths_unconfined(hc):
                 reasons.append("rootless DinD sidecar missing security_opt systempaths=unconfined")
             dind_devs = [d.get("PathOnHost") or d.get("PathInContainer") or "" for d in (hc.get("Devices") or [])]
             if "/dev/net/tun" not in dind_devs:

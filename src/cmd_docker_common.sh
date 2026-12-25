@@ -832,24 +832,16 @@ _dk_runtime_gid() {
   printf '1001\n'
 }
 
-_dk_claude_state_detected() {
-  local data_dir="${1:-$(_dk_data_dir_abs)}" runtime_user="${2:-$(_dk_runtime_user_name)}"
-  [[ -d "${data_dir}/home/${runtime_user}/.cac" ]] && return 0
-  [[ -d "${data_dir}/home/${runtime_user}/.claude" ]] && return 0
-  [[ -f "${data_dir}/home/${runtime_user}/.claude.json" ]] && return 0
-  [[ -d "${data_dir}/root/.cac" ]] && return 0
-  [[ -d "${data_dir}/root/.claude" ]] && return 0
-  [[ -f "${data_dir}/root/.claude.json" ]] && return 0
-  return 1
-}
-
 _dk_claude_state_summary() {
   local data_dir="${1:-$(_dk_data_dir_abs)}" runtime_user="${2:-$(_dk_runtime_user_name)}"
-  if _dk_claude_state_detected "$data_dir" "$runtime_user"; then
-    printf '%s\n' "detected — rebuild/recreate preserves Claude login, credentials, memory, and session history under ${data_dir}"
-  else
-    printf '%s\n' "not detected yet — future Claude login/session data will be stored under ${data_dir}"
+  local user_home="${data_dir}/home/${runtime_user}" config=absent credentials=absent
+  if [[ -d "$user_home/.claude" || -f "$user_home/.claude.json" ]]; then
+    config=present
   fi
+  if [[ -s "$user_home/.claude/.credentials.json" ]]; then
+    credentials=present
+  fi
+  printf 'user config=%s, credentials file=%s, login not checked (run cac docker check)\n' "$config" "$credentials"
 }
 
 _dk_gateway_publishes_ssh_port() {

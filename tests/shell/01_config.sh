@@ -38,6 +38,33 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
 
 )
 
+# Reloads remove deleted file-owned values, including exports, but retain caller overrides.
+(
+  _dk_env_file="$tmp_dir/docker/reload.env"
+  unset CAC_MEM_LIMIT CAC_PIDS_LIMIT CAC_ENABLE_SSH
+  export CAC_SHM_SIZE=3g
+  printf 'CAC_MEM_LIMIT=6g\nCAC_PIDS_LIMIT=123\nCAC_SHM_SIZE=1g\n' > "$_dk_env_file"
+  _dk_load_env
+  [[ "$CAC_MEM_LIMIT" == 6g && "$CAC_SHM_SIZE" == 3g ]]
+  printf 'CAC_ENABLE_SSH=1\n' > "$_dk_env_file"
+  _dk_load_env
+  [[ -z "${CAC_MEM_LIMIT+x}${CAC_PIDS_LIMIT+x}" && "$CAC_SHM_SIZE" == 3g ]]
+  bash -c '[[ -z "${CAC_MEM_LIMIT+x}" && "$CAC_SHM_SIZE" == 3g ]]'
+  mv "$_dk_env_file" "$_dk_env_file.old"
+  _dk_load_env
+  [[ -z "${CAC_ENABLE_SSH+x}" && "$CAC_SHM_SIZE" == 3g ]]
+)
+
+(
+  profile="$tmp_dir/claude-state/home/test"
+  mkdir -p "$profile/.cac"
+  [[ "$(_dk_claude_state_summary "$tmp_dir/claude-state" test)" == *"config=absent, credentials file=absent"* ]]
+  mkdir "$profile/.claude"
+  [[ "$(_dk_claude_state_summary "$tmp_dir/claude-state" test)" == *"config=present, credentials file=absent"* ]]
+  printf '{}' > "$profile/.claude/.credentials.json"
+  [[ "$(_dk_claude_state_summary "$tmp_dir/claude-state" test)" == *"credentials file=present, login not checked"* ]]
+)
+
 # 1. _dk_refresh_build_mode must not create missing .env and must respect explicit 0.
 (
   _dk_env_file="$tmp_dir/fresh/.env"

@@ -659,10 +659,10 @@ print_docker_data_preserve_notice() {
 
   cyan "Docker Claude state mode: preserve"
   printf '  data dir: %s\n' "$data_dir"
-  if [[ -d "${data_dir}/home/${runtime_user}/.cac" || -d "${data_dir}/home/${runtime_user}/.claude" || -f "${data_dir}/home/${runtime_user}/.claude.json" || -d "${data_dir}/root/.cac" || -d "${data_dir}/root/.claude" || -f "${data_dir}/root/.claude.json" ]]; then
-    yellow "Existing Claude login/session data detected and will be preserved."
+  if [[ -d "${data_dir}/home/${runtime_user}/.claude" || -f "${data_dir}/home/${runtime_user}/.claude.json" || -d "${data_dir}/root/.claude" || -f "${data_dir}/root/.claude.json" ]]; then
+    yellow "Existing Claude files will be preserved. Login status has not been checked."
   else
-    cyan "No existing Claude login/session data detected yet."
+    cyan "No existing Claude configuration found."
   fi
   yellow "Install/update leave existing containers running by default; explicit rebuilds do not delete this data directory."
 }

@@ -473,6 +473,23 @@ _is_shadowed_user_pkg_bin() {
   return 1
 }
 
+check_claude_login() {
+  # The CLI can exit nonzero when signed out. Only report a boolean, never account data.
+  python3 - <<'PYTHON'
+import json, subprocess
+try:
+    result = subprocess.run(["claude", "auth", "status", "--json"], timeout=5,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, cwd="/tmp")
+    status = json.loads(result.stdout)
+except (OSError, ValueError, subprocess.TimeoutExpired):
+    raise SystemExit(1)
+if not isinstance(status, dict) or not isinstance(status.get("loggedIn"), bool):
+    raise SystemExit(1)
+print("Claude logged in" if status["loggedIn"] else "Claude not logged in")
+PYTHON
+}
+
 check_claude_binary() {
   local expected="${HOME}/.local/bin/claude" found_list first extra=""
   local -a unexpected_dups=() shadowed_dups=()
@@ -1074,6 +1091,7 @@ _cac_par_start http check_http
 _cac_par_start exit check_exit_ip
 _cac_par_start geo check_geo
 if [ "$CAC_CHECK_QUICK" -eq 0 ]; then
+  _cac_par_start auth check_claude_login
   _cac_par_start ytp check_youtube_premium
   _cac_par_start spd check_proxy_speed
 fi
@@ -1102,6 +1120,9 @@ run_info_check "IMG" "image version metadata unavailable (older or custom image)
 run_check "CAC"   "cac profile/runtime missing — restart the Docker stack" check_cac
 run_check "ARCH"  "Container architecture or claude binary failed" check_arch
 run_check "CLD"   "claude binary missing or duplicated in PATH" check_claude_binary
+if [ "$CAC_CHECK_QUICK" -eq 0 ]; then
+  run_info_check "AUTH" "Claude login status unavailable" _cac_par_read auth check_claude_login
+fi
 run_check "CDX"   "codex binary missing or failed to run" check_codex_binary
 run_check "AGY"   "agy binary missing, duplicated, or failed to run" check_agy_binary
 run_check "SBOX"  "Unprivileged user+pid+mount-proc sandbox unavailable (agy auto mode requires systempaths=unconfined)" check_unpriv_sandbox

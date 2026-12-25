@@ -226,10 +226,18 @@ _dk_load_env() {
   local key="" val_var="" value=""
   [[ -f "$_dk_env_file" ]] || {
     _dk_env_cache_clear
+    _dk_env_reset_loaded
     unset DOCKER_HOST DOCKER_CONTEXT 2>/dev/null || true
     return 0
   }
   _dk_env_cache_ensure "$_dk_env_file" || return 1
+  # Only prune keys previously loaded by CAC, after a successful parse.
+  for key in $_dk_loaded_env_keys; do
+    if ! _dk_kv_cache_has "_DK_ENV_CACHE" "$key"; then
+      unset "$key" 2>/dev/null || true
+      _dk_env_unmark_loaded "$key"
+    fi
+  done
   for key in $_dk_env_cache_keys; do
     [[ -n "$key" ]] || continue
     _dk_env_key_allowed "$key" || continue
