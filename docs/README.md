@@ -12,6 +12,7 @@ Index of documentation for `cac-docker-claude`.
 
 ## Design Docs (`docs/design/`)
 
+- [Performance and Maintainability Plan](design/PERFORMANCE_AND_MAINTAINABILITY.md) — Proposed CLI benchmarks, Docker query reductions, Shell modularization, and gateway monitoring.
 - [Isolated Docker-in-Docker Sidecar (`DIND_ISOLATION.md`)](design/DIND_ISOLATION.md) — Architecture, threat model, dual-mode (`privileged` / `rootless`) security boundaries, networking, CLI, and rollout plan for safe Docker usage by in-container agents.
 - [SOCKS5 Gateway Forwarding Optimization (`SOCKS5_GATEWAY_PERFORMANCE.md`)](design/SOCKS5_GATEWAY_PERFORMANCE.md) — Dual-track (zero-privilege `sing-box`/QoS tuning + Go `copy`/`splice(2)`/`cilium/ebpf sockmap` prototype) development plan, security gates, and rollout criteria (v2).
 
