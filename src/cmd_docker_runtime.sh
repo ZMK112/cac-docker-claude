@@ -607,13 +607,67 @@ _dk_workspace_host_current() {
   fi
 }
 
-_dk_assert_supported_platform() {
-  _cac_host_os >/dev/null || return 1
-  _cac_host_arch >/dev/null || return 1
-  _dk_docker_platform >/dev/null || return 1
+_dk_ro_platform_key=""
+_dk_ro_platform_val=""
+_dk_ro_compose_ver_val=""
+_dk_ro_img_refs=()
+_dk_ro_img_ids=()
+_dk_ro_img_plats=()
+_dk_img_cache_idx=-1
+# shellcheck disable=SC2034  # populated by _dk_parse_compose_ps_states / _dk_inspect_stack_containers
+_dk_ps_main_state=""
+# shellcheck disable=SC2034
+_dk_ps_main_health=""
+# shellcheck disable=SC2034
+_dk_ps_net_state=""
+# shellcheck disable=SC2034
+_dk_ps_net_health=""
+# shellcheck disable=SC2034
+_dk_ps_dind_state=""
+# shellcheck disable=SC2034
+_dk_ps_dind_health=""
+# shellcheck disable=SC2034
+_dk_ps_unhealthy_svc=""
+# shellcheck disable=SC2034
+_dk_ps_matched_any=0
+# shellcheck disable=SC2034
+_dk_insp_main_found=0
+# shellcheck disable=SC2034
+_dk_insp_main_state="not created"
+# shellcheck disable=SC2034
+_dk_insp_main_health=""
+# shellcheck disable=SC2034
+_dk_insp_main_img_id=""
+# shellcheck disable=SC2034
+_dk_insp_main_img_ref=""
+# shellcheck disable=SC2034
+_dk_insp_main_workspace=""
+# shellcheck disable=SC2034
+_dk_insp_net_found=0
+# shellcheck disable=SC2034
+_dk_insp_net_state="not created"
+# shellcheck disable=SC2034
+_dk_insp_net_health=""
+# shellcheck disable=SC2034
+_dk_insp_dind_found=0
+# shellcheck disable=SC2034
+_dk_insp_dind_state="not created"
+# shellcheck disable=SC2034
+_dk_insp_dind_health=""
+
+_dk_ro_cache_reset() {
+  _dk_ro_platform_key=""
+  _dk_ro_platform_val=""
+  _dk_ro_img_refs=()
+  _dk_ro_img_ids=()
+  _dk_ro_img_plats=()
 }
 
-_dk_docker_platform() {
+_dk_fn_has_marker() {
+  [[ "$(declare -f "$1" 2>/dev/null || true)" == *"$2"* ]]
+}
+
+_dk_docker_platform_impl() {
   if [[ -z "${CAC_DOCKER_PLATFORM:-}" && -n "${_dk_env_file:-}" && -f "$_dk_env_file" ]]; then
     local saved_plat=""
     saved_plat="$(_dk_read_env CAC_DOCKER_PLATFORM 2>/dev/null || true)"
@@ -625,27 +679,223 @@ _dk_docker_platform() {
   _cac_docker_platform
 }
 
-_dk_image_platform() {
+_dk_docker_platform() {
+  _dk_docker_platform_impl
+}
+
+_dk_docker_platform_into() {
+  local _out_var="$1" _plat="" _key=""
+  printf -v "$_out_var" '%s' ""
+  if _dk_fn_has_marker _dk_docker_platform "_dk_docker_platform_impl" &&
+     _dk_fn_has_marker _cac_uname_s "uname -s" &&
+     _dk_fn_has_marker _cac_uname_m "uname -m"; then
+    _key="${CAC_DOCKER_PLATFORM:-}|${_dk_env_file:-}|${_dk_env_cache_sig:-}"
+    if [[ -n "$_dk_ro_platform_val" && "$_key" == "$_dk_ro_platform_key" ]]; then
+      printf -v "$_out_var" '%s' "$_dk_ro_platform_val"
+      return 0
+    fi
+    _plat="$(_dk_docker_platform_impl)" || return 1
+    _dk_ro_platform_key="$_key"
+    _dk_ro_platform_val="$_plat"
+    printf -v "$_out_var" '%s' "$_plat"
+    return 0
+  fi
+  _plat="$(_dk_docker_platform)" || return 1
+  printf -v "$_out_var" '%s' "$_plat"
+}
+
+_dk_assert_supported_platform() {
+  local _plat=""
+  _cac_host_os >/dev/null || return 1
+  _cac_host_arch >/dev/null || return 1
+  _dk_docker_platform_into _plat || return 1
+}
+
+_dk_image_meta_cache_find() {
+  local ref="$1" i=0 n=${#_dk_ro_img_refs[@]}
+  _dk_img_cache_idx=-1
+  while (( i < n )); do
+    if [[ "${_dk_ro_img_refs[$i]}" == "$ref" ]]; then
+      _dk_img_cache_idx="$i"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+_dk_image_meta_cache_put() {
+  local ref="$1" img_id="$2" img_plat="$3"
+  if _dk_image_meta_cache_find "$ref"; then
+    _dk_ro_img_ids[_dk_img_cache_idx]="$img_id"
+    _dk_ro_img_plats[_dk_img_cache_idx]="$img_plat"
+  else
+    _dk_ro_img_refs+=("$ref")
+    _dk_ro_img_ids+=("$img_id")
+    _dk_ro_img_plats+=("$img_plat")
+  fi
+}
+
+_dk_image_ref_matches_row() {
+  local ref="$1" row_id="$2" row_tags="$3" row_digests="$4"
+  local norm_ref="$ref" last_seg="${ref##*/}"
+  if [[ "$ref" == "$row_id" || "sha256:${ref}" == "$row_id" ]]; then
+    return 0
+  fi
+  if [[ "$ref" == *"@"* ]]; then
+    [[ ",${row_digests}," == *",${ref},"* ]] && return 0
+    return 1
+  fi
+  if [[ "$last_seg" != *":"* ]]; then
+    norm_ref="${ref}:latest"
+  fi
+  case ",${row_tags}," in
+    *",${ref},"*|*",${norm_ref},"*|*",docker.io/library/${norm_ref},"*|*",library/${norm_ref},"*|*",docker.io/${norm_ref},"*)
+      return 0
+      ;;
+  esac
+  # Handle short image IDs (>=12 hex chars) queried directly.
+  if [[ "$ref" =~ ^[0-9a-f]{12,64}$ && "$row_id" == "sha256:${ref}"* ]]; then
+    return 0
+  fi
+  return 1
+}
+
+_dk_image_meta_prefetch() {
+  local ref="" seen="|" raw="" line="" row_id="" row_plat="" row_tags="" row_digests=""
+  local -a to_query=()
+  # Skip batch prefetch when unit tests override _dk_image_platform or _dk_local_image_matches_platform.
+  if ! _dk_fn_has_marker _dk_image_platform "_dk_image_platform_impl"; then
+    return 0
+  fi
+  for ref in "$@"; do
+    [[ -n "$ref" ]] || continue
+    [[ "$seen" == *"|${ref}|"* ]] && continue
+    seen="${seen}${ref}|"
+    if ! _dk_image_meta_cache_find "$ref"; then
+      to_query+=("$ref")
+    fi
+  done
+  (( ${#to_query[@]} > 0 )) || return 0
+
+  local -a row_ids=() row_plats=() row_tags_arr=() row_digests_arr=()
+  raw="$(_dk_host_docker image inspect -f '{{.Id}}|{{.Os}}/{{.Architecture}}|{{range .RepoTags}}{{.}},{{end}}|{{range .RepoDigests}}{{.}},{{end}}' "${to_query[@]}" 2>/dev/null || true)"
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ "$line" == *"|"* ]] || continue
+    IFS='|' read -r row_id row_plat row_tags row_digests <<<"$line"
+    row_ids+=("$row_id")
+    row_plats+=("$row_plat")
+    row_tags_arr+=("$row_tags")
+    row_digests_arr+=("$row_digests")
+  done <<<"$raw"
+
+  local i=0 n_rows=${#row_ids[@]} matched=0 matched_total=0
+  local -a unmatched=()
+  for ref in "${to_query[@]}"; do
+    matched=0
+    i=0
+    while (( i < n_rows )); do
+      if _dk_image_ref_matches_row "$ref" "${row_ids[$i]}" "${row_tags_arr[$i]}" "${row_digests_arr[$i]}"; then
+        _dk_image_meta_cache_put "$ref" "${row_ids[$i]}" "${row_plats[$i]}"
+        matched=1
+        matched_total=$((matched_total + 1))
+        break
+      fi
+      i=$((i + 1))
+    done
+    if [[ "$matched" -eq 0 ]]; then
+      unmatched+=("$ref")
+    fi
+  done
+
+  # If Docker returned rows that did not match by canonical RepoTags/RepoDigests/Id
+  # (e.g. registry alias normalization), resolve unmatched refs individually so we
+  # never misclassify an existing local image as absent.
+  if (( ${#unmatched[@]} > 0 )); then
+    if (( matched_total < n_rows )); then
+      for ref in "${unmatched[@]}"; do
+        raw="$(_dk_host_docker image inspect -f '{{.Id}}|{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+        if [[ "$raw" == *"|"* ]]; then
+          _dk_image_meta_cache_put "$ref" "${raw%%|*}" "${raw#*|}"
+        else
+          _dk_image_meta_cache_put "$ref" "" ""
+        fi
+      done
+    else
+      for ref in "${unmatched[@]}"; do
+        _dk_image_meta_cache_put "$ref" "" ""
+      done
+    fi
+  fi
+}
+
+_dk_image_platform_into() {
+  local _out_var="$1" _img="$2" _val=""
+  printf -v "$_out_var" '%s' ""
+  [[ -n "$_img" ]] || return 0
+  if ! _dk_fn_has_marker _dk_image_platform "_dk_image_platform_impl"; then
+    _val="$(_dk_image_platform "$_img")"
+    printf -v "$_out_var" '%s' "$_val"
+    return 0
+  fi
+  if ! _dk_image_meta_cache_find "$_img"; then
+    _dk_image_meta_prefetch "$_img"
+    _dk_image_meta_cache_find "$_img" || return 0
+  fi
+  printf -v "$_out_var" '%s' "${_dk_ro_img_plats[$_dk_img_cache_idx]}"
+}
+
+_dk_image_id_into() {
+  local _out_var="$1" _img="$2" _raw=""
+  printf -v "$_out_var" '%s' ""
+  [[ -n "$_img" ]] || return 0
+  if _dk_fn_has_marker _dk_image_platform "_dk_image_platform_impl"; then
+    if ! _dk_image_meta_cache_find "$_img"; then
+      _dk_image_meta_prefetch "$_img"
+    fi
+    if _dk_image_meta_cache_find "$_img"; then
+      printf -v "$_out_var" '%s' "${_dk_ro_img_ids[$_dk_img_cache_idx]}"
+      return 0
+    fi
+  fi
+  _raw="$(_dk_host_docker image inspect -f '{{.Id}}' "$_img" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+  printf -v "$_out_var" '%s' "$_raw"
+}
+
+_dk_image_platform_impl() {
   local image="$1" raw=""
+  if _dk_image_meta_cache_find "$image"; then
+    printf '%s' "${_dk_ro_img_plats[$_dk_img_cache_idx]}"
+    return 0
+  fi
   raw="$(_dk_host_docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null || true)"
   printf '%s' "$raw" | head -n1 | tr -d '\r\n'
 }
 
+_dk_image_platform() {
+  _dk_image_platform_impl "$1"
+}
+
 _dk_local_image_matches_platform() {
   local image="$1" expected="$2" actual=""
-  actual="$(_dk_image_platform "$image")"
+  _dk_image_platform_into actual "$image"
   [[ -n "$actual" && "$actual" == "$expected" ]]
 }
 
 _dk_init_readonly() {
-  local docker_dir
-  _dk_assert_supported_platform || return 1
+  local docker_dir=""
+  _dk_ro_cache_reset
   docker_dir=$(_docker_dir)
   if [[ -z "$docker_dir" ]]; then
     _err "Cannot find docker/ directory. Run from the cac repo, or install it first."
     return 1
   fi
   _dk_env_file="${docker_dir}/.env"
+  if [[ -f "$_dk_env_file" ]] && declare -F _dk_env_cache_ensure >/dev/null 2>&1; then
+    _dk_env_cache_ensure "$_dk_env_file" >/dev/null 2>&1 || true
+  fi
+  _dk_assert_supported_platform || return 1
   _dk_compose_base=(-f "${docker_dir}/docker-compose.yml")
   _dk_resolve_effective_images_readonly
 }
@@ -1188,6 +1438,7 @@ _dk_build_runtime_image_locally() {
       printf '%s\n' "$codex_bust" > "$codex_bust_file" 2>/dev/null || true
     fi
   fi
+  _dk_ro_cache_reset
 }
 
 _dk_prepare_pinned_runtime_image() {
@@ -1215,7 +1466,8 @@ _dk_prepare_pinned_runtime_image() {
     _dk_assert_pinned_image_ref "$dind_img" || return 1
     targets+=("$dind_img")
   fi
-  platform="$(_dk_docker_platform)" || return 1
+  _dk_docker_platform_into platform || return 1
+  _dk_image_meta_prefetch "${targets[@]}"
 
   local -a pull_targets=() pull_pids=()
   local failed_img="" pid_idx=0
@@ -1224,7 +1476,7 @@ _dk_prepare_pinned_runtime_image() {
       _info "Pinned image already present: \033[1m${img}\033[0m (${platform})"
       continue
     fi
-    actual_platform="$(_dk_image_platform "$img")"
+    _dk_image_platform_into actual_platform "$img"
     if [[ -n "$actual_platform" && "$actual_platform" != "$platform" ]]; then
       _warn "Local image \033[1m${img}\033[0m is ${actual_platform}, expected ${platform}; pulling matching architecture..."
     fi
@@ -1234,13 +1486,18 @@ _dk_prepare_pinned_runtime_image() {
 
   if (( ${#pull_targets[@]} == 1 )); then
     img="${pull_targets[0]}"
-    if ! _dk_host_docker pull --platform "$platform" "$img" || ! _dk_local_image_matches_platform "$img" "$platform"; then
+    if ! _dk_host_docker pull --platform "$platform" "$img"; then
       failed_img="$img"
+    else
+      _dk_ro_cache_reset
+      if ! _dk_local_image_matches_platform "$img" "$platform"; then
+        failed_img="$img"
+      fi
     fi
   elif (( ${#pull_targets[@]} > 1 )); then
     for img in "${pull_targets[@]}"; do
       (
-        _dk_host_docker pull --platform "$platform" "$img" && _dk_local_image_matches_platform "$img" "$platform"
+        _dk_host_docker pull --platform "$platform" "$img" && _dk_ro_cache_reset && _dk_local_image_matches_platform "$img" "$platform"
       ) &
       pull_pids+=("$!")
     done
@@ -1249,6 +1506,7 @@ _dk_prepare_pinned_runtime_image() {
         [[ -z "$failed_img" ]] && failed_img="${pull_targets[$pid_idx]}"
       fi
     done
+    _dk_ro_cache_reset
   fi
 
   if [[ -n "$failed_img" ]]; then
@@ -1624,10 +1882,15 @@ _dk_host_ipv6_disabled() {
   [[ "$host_os" == "linux" && ! -d "$proc_dir" ]]
 }
 
-_dk_compose_version_short() {
-  local raw=""
+_dk_compose_version_short_into() {
+  local _out_var="$1" raw=""
+  printf -v "$_out_var" '%s' ""
   if [[ -n "${CAC_COMPOSE_VERSION_OVERRIDE:-}" ]]; then
-    printf '%s\n' "$CAC_COMPOSE_VERSION_OVERRIDE"
+    printf -v "$_out_var" '%s' "$CAC_COMPOSE_VERSION_OVERRIDE"
+    return 0
+  fi
+  if [[ -n "$_dk_ro_compose_ver_val" ]] && _dk_fn_has_marker _dk_host_docker "env -u DOCKER_HOST"; then
+    printf -v "$_out_var" '%s' "$_dk_ro_compose_ver_val"
     return 0
   fi
   raw="$(_dk_host_docker compose version --short 2>/dev/null | head -n 1 || true)"
@@ -1639,7 +1902,16 @@ _dk_compose_version_short() {
       raw="${BASH_REMATCH[1]}"
     fi
   fi
-  printf '%s\n' "$raw"
+  if [[ -n "$raw" ]] && _dk_fn_has_marker _dk_host_docker "env -u DOCKER_HOST"; then
+    _dk_ro_compose_ver_val="$raw"
+  fi
+  printf -v "$_out_var" '%s' "$raw"
+}
+
+_dk_compose_version_short() {
+  local _ver=""
+  _dk_compose_version_short_into _ver
+  printf '%s\n' "$_ver"
 }
 
 _dk_compose_assert_yaml_tags_supported() {
@@ -1661,7 +1933,7 @@ _dk_compose_assert_yaml_tags_supported() {
     esac
   done
   [[ "$need_tags" -eq 1 ]] || return 0
-  ver="$(_dk_compose_version_short)"
+  _dk_compose_version_short_into ver
   ver="${ver%$'\r'}"
   if [[ "$ver" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
     major=$((10#${BASH_REMATCH[1]}))
@@ -2041,7 +2313,7 @@ _dk_compose_prepare_context() {
   _dk_prepared_compose_files=("${_dk_compose_files_result[@]}")
   _dk_compose_assert_yaml_tags_supported "${_dk_prepared_compose_files[@]}" || return 1
   _dk_prepared_workspace_host="$(_dk_workspace_host_abs 2>/dev/null || printf '%s' "${CAC_WORKSPACE_HOST:-/tmp}")"
-  _dk_prepared_platform="$(_dk_docker_platform)" || return 1
+  _dk_docker_platform_into _dk_prepared_platform || return 1
   _dk_prepared_uid="$(_dk_runtime_uid)"
   _dk_prepared_gid="$(_dk_runtime_gid)"
   _dk_prepared_dind_mode="privileged"
@@ -2105,7 +2377,7 @@ _dk_compose() {
         fi
         ;;
     esac
-    platform="$(_dk_docker_platform)" || return 1
+    _dk_docker_platform_into platform || return 1
     runtime_uid="$(_dk_runtime_uid)"
     runtime_gid="$(_dk_runtime_gid)"
     if declare -F _dk_dind_mode >/dev/null 2>&1; then
@@ -2193,10 +2465,138 @@ _dk_timeout_seconds() {
   fi
 }
 
+_dk_parse_compose_ps_states() {
+  local ps_out="$1" dind_on="${2:-0}"
+  local ps_svc="" ps_state="" ps_health=""
+  _dk_ps_main_state=""
+  _dk_ps_main_health=""
+  _dk_ps_net_state=""
+  _dk_ps_net_health=""
+  _dk_ps_dind_state=""
+  _dk_ps_dind_health=""
+  _dk_ps_unhealthy_svc=""
+  _dk_ps_matched_any=0
+
+  while read -r ps_svc ps_state ps_health _; do
+    ps_svc="${ps_svc%$'\r'}"
+    ps_state="${ps_state%$'\r'}"
+    ps_health="${ps_health%$'\r'}"
+    case "$ps_svc" in
+      "$_dk_service"|"$_dk_net_service") ;;
+      dind) [[ "$dind_on" == "1" ]] || continue ;;
+      *) continue ;;
+    esac
+    [[ -n "$ps_state" ]] || continue
+    _dk_ps_matched_any=1
+    if [[ "$ps_state" == "running" && "$ps_health" == "unhealthy" && -z "$_dk_ps_unhealthy_svc" ]]; then
+      _dk_ps_unhealthy_svc="$ps_svc"
+    fi
+    case "$ps_svc" in
+      "$_dk_net_service")
+        if [[ "$_dk_ps_net_state" != "running" ]]; then
+          _dk_ps_net_state="$ps_state"
+          _dk_ps_net_health="$ps_health"
+        fi
+        ;;
+      "$_dk_service")
+        if [[ "$_dk_ps_main_state" != "running" ]]; then
+          _dk_ps_main_state="$ps_state"
+          _dk_ps_main_health="$ps_health"
+        fi
+        ;;
+      dind)
+        if [[ "$_dk_ps_dind_state" != "running" ]]; then
+          _dk_ps_dind_state="$ps_state"
+          _dk_ps_dind_health="$ps_health"
+        fi
+        ;;
+    esac
+  done <<<"$ps_out"
+}
+
+_dk_query_compose_service_states() {
+  local dind_on="${1:-0}" ps_out=""
+  if [[ "${_dk_compose_prepared:-0}" != "1" ]] && _dk_fn_has_marker _dk_compose "_dk_compose_files_result"; then
+    local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind="" _dk_prepared_compose_project=""
+    local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
+    local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image="" _dk_prepared_image_version=""
+    local -a _dk_prepared_compose_files=()
+    if _dk_compose_prepare_context 2>/dev/null; then
+      ps_out="$(_dk_compose ps --all --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null || true)"
+      _dk_parse_compose_ps_states "$ps_out" "$dind_on"
+      return 0
+    fi
+  fi
+  ps_out="$(_dk_compose ps --all --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null || true)"
+  _dk_parse_compose_ps_states "$ps_out" "$dind_on"
+}
+
+# Batch read-only container metadata for stack services in a single `docker inspect`.
+# Missing containers are skipped without failing; existing services keep their fields.
+_dk_inspect_stack_containers() {
+  local include_dind="${1:-0}"
+  local main_name="" net_name="" dind_name="" raw="" line=""
+  local cname="" svc="" st="" hl="" img_id="" img_ref="" ws=""
+  local -a names=()
+
+  _dk_insp_main_found=0
+  _dk_insp_main_state="not created"
+  _dk_insp_main_health=""
+  _dk_insp_main_img_id=""
+  _dk_insp_main_img_ref=""
+  _dk_insp_main_workspace=""
+  _dk_insp_net_found=0
+  _dk_insp_net_state="not created"
+  _dk_insp_net_health=""
+  _dk_insp_dind_found=0
+  _dk_insp_dind_state="not created"
+  _dk_insp_dind_health=""
+
+  main_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME 2>/dev/null || true)}"
+  main_name="${main_name:-boris-main}"
+  net_name="${CAC_NET_CONTAINER_NAME:-$(_dk_read_env CAC_NET_CONTAINER_NAME 2>/dev/null || true)}"
+  net_name="${net_name:-boris-net}"
+  names=("$main_name" "$net_name")
+  if [[ "$include_dind" == "1" ]]; then
+    if declare -F _dk_dind_container_name >/dev/null 2>&1; then
+      dind_name="$(_dk_dind_container_name 2>/dev/null || true)"
+    else
+      dind_name="${CAC_DIND_CONTAINER_NAME:-$(_dk_read_env CAC_DIND_CONTAINER_NAME 2>/dev/null || true)}"
+    fi
+    dind_name="${dind_name:-boris-dind}"
+    names+=("$dind_name")
+  fi
+
+  raw="$(_dk_host_docker inspect -f '{{.Name}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.Image}}|{{.Config.Image}}|{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}' "${names[@]}" 2>/dev/null || true)"
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ "$line" == *"|"* ]] || continue
+    IFS='|' read -r cname svc st hl img_id img_ref ws <<<"$line"
+    cname="${cname#/}"
+    [[ "$svc" == "<no value>" ]] && svc=""
+    if [[ "$cname" == "$main_name" || "$svc" == "$_dk_service" ]]; then
+      _dk_insp_main_found=1
+      _dk_insp_main_state="${st:-not created}"
+      _dk_insp_main_health="$hl"
+      _dk_insp_main_img_id="$img_id"
+      _dk_insp_main_img_ref="$img_ref"
+      _dk_insp_main_workspace="$ws"
+    elif [[ "$cname" == "$net_name" || "$svc" == "$_dk_net_service" ]]; then
+      _dk_insp_net_found=1
+      _dk_insp_net_state="${st:-not created}"
+      _dk_insp_net_health="$hl"
+    elif [[ "$include_dind" == "1" && ( "$cname" == "$dind_name" || "$svc" == "dind" ) ]]; then
+      _dk_insp_dind_found=1
+      _dk_insp_dind_state="${st:-not created}"
+      _dk_insp_dind_health="$hl"
+    fi
+  done <<<"$raw"
+}
+
 _dk_wait_runtime_ready() {
-  local ps_health="" last_restart_id="" initial_restarts=0 restart_id="" restarts=""
+  local last_restart_id="" initial_restarts=0 restart_id="" restarts=""
   local net_state="" dind_state="" state="" runtime_rc="" runtime_user="" runtime_home="" phase="" detail="" last_detail="" dind_on=0
-  local ps_out="" ps_svc="" ps_state="" timeout_sec="" deadline=0
+  local timeout_sec="" deadline=0
   local _dk_compose_prepared=1 _dk_prepared_workspace_host="" _dk_prepared_platform="" _dk_prepared_ssh_bind="" _dk_prepared_compose_project=""
   local _dk_prepared_uid="" _dk_prepared_gid="" _dk_prepared_dind_mode="privileged" _dk_prepared_dind_ws_mode="rw"
   local _dk_prepared_base_image="" _dk_prepared_net_image="" _dk_prepared_cpp_image="" _dk_prepared_dind_image="" _dk_prepared_dind_rootless_image="" _dk_prepared_image_version=""
@@ -2214,29 +2614,17 @@ _dk_wait_runtime_ready() {
   deadline=$((SECONDS + timeout_sec))
 
   while true; do
-    net_state=""
-    state=""
-    dind_state=""
-    ps_out="$(_dk_compose ps --all --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null || true)"
-    while read -r ps_svc ps_state ps_health _; do
-      case "$ps_svc" in
-        "$_dk_service"|"$_dk_net_service") ;;
-        dind) [[ "$dind_on" == 1 ]] || continue ;;
-        *) continue ;;
-      esac
-      if [[ "$ps_state" == running ]]; then
-        case "${ps_health%$'\r'}" in
-          unhealthy) _err "$ps_svc is running but unhealthy"; return 1 ;;
-          starting) ps_state=starting ;;
-        esac
-      fi
-      ps_state="${ps_state%$'\r'}"
-      case "$ps_svc" in
-        "$_dk_net_service") [[ "$net_state" != "running" ]] && net_state="$ps_state" ;;
-        "$_dk_service")     [[ "$state" != "running" ]] && state="$ps_state" ;;
-        dind)               [[ "$dind_state" != "running" ]] && dind_state="$ps_state" ;;
-      esac
-    done <<<"$ps_out"
+    _dk_query_compose_service_states "$dind_on"
+    if [[ -n "$_dk_ps_unhealthy_svc" ]]; then
+      _err "$_dk_ps_unhealthy_svc is running but unhealthy"
+      return 1
+    fi
+    net_state="$_dk_ps_net_state"
+    [[ "$net_state" == "running" && "$_dk_ps_net_health" == "starting" ]] && net_state="starting"
+    state="$_dk_ps_main_state"
+    [[ "$state" == "running" && "$_dk_ps_main_health" == "starting" ]] && state="starting"
+    dind_state="$_dk_ps_dind_state"
+    [[ "$dind_state" == "running" && "$_dk_ps_dind_health" == "starting" ]] && dind_state="starting"
 
     if [[ "$net_state" != "running" ]]; then
       phase="gateway"

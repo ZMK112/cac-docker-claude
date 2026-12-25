@@ -1027,11 +1027,23 @@ _dk_cmd_start() {
     _dk_pinned_compose_project="$_dk_preserved_compose_project"
   fi
   _dk_prepare_ssh_password_env || return 1
-  current_state="$(_dk_container_state)"
-  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
-  local dind_on=0 dind_state="running"
+  local dind_on=0 dind_state=""
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
     dind_on=1
+  fi
+  _dk_query_compose_service_states "$dind_on"
+  current_state="$_dk_ps_main_state"
+  net_state="$_dk_ps_net_state"
+  dind_state="$_dk_ps_dind_state"
+  if [[ "$_dk_ps_matched_any" -eq 0 ]]; then
+    # Fallback for test mocks returning unstructured output or non-Compose containers.
+    if ! _dk_fn_has_marker _dk_container_state "_dk_compose ps --all"; then
+      current_state="$(_dk_container_state)"
+    fi
+    if [[ "$dind_on" -eq 1 ]] && ! _dk_fn_has_marker _dk_dind_state "_dk_dind_container_name"; then
+      dind_state="$(_dk_dind_state)"
+    fi
+  elif [[ "$current_state" == "running" && "$net_state" == "running" && "$dind_on" -eq 1 && -z "$dind_state" ]]; then
     dind_state="$(_dk_dind_state)"
   fi
   if [[ "$current_state" == "running" && "$net_state" == "running" && ( "$dind_on" -eq 0 || "$dind_state" == "running" ) ]]; then
@@ -1039,7 +1051,6 @@ _dk_cmd_start() {
       _err "Existing containers are not ready. Check cac docker status and cac docker check."
       return 1
     fi
-    running_workspace="$(_dk_workspace_host_current 2>/dev/null || echo "")"
     requested_workspace="$(_dk_workspace_host_abs 2>/dev/null || echo "")"
     ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
     ssh_enabled="${ssh_enabled:-1}"
@@ -1052,15 +1063,18 @@ _dk_cmd_start() {
       _cfg_ws_img="$_dk_image"
     fi
     local _run_ws_meta=""
-    _run_ws_meta="$(_dk_host_docker inspect -f '{{.Image}}|{{.Config.Image}}' "$_cname" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    _run_ws_meta="$(_dk_host_docker inspect -f '{{.Image}}|{{.Config.Image}}|{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}' "$_cname" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
     if [[ "$_run_ws_meta" == *"|"* ]]; then
-      _run_ws_id="${_run_ws_meta%%|*}"
-      _run_ws_ref="${_run_ws_meta#*|}"
+      IFS='|' read -r _run_ws_id _run_ws_ref running_workspace <<<"$_run_ws_meta"
     else
       _run_ws_id="$_run_ws_meta"
       _run_ws_ref=""
+      running_workspace=""
     fi
-    _cfg_ws_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$_cfg_ws_img" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    if [[ -z "$running_workspace" ]] || ! _dk_fn_has_marker _dk_workspace_host_current "_dk_workspace_host_mounted" || ! _dk_fn_has_marker _dk_workspace_host_mounted 'Destination "/workspace"'; then
+      running_workspace="$(_dk_workspace_host_current 2>/dev/null || echo "")"
+    fi
+    _dk_image_id_into _cfg_ws_id "$_cfg_ws_img"
     if [[ -n "$_run_ws_id" ]] && { [[ -n "$_cfg_ws_id" && "$_run_ws_id" != "$_cfg_ws_id" ]] || [[ -z "$_cfg_ws_id" && -n "$_run_ws_ref" && "$_run_ws_ref" != "$_cfg_ws_img" ]]; }; then
       _warn "Running container image (${_run_ws_ref:-$_run_ws_id}) differs from configured image (${_cfg_ws_img})."
       _info "Apply the updated image with: \033[1mcac docker restart\033[0m"
@@ -1110,7 +1124,7 @@ _dk_cmd_start() {
       _dk_dind_preflight_rootless_host "$start_dind_mode" || return 1
     fi
   fi
-  target_platform="$(_dk_docker_platform)" || return 1
+  _dk_docker_platform_into target_platform || return 1
   local need_prepare=0 dind_img="" cpp_on=0 ws_img=""
   if declare -F _dk_cpp_enabled >/dev/null 2>&1 && _dk_cpp_enabled; then
     cpp_on=1
@@ -1120,15 +1134,16 @@ _dk_cmd_start() {
   else
     ws_img="$_dk_image"
   fi
+  if [[ "$dind_on" -eq 1 ]]; then
+    dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
+  fi
+  _dk_image_meta_prefetch "$ws_img" "$_dk_net_image" ${dind_img:+"$dind_img"}
   if ! _dk_local_image_matches_platform "$ws_img" "$target_platform" \
     || ! _dk_local_image_matches_platform "$_dk_net_image" "$target_platform"; then
     need_prepare=1
   fi
-  if [[ "$dind_on" -eq 1 ]]; then
-    dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
-    if [[ -n "$dind_img" ]] && ! _dk_local_image_matches_platform "$dind_img" "$target_platform"; then
-      need_prepare=1
-    fi
+  if [[ "$dind_on" -eq 1 && -n "$dind_img" ]] && ! _dk_local_image_matches_platform "$dind_img" "$target_platform"; then
+    need_prepare=1
   fi
   local stack_extras=""
   [[ "$cpp_on" -eq 1 ]] && stack_extras="${stack_extras} + cpp"
@@ -1142,6 +1157,7 @@ _dk_cmd_start() {
     _dk_prepare_pinned_runtime_image || return 1
   fi
   _dk_skip_dind_host_preflight=1 _dk_compose up -d || return 1
+  _dk_ro_cache_reset
 
   local state
   if _dk_wait_runtime_ready; then
@@ -1337,17 +1353,14 @@ _dk_cmd_net_status() {
   _dk_load_env
   local net_state net_health net_platform main_state proxy_kind proxy _h _p _rest
   local ssh_enabled ssh_bind ssh_port tun_status="inactive" ks_status="inactive" v6_status="unknown"
-  local _net_ps_line=""
-  _net_ps_line="$(_dk_compose ps --all --format '{{.State}}|{{.Health}}' "$_dk_net_service" 2>/dev/null | head -n1 | tr -d '\r' || true)"
-  if [[ "$_net_ps_line" == *"|"* ]]; then
-    net_state="${_net_ps_line%%|*}"
-    net_health="${_net_ps_line#*|}"
-  else
-    net_state="$_net_ps_line"
-    net_health=""
+  _dk_inspect_stack_containers 0
+  net_state="$_dk_insp_net_state"
+  net_health="$_dk_insp_net_health"
+  main_state="$_dk_insp_main_state"
+  if ! _dk_fn_has_marker _dk_container_state "_dk_compose ps --all"; then
+    main_state="$(_dk_container_state)"
   fi
-  net_platform="$(_dk_image_platform "$_dk_net_image")"
-  main_state="$(_dk_container_state)"
+  _dk_image_platform_into net_platform "$_dk_net_image"
   proxy_kind="${CAC_PROXY_CONFIG_KIND:-$(_dk_read_env CAC_PROXY_CONFIG_KIND)}"
   proxy="$(_dk_read_env PROXY_URI)"
   ssh_enabled="${CAC_ENABLE_SSH:-$(_dk_read_env CAC_ENABLE_SSH)}"
@@ -1913,13 +1926,18 @@ _dk_cmd_check() {
   local container_name="" ws_state="" configured_ws_img="" configured_ws_id="" configured_ws_plat=""
   local running_ws_id="" running_ws_ref="" ws_plat=""
   runtime_user="$(_dk_runtime_user_name)"
-  target_platform="$(_dk_docker_platform)" || return 1
-  net_actual_platform="$(_dk_image_platform "$_dk_net_image")"
+  _dk_docker_platform_into target_platform || return 1
   if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
     configured_ws_img="$(_dk_effective_workstation_image_ref)"
   else
     configured_ws_img="$_dk_image"
   fi
+  local check_dind_img=""
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+    check_dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
+  fi
+  _dk_image_meta_prefetch "$_dk_net_image" "$configured_ws_img" ${check_dind_img:+"$check_dind_img"}
+  _dk_image_platform_into net_actual_platform "$_dk_net_image"
   container_name="${CAC_CONTAINER_NAME:-$(_dk_read_env CAC_CONTAINER_NAME)}"
   container_name="${container_name:-boris-main}"
   singbox_enabled="${SINGBOX_ENABLE:-$(_dk_read_env SINGBOX_ENABLE)}"
@@ -1987,22 +2005,22 @@ _dk_cmd_check() {
     fi
   fi
   if [[ -n "$running_ws_id" ]]; then
-    ws_plat="$(_dk_image_platform "$running_ws_id")"
+    _dk_image_platform_into ws_plat "$running_ws_id"
     if [[ -n "$ws_plat" && "$ws_plat" != "$target_platform" ]]; then
       _err "Workstation running image platform mismatch (${running_ws_ref:-$running_ws_id}): running image is ${ws_plat}, expected ${target_platform}"
       rc=1
     fi
-    configured_ws_id="$(_dk_host_docker image inspect -f '{{.Id}}' "$configured_ws_img" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+    _dk_image_id_into configured_ws_id "$configured_ws_img"
     if [[ ( -n "$configured_ws_id" && "$running_ws_id" != "$configured_ws_id" ) || ( -z "$configured_ws_id" && -n "$running_ws_ref" && "$running_ws_ref" != "$configured_ws_img" ) ]]; then
       _warn "Workstation image differs from configuration: running ${running_ws_ref:-$running_ws_id}, configured ${configured_ws_img} (apply with: cac docker restart)"
-      configured_ws_plat="$(_dk_image_platform "$configured_ws_img")"
+      _dk_image_platform_into configured_ws_plat "$configured_ws_img"
       if [[ -n "$configured_ws_plat" && "$configured_ws_plat" != "$target_platform" ]]; then
         _err "Configured workstation image platform mismatch (${configured_ws_img}): local image is ${configured_ws_plat}, expected ${target_platform}"
         rc=1
       fi
     fi
   else
-    ws_plat="$(_dk_image_platform "$configured_ws_img")"
+    _dk_image_platform_into ws_plat "$configured_ws_img"
     if [[ -n "$ws_plat" && "$ws_plat" != "$target_platform" ]]; then
       _err "Workstation image platform mismatch (${configured_ws_img}): local image is ${ws_plat}, expected ${target_platform}"
       rc=1
@@ -2048,10 +2066,10 @@ _dk_cmd_check() {
     esac
   fi
   if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
-    local dind_img="" dind_plat=""
-    dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
+    local dind_img="$check_dind_img" dind_plat=""
+    [[ -n "$dind_img" ]] || dind_img="$(_dk_dind_image_ref 2>/dev/null || true)"
     if [[ -n "$dind_img" ]]; then
-      dind_plat="$(_dk_image_platform "$dind_img")"
+      _dk_image_platform_into dind_plat "$dind_img"
       if [[ -n "$dind_plat" && "$dind_plat" != "$target_platform" ]]; then
         _err "DinD image platform mismatch (${dind_img}): local image is ${dind_plat}, expected ${target_platform}"
         rc=1
@@ -2209,18 +2227,24 @@ _dk_cmd_status() {
   printf "\033[1mcac docker status\033[0m\n"
   echo ""
 
-  local host_os host_arch target_platform effective_ws_img="" local_platform net_local_platform net_state main_img_note="" net_img_note=""
+  local host_os host_arch target_platform effective_ws_img="" local_platform="" net_local_platform="" net_state="" main_img_note="" net_img_note=""
+  local dind_on=0
   host_os="$(_cac_host_os)" || return 1
   host_arch="$(_cac_host_arch)" || return 1
-  target_platform="$(_dk_docker_platform)" || return 1
+  _dk_docker_platform_into target_platform || return 1
   if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
     effective_ws_img="$(_dk_effective_workstation_image_ref)"
   else
     effective_ws_img="$_dk_image"
   fi
-  local_platform="$(_dk_image_platform "$effective_ws_img")"
-  net_local_platform="$(_dk_image_platform "$_dk_net_image")"
-  net_state="$(_dk_compose ps --all --format '{{.State}}' "$_dk_net_service" 2>/dev/null | head -n1 || true)"
+  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+    dind_on=1
+  fi
+  _dk_image_meta_prefetch "$effective_ws_img" "$_dk_net_image"
+  _dk_image_platform_into local_platform "$effective_ws_img"
+  _dk_image_platform_into net_local_platform "$_dk_net_image"
+  _dk_inspect_stack_containers "$dind_on"
+  net_state="$_dk_insp_net_state"
   [[ -n "${_dk_pending_main_image:-}" && "$effective_ws_img" == "$_dk_image" ]] && main_img_note="; pending update: ${_dk_pending_main_image}"
   [[ -n "${_dk_pending_net_image:-}" ]] && net_img_note="; pending update: ${_dk_pending_net_image}"
   printf "  Platform:   %s/%s (target: %s)\n" "$host_os" "$host_arch" "$target_platform"
@@ -2236,7 +2260,10 @@ _dk_cmd_status() {
   fi
 
   local workspace_host ssh_enabled ssh_port data_dir_raw data_dir_abs data_state_summary mount_lines host_path target_path mode state health
-  workspace_host=$(_dk_workspace_host_mounted 2>/dev/null || echo "")
+  workspace_host="$_dk_insp_main_workspace"
+  if [[ -z "$workspace_host" ]] && ! _dk_fn_has_marker _dk_workspace_host_mounted 'Destination "/workspace"'; then
+    workspace_host=$(_dk_workspace_host_mounted 2>/dev/null || echo "")
+  fi
   ssh_enabled=$(_dk_read_env CAC_ENABLE_SSH)
   ssh_enabled="${ssh_enabled:-1}"
   ssh_port=$(_dk_read_env CAC_HOST_SSH_PORT)
@@ -2259,20 +2286,29 @@ _dk_cmd_status() {
   fi
   [[ "$ssh_enabled" != "0" ]] && printf "  SSH:        ssh -p %s %s@%s\n" "$ssh_port" "${CAC_FAKE_USER:-cherny}" "$(_dk_ssh_connect_host)"
 
-  state="$(_dk_container_state)"
+  state="$_dk_insp_main_state"
+  if ! _dk_fn_has_marker _dk_container_state "_dk_compose ps --all"; then
+    state="$(_dk_container_state)"
+  fi
   case "$state" in
     running) printf "  Status:     \033[32mrunning\033[0m\n" ;;
     *)       printf "  Status:     \033[33m%s\033[0m\n" "$state" ;;
   esac
 
-  health=$(_dk_compose ps --all --format '{{.Health}}' "$_dk_service" 2>/dev/null || echo "")
+  health="$_dk_insp_main_health"
   [[ -n "$health" ]] && printf "  Health:     %s\n" "$health"
 
-  if declare -F _dk_dind_enabled >/dev/null 2>&1 && _dk_dind_enabled; then
+  if [[ "$dind_on" -eq 1 ]]; then
     local dind_mode dind_state dind_health dind_ws_mode
     dind_mode="$(_dk_dind_mode 2>/dev/null || echo privileged)"
-    dind_state="$(_dk_dind_state)"
-    dind_health="$(_dk_dind_health)"
+    dind_state="$_dk_insp_dind_state"
+    dind_health="$_dk_insp_dind_health"
+    if ! _dk_fn_has_marker _dk_dind_state "_dk_dind_container_name"; then
+      dind_state="$(_dk_dind_state)"
+    fi
+    if ! _dk_fn_has_marker _dk_dind_health "_dk_dind_container_name"; then
+      dind_health="$(_dk_dind_health)"
+    fi
     dind_ws_mode="$(_dk_dind_workspace_mode)"
     printf "  DinD:       enabled (mode=%s, state=%s%s, /workspace=%s)\n" "$dind_mode" "$dind_state" "${dind_health:+, $dind_health}" "$dind_ws_mode"
   else

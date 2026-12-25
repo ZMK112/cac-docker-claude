@@ -6691,3 +6691,261 @@ PY
   grep -Fq 'command -v socat' "$repo_root/src/cmd_docker_ports.sh"
   grep -Fq 'exec python3 -c' "$repo_root/src/cmd_docker_ports.sh"
 )
+
+# 61. Docker call deduplication & five-state parity (healthy, starting, unhealthy, not created, DinD off):
+#     (a) _dk_cmd_status / _dk_cmd_net_status / _dk_cmd_start subcommand call counts
+#     (b) partial missing containers preserve existing services' fields
+#     (c) missing service is never misjudged healthy; starting/unhealthy/not-created/DinD-off parity
+#     (d) running image update warning & read-only cache invalidation on config/image mutation
+(
+  set -euo pipefail
+  t61="$tmp_dir/docker-dedup-61"
+  mkdir -p "$t61/docker/lib" "$t61/data/home/cherny" "$t61/data/root" "$t61/ws"
+  cp "$repo_root/docker/docker-compose.yml" "$repo_root/docker/docker-compose.no-ssh.yml" "$t61/docker/"
+  cp "$repo_root/docker/lib/dotenv.py" "$t61/docker/lib/"
+  cat > "$t61/docker/.env" <<EOF
+PROXY_URI=socks5h://127.0.0.1:17890
+CAC_PROXY_CONFIG_KIND=uri
+CAC_DOCKER_PLATFORM=linux/arm64
+CAC_DOCKER_IMAGE=test/ws:v1
+CAC_NET_IMAGE=test/net:v1
+CAC_DIND_IMAGE=test/dind:v1
+CAC_DIND_ROOTLESS_IMAGE=test/dind-rl:v1
+CAC_CONTAINER_NAME=t61-main
+CAC_NET_CONTAINER_NAME=t61-net
+CAC_DIND_CONTAINER_NAME=t61-dind
+CAC_ENABLE_SSH=0
+CAC_ENABLE_DIND=1
+CAC_DIND_MODE=rootless
+CAC_DOCKER_BUILD_LOCAL=0
+CAC_DATA=$t61/data
+CAC_FAKE_USER=cherny
+CAC_FAKE_HOME=/home/cherny
+CAC_CLIP_AUTOSTART=0
+COMPOSE_PROJECT_NAME=t61proj
+EOF
+
+  # (a) & (b) Call-counting + five states for _dk_cmd_status and _dk_cmd_net_status
+  run_status_case() {
+    local mode="$1" dind_on="$2"
+    local call_log="$t61/calls-${mode}-${dind_on}.log"
+    : > "$call_log"
+    (
+      _docker_dir() { printf '%s\n' "$t61/docker"; }
+      _dk_env_file="$t61/docker/.env"
+      _dk_compose_base=(-f "$t61/docker/docker-compose.yml")
+      export CAC_ENABLE_DIND="$dind_on" CAC_ENABLE_CPP=0 CAC_DOCKER_PLATFORM=linux/arm64 CAC_CLIP_AUTOSTART=0
+      _dk_clip_host_has_desktop() { return 1; }
+      _dk_port_list() { :; }
+      _dk_compose() {
+        printf 'compose %s\n' "${1:-}" >> "$call_log"
+        if [[ "${1:-}" == "exec" ]]; then
+          printf 'BACKEND=active (sing-box + tun0)\nKS=enforced (forward drop)\nV6=blocked\n'
+          return 0
+        fi
+        return 0
+      }
+      _dk_host_docker() {
+        if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
+          printf 'image inspect\n' >> "$call_log"
+          printf 'sha256:aaa111|linux/arm64|test/ws:v1,|\n'
+          printf 'sha256:bbb222|linux/arm64|test/net:v1,|\n'
+          return 0
+        fi
+        if [[ "${1:-}" == "inspect" ]]; then
+          printf 'inspect\n' >> "$call_log"
+          case "$mode" in
+            healthy)
+              printf '/t61-main|cac|running|healthy|sha256:aaa111|test/ws:v1|%s/ws\n' "$t61"
+              printf '/t61-net|net|running|healthy|sha256:bbb222|test/net:v1|\n'
+              [[ "$dind_on" == "1" ]] && printf '/t61-dind|dind|running|healthy|sha256:ccc333|test/dind-rl:v1|\n'
+              ;;
+            starting)
+              printf '/t61-main|cac|running|starting|sha256:aaa111|test/ws:v1|%s/ws\n' "$t61"
+              printf '/t61-net|net|running|healthy|sha256:bbb222|test/net:v1|\n'
+              [[ "$dind_on" == "1" ]] && printf '/t61-dind|dind|running|starting|sha256:ccc333|test/dind-rl:v1|\n'
+              ;;
+            unhealthy)
+              printf '/t61-main|cac|running|unhealthy|sha256:aaa111|test/ws:v1|%s/ws\n' "$t61"
+              printf '/t61-net|net|running|healthy|sha256:bbb222|test/net:v1|\n'
+              [[ "$dind_on" == "1" ]] && printf '/t61-dind|dind|running|unhealthy|sha256:ccc333|test/dind-rl:v1|\n'
+              ;;
+            partial_missing)
+              # Only main exists; net and dind are missing -> Docker exits 1 after printing existing rows
+              printf '/t61-main|cac|running|healthy|sha256:aaa111|test/ws:v1|%s/ws\n' "$t61"
+              return 1
+              ;;
+            not_created)
+              return 1
+              ;;
+          esac
+          return 0
+        fi
+        printf '%s\n' "${1:-}" >> "$call_log"
+      }
+      st_out="$(_dk_cmd_status)"
+      [[ "$(grep -cx 'inspect' "$call_log" || true)" == "1" ]]
+      [[ "$(grep -cx 'image inspect' "$call_log" || true)" == "1" ]]
+      [[ "$(grep -c '^compose ' "$call_log" || true)" == "0" ]]
+      case "$mode" in
+        healthy)
+          grep -Fq 'gateway: running' <<<"$st_out"
+          grep -Fq 'Health:     healthy' <<<"$st_out"
+          if [[ "$dind_on" == "1" ]]; then
+            grep -Fq 'state=running, healthy' <<<"$st_out"
+          else
+            grep -Fq 'DinD:       disabled' <<<"$st_out"
+          fi
+          ;;
+        starting)
+          grep -Fq 'Health:     starting' <<<"$st_out"
+          [[ "$dind_on" == "1" ]] && grep -Fq 'state=running, starting' <<<"$st_out"
+          ;;
+        unhealthy)
+          grep -Fq 'Health:     unhealthy' <<<"$st_out"
+          [[ "$dind_on" == "1" ]] && grep -Fq 'state=running, unhealthy' <<<"$st_out"
+          ;;
+        partial_missing)
+          grep -Fq 'gateway: not created' <<<"$st_out"
+          grep -Fq 'Health:     healthy' <<<"$st_out"
+          [[ "$dind_on" == "1" ]] && grep -Fq 'state=not created,' <<<"$st_out"
+          ;;
+        not_created)
+          grep -Fq 'gateway: not created' <<<"$st_out"
+          grep -Fq 'not created' <<<"$st_out"
+          ! grep -Fq 'Workspace:' <<<"$st_out"
+          ;;
+      esac
+
+      : > "$call_log"
+      ns_out="$(_dk_cmd_net_status)"
+      [[ "$(grep -cx 'inspect' "$call_log" || true)" == "1" ]]
+      [[ "$(grep -cx 'image inspect' "$call_log" || true)" == "1" ]]
+      [[ "$(grep -cx 'compose ps' "$call_log" || true)" == "0" ]]
+      case "$mode" in
+        healthy|starting|unhealthy)
+          grep -Fq 'Gateway:    t61-net (running, healthy)' <<<"$ns_out"
+          grep -Fq 'Main state: running' <<<"$ns_out"
+          [[ "$(grep -cx 'compose exec' "$call_log" || true)" == "1" ]]
+          ;;
+        partial_missing)
+          grep -Fq 'Gateway:    t61-net (not created)' <<<"$ns_out"
+          grep -Fq 'Main state: running' <<<"$ns_out"
+          [[ "$(grep -cx 'compose exec' "$call_log" || true)" == "0" ]]
+          ;;
+        not_created)
+          grep -Fq 'Gateway:    t61-net (not created)' <<<"$ns_out"
+          grep -Fq 'Main state: not created' <<<"$ns_out"
+          ;;
+      esac
+    )
+  }
+
+  run_status_case healthy 1
+  run_status_case healthy 0
+  run_status_case starting 1
+  run_status_case unhealthy 1
+  run_status_case partial_missing 1
+  run_status_case not_created 1
+
+  # (c) & (d) _dk_cmd_start five-state checks, missing-service safety, and image-update warning
+  (
+    call_log="$t61/start-calls.log"
+    _docker_dir() { printf '%s\n' "$t61/docker"; }
+    _dk_env_file="$t61/docker/.env"
+    _dk_compose_base=(-f "$t61/docker/docker-compose.yml")
+    export CAC_ENABLE_DIND=1 CAC_DIND_MODE=rootless CAC_ENABLE_CPP=0 CAC_DOCKER_PLATFORM=linux/arm64 CAC_CLIP_AUTOSTART=0 CAC_SKIP_USERNS_PREFLIGHT=1
+    _dk_init() { _dk_init_readonly; }
+    _dk_prepare_ssh_password_env() { return 0; }
+    _dk_prepare_host_ports() { return 0; }
+    _dk_assert_safe_data_dir_path() { return 0; }
+    _dk_assert_safe_host_mount_path() { return 0; }
+    _dk_clip_autostart_if_supported() { :; }
+    _dk_should_build_local() { return 1; }
+
+    # 1) All healthy + outdated running image ID -> warns about image update with minimal Docker calls
+    : > "$call_log"
+    _dk_compose() {
+      printf 'compose %s\n' "${1:-}" >> "$call_log"
+      case "${1:-}" in
+        ps)
+          printf 'net running healthy\ncac running healthy\ndind running healthy\n'
+          ;;
+        exec)
+          printf '0'
+          ;;
+      esac
+    }
+    _dk_host_docker() {
+      if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
+        printf 'image inspect\n' >> "$call_log"
+        printf 'sha256:new999|linux/arm64|test/ws:v1,|\n'
+        return 0
+      fi
+      if [[ "${1:-}" == "inspect" ]]; then
+        printf 'inspect\n' >> "$call_log"
+        printf 'sha256:old111|test/ws:v1|%s/ws\n' "$t61"
+        return 0
+      fi
+    }
+    start_out="$(_dk_cmd_start "$t61/ws" 2>&1)"
+    grep -Fq 'Container already running' <<<"$start_out"
+    grep -Fq 'differs from configured image' <<<"$start_out"
+    [[ "$(grep -cx 'compose ps' "$call_log" || true)" == "2" ]]
+    [[ "$(grep -cx 'inspect' "$call_log" || true)" == "1" ]]
+    [[ "$(grep -cx 'image inspect' "$call_log" || true)" == "1" ]]
+
+    # 2) Unhealthy running service -> _dk_cmd_start returns non-zero (never falsely reports ready)
+    _dk_compose() {
+      case "${1:-}" in
+        ps) printf 'net running healthy\ncac running unhealthy\ndind running healthy\n' ;;
+        exec) printf '0' ;;
+      esac
+    }
+    if _dk_cmd_start "$t61/ws" >/dev/null 2>&1; then
+      echo "FAIL: _dk_cmd_start must fail when cac is unhealthy" >&2
+      exit 1
+    fi
+
+    # 3) Missing service (net missing while cac+dind running) -> must enter compose up, NOT already-running!
+    up_called=0
+    _dk_compose() {
+      case "${1:-}" in
+        ps)
+          if [[ "$up_called" -eq 0 ]]; then
+            printf 'cac running healthy\ndind running healthy\n'
+          else
+            printf 'net running healthy\ncac running healthy\ndind running healthy\n'
+          fi
+          ;;
+        up)
+          up_called=1
+          ;;
+        exec)
+          printf '0'
+          ;;
+      esac
+    }
+    _dk_host_docker() {
+      if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
+        printf 'sha256:aaa|linux/arm64|test/ws:v1,|\n'
+        printf 'sha256:bbb|linux/arm64|test/net:v1,|\n'
+        printf 'sha256:ccc|linux/arm64|test/dind-rl:v1,|\n'
+        return 0
+      fi
+      if [[ "${1:-}" == "inspect" ]]; then
+        printf '%s/ws\n' "$t61"
+        return 0
+      fi
+    }
+    _dk_cmd_start "$t61/ws" >/dev/null 2>&1
+    [[ "$up_called" -eq 1 ]]
+
+    # 4) Read-only image cache resets on _dk_write_env mutation (e.g. toggling C++/DinD/platform)
+    _dk_image_meta_cache_put "test/ws:v1" "sha256:cached" "linux/arm64"
+    [[ "${#_dk_ro_img_refs[@]}" -gt 0 ]]
+    _dk_write_env CAC_ENABLE_CPP "1"
+    [[ "${#_dk_ro_img_refs[@]}" -eq 0 ]]
+    _dk_write_env CAC_ENABLE_CPP "0"
+  )
+)

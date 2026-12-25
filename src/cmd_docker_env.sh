@@ -230,6 +230,7 @@ _dk_write_env() {
   _dk_env_tool_into tool || return 1
   printf '%s' "$value" | python3 "$tool" "$_dk_env_file" set --value-stdin --mode 0600 -- "$key" || return 1
   _dk_env_cache_clear
+  declare -F _dk_ro_cache_reset >/dev/null 2>&1 && _dk_ro_cache_reset
   _dk_env_assign_shell_var "$key" "$value"
 }
 
@@ -280,6 +281,7 @@ _dk_write_env_batch() {
     done
   } | python3 "$tool" "$_dk_env_file" set-batch --mode 0600 --nul || return 1
   _dk_env_cache_clear
+  declare -F _dk_ro_cache_reset >/dev/null 2>&1 && _dk_ro_cache_reset
 
   # Commit in-shell variable updates only after the atomic file replacement succeeded.
   while (( k < n )); do
@@ -306,6 +308,7 @@ _dk_delete_env_keys() {
     python3 "$tool" "$_dk_env_file" delete --mode 0600 -- "$@" || return 1
   fi
   _dk_env_cache_clear
+  declare -F _dk_ro_cache_reset >/dev/null 2>&1 && _dk_ro_cache_reset
   for key in "$@"; do
     unset "$key" 2>/dev/null || true
     _dk_env_unmark_loaded "$key"

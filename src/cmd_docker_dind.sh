@@ -623,12 +623,20 @@ _dk_cmd_dind() {
       ;;
 
     status)
-      local enabled="disabled" mode ws_mode state health dind_img ws_img
+      local enabled="disabled" mode ws_mode state health dind_img ws_img dind_name="" dind_meta=""
       _dk_dind_enabled && enabled="enabled"
       mode="$(_dk_dind_mode 2>/dev/null || echo "privileged")"
       ws_mode="$(_dk_dind_workspace_mode)"
-      state="$(_dk_dind_state)"
-      health="$(_dk_dind_health)"
+      dind_name="$(_dk_dind_container_name)"
+      dind_meta="$(_dk_host_docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$dind_name" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+      if [[ "$dind_meta" == *"|"* ]]; then
+        state="${dind_meta%%|*}"
+        health="${dind_meta#*|}"
+      else
+        state="$dind_meta"
+        health=""
+      fi
+      state="${state:-not created}"
       dind_img="$(_dk_dind_image_ref 2>/dev/null || echo "")"
       if declare -F _dk_effective_workstation_image_ref >/dev/null 2>&1; then
         ws_img="$(_dk_effective_workstation_image_ref 2>/dev/null || echo "")"
