@@ -38,17 +38,18 @@ mkdir -p "$claude_test_root/seed/versions" "$claude_test_root/home"
 printf '#!/bin/sh\necho 2.1.0\n' > "$claude_test_root/seed/versions/2.1.0"
 chmod +x "$claude_test_root/seed/versions/2.1.0"
 printf '2.1.0\n' > "$claude_test_root/seed/version"
-python3 - "$repo_root/docker/entrypoint.sh" "$claude_test_root" <<'PY'
+python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$repo_root/docker/entrypoint.sh" "$claude_test_root" <<'PY'
 import re, subprocess, sys
 from pathlib import Path
 
 ep = Path(sys.argv[1]).read_text(encoding="utf-8")
+ep_main = Path(sys.argv[2]).read_text(encoding="utf-8")
 mv = re.search(r"^version_gt\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
 m = re.search(r"^ensure_claude_binary\(\) \{.*?^\}", ep, re.MULTILINE | re.DOTALL)
 assert mv and m, "version_gt or ensure_claude_binary not found"
-assert "rm -f /usr/local/bin/claude /usr/local/bin/agy" in ep
-fn = m.group(0).replace("/usr/local/share/cac-claude-seed", f"{sys.argv[2]}/seed")
-root = Path(sys.argv[2])
+assert "rm -f /usr/local/bin/claude /usr/local/bin/agy" in ep_main
+fn = m.group(0).replace("/usr/local/share/cac-claude-seed", f"{sys.argv[3]}/seed")
+root = Path(sys.argv[3])
 home = root / "home"
 
 script = f"""
@@ -82,7 +83,7 @@ assert link.resolve() == (home / ".local/share/claude/versions/2.6.0").resolve()
 PY
 
 # 14. write_default_tmux_conf writes the updated default tmux settings without conflicting h/%/" bindings.
-python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/test.tmux.conf" <<'PY'
+python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$tmp_dir/test.tmux.conf" <<'PY'
 import re, subprocess, sys
 from pathlib import Path
 
@@ -117,7 +118,7 @@ assert "unbind %" not in conf
 PY
 
 # 19. ensure_agy_binary seeds ~/.local/bin/agy, preserves newer auto-updated binary, and upgrades older binary.
-python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/agy-seed-test" <<'PY'
+python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$tmp_dir/agy-seed-test" <<'PY'
 import re, subprocess, sys
 from pathlib import Path
 
@@ -167,7 +168,7 @@ assert subprocess.check_output([str(target), "--version"], text=True).strip() ==
 PY
 
 # 21. Default ~/.zshrc includes merged tmux/AI aliases & env defaults, passes zsh syntax check, and preserves user edits across restarts.
-python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir/zshrc-test" <<'PY'
+python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$tmp_dir/zshrc-test" <<'PY'
 import re, shutil, subprocess, sys
 from pathlib import Path
 
@@ -232,11 +233,11 @@ PY
 
 # 22. Security hardening: no passwordless sudo, SUID stripping, cap_drop/pids_limit, and host mount guardrails.
 ! grep -q 'NOPASSWD:ALL' "$repo_root/docker/Dockerfile"
-! grep -q 'NOPASSWD:ALL' "$repo_root/docker/entrypoint.sh"
+! grep -q 'NOPASSWD:ALL' "${entrypoint_files[@]}"
 grep -q 'Defaults rootpw' "$repo_root/docker/Dockerfile"
 grep -q 'Defaults timestamp_timeout=0' "$repo_root/docker/Dockerfile"
-grep -q 'Defaults rootpw' "$repo_root/docker/entrypoint.sh"
-grep -q 'Defaults timestamp_timeout=0' "$repo_root/docker/entrypoint.sh"
+grep -q 'Defaults rootpw' "$repo_root/docker/entrypoint.d/10_user_init.sh"
+grep -q 'Defaults timestamp_timeout=0' "$repo_root/docker/entrypoint.d/10_user_init.sh"
 grep -q 'chmod a-s' "$repo_root/docker/Dockerfile"
 grep -q 'pids_limit:' "$repo_root/docker/docker-compose.yml"
 grep -q 'MKNOD' "$repo_root/docker/docker-compose.yml"
@@ -275,12 +276,12 @@ grep -q -- '--noprofile' "$repo_root/docker/docker-compose.yml"
 grep -q -- '--norc' "$repo_root/docker/docker-compose.yml"
 ! grep -Eq '^[[:space:]]*HOME="/home/' "$repo_root/docker/Dockerfile"
 ! grep -Eq '^[[:space:]]*PATH="/home/' "$repo_root/docker/Dockerfile"
-grep -q '/etc/cac/root.env' "$repo_root/docker/entrypoint.sh"
+grep -q '/etc/cac/root.env' "$repo_root/docker/entrypoint.d/20_runtime_env.sh"
 grep -q 'runtime\.env' "$repo_root/docker/entrypoint.sh"
-! grep -q 'ln -sfn "$CAC_RUNTIME_ENV_FILE" /root/.cac-env' "$repo_root/docker/entrypoint.sh"
-! grep -q 'ln -sfn "$PROFILE_HOME/.cac" /root/.cac' "$repo_root/docker/entrypoint.sh"
-grep -q -- '-auth "$DESKTOP_XAUTHORITY"' "$repo_root/docker/entrypoint.sh"
-! grep -q -- '-ac +extension GLX' "$repo_root/docker/entrypoint.sh"
+! grep -q 'ln -sfn "$CAC_RUNTIME_ENV_FILE" /root/.cac-env' "${entrypoint_files[@]}"
+! grep -q 'ln -sfn "$PROFILE_HOME/.cac" /root/.cac' "${entrypoint_files[@]}"
+grep -q -- '-auth "$DESKTOP_XAUTHORITY"' "$repo_root/docker/entrypoint.d/30_desktop_supervise.sh"
+! grep -q -- '-ac +extension GLX' "${entrypoint_files[@]}"
 
 # 29. Security audit hardening: zero compose env secrets (N1), unprivileged gateway + no SYS_PTRACE + mem_limit (A2/M4),
 #     persisted mount & CAC_DATA validation (A4), and redacted build hints / no Dockerfile xtrace on BUILD_PROXY (N4).
@@ -777,7 +778,7 @@ EOF
   # 54b (Items 13, 18, 31): entrypoint cat shim spoofs /proc/*/mountstats & /etc/hostname and rejects trailing slash on regular virtual files.
   (
     shim54="$tmp54/shim-cat"
-    awk '/^  cat > "\$shim_dir\/cat" <<\x27EOF\x27/{flag=1; next} /^EOF$/ && flag{flag=0; exit} flag' "$repo_root/docker/entrypoint.sh" > "$shim54"
+    awk '/^  cat > "\$shim_dir\/cat" <<\x27EOF\x27/{flag=1; next} /^EOF$/ && flag{flag=0; exit} flag' "$repo_root/docker/entrypoint.d/20_runtime_env.sh" > "$shim54"
     chmod 0755 "$shim54"
     ms_out="$(CAC_HOSTNAME="boris-r2" "$shim54" /proc/self/mountstats)"
     [[ "$ms_out" == "device /dev/root mounted on / with fstype ext4" ]]
@@ -842,19 +843,19 @@ MOCKIP
     fi
 
     # start_sshd deletes 0-byte key before ssh-keygen and passes </dev/null.
-    grep -q 'rm -f "\$key_file" "\${key_file}.pub"' "$repo_root/docker/entrypoint.sh"
-    grep -q 'ssh-keygen -q -t "\$key_type" -N '\'''\'' -f "\$key_file" </dev/null' "$repo_root/docker/entrypoint.sh"
+    grep -q 'rm -f "\$key_file" "\${key_file}.pub"' "$repo_root/docker/entrypoint.d/10_user_init.sh"
+    grep -q 'ssh-keygen -q -t "\$key_type" -N '\'''\'' -f "\$key_file" </dev/null' "$repo_root/docker/entrypoint.d/10_user_init.sh"
   )
 
   # 54d (Items 16, 29, 33, 34a, 27): harden_workspace_mount uses in-place remount without shadowing children & covers /home;
   # Dockerfile/compose do not hardcode CAC_FAKE_PROC_VERSION; Openbox timeout kills hung WM & supervisor gates on Xvfb;
   # dind-entrypoint.sh checks actual passwd GID; net-entrypoint.sh rejects DNS_SERVER=local.
-  grep -q 'if \[\[ "\$is_mp" == "1" \]\]; then' "$repo_root/docker/entrypoint.sh"
-  ! awk '/^harden_workspace_mount\(\)/,/^}/' "$repo_root/docker/entrypoint.sh" | grep -q '"/home"'
+  grep -q 'if \[\[ "\$is_mp" == "1" \]\]; then' "$repo_root/docker/entrypoint.d/10_user_init.sh"
+  ! awk '/^harden_workspace_mount\(\)/,/^}/' "$repo_root/docker/entrypoint.d/10_user_init.sh" | grep -q '"/home"'
   grep -q 'CAC_FAKE_PROC_VERSION: "\${CAC_FAKE_PROC_VERSION:-}"' "$repo_root/docker/docker-compose.yml"
   ! grep -q 'CAC_FAKE_PROC_VERSION="Linux version 6.6.31-boris' "$repo_root/docker/Dockerfile"
-  awk '/^start_desktop_openbox\(\)/,/^}/' "$repo_root/docker/entrypoint.sh" | grep -q 'Openbox failed to become ready'
-  grep -q 'start_desktop_xvfb || return 1' "$repo_root/docker/entrypoint.sh"
+  awk '/^start_desktop_openbox\(\)/,/^}/' "$repo_root/docker/entrypoint.d/30_desktop_supervise.sh" | grep -q 'Openbox failed to become ready'
+  grep -q 'start_desktop_xvfb || return 1' "$repo_root/docker/entrypoint.d/30_desktop_supervise.sh"
   grep -q 'cur_rootless_gid=' "$repo_root/docker/dind-entrypoint.sh"
   grep -q 'Refusing DNS_SERVER=local' "$repo_root/docker/net-entrypoint.sh"
 
@@ -950,7 +951,7 @@ SEC55
 
   # 55b (Item 15): harden_workspace_mount preserves noexec/nosymfollow/noatime alongside ro + nosuid,nodev.
   (
-    python3 - "$repo_root/docker/entrypoint.sh" <<'PY55B'
+    python3 - "$repo_root/docker/entrypoint.d/10_user_init.sh" <<'PY55B'
 import sys
 src = open(sys.argv[1], "r", encoding="utf-8").read()
 assert 'PRESERVE_VFS_FLAGS = ("ro", "noexec", "nosymfollow", "noatime", "nodiratime", "relatime", "strictatime", "lazytime")' in src
@@ -977,7 +978,7 @@ PY55B
     rm -f "$tmp_p"
     new_fp="$(ssh-keygen -lf "$hk55/ssh_host_ed25519_key.pub" | awk '{print $2}')"
     [[ "$orig_fp" == "$new_fp" ]]
-    grep -q 'mktemp "${tmp_priv_dir}/.ssh-keygen-${key_type}.XXXXXX"' "$repo_root/docker/entrypoint.sh"
+    grep -q 'mktemp "${tmp_priv_dir}/.ssh-keygen-${key_type}.XXXXXX"' "$repo_root/docker/entrypoint.d/10_user_init.sh"
   )
 
   # 55d (Items 5 & 6a): net-entrypoint inserts LAN/DinD rules when CAC_ENABLE_SSH=0, fails on DinD nft error, and normalizes LOCAL DNS.
@@ -1198,7 +1199,7 @@ FAKEGO
   # 57a (H-01 & H-05): validate_profile_home_path rejects /workspace, .., symlinks, non-dir, mountpoints;
   # home ownership migration does not commit .cac-runtime-owner when find/chown fails.
   (
-    fn_57a="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+    fn_57a="$(python3 - "$repo_root/docker/entrypoint.d/10_user_init.sh" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'^validate_profile_home_path\(\) \{.*?^\}', src, re.M | re.S)
@@ -1241,7 +1242,7 @@ PY
     unset -f mountpoint
 
     # H-05 behavioral test: extract ownership-migration block from prepare_runtime_user and run with failing find.
-    chown_block="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+    chown_block="$(python3 - "$repo_root/docker/entrypoint.d/10_user_init.sh" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'(  if \[\[ "\$current_owner" != "\$desired_owner" \]\]; then.*?^  fi)', src, re.M | re.S)
@@ -1249,11 +1250,11 @@ assert m, "ownership migration block not found"
 print(m.group(1))
 PY
 )"
-    if grep -q 'if ! find "\$PROFILE_HOME"' "$repo_root/docker/entrypoint.sh"; then
+    if grep -q 'if ! find "\$PROFILE_HOME"' "${entrypoint_files[@]}"; then
       echo "unexpected negated find in entrypoint.sh" >&2
       exit 1
     fi
-    if grep -q 'chown -RP.*PROFILE_HOME' "$repo_root/docker/entrypoint.sh"; then
+    if grep -q 'chown -RP.*PROFILE_HOME' "${entrypoint_files[@]}"; then
       echo "unexpected chown -RP on PROFILE_HOME in entrypoint.sh" >&2
       exit 1
     fi
@@ -1513,7 +1514,7 @@ EOF
   # while continuing to skip /run/cac-secrets and /run/sshd.
   (
     grep -q 'mount -o remount,bind,noexec,nosuid,nodev "\$CAC_DIND_SOCK_DIR"' "$repo_root/docker/dind-entrypoint.sh"
-    python3 - "$repo_root/docker/entrypoint.sh" "$tmp58" <<'PY'
+    python3 - "$repo_root/docker/entrypoint.d/10_user_init.sh" "$tmp58" <<'PY'
 import os, re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 tmp = sys.argv[2]
@@ -1738,7 +1739,7 @@ PY
   cat > "$t60/env/runtime.env" <<'EOF'
 export CAC_RUNTIME_USER='cherny'
 EOF
-  python3 - "$repo_root/docker/entrypoint.sh" "$t60/env" <<'PY'
+  python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$t60/env" <<'PY'
 import re, sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
 m = re.search(r'cat > "\$\{CAC_SYSTEM_ENV_DIR\}/bash-env\.sh" <<EOF\n(.*?)\nEOF', text, re.S)

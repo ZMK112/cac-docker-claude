@@ -67,6 +67,7 @@ ALWAYS_MANAGED_SOURCE_PATHS: frozenset[str] = frozenset(
         "docker/docker-compose.dind-rootless.yml",
         "docker/docker-compose.dind.build.yml",
         "docker/entrypoint.sh",
+        "docker/entrypoint.d",
         "docker/net-entrypoint.sh",
         "docker/dind-entrypoint.sh",
         "docker/cac-check",

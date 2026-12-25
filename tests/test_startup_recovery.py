@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = (ROOT / "docker/entrypoint.sh").read_text()
+DESKTOP_MOD = (ROOT / "docker/entrypoint.d/30_desktop_supervise.sh").read_text()
 
 
 def run_shell(script, *args):
@@ -59,7 +60,7 @@ class StartupRecovery(unittest.TestCase):
         self.assertEqual(result.returncode, 42)
 
     def test_supervisor_retries_before_blocking(self):
-        recover = ENTRY[ENTRY.index("recover_desktop() {"):ENTRY.index("start_desktop_session() {")]
+        recover = DESKTOP_MOD[DESKTOP_MOD.index("recover_desktop() {"):DESKTOP_MOD.index("start_desktop_session() {")]
         loop = ENTRY[ENTRY.index("_desktop_delay=1\n"): ]
         result = run_shell(recover + r"""
             CURRENT_RUNTIME_UID=1001 CURRENT_RUNTIME_GID=1001

@@ -953,7 +953,7 @@ EOF
   printf '#!/bin/sh\necho "1.5.31"\n' > "$upg_root/aseed/agy"
   chmod 0755 "$upg_root/aseed/agy"
 
-  python3 - "$repo_root/docker/entrypoint.sh" "$upg_root" <<'PY'
+  python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$upg_root" <<'PY'
 import os, re, subprocess, sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
 vgt = re.search(r"^version_gt\(\) \{.*?^\}", text, re.M | re.S).group(0)
@@ -1034,8 +1034,8 @@ assert not os.path.samefile(src, dst), "seed cache must not hard-link source fil
 PY
 
   # (c) /etc/profile.d/cac-env.sh guard + should_initialize_zshrc accepts guarded hook.
-  grep -q 'elif \[ -z "\\\${CAC_RUNTIME_USER:-}" \]; then' "$repo_root/docker/entrypoint.sh"
-  python3 - "$repo_root/docker/entrypoint.sh" "$tmp_dir" <<'PY'
+  grep -q 'elif \[ -z "\\\${CAC_RUNTIME_USER:-}" \]; then' "$repo_root/docker/entrypoint.d/20_runtime_env.sh"
+  python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$tmp_dir" <<'PY'
 import os, re, subprocess, sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
 fn = re.search(r"^should_initialize_zshrc\(\) \{.*?^\}", text, re.M | re.S).group(0)

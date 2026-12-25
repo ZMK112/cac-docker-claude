@@ -103,7 +103,10 @@ class PinnedDependencyTests(unittest.TestCase):
         self.assertIn("zh_TW", df)
         self.assertIn("apt-get purge -y fonts-wqy-zenhei;", df)
         self.assertIn("fc-cache -f;", df)
-        ep = (ROOT / "docker/entrypoint.sh").read_text(encoding="utf-8")
+        ep = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in [ROOT / "docker/entrypoint.sh", *sorted((ROOT / "docker/entrypoint.d").glob("*.sh"))]
+        )
         self.assertNotIn('"CN": "zh_CN.UTF-8"', ep)
         self.assertIn('"TW": "zh_TW.UTF-8"', ep)
 
@@ -156,7 +159,10 @@ class PinnedDependencyTests(unittest.TestCase):
         # shell/Node vs native binary OS fingerprint divergence.
         df = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
         compose = (ROOT / "docker/docker-compose.yml").read_text(encoding="utf-8")
-        ep = (ROOT / "docker/entrypoint.sh").read_text(encoding="utf-8")
+        ep = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in [ROOT / "docker/entrypoint.sh", *sorted((ROOT / "docker/entrypoint.d").glob("*.sh"))]
+        )
         self.assertIn('CAC_FAKE_DISTRO_ID="ubuntu"', df)
         self.assertIn('CAC_FAKE_DISTRO_VERSION="24.04"', df)
         self.assertIn("CAC_FAKE_DISTRO_ID: ${CAC_FAKE_DISTRO_ID:-ubuntu}", compose)

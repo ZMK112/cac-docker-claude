@@ -1712,7 +1712,7 @@ class FingerprintHookTests(unittest.TestCase):
         self.assertTrue(d_out["absentStatSizeMatches"])
 
         # Items 3, 4, 21: cat shim rejects nonexistent /proc/<pid>/*, invalid .. traversals, and hides /.dockerenv/..
-        ep_src = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        ep_src = (ROOT / "docker" / "entrypoint.d" / "20_runtime_env.sh").read_text(encoding="utf-8")
         marker = "  cat > \"$shim_dir/cat\" <<'EOF'\n"
         start = ep_src.index(marker) + len(marker)
         end = ep_src.index("\nEOF\n", start)

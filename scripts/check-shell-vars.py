@@ -24,7 +24,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 STANDALONE_BASH = (
-    "docker/entrypoint.sh",
     "docker/net-entrypoint.sh",
     "docker/cac-check",
     "docker/cac-cpp-check",
@@ -47,6 +46,47 @@ def parse_cac_module_order(cac_path: Path) -> list[str]:
     return [f"src/{mod}" for mod in mods]
 
 
+def parse_entrypoint_module_order(ep_path: Path) -> list[str]:
+    text = ep_path.read_text(encoding="utf-8")
+    m = re.search(r"for _cac_ep_mod in(.*?);\s*do\b", text, re.DOTALL)
+    if not m:
+        raise RuntimeError(f"could not locate _cac_ep_mod loop in {ep_path}")
+    raw = m.group(1).replace("\\\n", " ")
+    mods = [tok.strip() for tok in raw.split() if tok.strip().endswith(".sh")]
+    if not mods:
+        raise RuntimeError(f"no .sh modules parsed from {ep_path}")
+    return [f"docker/entrypoint.d/{mod}" for mod in mods]
+
+
+def _run_stitched_sc2154(
+    sc_cmd: list[str],
+    chunks: list[str],
+    line_map: list[tuple[str, int, str]],
+    header_lines: int,
+) -> list[str]:
+    proc = subprocess.run(
+        [*sc_cmd, "-s", "bash", "-e", "SC1090,SC1091,SC2034", "-i", "SC2154", "-f", "gcc", "-"],
+        input="".join(chunks),
+        text=True,
+        capture_output=True,
+    )
+    findings: list[str] = []
+    for out_line in proc.stdout.splitlines():
+        parts = out_line.split(":", 3)
+        if len(parts) >= 4 and parts[1].isdigit():
+            ln = int(parts[1])
+            idx = ln - header_lines - 1
+            if 0 <= idx < len(line_map):
+                rel, orig_ln, src_line = line_map[idx]
+                findings.append(f"{rel}:{orig_ln}: {parts[3].strip()}  |  {src_line.strip()}")
+                continue
+        if out_line.strip():
+            findings.append(out_line)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(f"shellcheck failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return findings
+
+
 def check_stitched_src(sc_cmd: list[str], root: Path) -> list[str]:
     order = parse_cac_module_order(root / "cac")
     chunks = ["#!/usr/bin/env bash\n", "set -euo pipefail\n"]
@@ -59,28 +99,40 @@ def check_stitched_src(sc_cmd: list[str], root: Path) -> list[str]:
             stripped = "# (stripped SC2154 disable)" if "shellcheck disable=SC2154" in line else line
             chunks.append(stripped + "\n")
             line_map.append((rel, orig_ln, line))
+    return _run_stitched_sc2154(sc_cmd, chunks, line_map, header_lines=2)
 
-    proc = subprocess.run(
-        [*sc_cmd, "-s", "bash", "-e", "SC1090,SC1091,SC2034", "-i", "SC2154", "-f", "gcc", "-"],
-        input="".join(chunks),
-        text=True,
-        capture_output=True,
-    )
-    findings: list[str] = []
-    for out_line in proc.stdout.splitlines():
-        parts = out_line.split(":", 3)
-        if len(parts) >= 4 and parts[1].isdigit():
-            ln = int(parts[1])
-            idx = ln - 3
-            if 0 <= idx < len(line_map):
-                rel, orig_ln, src_line = line_map[idx]
-                findings.append(f"{rel}:{orig_ln}: {parts[3].strip()}  |  {src_line.strip()}")
-                continue
-        if out_line.strip():
-            findings.append(out_line)
-    if proc.returncode not in (0, 1):
-        raise RuntimeError(f"shellcheck failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return findings
+
+def check_stitched_entrypoint(sc_cmd: list[str], root: Path) -> list[str]:
+    ep_rel = "docker/entrypoint.sh"
+    ep_path = root / ep_rel
+    mods = parse_entrypoint_module_order(ep_path)
+    chunks: list[str] = []
+    line_map: list[tuple[str, int, str]] = []
+    spliced = False
+    in_loader = False
+    for orig_ln, line in enumerate(ep_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not in_loader and line.startswith("for _cac_ep_mod in "):
+            in_loader = True
+            for mod_rel in mods:
+                mod_path = root / mod_rel
+                if not mod_path.is_file():
+                    raise RuntimeError(f"missing entrypoint module: {mod_rel}")
+                for m_ln, m_line in enumerate(mod_path.read_text(encoding="utf-8").splitlines(), 1):
+                    stripped = "# (stripped SC2154 disable)" if "shellcheck disable=SC2154" in m_line else m_line
+                    chunks.append(stripped + "\n")
+                    line_map.append((mod_rel, m_ln, m_line))
+            spliced = True
+            continue
+        if in_loader:
+            if line.strip() == "done":
+                in_loader = False
+            continue
+        stripped = "# (stripped SC2154 disable)" if "shellcheck disable=SC2154" in line else line
+        chunks.append(stripped + "\n")
+        line_map.append((ep_rel, orig_ln, line))
+    if not spliced:
+        raise RuntimeError(f"failed to splice entrypoint.d modules into {ep_rel}")
+    return _run_stitched_sc2154(sc_cmd, chunks, line_map, header_lines=0)
 
 
 def check_standalone(sc_cmd: list[str], root: Path, shell: str, rels: tuple[str, ...]) -> list[str]:
@@ -124,6 +176,7 @@ def main(argv: list[str]) -> int:
 
     findings: list[str] = []
     findings.extend(check_stitched_src(sc_cmd, ROOT))
+    findings.extend(check_stitched_entrypoint(sc_cmd, ROOT))
     findings.extend(check_standalone(sc_cmd, ROOT, "bash", STANDALONE_BASH))
     findings.extend(check_standalone(sc_cmd, ROOT, "sh", STANDALONE_SH))
 

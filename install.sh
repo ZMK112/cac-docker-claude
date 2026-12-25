@@ -90,6 +90,7 @@ verify_source_tree() {
   done
   for syntax_file in \
     "${SCRIPT_DIR}/docker/entrypoint.sh" \
+    "${SCRIPT_DIR}/docker/entrypoint.d"/*.sh \
     "${SCRIPT_DIR}/docker/net-entrypoint.sh" \
     "${SCRIPT_DIR}/docker/cac-check" \
     "${SCRIPT_DIR}/docker/cac-cpp-check"; do

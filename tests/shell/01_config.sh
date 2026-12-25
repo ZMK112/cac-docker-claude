@@ -287,7 +287,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_common.sh"
   # 30g. Standalone install-lan.sh passes auth header via env (not argv); entrypoint avoids g+rwX & cleans CAC_FAKE_*.
   grep -q 'CAC_HTTPS_AUTH_HEADER=' "$repo_root/scripts/install-lan.sh"
   ! grep -q 'python3 - "$url" "$output" "$token_header"' "$repo_root/scripts/install-lan.sh"
-  ! grep -q 'chmod -R u+rwX,g+rwX' "$repo_root/docker/entrypoint.sh"
+  ! grep -q 'chmod -R u+rwX,g+rwX' "${entrypoint_files[@]}"
   grep -q 'append_runtime_export HOSTNAME "\$CAC_HOSTNAME"' "$repo_root/docker/entrypoint.sh"
   grep -q 'CAC_FAKE_USER' "$repo_root/docker/entrypoint.sh"
   grep -q 'CAC_AGENT_CACHE_BUST' "$repo_root/src/cmd_docker_runtime_images.sh"
@@ -540,7 +540,7 @@ PY
     chmod 0755 "$prune_home/home/.local/share/claude/versions/$old_v"
   done
   ln -sfn "$prune_home/home/.local/share/claude/versions/2.1.347" "$prune_home/home/.local/bin/claude"
-  python3 - "$repo_root/docker/entrypoint.sh" "$prune_home" <<'PY'
+  python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$prune_home" <<'PY'
 import re, subprocess, sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
 vgt = re.search(r"^version_gt\(\) \{.*?^\}", text, re.M | re.S).group(0)
@@ -567,7 +567,7 @@ PY
     chmod 0755 "$prune_old_active/home/.local/share/claude/versions/$old_v"
   done
   ln -sfn "$prune_old_active/home/.local/share/claude/versions/2.1.340" "$prune_old_active/home/.local/bin/claude"
-  python3 - "$repo_root/docker/entrypoint.sh" "$prune_old_active" <<'PY'
+  python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$prune_old_active" <<'PY'
 import re, subprocess, sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
 vgt = re.search(r"^version_gt\(\) \{.*?^\}", text, re.M | re.S).group(0)
@@ -647,12 +647,12 @@ PY
 
   # (i) ipinfo.io/json fallback parsing in both entrypoint.sh detect_exit_geo and cac-check check_geo,
   #     plus cac-check check_exit_ip IPv4 (-4) and ipinfo.io/ip fallback, plus MAC check in [TRACE].
-  grep -q 'https://ipinfo.io/json' "$repo_root/docker/entrypoint.sh"
+  grep -q 'https://ipinfo.io/json' "$repo_root/docker/entrypoint.d/20_runtime_env.sh"
   grep -q 'https://ipinfo.io/json' "$repo_root/docker/cac-check"
   grep -q 'https://ipinfo.io/ip' "$repo_root/docker/cac-check"
   grep -q 'curl -4 -sf' "$repo_root/docker/cac-check"
   grep -q 'fs.realpathSync("/sys/class/net/eth0/address")' "$repo_root/docker/cac-check"
-  python3 - "$repo_root/docker/entrypoint.sh" "$repo_root/docker/cac-check" <<'PY'
+  python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$repo_root/docker/cac-check" <<'PY'
 import json, re, sys
 
 # Validate ipinfo.io 2-letter "country" schema handling against the exact logic in both scripts.
@@ -676,7 +676,7 @@ export CAC_RUNTIME_USER='cherny'
 export DOCKER_HOST='unix:///run/cac-dind/docker.sock'
 export CAC_OS_PRETTY_NAME='Ubuntu 24.04 LTS'
 EOF
-  python3 - "$repo_root/docker/entrypoint.sh" "$benv_dir" <<'PY'
+  python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$benv_dir" <<'PY'
 import re, sys
 text = open(sys.argv[1], "r", encoding="utf-8").read()
 m = re.search(r'cat > "\$\{CAC_SYSTEM_ENV_DIR\}/bash-env\.sh" <<EOF\n(.*?)\nEOF', text, re.S)
@@ -766,7 +766,7 @@ PY
 
   # 53e (Item 21): migrate_default_zshrc upgrades lowercase 500k + deduplicates; runtime.env exports BASH_ENV.
   (
-    fn_zsh="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+    fn_zsh="$(python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'^migrate_default_zshrc\(\) \{.*?^\}', src, re.M | re.S)
@@ -848,7 +848,7 @@ PY
   # 53g (Items 9 & 20): cat shim in docker/entrypoint.sh spoofs /etc/issue.net and /proc/1/{cmdline,comm,stat,status,sched}.
   (
     shim_script="$tmp_dir/cat-shim-test.sh"
-    python3 - "$repo_root/docker/entrypoint.sh" "$shim_script" <<'PY'
+    python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" "$shim_script" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r"""cat > "\$shim_dir/cat" <<'EOF'\n(.*?)\nEOF""", src, re.S)
@@ -868,7 +868,7 @@ PY
 
   # 53h (Item 23): ensure_claude_binary & ensure_agy_binary self-heal broken targets, external symlinks, and non-zero exit with stdout.
   (
-    fns_23="$(python3 - "$repo_root/docker/entrypoint.sh" <<'PY'
+    fns_23="$(python3 - "$repo_root/docker/entrypoint.d/20_runtime_env.sh" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 for name in ("version_gt", "ensure_claude_binary", "ensure_agy_binary"):

@@ -544,11 +544,12 @@ RUN chmod 0755 /usr/local/bin/cac-cpp-check && /usr/local/bin/cac-cpp-check
 
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/entrypoint.d /usr/local/bin/entrypoint.d
 COPY docker/cac-check /usr/local/bin/cac-check
 ARG CAC_IMAGE_VERSION=dev
 LABEL org.opencontainers.image.version="${CAC_IMAGE_VERSION}"
-RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check \
-    && chmod 0644 /usr/local/bin/fingerprint-hook.js \
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/entrypoint.d /usr/local/bin/cac-check \
+    && chmod 0644 /usr/local/bin/entrypoint.d/*.sh /usr/local/bin/fingerprint-hook.js \
     && sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+/# AcceptEnv /' /etc/ssh/sshd_config \
     && if [ -f /etc/pam.d/sshd ]; then \
          sed -i -E 's/^[[:space:]]*(session[[:space:]]+.*pam_motd\.so)/# \1/' /etc/pam.d/sshd; \
@@ -609,11 +610,12 @@ ENV CAC_FAKE_USER="${CAC_FAKE_USER}" \
 
 COPY src/fingerprint-hook.js /usr/local/bin/fingerprint-hook.js
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/entrypoint.d /usr/local/bin/entrypoint.d
 COPY docker/cac-check /usr/local/bin/cac-check
 ARG CAC_IMAGE_VERSION=dev
 LABEL org.opencontainers.image.version="${CAC_IMAGE_VERSION}"
-RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/cac-check \
-    && chmod 0644 /usr/local/bin/fingerprint-hook.js \
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/entrypoint.d /usr/local/bin/cac-check \
+    && chmod 0644 /usr/local/bin/entrypoint.d/*.sh /usr/local/bin/fingerprint-hook.js \
     && sed -i -E 's/^[[:space:]]*AcceptEnv[[:space:]]+/# AcceptEnv /' /etc/ssh/sshd_config \
     && if [ -f /etc/pam.d/sshd ]; then \
          sed -i -E 's/^[[:space:]]*(session[[:space:]]+.*pam_motd\.so)/# \1/' /etc/pam.d/sshd; \

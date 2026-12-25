@@ -1147,8 +1147,8 @@ FAKE_DF
   grep -q -- '--yes) NONINTERACTIVE=1;' "$repo_root/install.sh"
 
   # 51h (#23, #24). harden_workspace_mount preserves ro/noexec/etc. on remount; cac-check check_hostname fails on empty outputs.
-  grep -q 'PRESERVE_VFS_FLAGS = ("ro",' "$repo_root/docker/entrypoint.sh"
-  grep -q 'remount_opts="remount,bind,\${mount_flags:-nosuid,nodev}"' "$repo_root/docker/entrypoint.sh"
+  grep -q 'PRESERVE_VFS_FLAGS = ("ro",' "$repo_root/docker/entrypoint.d/10_user_init.sh"
+  grep -q 'remount_opts="remount,bind,\${mount_flags:-nosuid,nodev}"' "$repo_root/docker/entrypoint.d/10_user_init.sh"
   cat > "$d51/mockbin/hostname" <<'MOCK'
 #!/usr/bin/env bash
 exit 1

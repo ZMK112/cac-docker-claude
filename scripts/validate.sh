@@ -84,6 +84,9 @@ bash_syntax_files=(
   src/cmd_help.sh
   src/main.sh
   docker/entrypoint.sh
+  docker/entrypoint.d/10_user_init.sh
+  docker/entrypoint.d/20_runtime_env.sh
+  docker/entrypoint.d/30_desktop_supervise.sh
   docker/net-entrypoint.sh
   docker/cac-check
   docker/cac-cpp-check

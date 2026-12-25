@@ -13,6 +13,13 @@ _test_on_err() {
 trap _test_on_err ERR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+# shellcheck disable=SC2034
+entrypoint_files=(
+  "$repo_root/docker/entrypoint.sh"
+  "$repo_root/docker/entrypoint.d/10_user_init.sh"
+  "$repo_root/docker/entrypoint.d/20_runtime_env.sh"
+  "$repo_root/docker/entrypoint.d/30_desktop_supervise.sh"
+)
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cac-shell-${_cac_test_suite_name}.XXXXXX")"
 trap 'chmod -R u+w "$tmp_dir" 2>/dev/null || true; rm -rf "$tmp_dir"' EXIT
 mkdir -p "$tmp_dir/fake-proc-ipv6"
