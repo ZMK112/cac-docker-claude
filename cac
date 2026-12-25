@@ -398,6 +398,10 @@ for _cac_mod in \
   cmd_docker_dind.sh \
   cmd_docker_cpp.sh \
   cmd_docker_migrate.sh \
+  cmd_docker_setup.sh \
+  cmd_docker_lifecycle.sh \
+  cmd_docker_net.sh \
+  cmd_docker_diag.sh \
   cmd_docker.sh \
   cmd_version.sh \
   cmd_help.sh \

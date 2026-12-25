@@ -1803,8 +1803,8 @@ PY
     )
 
     # _dk_cmd_net_status reports "blocked (kernel disabled)" when /proc/sys/net/ipv6 is absent and disabled SSH when CAC_ENABLE_SSH=0.
-    grep -q 'blocked (kernel disabled)' "$repo_root/src/cmd_docker.sh"
-    grep -q 'SSH listen: disabled (CAC_ENABLE_SSH=0)' "$repo_root/src/cmd_docker.sh"
+    grep -q 'blocked (kernel disabled)' "$repo_root/src/cmd_docker_net.sh"
+    grep -q 'SSH listen: disabled (CAC_ENABLE_SSH=0)' "$repo_root/src/cmd_docker_net.sh"
   )
 )
 

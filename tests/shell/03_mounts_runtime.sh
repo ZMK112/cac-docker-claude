@@ -1060,10 +1060,10 @@ PY55D
     [[ "$(_dk_normalize_proxy_uri 'http://user:pass@localhost:7890?a=b@c#tag@1')" == "http://user:pass@host.docker.internal:7890?a=b@c#tag@1" ]]
   )
 
-  # 55f (Item 26): loopback proxy rewrite messages in src/cmd_docker.sh always mask credentials.
+  # 55f (Item 26): loopback proxy rewrite messages in setup/net modules always mask credentials.
   (
-    ! grep -En 'Rewrote loopback proxy to.*\\\$\{proxy\}' "$repo_root/src/cmd_docker.sh"
-    [[ "$(grep -c 'Rewrote loopback proxy to.*_dk_mask_proxy_display' "$repo_root/src/cmd_docker.sh")" -ge 2 ]]
+    ! grep -En 'Rewrote loopback proxy to.*\\\$\{proxy\}' "$repo_root/src/cmd_docker_setup.sh" "$repo_root/src/cmd_docker_net.sh"
+    [[ "$(grep -ch 'Rewrote loopback proxy to.*_dk_mask_proxy_display' "$repo_root/src/cmd_docker_setup.sh" "$repo_root/src/cmd_docker_net.sh" | awk '{s+=$1} END{print s+0}')" -ge 2 ]]
   )
 
   # 55g (Item 27): install.sh and cmd_docker_migrate.sh handle non-UTF-8 bytes in shell rc files losslessly.

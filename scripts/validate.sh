@@ -70,6 +70,10 @@ bash_syntax_files=(
   src/cmd_docker_dind.sh
   src/cmd_docker_cpp.sh
   src/cmd_docker_migrate.sh
+  src/cmd_docker_setup.sh
+  src/cmd_docker_lifecycle.sh
+  src/cmd_docker_net.sh
+  src/cmd_docker_diag.sh
   src/cmd_docker.sh
   src/cmd_version.sh
   src/cmd_help.sh

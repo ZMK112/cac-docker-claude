@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -s bash -S warning scripts/{lint,release,audit-image}.sh src/cmd_docker{,_runtime,_migrate}.sh docker/cac-check
+shellcheck -s bash -S warning scripts/{lint,release,audit-image}.sh src/cmd_docker{,_setup,_lifecycle,_net,_diag,_runtime,_migrate}.sh docker/cac-check
 python3 scripts/check-shell-vars.py
 hadolint --failure-threshold error docker/Dockerfile{,.dind,.net}
